@@ -1,0 +1,85 @@
+plugins {
+    application
+}
+
+group = "dev.cblang"
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+application {
+    mainClass = "dev.cblang.cli.Main"
+    applicationName = "cblang"
+}
+
+// Isolated opaque-box E2E sourceSet (src/e2eTest/java, src/e2eTest/resources):
+// JavaBasePlugin does NOT wire custom sourceSets to sourceSets.main, enforcing
+// zero compile/runtime visibility of dev.cblang.* internals.
+val e2eTest by sourceSets.creating
+
+val e2eTestImplementation by configurations.getting
+val e2eTestRuntimeOnly by configurations.getting
+
+dependencies {
+    testImplementation(platform("org.junit:junit-bom:5.14.5"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+
+    e2eTestImplementation(platform("org.junit:junit-bom:5.14.5"))
+    e2eTestImplementation("org.junit.jupiter:junit-jupiter")
+    e2eTestRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.encoding = "UTF-8"
+}
+
+tasks.jar {
+    manifest {
+        attributes["Main-Class"] = "dev.cblang.cli.Main"
+    }
+}
+
+tasks.test {
+    useJUnitPlatform()
+}
+
+tasks.register<Test>("e2eTest") {
+    description = "Runs the opaque-box E2E test suite against the installed cblang CLI."
+    group = "verification"
+
+    testClassesDirs = e2eTest.output.classesDirs
+    classpath = e2eTest.runtimeClasspath
+
+    dependsOn("installDist")
+    // Track installed CLI outputs as task inputs (without adding them to classpath)
+    // so edits under src/main invalidate UP-TO-DATE checks for e2eTest.
+    inputs.files(tasks.named("installDist"))
+
+    systemProperty(
+        "cblang.bin",
+        layout.buildDirectory.file("install/cblang/bin/cblang").get().asFile.absolutePath
+    )
+
+    useJUnitPlatform {
+        val rawTags = providers.systemProperty("e2e.tags").orNull
+        if (!rawTags.isNullOrBlank()) {
+            val tags = rawTags.split(",")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toTypedArray()
+            if (tags.isNotEmpty()) {
+                includeTags(*tags)
+            }
+        }
+    }
+
+    shouldRunAfter(tasks.test)
+}
