@@ -1,0 +1,746 @@
+package dev.cblang.semantic;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.ComputeStmt;
+import dev.cblang.ast.DataCategory;
+import dev.cblang.ast.DataItem;
+import dev.cblang.ast.DisplayStmt;
+import dev.cblang.ast.DivideForm;
+import dev.cblang.ast.DivideStmt;
+import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.MoveStmt;
+import dev.cblang.ast.MultiplyStmt;
+import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OperandExpr;
+import dev.cblang.ast.PicClause;
+import dev.cblang.ast.Program;
+import dev.cblang.ast.Statement;
+import dev.cblang.ast.SubtractStmt;
+import dev.cblang.ast.Usage;
+import dev.cblang.diagnostic.Diagnostic;
+import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.diagnostic.SourceSpan;
+import dev.cblang.frontend.FixedFormatPreprocessor;
+import dev.cblang.frontend.Lexer;
+import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.Token;
+import dev.cblang.parser.Parser;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import org.junit.jupiter.api.Test;
+
+class SemanticAnalyzerTest {
+
+    private static final SourceSpan SPAN = new SourceSpan("test.cbl", 1, 8, 1, 20);
+
+    private static String areaA(String text) {
+        return "       " + text;
+    }
+
+    private static String areaB(String text) {
+        return "           " + text;
+    }
+
+    private static String fixedLines(String... lines) {
+        return String.join("\n", lines);
+    }
+
+    private static Program parseCobol(String rawSource, DiagnosticBag bag) {
+        PreprocessedSource preprocessed = FixedFormatPreprocessor.preprocess("test.cbl", rawSource, bag);
+        List<Token> tokens = Lexer.tokenize(preprocessed, bag);
+        return Parser.parse(tokens, bag);
+    }
+
+    private static AnalyzedProgram analyzeCobol(String rawSource, DiagnosticBag bag) {
+        Program program = parseCobol(rawSource, bag);
+        return SemanticAnalyzer.analyze(program, bag);
+    }
+
+    private static AnalyzedProgram analyzeWithWs(String programId, String wsLines, String procLines, DiagnosticBag bag) {
+        String src = fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. " + programId + "."),
+                areaA("DATA DIVISION."),
+                areaA("WORKING-STORAGE SECTION."),
+                wsLines,
+                areaA("PROCEDURE DIVISION."),
+                procLines);
+        return analyzeCobol(src, bag);
+    }
+
+    private static boolean hasErrorContaining(DiagnosticBag bag, String fragment) {
+        String needle = fragment.toLowerCase(Locale.ROOT);
+        return bag.errors().stream()
+                .anyMatch(d -> d.message().toLowerCase(Locale.ROOT).contains(needle));
+    }
+
+    private static void assertResolved(
+            SymbolTable symbols,
+            String name,
+            JavaTypeKind expectedType,
+            String expectedField,
+            int expectedIntDigits,
+            int expectedFracDigits,
+            boolean expectedSigned,
+            int expectedLength,
+            DataCategory expectedCategory) {
+        ResolvedDataItem item = symbols.lookup(name).orElseThrow(() -> new AssertionError("Missing " + name));
+        assertEquals(expectedType, item.javaType(), name + " javaType");
+        assertEquals(expectedField, item.javaFieldName(), name + " javaFieldName");
+        assertEquals(expectedIntDigits, item.integerDigits(), name + " integerDigits");
+        assertEquals(expectedFracDigits, item.fractionalDigits(), name + " fractionalDigits");
+        assertEquals(expectedSigned, item.signed(), name + " signed");
+        assertEquals(expectedLength, item.length(), name + " length");
+        assertEquals(expectedCategory, item.category(), name + " category");
+        assertEquals(expectedType.isNumeric(), item.isNumeric(), name + " isNumeric");
+        assertEquals(expectedType.isFloatingPoint(), item.isFloatingPoint(), name + " isFloatingPoint");
+        assertEquals(expectedType == JavaTypeKind.STRING, item.isString(), name + " isString");
+    }
+
+    @Test
+    void resolvesWorkingStorageMapsJavaTypesAndPreservesDeclarationOrder() {
+        DiagnosticBag bag = new DiagnosticBag();
+        String ws = fixedLines(
+                areaA("01 WS-X1 PIC X."),
+                areaA("01 WS-X20 PIC X(20)."),
+                areaA("01 WS-A5 PIC A(5)."),
+                areaA("01 WS-U4 PIC 9(4)."),
+                areaA("01 WS-S4 PIC S9(4) USAGE COMP."),
+                areaA("01 WS-U18 PIC 9(18) COMP-4."),
+                areaA("77 WS-S18 PIC S9(18) BINARY."),
+                areaA("01 WS-TRV PIC 9(3)V."),
+                areaA("01 WS-STRV PIC S9(3)V."),
+                areaA("01 WS-U19 PIC 9(19)."),
+                areaA("01 WS-S19 PIC S9(19) COMP."),
+                areaA("01 WS-DEC PIC 9(5)V9(2)."),
+                areaA("01 WS-SDEC PIC S9(5)V9(2)."),
+                areaA("01 WS-LV PIC V9(2)."),
+                areaA("01 WS-SLV PIC SV9(2)."),
+                areaA("01 WS-C3 PIC 9(1) COMP-3."),
+                areaA("01 WS-PD PIC 9(1) PACKED-DECIMAL."),
+                areaA("01 WS-C3-TRV PIC 9(3)V COMP-3."),
+                areaA("01 WS-FLT USAGE COMP-1."),
+                areaA("77 WS-DBL USAGE COMP-2."),
+                areaA("01 A-1 PIC 9(2)."),
+                areaA("01 A1 PIC 9(2)."),
+                areaA("01 A--1 PIC 9(2)."),
+                areaA("01 CLASS PIC 9(2)."),
+                areaA("01 MAIN PIC 9(2)."),
+                areaA("01 ARGS PIC 9(2)."));
+
+        AnalyzedProgram analyzed = analyzeWithWs("HELLO-WORLD", ws, areaB("STOP RUN."), bag);
+        assertFalse(bag.hasErrors(), "Unexpected errors: " + bag.errors());
+        assertFalse(bag.hasWarnings(), "Unexpected warnings: " + bag.warnings());
+        assertEquals("HelloWorld", analyzed.javaClassName());
+
+        SymbolTable symbols = analyzed.symbols();
+        assertEquals(26, symbols.items().size());
+        assertEquals(
+                List.of(
+                        "WS-X1", "WS-X20", "WS-A5", "WS-U4", "WS-S4", "WS-U18", "WS-S18",
+                        "WS-TRV", "WS-STRV", "WS-U19", "WS-S19", "WS-DEC", "WS-SDEC", "WS-LV",
+                        "WS-SLV", "WS-C3", "WS-PD", "WS-C3-TRV", "WS-FLT", "WS-DBL",
+                        "A-1", "A1", "A--1", "CLASS", "MAIN", "ARGS"),
+                symbols.items().stream().map(ResolvedDataItem::cobolName).toList());
+
+        assertResolved(symbols, "ws-x1", JavaTypeKind.STRING, "wsX1", 0, 0, false, 1, DataCategory.ALPHANUMERIC);
+        assertResolved(symbols, "WS-X20", JavaTypeKind.STRING, "wsX20", 0, 0, false, 20, DataCategory.ALPHANUMERIC);
+        assertResolved(symbols, "ws-a5", JavaTypeKind.STRING, "wsA5", 0, 0, false, 5, DataCategory.ALPHABETIC);
+        assertResolved(symbols, "WS-U4", JavaTypeKind.LONG, "wsU4", 4, 0, false, 4, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-S4", JavaTypeKind.LONG, "wsS4", 4, 0, true, 4, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-U18", JavaTypeKind.LONG, "wsU18", 18, 0, false, 18, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-S18", JavaTypeKind.LONG, "wsS18", 18, 0, true, 18, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-TRV", JavaTypeKind.LONG, "wsTrv", 3, 0, false, 3, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-STRV", JavaTypeKind.LONG, "wsStrv", 3, 0, true, 3, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-U19", JavaTypeKind.BIG_DECIMAL, "wsU19", 19, 0, false, 19, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-S19", JavaTypeKind.BIG_DECIMAL, "wsS19", 19, 0, true, 19, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-DEC", JavaTypeKind.BIG_DECIMAL, "wsDec", 5, 2, false, 7, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-SDEC", JavaTypeKind.BIG_DECIMAL, "wsSdec", 5, 2, true, 7, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-LV", JavaTypeKind.BIG_DECIMAL, "wsLv", 0, 2, false, 2, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-SLV", JavaTypeKind.BIG_DECIMAL, "wsSlv", 0, 2, true, 2, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-C3", JavaTypeKind.BIG_DECIMAL, "wsC3", 1, 0, false, 1, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-PD", JavaTypeKind.BIG_DECIMAL, "wsPd", 1, 0, false, 1, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-C3-TRV", JavaTypeKind.BIG_DECIMAL, "wsC3Trv", 3, 0, false, 3, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-FLT", JavaTypeKind.FLOAT, "wsFlt", 0, 0, true, 0, DataCategory.NUMERIC);
+        assertResolved(symbols, "WS-DBL", JavaTypeKind.DOUBLE, "wsDbl", 0, 0, true, 0, DataCategory.NUMERIC);
+        assertResolved(symbols, "A-1", JavaTypeKind.LONG, "a1", 2, 0, false, 2, DataCategory.NUMERIC);
+        assertResolved(symbols, "A1", JavaTypeKind.LONG, "a1_2", 2, 0, false, 2, DataCategory.NUMERIC);
+        assertResolved(symbols, "A--1", JavaTypeKind.LONG, "a1_3", 2, 0, false, 2, DataCategory.NUMERIC);
+        assertResolved(symbols, "CLASS", JavaTypeKind.LONG, "class_", 2, 0, false, 2, DataCategory.NUMERIC);
+        assertResolved(symbols, "MAIN", JavaTypeKind.LONG, "main_", 2, 0, false, 2, DataCategory.NUMERIC);
+        assertResolved(symbols, "ARGS", JavaTypeKind.LONG, "args_", 2, 0, false, 2, DataCategory.NUMERIC);
+
+        assertTrue(symbols.lookup("WS-X1").orElseThrow().isAlphanumeric());
+        assertFalse(symbols.lookup("WS-X1").orElseThrow().isAlphabetic());
+        assertTrue(symbols.lookup("WS-A5").orElseThrow().isAlphabetic());
+        assertFalse(symbols.lookup("WS-A5").orElseThrow().isAlphanumeric());
+
+        // SymbolTable immutability, null lookup defense, value equality, and duplicate guards.
+        assertEquals(Optional.empty(), symbols.lookup(null));
+        assertFalse(symbols.contains(null));
+        assertTrue(symbols.contains("ws-u4"));
+        assertThrows(UnsupportedOperationException.class, () -> symbols.items().clear());
+        assertEquals(symbols, new SymbolTable(new ArrayList<>(symbols.items())));
+        assertEquals(symbols.hashCode(), new SymbolTable(symbols.items()).hashCode());
+        assertNotEquals(symbols, SymbolTable.empty());
+
+        ResolvedDataItem first = symbols.lookup("WS-U4").orElseThrow();
+        DataItem sameNameOtherCase = new DataItem(1, "ws-u4", first.ast().pic(), Usage.DISPLAY, null, SPAN);
+        ResolvedDataItem dupCobol = new ResolvedDataItem(sameNameOtherCase, JavaTypeKind.LONG, "other", 4, 0, false, 4);
+        assertThrows(IllegalArgumentException.class, () -> new SymbolTable(List.of(first, dupCobol)));
+
+        DataItem otherName = new DataItem(1, "WS-OTHER", first.ast().pic(), Usage.DISPLAY, null, SPAN);
+        ResolvedDataItem dupJava = new ResolvedDataItem(otherName, JavaTypeKind.LONG, "wsU4", 4, 0, false, 4);
+        assertThrows(IllegalArgumentException.class, () -> new SymbolTable(List.of(first, dupJava)));
+
+        // ResolvedDataItem & AnalyzedProgram constructor invariants.
+        DataItem floatWithPic = new DataItem(1, "F1", first.ast().pic(), Usage.COMP_1, null, SPAN);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(floatWithPic, JavaTypeKind.FLOAT, "f1", 0, 0, true, 0));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(first.ast(), JavaTypeKind.LONG, "x", 19, 0, false, 19));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new AnalyzedProgram(analyzed.ast(), "   ", symbols));
+    }
+
+    @Test
+    void validatesDataItemDeclarationsPicUsageAndValueClauses() {
+        // 1. Invalid PIC/USAGE combinations & duplicate names (duplicate must not burn a1_2).
+        DiagnosticBag picUsageBag = new DiagnosticBag();
+        String badDecls = fixedLines(
+                areaA("01 BAD-C1 PIC 9(4) COMP-1."),
+                areaA("01 BAD-C2 PIC 9(4) COMP-2."),
+                areaA("01 NO-PIC-DISP DISPLAY."),
+                areaA("01 NO-PIC-COMP COMP."),
+                areaA("01 NO-PIC-C3 COMP-3."),
+                areaA("01 NO-PIC-C4 COMP-4."),
+                areaA("01 NO-PIC-BIN BINARY."),
+                areaA("01 NO-PIC-PD PACKED-DECIMAL."),
+                areaA("01 NONNUM-COMP PIC X(4) COMP."),
+                areaA("01 NONNUM-C3 PIC A(4) COMP-3."),
+                areaA("01 NONNUM-C4 PIC X(4) COMP-4."),
+                areaA("01 NONNUM-BIN PIC A(4) BINARY."),
+                areaA("01 NONNUM-PD PIC X(4) PACKED-DECIMAL."),
+                areaA("01 A-1 PIC 9(4)."),
+                areaA("01 a-1 PIC X(4)."),
+                areaA("01 A1 PIC 9(4)."));
+        AnalyzedProgram res = analyzeWithWs("DECL-ERR", badDecls, areaB("STOP RUN."), picUsageBag);
+        assertEquals(14, picUsageBag.errors().size(), "Errors: " + picUsageBag.errors());
+        assertFalse(res.symbols().contains("BAD-C1"));
+        assertFalse(res.symbols().contains("BAD-C2"));
+        assertFalse(res.symbols().contains("NO-PIC-DISP"));
+        assertEquals(JavaTypeKind.LONG, res.symbols().lookup("A-1").orElseThrow().javaType());
+        assertEquals("a1", res.symbols().lookup("A-1").orElseThrow().javaFieldName());
+        assertEquals("a1_2", res.symbols().lookup("A1").orElseThrow().javaFieldName());
+
+        // 2. Direct-AST invalid levels and blank PROGRAM-ID recovery.
+        DiagnosticBag astBag = new DiagnosticBag();
+        PicClause pic9 = new PicClause("9(4)", DataCategory.NUMERIC, false, 4, 0, SPAN);
+        Program blankProg = new Program(
+                "   ",
+                SPAN,
+                List.of(
+                        new DataItem(5, "WS-L05", pic9, Usage.DISPLAY, null, SPAN),
+                        new DataItem(88, "WS-L88", pic9, Usage.DISPLAY, null, SPAN),
+                        new DataItem(0, "WS-L00", pic9, Usage.DISPLAY, null, SPAN)),
+                List.of(),
+                SPAN);
+        AnalyzedProgram blankAnalyzed = SemanticAnalyzer.analyze(blankProg, astBag);
+        assertEquals("CobolProgram", blankAnalyzed.javaClassName());
+        assertEquals(4, astBag.errors().size(), "Errors: " + astBag.errors());
+        assertTrue(hasErrorContaining(astBag, "PROGRAM-ID"));
+        assertTrue(hasErrorContaining(astBag, "Unsupported level number 5"));
+
+        // 3. Valid VALUE matrix (including -0/-0.00 on unsigned, overflow/fractional truncation, empty string on PIC A).
+        DiagnosticBag validValBag = new DiagnosticBag();
+        String validValues = fixedLines(
+                areaA("01 V-U1 PIC 9(4) VALUE 42."),
+                areaA("01 V-U2 PIC 9(4) VALUE +5."),
+                areaA("01 V-U3 PIC 9(4) VALUE -0."),
+                areaA("01 V-U4 PIC 9(2)V9(2) VALUE -0.00."),
+                areaA("01 V-U5 PIC 9(4) VALUE ZERO."),
+                areaA("01 V-U6 PIC 9(2) VALUE 9999."),
+                areaA("01 V-U7 PIC 9(3) VALUE 1.5."),
+                areaA("01 V-S1 PIC S9(4) VALUE -42."),
+                areaA("01 V-F1 COMP-1 VALUE -3.5."),
+                areaA("01 V-D1 COMP-2 VALUE -0.25."),
+                areaA("01 V-X1 PIC X(3) VALUE \"HELLO\"."),
+                areaA("01 V-X2 PIC X(5) VALUE \"\"."),
+                areaA("01 V-X3 PIC X(5) VALUE SPACES."),
+                areaA("01 V-X4 PIC X(5) VALUE ZEROS."),
+                areaA("01 V-A1 PIC A(5) VALUE \"Hi Ok\"."),
+                areaA("01 V-A2 PIC A(3) VALUE \"HELLO\"."),
+                areaA("01 V-A3 PIC A(5) VALUE \"\"."),
+                areaA("01 V-A4 PIC A(5) VALUE SPACE."));
+        analyzeWithWs("VAL-OK", validValues, areaB("STOP RUN."), validValBag);
+        assertFalse(validValBag.hasErrors(), "Unexpected VALUE errors: " + validValBag.errors());
+
+        // 4. Invalid VALUE matrix.
+        DiagnosticBag badValBag = new DiagnosticBag();
+        String invalidValues = fixedLines(
+                areaA("01 B-N1 PIC 9(4) VALUE -1."),
+                areaA("01 B-N2 PIC 9(2)V9(2) VALUE -0.01."),
+                areaA("01 B-N3 PIC 9(4) VALUE \"123\"."),
+                areaA("01 B-N4 PIC 9(4) VALUE SPACE."),
+                areaA("01 B-F1 COMP-1 VALUE \"1.5\"."),
+                areaA("01 B-X1 PIC X(5) VALUE 123."),
+                areaA("01 B-A1 PIC A(5) VALUE 123."),
+                areaA("01 B-A2 PIC A(5) VALUE ZERO."),
+                areaA("01 B-A3 PIC A(3) VALUE \"ABC1\"."),
+                areaA("01 B-A4 PIC A(5) VALUE \"A-B\"."),
+                areaA("01 B-A5 PIC A(5) VALUE \"A_B\"."));
+        AnalyzedProgram badValRes = analyzeWithWs("VAL-ERR", invalidValues, areaB("STOP RUN."), badValBag);
+        assertEquals(11, badValBag.errors().size(), "Errors: " + badValBag.errors());
+        // All 11 items still have valid PIC/USAGE and must remain registered in SymbolTable.
+        assertEquals(11, badValRes.symbols().items().size());
+
+        // Also test non-ASCII / control chars in PIC A VALUE via direct AST.
+        DiagnosticBag nonAsciiBag = new DiagnosticBag();
+        PicClause picA = new PicClause("A(5)", DataCategory.ALPHABETIC, false, 5, 0, SPAN);
+        Program nonAsciiProg = new Program(
+                "ALPHA-CHK",
+                SPAN,
+                List.of(
+                        new DataItem(1, "A-TAB", picA, Usage.DISPLAY, new dev.cblang.ast.StringLiteral("A\tB", SPAN), SPAN),
+                        new DataItem(1, "A-UNI", picA, Usage.DISPLAY, new dev.cblang.ast.StringLiteral("É", SPAN), SPAN)),
+                List.of(),
+                SPAN);
+        SemanticAnalyzer.analyze(nonAsciiProg, nonAsciiBag);
+        assertEquals(2, nonAsciiBag.errors().size(), "Errors: " + nonAsciiBag.errors());
+    }
+
+    @Test
+    void validatesDisplayAndStopRunIncludingDeadCodeAfterStopRun() {
+        DiagnosticBag bag = new DiagnosticBag();
+        String ws = fixedLines(
+                areaA("01 WS-N PIC 9(4)."),
+                areaA("01 WS-X PIC X(5)."),
+                areaA("01 WS-F COMP-1."));
+        String proc = fixedLines(
+                areaB("DISPLAY WS-N WS-X WS-F 42 \"HI\" SPACE ZERO WITH NO ADVANCING."),
+                areaB("STOP RUN."),
+                areaB("DISPLAY WS-UNDEF-DEAD."),
+                areaB("MOVE \"BAD\" TO WS-N."));
+        analyzeWithWs("DISP-STOP", ws, proc, bag);
+        assertEquals(2, bag.errors().size(), "Dead code after STOP RUN must still be checked: " + bag.errors());
+        assertTrue(hasErrorContaining(bag, "WS-UNDEF-DEAD"));
+        assertTrue(hasErrorContaining(bag, "numeric target"));
+    }
+
+    @Test
+    void enforcesCompleteMoveCompatibilityMatrix() {
+        String ws = fixedLines(
+                areaA("01 N-INT PIC 9(4)."),
+                areaA("01 N-SINT PIC S9(4)."),
+                areaA("01 N-BIG PIC 9(20)."),
+                areaA("01 N-C3 PIC 9(4) COMP-3."),
+                areaA("01 N-TRV PIC 9(3)V."),
+                areaA("01 N-FRAC PIC 9(3)V9(2)."),
+                areaA("01 N-FLT COMP-1."),
+                areaA("01 N-DBL COMP-2."),
+                areaA("01 X-VAL PIC X(10)."),
+                areaA("01 A-VAL PIC A(10)."));
+
+        // Positive matrix.
+        DiagnosticBag okBag = new DiagnosticBag();
+        String okProc = fixedLines(
+                areaB("MOVE N-INT TO N-SINT N-BIG N-C3 N-FRAC N-FLT N-DBL X-VAL."),
+                areaB("MOVE N-SINT TO X-VAL."),
+                areaB("MOVE N-BIG TO X-VAL."),
+                areaB("MOVE N-C3 TO X-VAL."),
+                areaB("MOVE N-TRV TO X-VAL."),
+                areaB("MOVE 42 TO N-INT X-VAL."),
+                areaB("MOVE -5 TO N-SINT X-VAL."),
+                areaB("MOVE 12.34 TO N-FRAC N-FLT N-DBL."),
+                areaB("MOVE N-FLT TO N-INT N-FRAC N-DBL."),
+                areaB("MOVE ZERO TO N-INT N-FRAC N-FLT X-VAL."),
+                areaB("MOVE SPACE TO X-VAL A-VAL."),
+                areaB("MOVE \"Hello World\" TO X-VAL A-VAL."),
+                areaB("MOVE \"\" TO X-VAL A-VAL."),
+                areaB("MOVE \"123-!\" TO X-VAL."),
+                areaB("MOVE X-VAL TO X-VAL A-VAL."),
+                areaB("MOVE A-VAL TO X-VAL A-VAL."));
+        analyzeWithWs("MOVE-OK", ws, okProc, okBag);
+        assertFalse(okBag.hasErrors(), "Unexpected MOVE errors: " + okBag.errors());
+
+        // Negative matrix (including multi-target pinpoint span check).
+        DiagnosticBag badBag = new DiagnosticBag();
+        String badProc = fixedLines(
+                areaB("MOVE N-FRAC TO X-VAL."),
+                areaB("MOVE N-FLT TO X-VAL."),
+                areaB("MOVE N-DBL TO X-VAL."),
+                areaB("MOVE 12.34 TO X-VAL."),
+                areaB("MOVE 42.0 TO X-VAL."),
+                areaB("MOVE .5 TO X-VAL."),
+                areaB("MOVE -0.00 TO X-VAL."),
+                areaB("MOVE N-INT TO A-VAL."),
+                areaB("MOVE 42 TO A-VAL."),
+                areaB("MOVE ZERO TO A-VAL."),
+                areaB("MOVE SPACE TO N-INT."),
+                areaB("MOVE \"HI\" TO N-INT X-VAL N-FRAC."),
+                areaB("MOVE \"A1\" TO A-VAL."),
+                areaB("MOVE \"A-B\" TO A-VAL."),
+                areaB("MOVE X-VAL TO N-INT."),
+                areaB("MOVE A-VAL TO N-DBL."));
+        analyzeWithWs("MOVE-ERR", ws, badProc, badBag);
+        // Line 12 of badProc has 2 bad targets (N-INT and N-FRAC) and 1 valid target (X-VAL) -> 17 total errors.
+        assertEquals(17, badBag.errors().size(), "Errors: " + badBag.errors());
+
+        // Verify multi-target MOVE reports distinct column positions for N-INT vs N-FRAC on the same line.
+        List<Diagnostic> stringToNumErrors = badBag.errors().stream()
+                .filter(d -> d.message().contains("Cannot MOVE string literal to numeric target"))
+                .toList();
+        assertEquals(2, stringToNumErrors.size());
+        assertEquals(stringToNumErrors.get(0).position().line(), stringToNumErrors.get(1).position().line());
+        assertTrue(stringToNumErrors.get(0).position().column() < stringToNumErrors.get(1).position().column());
+    }
+
+    @Test
+    void validatesArithmeticStatementsAllFormsAndOperandTypes() {
+        String ws = fixedLines(
+                areaA("01 N1 PIC 9(4)."),
+                areaA("01 N2 PIC S9(4)V9(2)."),
+                areaA("01 NF COMP-1."),
+                areaA("01 ND COMP-2."),
+                areaA("01 X1 PIC X(4)."),
+                areaA("01 A1 PIC A(4)."));
+
+        DiagnosticBag okBag = new DiagnosticBag();
+        String okProc = fixedLines(
+                areaB("ADD 1 ZERO N1 TO N1 N2."),
+                areaB("ADD N1 N2 GIVING NF ND."),
+                areaB("ADD N1 TO 5 GIVING N2."),
+                areaB("SUBTRACT 1 ZERO N1 FROM N1 N2."),
+                areaB("SUBTRACT N1 FROM 10 GIVING N2."),
+                areaB("MULTIPLY 2 BY N1 N2."),
+                areaB("MULTIPLY N1 BY ZERO GIVING NF ND."),
+                areaB("DIVIDE 2 INTO N1 N2."),
+                areaB("DIVIDE 0 INTO N1 GIVING N2 REMAINDER N2."),
+                areaB("DIVIDE N1 BY 0 GIVING NF REMAINDER N1."));
+        analyzeWithWs("ARITH-OK", ws, okProc, okBag);
+        assertFalse(okBag.hasErrors(), "Unexpected arithmetic errors: " + okBag.errors());
+
+        DiagnosticBag badBag = new DiagnosticBag();
+        String badProc = fixedLines(
+                areaB("ADD X1 TO N1."),
+                areaB("ADD \"5\" TO N1."),
+                areaB("ADD SPACE TO N1."),
+                areaB("ADD 1 TO X1."),
+                areaB("ADD 1 TO N1 GIVING A1."),
+                areaB("SUBTRACT A1 FROM N1."),
+                areaB("SUBTRACT 1 FROM X1."),
+                areaB("SUBTRACT 1 FROM \"9\" GIVING X1."),
+                areaB("MULTIPLY SPACE BY N1."),
+                areaB("MULTIPLY 2 BY A1."),
+                areaB("MULTIPLY 2 BY X1 GIVING A1."),
+                areaB("DIVIDE X1 INTO N1."),
+                areaB("DIVIDE 2 INTO A1."),
+                areaB("DIVIDE 10 BY \"2\" GIVING X1 REMAINDER A1."));
+        analyzeWithWs("ARITH-ERR", ws, badProc, badBag);
+        // Lines 8 (2 errors), 11 (2 errors), 14 (3 errors), and 11 single-error lines = 18 errors.
+        assertEquals(18, badBag.errors().size(), "Errors: " + badBag.errors());
+    }
+
+    @Test
+    void validatesComputeStatementsAndArithmeticExpressions() {
+        String ws = fixedLines(
+                areaA("01 N1 PIC 9(4)."),
+                areaA("01 N2 PIC S9(5)V9(2)."),
+                areaA("01 NF COMP-1."),
+                areaA("01 X1 PIC X(4)."),
+                areaA("01 A1 PIC A(4)."));
+
+        DiagnosticBag okBag = new DiagnosticBag();
+        String okProc = fixedLines(
+                areaB("COMPUTE N1 N2 = (N1 + ZERO) * -2 ** 3 / 4 - +NF."),
+                areaB("COMPUTE NF = ZERO."));
+        analyzeWithWs("COMP-OK", ws, okProc, okBag);
+        assertFalse(okBag.hasErrors(), "Unexpected COMPUTE errors: " + okBag.errors());
+
+        DiagnosticBag badBag = new DiagnosticBag();
+        String badProc = fixedLines(
+                areaB("COMPUTE X1 A1 = 1 + 2."),
+                areaB("COMPUTE N1 = X1."),
+                areaB("COMPUTE N1 = A1."),
+                areaB("COMPUTE N1 = \"HI\"."),
+                areaB("COMPUTE N1 = SPACE."),
+                areaB("COMPUTE N1 = -X1."),
+                areaB("COMPUTE N1 = +\"5\"."),
+                areaB("COMPUTE N1 = -SPACE."),
+                areaB("COMPUTE N1 = \"A\" + \"B\"."));
+        analyzeWithWs("COMP-ERR", ws, badProc, badBag);
+        // Line 1: 2 target errors; lines 2-8: 1 error each (7); line 9: 2 binary operand errors (0 outer error) = 11.
+        assertEquals(11, badBag.errors().size(), "Errors: " + badBag.errors());
+    }
+
+    @Test
+    void validatesIfStatementsAndCompleteComparisonMatrix() {
+        String ws = fixedLines(
+                areaA("01 N1 PIC 9(4)."),
+                areaA("01 NF COMP-1."),
+                areaA("01 X1 PIC X(4)."),
+                areaA("01 A1 PIC A(4)."));
+
+        DiagnosticBag okBag = new DiagnosticBag();
+        String okProc = fixedLines(
+                areaB("IF N1 = NF AND N1 >= ZERO AND ZERO = ZERO"),
+                areaB("   AND X1 = A1 AND X1 = \"HI\" AND A1 = SPACE"),
+                areaB("   AND \"HI\" = SPACE AND X1 = ZERO AND ZERO = \"000\""),
+                areaB("   AND NOT (N1 + 1 < 10 OR \"A\" = \"B\")"),
+                areaB("   DISPLAY N1"),
+                areaB("ELSE"),
+                areaB("   DISPLAY X1"),
+                areaB("END-IF."));
+        analyzeWithWs("IF-OK", ws, okProc, okBag);
+        assertFalse(okBag.hasErrors(), "Unexpected IF errors: " + okBag.errors());
+
+        DiagnosticBag badBag = new DiagnosticBag();
+        String badProc = fixedLines(
+                areaB("IF N1 = X1 OR N1 = A1 OR N1 = \"1\" OR N1 = SPACE"),
+                areaB("   DISPLAY UNDEF-THEN"),
+                areaB("ELSE"),
+                areaB("   DISPLAY UNDEF-ELSE"),
+                areaB("END-IF."),
+                areaB("IF A1 = ZERO OR ZERO = A1 OR SPACE = ZERO OR ZERO = SPACE"),
+                areaB("   DISPLAY N1"),
+                areaB("END-IF."),
+                areaB("IF +ZERO = X1"),
+                areaB("   DISPLAY N1"),
+                areaB("END-IF."));
+        analyzeWithWs("IF-ERR", ws, badProc, badBag);
+        // 4 numeric-vs-nonnumeric + 2 branch undefs + 4 (PIC A/SPACE vs ZERO) + 1 (+ZERO vs PIC X) = 11.
+        assertEquals(11, badBag.errors().size(), "Errors: " + badBag.errors());
+    }
+
+    @Test
+    void suppressesCascadingErrorsForUndefinedAndInvalidDeclarations() {
+        // 1. Undefined operands/targets suppress secondary type errors while still checking siblings.
+        DiagnosticBag undefBag = new DiagnosticBag();
+        String ws = fixedLines(
+                areaA("01 WS-N PIC 9(4)."),
+                areaA("01 WS-BAD-VAL PIC 9(4) VALUE \"BAD\"."));
+        String proc = fixedLines(
+                areaB("MOVE UNDEF-SRC TO WS-N UNDEF-TGT."),
+                areaB("COMPUTE WS-N = (UNDEF-EXPR + 1) * 2."),
+                areaB("IF UNDEF-CMP = \"HI\" DISPLAY WS-N END-IF."),
+                areaB("ADD 1 TO WS-BAD-VAL."),
+                areaB("MOVE \"X\" TO WS-BAD-VAL."));
+        analyzeWithWs("CASCADE-1", ws, proc, undefBag);
+        // 1 VALUE error + 2 MOVE undefs + 1 COMPUTE undef + 1 IF undef + 1 real MOVE mismatch on WS-BAD-VAL = 6.
+        assertEquals(6, undefBag.errors().size(), "Errors: " + undefBag.errors());
+
+        // 2. Declared-but-invalid items suppress Pass 2 "Undefined variable" and type cascades,
+        //    and duplicates of invalid items still emit duplicate errors.
+        DiagnosticBag invalidDeclBag = new DiagnosticBag();
+        String invalidWs = fixedLines(
+                areaA("01 WS-NO-PIC DISPLAY."),
+                areaA("01 ws-no-pic PIC 9(4)."),
+                areaA("01 WS-C1-PIC COMP-1 PIC 9(4)."),
+                areaA("01 WS-BAD-PIC PIC ZZZ9."));
+        String invalidProc = fixedLines(
+                areaB("DISPLAY WS-NO-PIC WS-C1-PIC WS-BAD-PIC."),
+                areaB("MOVE \"HI\" TO WS-NO-PIC."),
+                areaB("ADD 1 TO WS-C1-PIC."),
+                areaB("COMPUTE WS-BAD-PIC = WS-NO-PIC + 1."),
+                areaB("IF WS-C1-PIC = \"A\" DISPLAY WS-BAD-PIC END-IF."));
+        analyzeWithWs("CASCADE-2", invalidWs, invalidProc, invalidDeclBag);
+        assertFalse(hasErrorContaining(invalidDeclBag, "Undefined variable"),
+                "Must not cascade undefined errors: " + invalidDeclBag.errors());
+        assertTrue(hasErrorContaining(invalidDeclBag, "Duplicate data item 'ws-no-pic'"));
+
+        // 3. Invalid level 05 alone suppresses undefined, while 05 followed by valid 01 resolves to the valid 01.
+        DiagnosticBag levelBag = new DiagnosticBag();
+        PicClause pic9 = new PicClause("9(4)", DataCategory.NUMERIC, false, 4, 0, SPAN);
+        Program levelProg = new Program(
+                "LVL-PROG",
+                SPAN,
+                List.of(
+                        new DataItem(5, "WS-ONLY05", pic9, Usage.DISPLAY, null, SPAN),
+                        new DataItem(5, "WS-SHADOW", pic9, Usage.DISPLAY, null, SPAN),
+                        new DataItem(1, "WS-SHADOW", pic9, Usage.DISPLAY, null, SPAN)),
+                List.of(
+                        new DisplayStmt(List.of(new IdentifierRef("WS-ONLY05", SPAN)), false, SPAN),
+                        new AddStmt(
+                                List.of(NumericLiteral.of("1", SPAN)),
+                                List.of(new IdentifierRef("WS-SHADOW", SPAN)),
+                                List.of(),
+                                SPAN)),
+                SPAN);
+        SemanticAnalyzer.analyze(levelProg, levelBag);
+        assertEquals(2, levelBag.errors().size(), "Only the 2 unsupported-level errors expected: " + levelBag.errors());
+    }
+
+    @Test
+    void defensivelyValidatesDirectlyConstructedMalformedAsts() {
+        DiagnosticBag bag = new DiagnosticBag();
+        assertThrows(NullPointerException.class, () -> SemanticAnalyzer.analyze(null, bag));
+
+        PicClause pic9 = new PicClause("9(4)", DataCategory.NUMERIC, false, 4, 0, SPAN);
+        PicClause picX = new PicClause("X(4)", DataCategory.ALPHANUMERIC, false, 4, 0, SPAN);
+        Program validMinimal = new Program("TEST", SPAN, List.of(), List.of(), SPAN);
+        assertThrows(NullPointerException.class, () -> SemanticAnalyzer.analyze(validMinimal, null));
+
+        IdentifierRef nRef = new IdentifierRef("WS-N", SPAN);
+        IdentifierRef q1Ref = new IdentifierRef("WS-Q1", SPAN);
+        IdentifierRef q2Ref = new IdentifierRef("WS-Q2", SPAN);
+        IdentifierRef remRef = new IdentifierRef("WS-REM", SPAN);
+        IdentifierRef xRef = new IdentifierRef("WS-X", SPAN);
+        NumericLiteral lit1 = NumericLiteral.of("1", SPAN);
+        NumericLiteral lit2 = NumericLiteral.of("2", SPAN);
+        // Raw "42" with BigDecimal("42.0") must be treated as integer based on raw text, not BigDecimal scale.
+        NumericLiteral intWithScale = new NumericLiteral("42", new BigDecimal("42.0"), SPAN);
+
+        List<Statement> stmts = List.of(
+                new DisplayStmt(List.of(), false, SPAN),
+                new MoveStmt(lit1, List.of(), SPAN),
+                new MoveStmt(intWithScale, List.of(xRef), SPAN), // valid!
+                new ComputeStmt(List.of(), new OperandExpr(lit1, SPAN), SPAN),
+                new AddStmt(List.of(), List.of(nRef), List.of(), SPAN),
+                new AddStmt(List.of(lit1), List.of(), List.of(), SPAN),
+                new AddStmt(List.of(lit1), List.of(), List.of(q1Ref), SPAN),
+                new AddStmt(List.of(lit1), List.of(nRef, lit2), List.of(q1Ref), SPAN),
+                new AddStmt(List.of(lit1), List.of(lit2), List.of(), SPAN),
+                new SubtractStmt(List.of(), List.of(nRef), List.of(), SPAN),
+                new SubtractStmt(List.of(lit1), List.of(), List.of(), SPAN),
+                new SubtractStmt(List.of(lit1), List.of(nRef, lit2), List.of(q1Ref), SPAN),
+                new SubtractStmt(List.of(lit1), List.of(lit2), List.of(), SPAN),
+                new MultiplyStmt(lit1, List.of(), List.of(), SPAN),
+                new MultiplyStmt(lit1, List.of(nRef, lit2), List.of(q1Ref), SPAN),
+                new MultiplyStmt(lit1, List.of(lit2), List.of(), SPAN),
+                new DivideStmt(lit1, DivideForm.INTO, List.of(), List.of(), null, SPAN),
+                new DivideStmt(nRef, DivideForm.BY, List.of(lit2), List.of(), null, SPAN),
+                new DivideStmt(lit1, DivideForm.INTO, List.of(lit2), List.of(), null, SPAN),
+                new DivideStmt(lit1, DivideForm.INTO, List.of(nRef), List.of(), remRef, SPAN),
+                new DivideStmt(lit1, DivideForm.INTO, List.of(nRef, lit2), List.of(q1Ref), null, SPAN),
+                new DivideStmt(lit1, DivideForm.BY, List.of(lit2), List.of(q1Ref, q2Ref), remRef, SPAN));
+
+        Program malformed = new Program(
+                "DEFENSIVE",
+                SPAN,
+                List.of(
+                        new DataItem(1, "WS-N", pic9, Usage.DISPLAY, null, SPAN),
+                        new DataItem(1, "WS-Q1", pic9, Usage.DISPLAY, null, SPAN),
+                        new DataItem(1, "WS-Q2", pic9, Usage.DISPLAY, null, SPAN),
+                        new DataItem(1, "WS-REM", pic9, Usage.DISPLAY, null, SPAN),
+                        new DataItem(1, "WS-X", picX, Usage.DISPLAY, null, SPAN)),
+                stmts,
+                SPAN);
+
+        SemanticAnalyzer.analyze(malformed, bag);
+        // 22 statements minus 1 valid MoveStmt(intWithScale -> xRef) = exactly 21 structural/mutability errors.
+        // Specifically confirms DIVIDE A BY 2 emits ONLY "requires a GIVING clause" (not a bogus literal-target error).
+        assertEquals(21, bag.errors().size(), "Errors: " + bag.errors());
+
+        // ResolvedDataItem compact constructor must reject contradictory ast.pic() and ast.usage() across all 5 kinds.
+        PicClause pic9_20 = new PicClause("9(20)", DataCategory.NUMERIC, false, 20, 0, SPAN);
+        PicClause picS9_4V9_2 = new PicClause("S9(4)V9(2)", DataCategory.NUMERIC, true, 4, 2, SPAN);
+        DataItem dispN4 = new DataItem(1, "WS-N4", pic9, Usage.DISPLAY, null, SPAN);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(dispN4, JavaTypeKind.LONG, "a", 10, 0, false, 10));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(dispN4, JavaTypeKind.LONG, "a", 4, 0, true, 4));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-FRAC", picS9_4V9_2, Usage.DISPLAY, null, SPAN),
+                        JavaTypeKind.LONG, "a", 4, 0, true, 4));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-N20", pic9_20, Usage.DISPLAY, null, SPAN),
+                        JavaTypeKind.LONG, "a", 18, 0, false, 18));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-C3", pic9, Usage.COMP_3, null, SPAN),
+                        JavaTypeKind.LONG, "a", 4, 0, false, 4));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-PD", pic9, Usage.PACKED_DECIMAL, null, SPAN),
+                        JavaTypeKind.LONG, "a", 4, 0, false, 4));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(dispN4, JavaTypeKind.BIG_DECIMAL, "a", 2, 3, true, 5));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(dispN4, JavaTypeKind.BIG_DECIMAL, "a", 4, 0, false, 4));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-BDC1", picS9_4V9_2, Usage.COMP_1, null, SPAN),
+                        JavaTypeKind.BIG_DECIMAL, "a", 4, 2, true, 6));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-XC", picX, Usage.COMP, null, SPAN),
+                        JavaTypeKind.STRING, "x", 0, 0, false, 4));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-C2", null, Usage.COMP_2, null, SPAN),
+                        JavaTypeKind.FLOAT, "a", 0, 0, true, 0));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-FD", null, Usage.DISPLAY, null, SPAN),
+                        JavaTypeKind.FLOAT, "a", 0, 0, true, 0));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-C1", null, Usage.COMP_1, null, SPAN),
+                        JavaTypeKind.DOUBLE, "a", 0, 0, true, 0));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ResolvedDataItem(
+                        new DataItem(1, "WS-DD", null, Usage.DISPLAY, null, SPAN),
+                        JavaTypeKind.DOUBLE, "a", 0, 0, true, 0));
+    }
+
+    @Test
+    void resolvesSymbolsCaseInsensitivelyUnderTurkishLocale() {
+        Locale original = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+
+            DiagnosticBag okBag = new DiagnosticBag();
+            String ws = fixedLines(
+                    areaA("01 WS-INDEX PIC 9(4)."),
+                    areaA("01 ws-info PIC X(8)."));
+            String proc = fixedLines(
+                    areaB("ADD 1 TO ws-index."),
+                    areaB("MOVE \"HI\" TO WS-INFO."),
+                    areaB("DISPLAY ws-index WS-INFO."),
+                    areaB("STOP RUN."));
+            AnalyzedProgram analyzed = analyzeWithWs("IF-ITEM", ws, proc, okBag);
+            assertFalse(okBag.hasErrors(), "Unexpected Turkish-locale errors: " + okBag.errors());
+            assertEquals("IfItem", analyzed.javaClassName());
+            assertEquals("wsIndex", analyzed.symbols().lookup("ws-index").orElseThrow().javaFieldName());
+            assertEquals("wsInfo", analyzed.symbols().lookup("WS-INFO").orElseThrow().javaFieldName());
+
+            DiagnosticBag dupBag = new DiagnosticBag();
+            String dupWs = fixedLines(
+                    areaA("01 WS-INDEX PIC 9(4)."),
+                    areaA("01 ws-index PIC 9(4)."));
+            analyzeWithWs("ID-TEST", dupWs, areaB("STOP RUN."), dupBag);
+            assertEquals(1, dupBag.errors().size(), "Expected 1 duplicate error: " + dupBag.errors());
+            assertTrue(hasErrorContaining(dupBag, "Duplicate data item"));
+        } finally {
+            Locale.setDefault(original);
+        }
+    }
+}
