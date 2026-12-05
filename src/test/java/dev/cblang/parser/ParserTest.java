@@ -1,0 +1,1417 @@
+package dev.cblang.parser;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.BinaryExpr;
+import dev.cblang.ast.BinaryOp;
+import dev.cblang.ast.ComparisonCondition;
+import dev.cblang.ast.ComparisonOp;
+import dev.cblang.ast.ComputeStmt;
+import dev.cblang.ast.Condition;
+import dev.cblang.ast.DataCategory;
+import dev.cblang.ast.DataItem;
+import dev.cblang.ast.DisplayStmt;
+import dev.cblang.ast.DivideForm;
+import dev.cblang.ast.DivideStmt;
+import dev.cblang.ast.Expr;
+import dev.cblang.ast.FigurativeKind;
+import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.IfStmt;
+import dev.cblang.ast.LogicalCondition;
+import dev.cblang.ast.LogicalOp;
+import dev.cblang.ast.MoveStmt;
+import dev.cblang.ast.MultiplyStmt;
+import dev.cblang.ast.NotCondition;
+import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OperandExpr;
+import dev.cblang.ast.Program;
+import dev.cblang.ast.Statement;
+import dev.cblang.ast.StopRunStmt;
+import dev.cblang.ast.StringLiteral;
+import dev.cblang.ast.SubtractStmt;
+import dev.cblang.ast.UnaryExpr;
+import dev.cblang.ast.UnaryOp;
+import dev.cblang.ast.Usage;
+import dev.cblang.diagnostic.Diagnostic;
+import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.diagnostic.Severity;
+import dev.cblang.diagnostic.SourcePosition;
+import dev.cblang.diagnostic.SourceSpan;
+import dev.cblang.frontend.FixedFormatPreprocessor;
+import dev.cblang.frontend.Lexer;
+import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.Token;
+import dev.cblang.frontend.TokenType;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+class ParserTest {
+
+    // Prefix 7 spaces -> content starts at col 8 (Area A).
+    private static String areaA(String text) {
+        return "       " + text;
+    }
+
+    // Prefix 11 spaces -> content starts at col 12 (Area B).
+    private static String areaB(String text) {
+        return "           " + text;
+    }
+
+    private static String fixedLines(String... lines) {
+        return String.join("\n", lines);
+    }
+
+    private static Program parseCobol(String rawSource, DiagnosticBag bag) {
+        PreprocessedSource preprocessed = FixedFormatPreprocessor.preprocess("test.cbl", rawSource, bag);
+        List<Token> tokens = Lexer.tokenize(preprocessed, bag);
+        return Parser.parse(tokens, bag);
+    }
+
+    private static Program parseProcedure(String procedureBodyLines, DiagnosticBag bag) {
+        String src = fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. TEST-PROG."),
+                areaA("PROCEDURE DIVISION."),
+                procedureBodyLines);
+        return parseCobol(src, bag);
+    }
+
+    private static Program parseWorkingStorage(String wsLines, DiagnosticBag bag) {
+        String src = fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. WS-TEST."),
+                areaA("DATA DIVISION."),
+                areaA("WORKING-STORAGE SECTION."),
+                wsLines,
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."));
+        return parseCobol(src, bag);
+    }
+
+    private static Condition parseSingleIfCondition(String conditionText) {
+        DiagnosticBag bag = new DiagnosticBag();
+        Program p = parseProcedure(fixedLines(
+                areaB("IF " + conditionText),
+                areaB("    THEN DISPLAY \"OK\" END-IF.")), bag);
+        assertFalse(bag.hasErrors(), "Unexpected errors for condition '" + conditionText + "': " + bag.errors());
+        assertFalse(bag.hasWarnings(), "Unexpected warnings for condition '" + conditionText + "': " + bag.warnings());
+        assertEquals(1, p.statements().size());
+        return assertInstanceOf(IfStmt.class, p.statements().get(0)).condition();
+    }
+
+    private static Expr parseSingleComputeExpr(String exprText) {
+        DiagnosticBag bag = new DiagnosticBag();
+        Program p = parseProcedure(areaB("COMPUTE RES = " + exprText + "."), bag);
+        assertFalse(bag.hasErrors(), "Unexpected errors for expr '" + exprText + "': " + bag.errors());
+        assertFalse(bag.hasWarnings(), "Unexpected warnings for expr '" + exprText + "': " + bag.warnings());
+        assertEquals(1, p.statements().size());
+        return assertInstanceOf(ComputeStmt.class, p.statements().get(0)).expression();
+    }
+
+    private static void assertId(Expr expr, String expectedName) {
+        OperandExpr opExpr = assertInstanceOf(OperandExpr.class, expr);
+        IdentifierRef id = assertInstanceOf(IdentifierRef.class, opExpr.operand());
+        assertEquals(expectedName, id.name());
+    }
+
+    private static void assertNum(Expr expr, String expectedRaw) {
+        OperandExpr opExpr = assertInstanceOf(OperandExpr.class, expr);
+        NumericLiteral lit = assertInstanceOf(NumericLiteral.class, opExpr.operand());
+        assertEquals(expectedRaw, lit.raw());
+    }
+
+    private static boolean hasErrorContaining(DiagnosticBag bag, String fragment) {
+        return bag.errors().stream().anyMatch(d -> d.message().contains(fragment));
+    }
+
+    @Test
+    void parsesValidProgramStructuresAndOptionalDivisions() {
+        // Minimal 2-division program with empty PROCEDURE DIVISION
+        DiagnosticBag minBag = new DiagnosticBag();
+        Program minimal = parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. HELLO-WORLD."),
+                areaA("PROCEDURE DIVISION.")), minBag);
+        assertFalse(minBag.hasErrors(), () -> "Errors: " + minBag.errors());
+        assertFalse(minBag.hasWarnings(), () -> "Warnings: " + minBag.warnings());
+        assertEquals("HELLO-WORLD", minimal.programId());
+        assertEquals(2, minimal.programIdSpan().startLine());
+        assertEquals(20, minimal.programIdSpan().startColumn());
+        assertTrue(minimal.workingStorage().isEmpty());
+        assertTrue(minimal.statements().isEmpty());
+
+        // Full 4-division program with empty ENVIRONMENT sections & empty WORKING-STORAGE
+        DiagnosticBag fullBag = new DiagnosticBag();
+        Program full = parseCobol(fixedLines(
+                areaA("identification division."),
+                areaA("program-id. Full-Prog."),
+                areaA("environment division."),
+                areaA("configuration section."),
+                areaA("input-output section."),
+                areaA("data division."),
+                areaA("working-storage section."),
+                areaA("procedure division."),
+                areaB("STOP RUN.")), fullBag);
+        assertFalse(fullBag.hasErrors(), () -> "Errors: " + fullBag.errors());
+        assertFalse(fullBag.hasWarnings(), () -> "Warnings: " + fullBag.warnings());
+        assertEquals("Full-Prog", full.programId());
+        assertTrue(full.workingStorage().isEmpty());
+        assertEquals(1, full.statements().size());
+        assertInstanceOf(StopRunStmt.class, full.statements().get(0));
+
+        // Empty ENVIRONMENT DIVISION and empty DATA DIVISION
+        DiagnosticBag emptyOptBag = new DiagnosticBag();
+        Program emptyOpt = parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. OPT-EMPTY."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("DATA DIVISION."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN.")), emptyOptBag);
+        assertFalse(emptyOptBag.hasErrors());
+        assertFalse(emptyOptBag.hasWarnings());
+        assertEquals("OPT-EMPTY", emptyOpt.programId());
+    }
+
+    @Test
+    void recoversFromProgramStructureErrorsAndMalformedInputs() {
+        // Null args & null element rejection
+        DiagnosticBag nullBag = new DiagnosticBag();
+        assertThrows(NullPointerException.class, () -> Parser.parse(null, nullBag));
+        assertThrows(NullPointerException.class, () -> Parser.parse(List.of(), null));
+        assertThrows(NullPointerException.class, () -> Parser.parse(Arrays.asList((Token) null), nullBag));
+
+        // Empty token list and [EOF]-only input return non-null fallback Program
+        DiagnosticBag emptyListBag = new DiagnosticBag();
+        Program fromEmpty = Parser.parse(List.of(), emptyListBag);
+        assertNotNull(fromEmpty);
+        assertEquals("", fromEmpty.programId());
+        assertTrue(emptyListBag.hasErrors());
+
+        DiagnosticBag eofOnlyBag = new DiagnosticBag();
+        Program fromEof = parseCobol("", eofOnlyBag);
+        assertNotNull(fromEof);
+        assertEquals("", fromEof.programId());
+        assertEquals(1, eofOnlyBag.errors().size());
+
+        // Missing trailing EOF synthesized safely
+        SourceSpan pt = SourceSpan.point(new SourcePosition("syn.cbl", 1, 8));
+        DiagnosticBag noEofBag = new DiagnosticBag();
+        Program noEof = Parser.parse(List.of(new Token(TokenType.IDENTIFICATION, "IDENTIFICATION", pt)), noEofBag);
+        assertNotNull(noEof);
+        assertTrue(noEofBag.hasErrors());
+
+        // Missing IDENTIFICATION, PROGRAM-ID, PROCEDURE
+        DiagnosticBag missingIdBag = new DiagnosticBag();
+        parseCobol(fixedLines(areaA("PROCEDURE DIVISION."), areaB("STOP RUN.")), missingIdBag);
+        assertTrue(hasErrorContaining(missingIdBag, "IDENTIFICATION DIVISION"));
+
+        DiagnosticBag missingProgIdBag = new DiagnosticBag();
+        Program missingProgId = parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN.")), missingProgIdBag);
+        assertEquals("", missingProgId.programId());
+        assertTrue(hasErrorContaining(missingProgIdBag, "PROGRAM-ID"));
+        assertEquals(1, missingProgId.statements().size());
+
+        DiagnosticBag missingProcBag = new DiagnosticBag();
+        parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. NO-PROC.")), missingProcBag);
+        assertTrue(hasErrorContaining(missingProcBag, "PROCEDURE DIVISION"));
+
+        // Out-of-order & duplicate divisions, duplicate PROGRAM-ID, invalid name, missing '.'
+        DiagnosticBag orderBag = new DiagnosticBag();
+        Program ordered = parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. FIRST-ID."),
+                areaA("PROGRAM-ID. SECOND-ID."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."),
+                areaA("DATA DIVISION."),
+                areaA("WORKING-STORAGE SECTION."),
+                areaA("01 WS-LATE PIC 9."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN.")), orderBag);
+        assertEquals("FIRST-ID", ordered.programId());
+        assertTrue(hasErrorContaining(orderBag, "Duplicate PROGRAM-ID"));
+        assertTrue(hasErrorContaining(orderBag, "DATA DIVISION is out of order"));
+        assertTrue(hasErrorContaining(orderBag, "Duplicate PROCEDURE DIVISION"));
+
+        // Missing '.' after PROGRAM-ID and invalid name
+        DiagnosticBag badProgIdBag = new DiagnosticBag();
+        Program badProgId = parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID 123"),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN.")), badProgIdBag);
+        assertEquals("", badProgId.programId());
+        assertTrue(hasErrorContaining(badProgIdBag, "Expected '.' after PROGRAM-ID"));
+        assertTrue(hasErrorContaining(badProgIdBag, "Expected program name identifier"));
+        assertEquals(1, badProgId.statements().size());
+
+        // Unsupported FILE/LINKAGE/LOCAL-STORAGE sections & unexpected ENVIRONMENT content recover cleanly
+        DiagnosticBag secBag = new DiagnosticBag();
+        Program secProg = parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. SEC-REC."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaB("FILE-CONTROL."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD MY-FILE."),
+                areaA("01 MY-REC PIC X(80)."),
+                areaA("LINKAGE SECTION."),
+                areaA("01 LK-ARG PIC 9(4)."),
+                areaA("LOCAL-STORAGE SECTION."),
+                areaA("01 LS-VAR PIC 9(4)."),
+                areaA("WORKING-STORAGE SECTION."),
+                areaA("01 WS-OK PIC 9(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("DISPLAY WS-OK.")), secBag);
+        assertTrue(hasErrorContaining(secBag, "ENVIRONMENT DIVISION"));
+        assertTrue(hasErrorContaining(secBag, "FILE SECTION"));
+        assertTrue(hasErrorContaining(secBag, "LINKAGE SECTION"));
+        assertTrue(hasErrorContaining(secBag, "LOCAL-STORAGE SECTION"));
+        assertEquals(1, secProg.workingStorage().size());
+        assertEquals("WS-OK", secProg.workingStorage().get(0).name());
+        assertEquals(1, secProg.statements().size());
+
+        // Data item directly under DATA DIVISION (outside WORKING-STORAGE SECTION)
+        DiagnosticBag outsideWsBag = new DiagnosticBag();
+        parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. NO-WS."),
+                areaA("DATA DIVISION."),
+                areaA("01 WS-ORPHAN PIC 9."),
+                areaA("PROCEDURE DIVISION.")), outsideWsBag);
+        assertTrue(hasErrorContaining(outsideWsBag, "WORKING-STORAGE SECTION"));
+    }
+
+    @Test
+    void parsesWorkingStorageDataItemsAllUsagesClausesAndLiterals() {
+        DiagnosticBag bag = new DiagnosticBag();
+        Program p = parseWorkingStorage(fixedLines(
+                areaA("01 WS-DISP PIC X(10) USAGE IS DISPLAY VALUE IS \"HI\"."),
+                areaA("1  WS-COMP PICTURE S9(4) USAGE COMP VALUE -42."),
+                areaA("77 WS-C1   COMP-1 VALUE +3.5."),
+                areaA("77 WS-C2   USAGE IS COMP-2 VALUE -.5."),
+                areaA("01 WS-C3   VALUE .25 COMP-3 PIC IS S9(3)V9(2)."),
+                areaA("01 WS-C4   USAGE COMP-4 PICTURE IS 999 VALUE ZERO."),
+                areaA("01 WS-BIN  BINARY VALUE ZEROS PIC 9(5)."),
+                areaA("01 WS-PKD  VALUE ZEROES PACKED-DECIMAL PIC 9(4)."),
+                areaA("01 WS-SP1  PIC X(3) VALUE SPACE."),
+                areaA("01 WS-SP2  PIC A(5) VALUE SPACES."),
+                areaA("01 WS-DEF  PIC 9(4)."),
+                // M3 vs M4 boundary: Parser preserves COMP-1 + PIC and DISPLAY without PIC with 0 errors
+                areaA("01 WS-C1-PIC COMP-1 PIC 9(4)."),
+                areaA("01 WS-NO-PIC DISPLAY."),
+                // Multi-line '-' continuation for PIC and VALUE -
+                "001400 01 WS-CONT-PIC PIC S9(5)",
+                "001500-    V9(2) VALUE -",
+                "001600-    12.34."), bag);
+
+        assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+        assertFalse(bag.hasWarnings(), () -> "Warnings: " + bag.warnings());
+        assertEquals(14, p.workingStorage().size());
+
+        DataItem disp = p.workingStorage().get(0);
+        assertEquals(1, disp.level());
+        assertEquals("WS-DISP", disp.name());
+        assertEquals(Usage.DISPLAY, disp.usage());
+        assertEquals(DataCategory.ALPHANUMERIC, disp.pic().category());
+        assertEquals(10, disp.pic().length());
+        assertEquals("HI", assertInstanceOf(StringLiteral.class, disp.initialValue()).value());
+
+        DataItem comp = p.workingStorage().get(1);
+        assertEquals(1, comp.level());
+        assertEquals(Usage.COMP, comp.usage());
+        assertTrue(comp.pic().signed());
+        NumericLiteral neg42 = assertInstanceOf(NumericLiteral.class, comp.initialValue());
+        assertEquals("-42", neg42.raw());
+        assertEquals(new BigDecimal("-42"), neg42.value());
+
+        DataItem c1 = p.workingStorage().get(2);
+        assertEquals(77, c1.level());
+        assertNull(c1.pic());
+        assertEquals(Usage.COMP_1, c1.usage());
+        assertEquals("+3.5", assertInstanceOf(NumericLiteral.class, c1.initialValue()).raw());
+
+        DataItem c2 = p.workingStorage().get(3);
+        assertEquals(Usage.COMP_2, c2.usage());
+        assertEquals("-.5", assertInstanceOf(NumericLiteral.class, c2.initialValue()).raw());
+
+        DataItem c3 = p.workingStorage().get(4);
+        assertEquals(Usage.COMP_3, c3.usage());
+        assertEquals(3, c3.pic().integerDigits());
+        assertEquals(2, c3.pic().fractionalDigits());
+        assertEquals(".25", assertInstanceOf(NumericLiteral.class, c3.initialValue()).raw());
+
+        assertEquals(Usage.COMP_4, p.workingStorage().get(5).usage());
+        assertEquals(FigurativeKind.ZERO,
+                assertInstanceOf(FigurativeLiteral.class, p.workingStorage().get(5).initialValue()).kind());
+        assertEquals(Usage.BINARY, p.workingStorage().get(6).usage());
+        assertEquals(FigurativeKind.ZERO,
+                assertInstanceOf(FigurativeLiteral.class, p.workingStorage().get(6).initialValue()).kind());
+        assertEquals(Usage.PACKED_DECIMAL, p.workingStorage().get(7).usage());
+        assertEquals(FigurativeKind.ZERO,
+                assertInstanceOf(FigurativeLiteral.class, p.workingStorage().get(7).initialValue()).kind());
+        assertEquals(FigurativeKind.SPACE,
+                assertInstanceOf(FigurativeLiteral.class, p.workingStorage().get(8).initialValue()).kind());
+        assertEquals(FigurativeKind.SPACE,
+                assertInstanceOf(FigurativeLiteral.class, p.workingStorage().get(9).initialValue()).kind());
+
+        DataItem def = p.workingStorage().get(10);
+        assertEquals(Usage.DISPLAY, def.usage());
+        assertNull(def.initialValue());
+
+        // M3 preserves both pic & usage for M4 SemanticAnalyzer
+        assertNotNull(p.workingStorage().get(11).pic());
+        assertEquals(Usage.COMP_1, p.workingStorage().get(11).usage());
+        assertNull(p.workingStorage().get(12).pic());
+        assertEquals(Usage.DISPLAY, p.workingStorage().get(12).usage());
+
+        DataItem cont = p.workingStorage().get(13);
+        assertEquals("S9(5)V9(2)", cont.pic().raw());
+        assertEquals("-12.34", assertInstanceOf(NumericLiteral.class, cont.initialValue()).raw());
+
+        // Signed VALUE continued/wrapped in Area A must parse as a signed literal, not a level number
+        DiagnosticBag contAreaABag = new DiagnosticBag();
+        Program contAreaA = parseWorkingStorage(fixedLines(
+                areaA("01 WS-NEG42 PIC S9(2) VALUE -"),
+                "000600-  42."), contAreaABag);
+        assertFalse(contAreaABag.hasErrors(), () -> "Errors: " + contAreaABag.errors());
+        assertEquals(1, contAreaABag.warnings().size());
+        assertEquals(new SourcePosition("test.cbl", 6, 10), contAreaABag.warnings().get(0).position());
+        assertEquals("-42", assertInstanceOf(NumericLiteral.class, contAreaA.workingStorage().get(0).initialValue()).raw());
+
+        DiagnosticBag contAreaA01Bag = new DiagnosticBag();
+        Program contAreaA01 = parseWorkingStorage(fixedLines(
+                areaA("01 WS-NEG01 PIC S9(2) VALUE -"),
+                "000600-  01."), contAreaA01Bag);
+        assertFalse(contAreaA01Bag.hasErrors(), () -> "Errors: " + contAreaA01Bag.errors());
+        assertEquals(1, contAreaA01Bag.warnings().size());
+        assertEquals("-01", assertInstanceOf(NumericLiteral.class, contAreaA01.workingStorage().get(0).initialValue()).raw());
+
+        DiagnosticBag contAreaAPicBag = new DiagnosticBag();
+        Program contAreaAPic = parseWorkingStorage(fixedLines(
+                areaA("01 WS-NEG-PIC VALUE -"),
+                "000600-  01 PIC S9(2)."), contAreaAPicBag);
+        assertFalse(contAreaAPicBag.hasErrors(), () -> "Errors: " + contAreaAPicBag.errors());
+        assertEquals("-01", assertInstanceOf(NumericLiteral.class, contAreaAPic.workingStorage().get(0).initialValue()).raw());
+        assertEquals("S9(2)", contAreaAPic.workingStorage().get(0).pic().raw());
+
+        DiagnosticBag wrapSignedBag = new DiagnosticBag();
+        Program wrapSigned = parseWorkingStorage(fixedLines(
+                areaA("01 WS-WRAP-NEG PIC S9(2) VALUE -"),
+                areaA("  42.")), wrapSignedBag);
+        assertFalse(wrapSignedBag.hasErrors(), () -> "Errors: " + wrapSignedBag.errors());
+        assertEquals("-42", assertInstanceOf(NumericLiteral.class, wrapSigned.workingStorage().get(0).initialValue()).raw());
+
+        DiagnosticBag wrapUnsignedBag = new DiagnosticBag();
+        Program wrapUnsigned = parseWorkingStorage(fixedLines(
+                areaA("01 WS-WRAP-01 PIC 9(2) VALUE"),
+                areaB("01.")), wrapUnsignedBag);
+        assertFalse(wrapUnsignedBag.hasErrors(), () -> "Errors: " + wrapUnsignedBag.errors());
+        assertFalse(wrapUnsignedBag.hasWarnings(), () -> "Warnings: " + wrapUnsignedBag.warnings());
+        assertEquals("01", assertInstanceOf(NumericLiteral.class, wrapUnsigned.workingStorage().get(0).initialValue()).raw());
+    }
+
+    @Test
+    void rejectsInvalidWorkingStorageItemsAndRecoversCleanly() {
+        DiagnosticBag bag = new DiagnosticBag();
+        Program p = parseWorkingStorage(fixedLines(
+                // Unsupported COBOL levels: Phase 1 ERROR, ZERO Area A warnings
+                areaB("05 WS-SUB PIC 9(4)."),
+                areaB("88 WS-FLAG VALUE 1."),
+                areaB("66 WS-REN PIC 9."),
+                // Invalid level numbers (including decimal, >2 digits, huge int, 00, 99)
+                areaA("01.5 WS-DEC PIC 9."),
+                areaA("001 WS-THREE PIC 9."),
+                areaA("99999999999999999999 WS-HUGE PIC 9."),
+                areaA("00 WS-ZERO PIC 9."),
+                areaA("99 WS-NINETY-NINE PIC 9."),
+                // FILLER & keyword names
+                areaA("01 FILLER PIC X(5)."),
+                areaA("01 MOVE PIC 9."),
+                // Duplicate clauses & missing/invalid PIC
+                areaA("01 WS-DUP PIC 9 PIC X USAGE COMP BINARY VALUE 1 VALUE 2."),
+                areaA("01 WS-EMPTY-PIC PIC ."),
+                areaA("01 WS-BAD-PIC PIC ZZZ9."),
+                // Phase 2 deferred clauses
+                areaA("01 WS-RED PIC X(4) REDEFINES WS-DUP."),
+                areaA("01 WS-OCC PIC 9(4) OCCURS 10 TIMES."),
+                // Same-line extra numeric token reported as unexpected token (not bogus level)
+                areaA("01 WS-EXTRA PIC 9(4) VALUE 10 20."),
+                // Missing trailing '.' before next-line level and truncated VALUE -
+                areaA("01 WS-MISSING-DOT PIC 9(4) VALUE -"),
+                areaA("01 WS-RECOVERED PIC 9(4) VALUE 7.")), bag);
+
+        // Zero Area A warnings on unsupported levels 05/88/66!
+        assertFalse(bag.hasWarnings(), () -> "Unexpected warnings: " + bag.warnings());
+        assertTrue(hasErrorContaining(bag, "Unsupported level number '05'"));
+        assertTrue(hasErrorContaining(bag, "Unsupported level number '88'"));
+        assertTrue(hasErrorContaining(bag, "Unsupported level number '66'"));
+        assertTrue(hasErrorContaining(bag, "Invalid level number '01.5'"));
+        assertTrue(hasErrorContaining(bag, "Invalid level number '001'"));
+        assertTrue(hasErrorContaining(bag, "Invalid level number '99999999999999999999'"));
+        assertTrue(hasErrorContaining(bag, "Invalid level number '00'"));
+        assertTrue(hasErrorContaining(bag, "Invalid level number '99'"));
+        assertTrue(hasErrorContaining(bag, "FILLER is not supported in Phase 1"));
+        assertTrue(hasErrorContaining(bag, "found reserved keyword 'MOVE'"));
+        assertTrue(hasErrorContaining(bag, "Duplicate PIC/PICTURE clause"));
+        assertTrue(hasErrorContaining(bag, "Duplicate USAGE clause"));
+        assertTrue(hasErrorContaining(bag, "Duplicate VALUE clause"));
+        assertTrue(hasErrorContaining(bag, "Expected PICTURE character-string"));
+        assertTrue(hasErrorContaining(bag, "unsupported symbol 'Z'"));
+        assertTrue(hasErrorContaining(bag, "Unsupported data clause 'REDEFINES'"));
+        assertTrue(hasErrorContaining(bag, "Unsupported data clause 'OCCURS'"));
+        assertTrue(hasErrorContaining(bag, "Unexpected '20' in data item 'WS-EXTRA'"));
+        assertTrue(hasErrorContaining(bag, "Expected numeric literal after '-' in VALUE clause"));
+        assertTrue(hasErrorContaining(bag, "Expected '.' at end of data item 'WS-MISSING-DOT'"));
+
+        // Final item recovered cleanly despite all prior errors
+        DataItem last = p.workingStorage().get(p.workingStorage().size() - 1);
+        assertEquals("WS-RECOVERED", last.name());
+        assertEquals("7", assertInstanceOf(NumericLiteral.class, last.initialValue()).raw());
+        assertEquals(1, p.statements().size());
+
+        // Truncated unsigned VALUE / VALUE IS must not swallow next-line 01/77 data items
+        DiagnosticBag truncValBag = new DiagnosticBag();
+        Program truncVal = parseWorkingStorage(fixedLines(
+                areaA("01 WS-A PIC 9(2) VALUE"),
+                areaA("01 WS-B PIC 9(2) VALUE 5.")), truncValBag);
+        assertTrue(hasErrorContaining(truncValBag, "Expected literal or figurative constant in VALUE clause"));
+        assertTrue(hasErrorContaining(truncValBag, "Expected '.' at end of data item 'WS-A'"));
+        assertEquals(2, truncVal.workingStorage().size());
+        assertNull(truncVal.workingStorage().get(0).initialValue());
+        assertEquals("WS-B", truncVal.workingStorage().get(1).name());
+        assertEquals("5", assertInstanceOf(NumericLiteral.class, truncVal.workingStorage().get(1).initialValue()).raw());
+
+        DiagnosticBag truncValIsBag = new DiagnosticBag();
+        Program truncValIs = parseWorkingStorage(fixedLines(
+                areaA("01 WS-A PIC 9(2) VALUE IS"),
+                areaA("77 WS-B PIC 9(2) VALUE 9.")), truncValIsBag);
+        assertTrue(hasErrorContaining(truncValIsBag, "Expected literal or figurative constant in VALUE clause"));
+        assertEquals(2, truncValIs.workingStorage().size());
+        assertNull(truncValIs.workingStorage().get(0).initialValue());
+        assertEquals(77, truncValIs.workingStorage().get(1).level());
+        assertEquals("WS-B", truncValIs.workingStorage().get(1).name());
+
+        // Non-keyword bad data item names must not be mislabeled as "reserved keyword"
+        for (String badDecl : List.of("01 123 PIC 9.", "01 \"STR\" PIC 9.", "01 + PIC 9.")) {
+            DiagnosticBag badNameBag = new DiagnosticBag();
+            parseWorkingStorage(areaA(badDecl), badNameBag);
+            assertTrue(hasErrorContaining(badNameBag, "Expected data item name, found "),
+                    "Expected accurate name error for '" + badDecl + "', got: " + badNameBag.errors());
+            assertFalse(hasErrorContaining(badNameBag, "reserved keyword"),
+                    "Should not label non-keyword as reserved keyword for '" + badDecl + "': " + badNameBag.errors());
+        }
+
+        // Same-line stray '01.' emits 1 clean error and 0 spurious Area A warnings, while '01 WS-B' still recovers
+        DiagnosticBag stray01Bag = new DiagnosticBag();
+        parseWorkingStorage(areaA("01 WS-A PIC 9(2) VALUE 10 01."), stray01Bag);
+        assertEquals(1, stray01Bag.errors().size(), () -> "Errors: " + stray01Bag.errors());
+        assertFalse(stray01Bag.hasWarnings(), () -> "Spurious warnings: " + stray01Bag.warnings());
+
+        DiagnosticBag sameLine01Bag = new DiagnosticBag();
+        Program sameLine01 = parseWorkingStorage(areaA("01 WS-A PIC 9 01 WS-B PIC 9."), sameLine01Bag);
+        assertTrue(hasErrorContaining(sameLine01Bag, "Expected '.' at end of data item 'WS-A'"));
+        assertEquals(2, sameLine01.workingStorage().size());
+        assertEquals("WS-B", sameLine01.workingStorage().get(1).name());
+    }
+
+    @Test
+    void emitsAreaAAndAreaBWarningsWithZeroFalsePositives() {
+        // Area A headers placed in Area B (col 12) + Area B clauses/statements placed in Area A (cols 8-11)
+        DiagnosticBag warnBag = new DiagnosticBag();
+        parseCobol(fixedLines(
+                areaB("IDENTIFICATION DIVISION."),        // L1 col 12 -> Area A warn
+                areaB("PROGRAM-ID. AREA-TEST."),          // L2 col 12 -> Area A warn
+                areaB("ENVIRONMENT DIVISION."),           // L3 col 12 -> Area A warn
+                areaB("CONFIGURATION SECTION."),          // L4 col 12 -> Area A warn
+                areaB("INPUT-OUTPUT SECTION."),           // L5 col 12 -> Area A warn
+                areaB("DATA DIVISION."),                  // L6 col 12 -> Area A warn
+                areaB("WORKING-STORAGE SECTION."),        // L7 col 12 -> Area A warn
+                areaB("01 WS-A"),                         // L8 col 12 -> Area A warn
+                areaA("  PIC 9(4)"),                      // L9 col 10 -> Area B warn
+                areaA("  USAGE COMP-3"),                  // L10 col 10 -> Area B warn
+                areaA("  VALUE 1."),                      // L11 col 10 -> Area B warn
+                areaB("77 WS-B"),                         // L12 col 12 -> Area A warn
+                areaA("  PICTURE X(5)"),                  // L13 col 10 -> Area B warn
+                areaA("  DISPLAY."),                      // L14 col 10 -> Area B warn (bare usage)
+                areaA("01 WS-C"),                         // L15 col 8 -> OK
+                areaA("  COMP-1."),                       // L16 col 10 -> Area B warn (bare usage)
+                areaB("PROCEDURE DIVISION."),             // L17 col 12 -> Area A warn
+                areaA("DISPLAY WS-A"),                    // L18 col 8 -> Area B warn
+                areaA("  WITH NO ADVANCING."),            // L19 col 10 -> Area B warn (subordinate clause)
+                areaA("MOVE 1"),                          // L20 col 8 -> Area B warn
+                areaA("  TO WS-A."),                      // L21 col 10 -> Area B warn
+                areaA("ADD 1 TO WS-A."),                  // L22 col 8 -> Area B warn
+                areaA("SUBTRACT 1"),                      // L23 col 8 -> Area B warn
+                areaA("  FROM WS-A."),                    // L24 col 10 -> Area B warn
+                areaA("MULTIPLY 2"),                      // L25 col 8 -> Area B warn
+                areaA("  BY WS-A."),                      // L26 col 10 -> Area B warn
+                areaA("DIVIDE 2"),                        // L27 col 8 -> Area B warn
+                areaA("  INTO WS-A"),                     // L28 col 10 -> Area B warn
+                areaA("  GIVING WS-A"),                   // L29 col 10 -> Area B warn
+                areaA("  REMAINDER WS-A."),               // L30 col 10 -> Area B warn
+                areaA("COMPUTE WS-A = 1."),               // L31 col 8 -> Area B warn
+                areaA("IF WS-A = 1"),                     // L32 col 8 -> Area B warn (no spam on WS-A!)
+                areaA("  THEN"),                          // L33 col 10 -> Area B warn
+                areaB("DISPLAY WS-A"),                    // L34 col 12 -> OK
+                areaA("ELSE"),                            // L35 col 8 -> Area B warn
+                areaB("DISPLAY WS-B"),                    // L36 col 12 -> OK
+                areaA("END-IF."),                         // L37 col 8 -> Area B warn
+                areaA("STOP RUN.")), warnBag);            // L38 col 8 -> Area B warn
+
+        assertFalse(warnBag.hasErrors(), () -> "Errors: " + warnBag.errors());
+        assertEquals(35, warnBag.warnings().size(), () -> "Warnings: " + warnBag.warnings());
+        for (Diagnostic d : warnBag.warnings()) {
+            assertEquals(Severity.WARNING, d.severity());
+        }
+        assertEquals(new SourcePosition("test.cbl", 1, 12), warnBag.warnings().get(0).position());
+        assertEquals(new SourcePosition("test.cbl", 9, 10), warnBag.warnings().get(8).position());
+        assertEquals(new SourcePosition("test.cbl", 14, 10), warnBag.warnings().get(13).position());
+        assertEquals(new SourcePosition("test.cbl", 38, 8), warnBag.warnings().get(34).position());
+
+        // Zero-false-positive regression checks:
+        // col 11 Area A headers, single-line 01 WS-X PIC 9. / 01 A PIC 9. / 1 A PIC 9., PROGRAM-ID. HELLO.,
+        // inline IF/DISPLAY/END-IF in Area B, and '-' multi-line continuations.
+        DiagnosticBag cleanBag = new DiagnosticBag();
+        parseCobol(fixedLines(
+                "000100    IDENTIFICATION DIVISION.",
+                "000200    PROGRAM-ID. HELLO.",
+                "000300    DATA DIVISION.",
+                "000400    WORKING-STORAGE SECTION.",
+                "000500 01 WS-X PIC 9.",
+                "000600 01 A PIC 9 DISPLAY.",
+                "000700 1 A PIC 9.",
+                "000800 01 WS-LONG-",
+                "000900-    NAME PIC S9(5)",
+                "001000-    V9(2) USAGE COMP-3 VALUE 12.34.",
+                "001100    PROCEDURE DIVISION.",
+                "001200     IF A = 1 DISPLAY \"X\" END-IF.",
+                "001300     STOP RUN."), cleanBag);
+        assertFalse(cleanBag.hasErrors(), () -> "Errors: " + cleanBag.errors());
+        assertFalse(cleanBag.hasWarnings(), () -> "False-positive warnings: " + cleanBag.warnings());
+
+        // Wrapped subordinate clauses starting in Area A after a short token on the same line
+        DiagnosticBag wrappedAreaABag = new DiagnosticBag();
+        parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. WRAP-WARN."),
+                areaA("DATA DIVISION."),
+                areaA("WORKING-STORAGE SECTION."),
+                areaA("01 WS-A PIC"),
+                areaA("9 VALUE 1."),              // L6: VALUE at col 10 -> Area B warn
+                areaA("01 WS-B PIC"),
+                areaA("9 COMP."),                 // L8: COMP at col 10 -> Area B warn
+                areaA("PROCEDURE DIVISION."),
+                areaB("MOVE"),
+                areaA("1 TO WS-A."),              // L11: TO at col 10 -> Area B warn
+                areaB("DISPLAY"),
+                areaA("1 WITH NO ADVANCING."),    // L13: WITH at col 10 -> Area B warn
+                areaB("STOP RUN.")), wrappedAreaABag);
+        assertFalse(wrappedAreaABag.hasErrors(), () -> "Errors: " + wrappedAreaABag.errors());
+        assertEquals(
+                List.of(
+                        new SourcePosition("test.cbl", 6, 10),
+                        new SourcePosition("test.cbl", 8, 10),
+                        new SourcePosition("test.cbl", 11, 10),
+                        new SourcePosition("test.cbl", 13, 10)),
+                wrappedAreaABag.warnings().stream().map(Diagnostic::position).toList());
+    }
+
+    @Test
+    void parsesOperandsDisplayMoveAndStopRun() {
+        DiagnosticBag bag = new DiagnosticBag();
+        Program p = parseProcedure(fixedLines(
+                areaB("DISPLAY \"A\" \"\" +42 -12.34 -.5 0.25 SPACE SPACES"),
+                areaB("    ZERO ZEROS ZEROES WS-X"),
+                areaB("    WITH NO ADVANCING."),
+                areaB("MOVE -99 TO A B C."),
+                areaB("STOP RUN.")), bag);
+
+        assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+        assertFalse(bag.hasWarnings(), () -> "Warnings: " + bag.warnings());
+        assertEquals(3, p.statements().size());
+
+        DisplayStmt disp = assertInstanceOf(DisplayStmt.class, p.statements().get(0));
+        assertTrue(disp.noAdvancing());
+        assertEquals(12, disp.operands().size());
+        assertEquals("A", assertInstanceOf(StringLiteral.class, disp.operands().get(0)).value());
+        assertEquals("", assertInstanceOf(StringLiteral.class, disp.operands().get(1)).value());
+        NumericLiteral plus42 = assertInstanceOf(NumericLiteral.class, disp.operands().get(2));
+        assertEquals("+42", plus42.raw());
+        assertEquals(27, plus42.span().startColumn());
+        assertEquals(29, plus42.span().endColumn());
+        assertEquals("-12.34", assertInstanceOf(NumericLiteral.class, disp.operands().get(3)).raw());
+        assertEquals("-.5", assertInstanceOf(NumericLiteral.class, disp.operands().get(4)).raw());
+        assertEquals("0.25", assertInstanceOf(NumericLiteral.class, disp.operands().get(5)).raw());
+        assertEquals(FigurativeKind.SPACE, assertInstanceOf(FigurativeLiteral.class, disp.operands().get(6)).kind());
+        assertEquals(FigurativeKind.SPACE, assertInstanceOf(FigurativeLiteral.class, disp.operands().get(7)).kind());
+        assertEquals(FigurativeKind.ZERO, assertInstanceOf(FigurativeLiteral.class, disp.operands().get(8)).kind());
+        assertEquals(FigurativeKind.ZERO, assertInstanceOf(FigurativeLiteral.class, disp.operands().get(9)).kind());
+        assertEquals(FigurativeKind.ZERO, assertInstanceOf(FigurativeLiteral.class, disp.operands().get(10)).kind());
+        assertEquals("WS-X", assertInstanceOf(IdentifierRef.class, disp.operands().get(11)).name());
+
+        MoveStmt move = assertInstanceOf(MoveStmt.class, p.statements().get(1));
+        assertEquals("-99", assertInstanceOf(NumericLiteral.class, move.source()).raw());
+        assertEquals(List.of("A", "B", "C"), move.targets().stream().map(IdentifierRef::name).toList());
+
+        assertInstanceOf(StopRunStmt.class, p.statements().get(2));
+
+        // Invalid DISPLAY, MOVE, STOP forms
+        List<String> invalidSnippets = List.of(
+                "DISPLAY.",
+                "DISPLAY WITH.",
+                "DISPLAY \"X\" WITH.",
+                "DISPLAY \"X\" WITH NO.",
+                "DISPLAY -WS-A.",
+                "MOVE 1 TO 2.",
+                "MOVE 1 TO ZERO.",
+                "MOVE TO A.",
+                "MOVE 1 TO.",
+                "STOP.",
+                "STOP 0.");
+        for (String snippet : invalidSnippets) {
+            DiagnosticBag errBag = new DiagnosticBag();
+            Program ep = parseProcedure(areaB(snippet), errBag);
+            assertNotNull(ep);
+            assertTrue(errBag.hasErrors(), "Expected error for: " + snippet);
+        }
+    }
+
+    @Test
+    void parsesArithmeticStatementsAndRejectsInvalidForms() {
+        DiagnosticBag bag = new DiagnosticBag();
+        Program p = parseProcedure(fixedLines(
+                areaB("ADD 1 2 TO A B."),
+                areaB("ADD 1 2 TO 3 GIVING C D."),
+                areaB("ADD A B GIVING C."),
+                areaB("SUBTRACT 1 2 FROM A B."),
+                areaB("SUBTRACT 1 FROM 100 GIVING C D."),
+                areaB("MULTIPLY 3 BY A B."),
+                areaB("MULTIPLY A BY 2 GIVING C D."),
+                areaB("DIVIDE 2 INTO A B."),
+                areaB("DIVIDE 2 INTO 10 GIVING Q REMAINDER R."),
+                areaB("DIVIDE 10 BY 3 GIVING Q1 Q2."),
+                areaB("DIVIDE 10 BY 3 GIVING Q REMAINDER R.")), bag);
+
+        assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+        assertFalse(bag.hasWarnings(), () -> "Warnings: " + bag.warnings());
+        assertEquals(11, p.statements().size());
+
+        AddStmt add1 = assertInstanceOf(AddStmt.class, p.statements().get(0));
+        assertEquals(2, add1.addends().size());
+        assertEquals(2, add1.toOperands().size());
+        assertTrue(add1.givingTargets().isEmpty());
+
+        AddStmt add2 = assertInstanceOf(AddStmt.class, p.statements().get(1));
+        assertEquals(2, add2.addends().size());
+        assertEquals(1, add2.toOperands().size());
+        assertEquals(2, add2.givingTargets().size());
+
+        AddStmt add3 = assertInstanceOf(AddStmt.class, p.statements().get(2));
+        assertEquals(2, add3.addends().size());
+        assertTrue(add3.toOperands().isEmpty());
+        assertEquals(1, add3.givingTargets().size());
+
+        SubtractStmt sub2 = assertInstanceOf(SubtractStmt.class, p.statements().get(4));
+        assertEquals("100", assertInstanceOf(NumericLiteral.class, sub2.fromOperands().get(0)).raw());
+        assertEquals(2, sub2.givingTargets().size());
+
+        MultiplyStmt mul2 = assertInstanceOf(MultiplyStmt.class, p.statements().get(6));
+        assertEquals("A", assertInstanceOf(IdentifierRef.class, mul2.factor()).name());
+        assertEquals("2", assertInstanceOf(NumericLiteral.class, mul2.byOperands().get(0)).raw());
+        assertEquals(2, mul2.givingTargets().size());
+
+        DivideStmt div1 = assertInstanceOf(DivideStmt.class, p.statements().get(7));
+        assertEquals(DivideForm.INTO, div1.form());
+        assertNull(div1.remainderTarget());
+
+        DivideStmt div2 = assertInstanceOf(DivideStmt.class, p.statements().get(8));
+        assertEquals(DivideForm.INTO, div2.form());
+        assertEquals("R", div2.remainderTarget().name());
+
+        DivideStmt div3 = assertInstanceOf(DivideStmt.class, p.statements().get(9));
+        assertEquals(DivideForm.BY, div3.form());
+        assertEquals(2, div3.givingTargets().size());
+        assertNull(div3.remainderTarget());
+
+        DivideStmt div4 = assertInstanceOf(DivideStmt.class, p.statements().get(10));
+        assertEquals(DivideForm.BY, div4.form());
+        assertEquals(1, div4.givingTargets().size());
+        assertEquals("R", div4.remainderTarget().name());
+
+        // Key DIVIDE structural rules with exact diagnostics
+        DiagnosticBag divByBag = new DiagnosticBag();
+        parseProcedure(areaB("DIVIDE A BY B."), divByBag);
+        assertTrue(hasErrorContaining(divByBag, "DIVIDE ... BY requires a GIVING clause"));
+
+        DiagnosticBag divRemNoGivBag = new DiagnosticBag();
+        parseProcedure(areaB("DIVIDE A INTO B REMAINDER R."), divRemNoGivBag);
+        assertTrue(hasErrorContaining(divRemNoGivBag, "REMAINDER requires a GIVING clause"));
+
+        DiagnosticBag divMultiGivRemBag = new DiagnosticBag();
+        parseProcedure(areaB("DIVIDE A BY B GIVING Q1 Q2 REMAINDER R."), divMultiGivRemBag);
+        assertTrue(hasErrorContaining(divMultiGivRemBag, "allows only a single GIVING target"));
+
+        // Invalid arithmetic statements
+        List<String> invalid = List.of(
+                "ADD A GIVING C.",
+                "ADD A TO B C GIVING D.",
+                "ADD A TO 5.",
+                "ADD A B GIVING 5.",
+                "SUBTRACT A B.",
+                "SUBTRACT A FROM B C GIVING D.",
+                "SUBTRACT A FROM 5.",
+                "MULTIPLY A B BY C.",
+                "MULTIPLY A BY B C GIVING D.",
+                "MULTIPLY A BY 5.",
+                "DIVIDE A INTO 5.",
+                "DIVIDE A INTO B C GIVING Q.",
+                "DIVIDE A BY B GIVING Q REMAINDER 5.",
+                "DIVIDE A BY B GIVING Q REMAINDER R1 R2.",
+                "DIVIDE A BY B GIVING Q REMAINDER.");
+        for (String stmt : invalid) {
+            DiagnosticBag errBag = new DiagnosticBag();
+            Program ep = parseProcedure(areaB(stmt), errBag);
+            assertNotNull(ep);
+            assertTrue(errBag.hasErrors(), "Expected error for: " + stmt);
+        }
+    }
+
+    @Test
+    void parsesComputeWithIsoCobol85Precedence() {
+        // Multi-target COMPUTE and EQUAL keyword
+        DiagnosticBag bag = new DiagnosticBag();
+        Program p = parseProcedure(fixedLines(
+                areaB("COMPUTE A B = 1 + 2."),
+                areaB("COMPUTE C EQUAL A * 3.")), bag);
+        assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+        ComputeStmt c1 = assertInstanceOf(ComputeStmt.class, p.statements().get(0));
+        assertEquals(List.of("A", "B"), c1.targets().stream().map(IdentifierRef::name).toList());
+        ComputeStmt c2 = assertInstanceOf(ComputeStmt.class, p.statements().get(1));
+        assertEquals(List.of("C"), c2.targets().stream().map(IdentifierRef::name).toList());
+
+        // A + B * C == A + (B * C)
+        BinaryExpr addMul = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("A + B * C"));
+        assertEquals(BinaryOp.ADD, addMul.op());
+        assertId(addMul.left(), "A");
+        BinaryExpr mul = assertInstanceOf(BinaryExpr.class, addMul.right());
+        assertEquals(BinaryOp.MUL, mul.op());
+        assertId(mul.left(), "B");
+        assertId(mul.right(), "C");
+
+        // A - B - C == (A - B) - C
+        BinaryExpr subLeft = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("A - B - C"));
+        assertEquals(BinaryOp.SUB, subLeft.op());
+        assertEquals(BinaryOp.SUB, assertInstanceOf(BinaryExpr.class, subLeft.left()).op());
+        assertId(subLeft.right(), "C");
+
+        // A / B * C == (A / B) * C
+        BinaryExpr divMul = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("A / B * C"));
+        assertEquals(BinaryOp.MUL, divMul.op());
+        assertEquals(BinaryOp.DIV, assertInstanceOf(BinaryExpr.class, divMul.left()).op());
+        assertId(divMul.right(), "C");
+
+        // ISO COBOL-85: -2 ** 2 == (-2) ** 2 (unary binds tighter than **)
+        BinaryExpr negPow = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("-2 ** 2"));
+        assertEquals(BinaryOp.POW, negPow.op());
+        UnaryExpr negTwo = assertInstanceOf(UnaryExpr.class, negPow.left());
+        assertEquals(UnaryOp.MINUS, negTwo.op());
+        assertNum(negTwo.operand(), "2");
+        assertNum(negPow.right(), "2");
+
+        // ISO COBOL-85: 2 ** 3 ** 2 == (2 ** 3) ** 2 (left-associative **)
+        BinaryExpr chainPow = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("2 ** 3 ** 2"));
+        assertEquals(BinaryOp.POW, chainPow.op());
+        BinaryExpr innerPow = assertInstanceOf(BinaryExpr.class, chainPow.left());
+        assertEquals(BinaryOp.POW, innerPow.op());
+        assertNum(innerPow.left(), "2");
+        assertNum(innerPow.right(), "3");
+        assertNum(chainPow.right(), "2");
+
+        // ISO COBOL-85: 2 ** -3 == 2 ** (-3) (unary allowed on RHS of **)
+        BinaryExpr powNeg = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("2 ** -3"));
+        assertEquals(BinaryOp.POW, powNeg.op());
+        assertNum(powNeg.left(), "2");
+        UnaryExpr negThree = assertInstanceOf(UnaryExpr.class, powNeg.right());
+        assertEquals(UnaryOp.MINUS, negThree.op());
+        assertNum(negThree.operand(), "3");
+
+        // -(A + B) * C and +A + -B
+        BinaryExpr negGroup = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("-(A + B) * C"));
+        assertEquals(BinaryOp.MUL, negGroup.op());
+        UnaryExpr negSum = assertInstanceOf(UnaryExpr.class, negGroup.left());
+        assertEquals(UnaryOp.MINUS, negSum.op());
+        assertEquals(BinaryOp.ADD, assertInstanceOf(BinaryExpr.class, negSum.operand()).op());
+
+        BinaryExpr unaryPlusMinus = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("+A + -B"));
+        assertEquals(BinaryOp.ADD, unaryPlusMinus.op());
+        assertEquals(UnaryOp.PLUS, assertInstanceOf(UnaryExpr.class, unaryPlusMinus.left()).op());
+        assertEquals(UnaryOp.MINUS, assertInstanceOf(UnaryExpr.class, unaryPlusMinus.right()).op());
+
+        // Invalid COMPUTE forms
+        List<String> invalid = List.of(
+                "COMPUTE = 1.",
+                "COMPUTE 5 = 1.",
+                "COMPUTE A 1.",
+                "COMPUTE A EQUAL TO 1.",
+                "COMPUTE A = .",
+                "COMPUTE A = (B + 1.",
+                "COMPUTE A = ().");
+        for (String stmt : invalid) {
+            DiagnosticBag errBag = new DiagnosticBag();
+            parseProcedure(areaB(stmt), errBag);
+            assertTrue(errBag.hasErrors(), "Expected error for: " + stmt);
+        }
+    }
+
+    @Test
+    void parsesConditionsRelationalOperatorsAndDisambiguatesParensAndNot() {
+        // Symbolic & English relational operators
+        ComparisonCondition eq = assertInstanceOf(ComparisonCondition.class, parseSingleIfCondition("A IS EQUAL TO B"));
+        assertEquals(ComparisonOp.EQ, eq.op());
+        assertFalse(eq.negated());
+
+        ComparisonCondition neq = assertInstanceOf(ComparisonCondition.class, parseSingleIfCondition("A IS NOT EQUAL B"));
+        assertEquals(ComparisonOp.EQ, neq.op());
+        assertTrue(neq.negated());
+
+        ComparisonCondition gt = assertInstanceOf(ComparisonCondition.class, parseSingleIfCondition("A GREATER B"));
+        assertEquals(ComparisonOp.GT, gt.op());
+        ComparisonCondition lt = assertInstanceOf(ComparisonCondition.class, parseSingleIfCondition("A LESS THAN B"));
+        assertEquals(ComparisonOp.LT, lt.op());
+        ComparisonCondition ge = assertInstanceOf(ComparisonCondition.class, parseSingleIfCondition("A GREATER OR EQUAL B"));
+        assertEquals(ComparisonOp.GE, ge.op());
+        ComparisonCondition le = assertInstanceOf(ComparisonCondition.class,
+                parseSingleIfCondition("A IS NOT LESS THAN OR EQUAL TO B"));
+        assertEquals(ComparisonOp.LE, le.op());
+        assertTrue(le.negated());
+
+        // Precedence: OR < AND < NOT
+        LogicalCondition prec = assertInstanceOf(LogicalCondition.class,
+                parseSingleIfCondition("A = 1 OR NOT B = 2 AND C = 3"));
+        assertEquals(LogicalOp.OR, prec.op());
+        assertInstanceOf(ComparisonCondition.class, prec.left());
+        LogicalCondition rhsAnd = assertInstanceOf(LogicalCondition.class, prec.right());
+        assertEquals(LogicalOp.AND, rhsAnd.op());
+        assertInstanceOf(NotCondition.class, rhsAnd.left());
+        assertInstanceOf(ComparisonCondition.class, rhsAnd.right());
+
+        // All 13 mandatory '(' / NOT / OR disambiguation cases
+        // 1. (A + 1) = B
+        ComparisonCondition c1 = assertInstanceOf(ComparisonCondition.class, parseSingleIfCondition("(A + 1) = B"));
+        assertEquals(BinaryOp.ADD, assertInstanceOf(BinaryExpr.class, c1.left()).op());
+        assertEquals(ComparisonOp.EQ, c1.op());
+
+        // 2. (A = B) AND (C = D)
+        LogicalCondition c2 = assertInstanceOf(LogicalCondition.class, parseSingleIfCondition("(A = B) AND (C = D)"));
+        assertEquals(LogicalOp.AND, c2.op());
+
+        // 3. ((A + 1) * 2) > (B - 3)
+        ComparisonCondition c3 = assertInstanceOf(ComparisonCondition.class,
+                parseSingleIfCondition("((A + 1) * 2) > (B - 3)"));
+        assertEquals(ComparisonOp.GT, c3.op());
+        assertEquals(BinaryOp.MUL, assertInstanceOf(BinaryExpr.class, c3.left()).op());
+        assertEquals(BinaryOp.SUB, assertInstanceOf(BinaryExpr.class, c3.right()).op());
+
+        // 4. ((A = B) OR (C = D)) AND E = F
+        LogicalCondition c4 = assertInstanceOf(LogicalCondition.class,
+                parseSingleIfCondition("((A = B) OR (C = D)) AND E = F"));
+        assertEquals(LogicalOp.AND, c4.op());
+        assertEquals(LogicalOp.OR, assertInstanceOf(LogicalCondition.class, c4.left()).op());
+
+        // 5. (A) = B
+        ComparisonCondition c5 = assertInstanceOf(ComparisonCondition.class, parseSingleIfCondition("(A) = B"));
+        assertId(c5.left(), "A");
+        assertId(c5.right(), "B");
+
+        // 6. ((A) = B)
+        ComparisonCondition c6 = assertInstanceOf(ComparisonCondition.class, parseSingleIfCondition("((A) = B)"));
+        assertId(c6.left(), "A");
+        assertId(c6.right(), "B");
+
+        // 7. NOT (A = B)
+        NotCondition c7 = assertInstanceOf(NotCondition.class, parseSingleIfCondition("NOT (A = B)"));
+        assertFalse(assertInstanceOf(ComparisonCondition.class, c7.inner()).negated());
+
+        // 8. NOT (A + 1) = B
+        NotCondition c8 = assertInstanceOf(NotCondition.class, parseSingleIfCondition("NOT (A + 1) = B"));
+        ComparisonCondition c8Inner = assertInstanceOf(ComparisonCondition.class, c8.inner());
+        assertEquals(BinaryOp.ADD, assertInstanceOf(BinaryExpr.class, c8Inner.left()).op());
+
+        // 9. NOT A = B
+        NotCondition c9 = assertInstanceOf(NotCondition.class, parseSingleIfCondition("NOT A = B"));
+        assertFalse(assertInstanceOf(ComparisonCondition.class, c9.inner()).negated());
+
+        // 10. NOT A NOT = B
+        NotCondition c10 = assertInstanceOf(NotCondition.class, parseSingleIfCondition("NOT A NOT = B"));
+        assertTrue(assertInstanceOf(ComparisonCondition.class, c10.inner()).negated());
+
+        // 11. ((A + 1) = B) AND NOT ((C - 1) < D)
+        LogicalCondition c11 = assertInstanceOf(LogicalCondition.class,
+                parseSingleIfCondition("((A + 1) = B) AND NOT ((C - 1) < D)"));
+        assertEquals(LogicalOp.AND, c11.op());
+        assertInstanceOf(ComparisonCondition.class, c11.left());
+        NotCondition c11Right = assertInstanceOf(NotCondition.class, c11.right());
+        assertEquals(ComparisonOp.LT, assertInstanceOf(ComparisonCondition.class, c11Right.inner()).op());
+
+        // 12. A GREATER THAN B OR C = D
+        LogicalCondition c12 = assertInstanceOf(LogicalCondition.class,
+                parseSingleIfCondition("A GREATER THAN B OR C = D"));
+        assertEquals(LogicalOp.OR, c12.op());
+        assertEquals(ComparisonOp.GT, assertInstanceOf(ComparisonCondition.class, c12.left()).op());
+        assertEquals(ComparisonOp.EQ, assertInstanceOf(ComparisonCondition.class, c12.right()).op());
+
+        // 13. A GREATER THAN OR EQUAL TO B OR C = D
+        LogicalCondition c13 = assertInstanceOf(LogicalCondition.class,
+                parseSingleIfCondition("A GREATER THAN OR EQUAL TO B OR C = D"));
+        assertEquals(LogicalOp.OR, c13.op());
+        assertEquals(ComparisonOp.GE, assertInstanceOf(ComparisonCondition.class, c13.left()).op());
+        assertEquals(ComparisonOp.EQ, assertInstanceOf(ComparisonCondition.class, c13.right()).op());
+
+        // Linear-time 50-deep nested parentheses (would hang under naive backtracking)
+        String open50 = "(".repeat(50);
+        String close50 = ")".repeat(50);
+        DiagnosticBag deepBag = new DiagnosticBag();
+        Program deepProg = parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. DEEP-PAREN."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("IF " + open50 + "A + 1"),
+                "000500-    " + close50 + " = B",
+                areaB("    DISPLAY \"1\""),
+                areaB("END-IF."),
+                areaB("IF " + open50 + "A = B"),
+                "000900-    " + close50,
+                areaB("    DISPLAY \"2\""),
+                areaB("END-IF.")), deepBag);
+        assertFalse(deepBag.hasErrors(), () -> "Errors: " + deepBag.errors());
+        assertEquals(2, deepProg.statements().size());
+
+        // Invalid conditions
+        List<String> invalidConds = List.of(
+                "IF A IS B THEN DISPLAY \"X\" END-IF.",
+                "IF A NOT B THEN DISPLAY \"X\" END-IF.",
+                "IF A NOT IS = B THEN DISPLAY \"X\" END-IF.",
+                "IF A GREATER THAN OR C = D THEN DISPLAY \"X\" END-IF.",
+                "IF (A + 1) THEN DISPLAY \"X\" END-IF.",
+                "IF () THEN DISPLAY \"X\" END-IF.");
+        for (String snippet : invalidConds) {
+            DiagnosticBag errBag = new DiagnosticBag();
+            parseProcedure(areaB(snippet), errBag);
+            assertTrue(errBag.hasErrors(), "Expected error for: " + snippet);
+        }
+    }
+
+    @Test
+    void parsesIfElseEndIfAndPeriodScopedNesting() {
+        // 1. Structured IF/ELSE/END-IF, period-terminated nested IF, inner END-IF inside period-IF,
+        //    dangling ELSE, nested IF...ELSE closed by enclosing ELSE, multi-statement sentences & empty periods.
+        DiagnosticBag bag = new DiagnosticBag();
+        Program p = parseProcedure(fixedLines(
+                areaB("."),
+                areaB("IF A = 1 THEN"),
+                areaB("    DISPLAY \"1\""),
+                areaB("ELSE"),
+                areaB("    DISPLAY \"2\""),
+                areaB("END-IF"),
+                areaB("DISPLAY \"AFTER\"."),
+                // Period closes both open IFs
+                areaB("IF A = 1"),
+                areaB("    IF B = 2"),
+                areaB("        DISPLAY \"NESTED\"."),
+                // Inner END-IF inside outer period-terminated IF
+                areaB("IF A = 1"),
+                areaB("    IF B = 2"),
+                areaB("        DISPLAY \"IN\""),
+                areaB("    END-IF"),
+                areaB("    DISPLAY \"OUT\"."),
+                // Dangling ELSE binds to innermost open IF
+                areaB("IF A = 1"),
+                areaB("    IF B = 2"),
+                areaB("        DISPLAY \"T\""),
+                areaB("    ELSE"),
+                areaB("        DISPLAY \"E\"."),
+                // Nested IF...ELSE implicitly closed by enclosing IF's ELSE
+                areaB("IF A = 1"),
+                areaB("    IF B = 2"),
+                areaB("        DISPLAY \"1\""),
+                areaB("    ELSE"),
+                areaB("        DISPLAY \"2\""),
+                areaB("ELSE"),
+                areaB("    DISPLAY \"3\"."),
+                areaB("STOP RUN.")), bag);
+
+        assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+        assertFalse(bag.hasWarnings(), () -> "Warnings: " + bag.warnings());
+        assertEquals(7, p.statements().size());
+
+        // Sentence 1: IfStmt + DisplayStmt
+        IfStmt s0 = assertInstanceOf(IfStmt.class, p.statements().get(0));
+        assertEquals(1, s0.thenBranch().size());
+        assertEquals(1, s0.elseBranch().size());
+        assertInstanceOf(DisplayStmt.class, p.statements().get(1));
+
+        // Period-closed nested IF
+        IfStmt s2 = assertInstanceOf(IfStmt.class, p.statements().get(2));
+        assertEquals(1, s2.thenBranch().size());
+        assertTrue(s2.elseBranch().isEmpty());
+        IfStmt s2Inner = assertInstanceOf(IfStmt.class, s2.thenBranch().get(0));
+        assertEquals(1, s2Inner.thenBranch().size());
+        assertTrue(s2Inner.elseBranch().isEmpty());
+
+        // Inner END-IF + trailing statement inside outer period-IF
+        IfStmt s3 = assertInstanceOf(IfStmt.class, p.statements().get(3));
+        assertEquals(2, s3.thenBranch().size());
+        assertInstanceOf(IfStmt.class, s3.thenBranch().get(0));
+        assertInstanceOf(DisplayStmt.class, s3.thenBranch().get(1));
+
+        // Dangling ELSE bound to inner IF
+        IfStmt s4 = assertInstanceOf(IfStmt.class, p.statements().get(4));
+        assertTrue(s4.elseBranch().isEmpty());
+        IfStmt s4Inner = assertInstanceOf(IfStmt.class, s4.thenBranch().get(0));
+        assertEquals(1, s4Inner.elseBranch().size());
+
+        // Inner IF...ELSE closed by outer ELSE
+        IfStmt s5 = assertInstanceOf(IfStmt.class, p.statements().get(5));
+        assertEquals(1, s5.thenBranch().size());
+        assertEquals(1, s5.elseBranch().size());
+        IfStmt s5Inner = assertInstanceOf(IfStmt.class, s5.thenBranch().get(0));
+        assertEquals(1, s5Inner.thenBranch().size());
+        assertEquals(1, s5Inner.elseBranch().size());
+
+        // Inner '.' closes outer IF -> trailing END-IF errors as stray
+        DiagnosticBag innerDotBag = new DiagnosticBag();
+        parseProcedure(fixedLines(
+                areaB("IF A = 1"),
+                areaB("    IF B = 2"),
+                areaB("        DISPLAY \"X\"."),
+                areaB("END-IF.")), innerDotBag);
+        assertTrue(hasErrorContaining(innerDotBag, "Unexpected 'END-IF'"));
+
+        // Stray ELSE/END-IF, duplicate ELSE, empty branches, unclosed IF at EOF, missing '.' before EOF
+        List<List<String>> invalidWithExpected = List.of(
+                List.of("ELSE.", "Unexpected 'ELSE'"),
+                List.of("END-IF.", "Unexpected 'END-IF'"),
+                List.of("IF A = 1 STOP RUN ELSE STOP RUN ELSE STOP RUN END-IF.", "Duplicate 'ELSE'"),
+                List.of("IF A = 1 END-IF.", "THEN branch"),
+                List.of("IF A = 1 STOP RUN ELSE END-IF.", "ELSE branch"),
+                List.of("IF A = 1 DISPLAY \"1\"", "Unterminated IF"),
+                List.of("DISPLAY \"NO-DOT\"", "Expected '.' at end of sentence"));
+        for (List<String> entry : invalidWithExpected) {
+            DiagnosticBag errBag = new DiagnosticBag();
+            parseProcedure(areaB(entry.get(0)), errBag);
+            assertTrue(hasErrorContaining(errBag, entry.get(1)),
+                    "Expected '" + entry.get(1) + "' for: " + entry.get(0) + ", got: " + errBag.errors());
+        }
+    }
+
+    @Test
+    void reportsPhase2ProcedureConstructsAndRecoversSafely() {
+        DiagnosticBag bag = new DiagnosticBag();
+        Program p = parseProcedure(fixedLines(
+                areaA("MAIN-SEC SECTION."),
+                areaA("MAIN-PARA."),
+                areaB("ADD A TO B ROUNDED."),
+                areaB("COMPUTE X ROUNDED = A + 1 ON SIZE ERROR DISPLAY \"ERR\"."),
+                areaB("SUBTRACT 1 FROM X NOT ON SIZE ERROR DISPLAY \"OK\"."),
+                areaB("PERFORM OTHER-PARA."),
+                areaB("GO TO OTHER-PARA."),
+                areaB("ACCEPT WS-IN."),
+                areaB("EVALUATE WS-X END-EVALUATE."),
+                areaB("CONTINUE."),
+                areaB("IF A = 1 NEXT SENTENCE END-IF."),
+                areaB("ADD 1 TO A END-ADD."),
+                areaB("DIVIDE A BY B GIVING Q END-DIVIDE."),
+                areaB("COMPUTE A = 1 END-COMPUTE."),
+                areaB("DISPLAY \"RECOVERED\"."),
+                areaB("STOP RUN.")), bag);
+
+        assertTrue(hasErrorContaining(bag, "Sections in PROCEDURE DIVISION are not supported"));
+        assertTrue(hasErrorContaining(bag, "Paragraphs in PROCEDURE DIVISION are not supported"));
+        assertTrue(hasErrorContaining(bag, "ROUNDED clause is not supported"));
+        assertTrue(hasErrorContaining(bag, "'ON SIZE ERROR' clause is not supported"));
+        assertTrue(hasErrorContaining(bag, "'PERFORM' is not supported"));
+        assertTrue(hasErrorContaining(bag, "'GO TO' is not supported"));
+        assertTrue(hasErrorContaining(bag, "'ACCEPT' is not supported"));
+        assertTrue(hasErrorContaining(bag, "'EVALUATE' is not supported"));
+        assertTrue(hasErrorContaining(bag, "'CONTINUE' is not supported"));
+        // CONTINUE. must NOT be misclassified as a paragraph!
+        assertFalse(hasErrorContaining(bag, "found 'CONTINUE.'"));
+        assertTrue(hasErrorContaining(bag, "'NEXT SENTENCE' is not supported"));
+        assertTrue(hasErrorContaining(bag, "Scope terminator 'END-ADD'"));
+        assertTrue(hasErrorContaining(bag, "Scope terminator 'END-DIVIDE'"));
+        assertTrue(hasErrorContaining(bag, "Scope terminator 'END-COMPUTE'"));
+
+        // Valid trailing statements recovered cleanly
+        Statement last = p.statements().get(p.statements().size() - 1);
+        Statement secondLast = p.statements().get(p.statements().size() - 2);
+        assertInstanceOf(DisplayStmt.class, secondLast);
+        assertInstanceOf(StopRunStmt.class, last);
+
+        // Trailing GO TO and [NOT] [ON] SIZE ERROR still report exact Phase 2 diagnostics
+        List<List<String>> trailingPhase2 = List.of(
+                List.of("DISPLAY A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
+                List.of("MOVE 1 TO A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
+                List.of("MOVE 1 TO GO GO TO DONE.", "'GO TO' is not supported in Phase 1"),
+                List.of("ADD 1 TO A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
+                List.of("IF A = 1 GO TO DONE END-IF.", "'GO TO' is not supported in Phase 1"),
+                List.of("ADD 1 TO A ON SIZE ERROR DISPLAY \"E\".", "'ON SIZE ERROR' clause is not supported"),
+                List.of("ADD 1 TO A SIZE ERROR DISPLAY \"E\".", "'ON SIZE ERROR' clause is not supported"),
+                List.of("ADD 1 TO A NOT ON SIZE ERROR DISPLAY \"E\".", "'ON SIZE ERROR' clause is not supported"),
+                List.of("COMPUTE A = B / C ON SIZE ERROR DISPLAY \"E\".", "'ON SIZE ERROR' clause is not supported"),
+                List.of("DIVIDE A BY B GIVING Q REMAINDER R ON SIZE ERROR DISPLAY \"E\".",
+                        "'ON SIZE ERROR' clause is not supported"));
+        for (List<String> entry : trailingPhase2) {
+            DiagnosticBag p2Bag = new DiagnosticBag();
+            parseProcedure(areaB(entry.get(0)), p2Bag);
+            assertTrue(hasErrorContaining(p2Bag, entry.get(1)),
+                    "Expected '" + entry.get(1) + "' for: " + entry.get(0) + ", got: " + p2Bag.errors());
+        }
+
+        // Valid Phase 1 variables named ON, SIZE, ERROR, GO, NEXT must not trigger false Phase 2 errors
+        DiagnosticBag validVarBag = new DiagnosticBag();
+        Program validVars = parseCobol(fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. CONTEXT-VARS."),
+                areaA("DATA DIVISION."),
+                areaA("WORKING-STORAGE SECTION."),
+                areaA("01 ON PIC 9(4)."),
+                areaA("01 SIZE PIC 9(4)."),
+                areaA("01 ERROR PIC 9(4)."),
+                areaA("01 GO PIC 9(4)."),
+                areaA("01 NEXT PIC 9(4)."),
+                areaA("01 WS-A PIC 9(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("MOVE GO TO NEXT."),
+                areaB("MOVE GO TO GO."),
+                areaB("ADD GO TO ON."),
+                areaB("ADD 1 GO TO ON."),
+                areaB("ADD GO TO 5 GIVING ON."),
+                areaB("ADD SIZE ERROR TO WS-A."),
+                areaB("ADD ON SIZE ERROR TO WS-A."),
+                areaB("SUBTRACT SIZE ERROR FROM WS-A."),
+                areaB("SUBTRACT ON SIZE ERROR FROM WS-A."),
+                areaB("MOVE 1 TO SIZE ERROR."),
+                areaB("MOVE 1 TO ON SIZE ERROR."),
+                areaB("DISPLAY SIZE ERROR."),
+                areaB("DISPLAY ON SIZE ERROR."),
+                areaB("COMPUTE SIZE ERROR = 1."),
+                areaB("COMPUTE ON SIZE ERROR = ON + SIZE + ERROR + GO."),
+                areaB("ADD 1 2 GIVING SIZE ERROR."),
+                areaB("SUBTRACT 1 FROM 2 GIVING SIZE ERROR."),
+                areaB("MULTIPLY 1 BY 2 GIVING SIZE ERROR."),
+                areaB("DIVIDE 1 BY 2 GIVING SIZE ERROR."),
+                areaB("DIVIDE 1 BY 2 GIVING ON REMAINDER SIZE."),
+                areaB("IF GO = ON MOVE GO TO NEXT END-IF."),
+                areaB("STOP RUN.")), validVarBag);
+        assertFalse(validVarBag.hasErrors(), () -> "False Phase 2 errors: " + validVarBag.errors());
+        assertFalse(validVarBag.hasWarnings(), () -> "Unexpected warnings: " + validVarBag.warnings());
+        assertEquals(6, validVars.workingStorage().size());
+        assertEquals(22, validVars.statements().size());
+
+        MoveStmt mvGoNext = assertInstanceOf(MoveStmt.class, validVars.statements().get(0));
+        assertEquals("GO", assertInstanceOf(IdentifierRef.class, mvGoNext.source()).name());
+        assertEquals(List.of("NEXT"), mvGoNext.targets().stream().map(IdentifierRef::name).toList());
+
+        MoveStmt mvGoGo = assertInstanceOf(MoveStmt.class, validVars.statements().get(1));
+        assertEquals("GO", assertInstanceOf(IdentifierRef.class, mvGoGo.source()).name());
+        assertEquals(List.of("GO"), mvGoGo.targets().stream().map(IdentifierRef::name).toList());
+
+        AddStmt addGoOn = assertInstanceOf(AddStmt.class, validVars.statements().get(2));
+        assertEquals("GO", assertInstanceOf(IdentifierRef.class, addGoOn.addends().get(0)).name());
+        assertEquals("ON", assertInstanceOf(IdentifierRef.class, addGoOn.toOperands().get(0)).name());
+
+        AddStmt add1GoOn = assertInstanceOf(AddStmt.class, validVars.statements().get(3));
+        assertEquals(2, add1GoOn.addends().size());
+        assertEquals("GO", assertInstanceOf(IdentifierRef.class, add1GoOn.addends().get(1)).name());
+
+        AddStmt addGo5Giving = assertInstanceOf(AddStmt.class, validVars.statements().get(4));
+        assertEquals("GO", assertInstanceOf(IdentifierRef.class, addGo5Giving.addends().get(0)).name());
+        assertEquals("5", assertInstanceOf(NumericLiteral.class, addGo5Giving.toOperands().get(0)).raw());
+        assertEquals(List.of("ON"), addGo5Giving.givingTargets().stream().map(IdentifierRef::name).toList());
+
+        AddStmt addOnSizeErr = assertInstanceOf(AddStmt.class, validVars.statements().get(6));
+        assertEquals(3, addOnSizeErr.addends().size());
+
+        MoveStmt mvOnSizeErr = assertInstanceOf(MoveStmt.class, validVars.statements().get(10));
+        assertEquals(List.of("ON", "SIZE", "ERROR"), mvOnSizeErr.targets().stream().map(IdentifierRef::name).toList());
+
+        DisplayStmt dispOnSizeErr = assertInstanceOf(DisplayStmt.class, validVars.statements().get(12));
+        assertEquals(3, dispOnSizeErr.operands().size());
+
+        ComputeStmt compOnSizeErr = assertInstanceOf(ComputeStmt.class, validVars.statements().get(14));
+        assertEquals(List.of("ON", "SIZE", "ERROR"), compOnSizeErr.targets().stream().map(IdentifierRef::name).toList());
+
+        AddStmt addGivingSizeErr = assertInstanceOf(AddStmt.class, validVars.statements().get(15));
+        assertEquals(List.of("SIZE", "ERROR"), addGivingSizeErr.givingTargets().stream().map(IdentifierRef::name).toList());
+
+        DivideStmt divRemSize = assertInstanceOf(DivideStmt.class, validVars.statements().get(19));
+        assertEquals(List.of("ON"), divRemSize.givingTargets().stream().map(IdentifierRef::name).toList());
+        assertEquals("SIZE", divRemSize.remainderTarget().name());
+
+        IfStmt ifGoOn = assertInstanceOf(IfStmt.class, validVars.statements().get(20));
+        assertEquals(1, ifGoOn.thenBranch().size());
+        MoveStmt innerMove = assertInstanceOf(MoveStmt.class, ifGoOn.thenBranch().get(0));
+        assertEquals("GO", assertInstanceOf(IdentifierRef.class, innerMove.source()).name());
+        assertEquals(List.of("NEXT"), innerMove.targets().stream().map(IdentifierRef::name).toList());
+    }
+
+    @Test
+    void handlesAdversarialErrorRecoveryAndDeepNestingGuard() {
+        // Broken statements & broken IF condition followed by valid statements
+        DiagnosticBag recBag = new DiagnosticBag();
+        Program rec = parseProcedure(fixedLines(
+                areaB("+ * /."),
+                areaB("IF A IS B"),
+                areaB("    DISPLAY \"THEN\""),
+                areaB("ELSE"),
+                areaB("    DISPLAY \"ELSE\""),
+                areaB("END-IF."),
+                areaB("MOVE 1 2 3."),
+                areaB("DISPLAY \"SURVIVED\"."),
+                areaB("STOP RUN.")), recBag);
+        assertNotNull(rec);
+        assertTrue(recBag.hasErrors());
+        assertEquals(2, rec.statements().size());
+        assertInstanceOf(DisplayStmt.class, rec.statements().get(0));
+        assertInstanceOf(StopRunStmt.class, rec.statements().get(1));
+
+        // Stress nesting depth guard (> 256): 400 nested '(' in COMPUTE & IF, 400 NOT, 400 IF
+        String open400 = "(".repeat(400);
+        String close400 = ")".repeat(400);
+        SourceSpan pt = SourceSpan.point(new SourcePosition("stress.cbl", 1, 12));
+
+        // Build direct token stream for 400-deep COMPUTE and IF without hitting 72-col line limits
+        DiagnosticBag computeDepthBag = new DiagnosticBag();
+        List<Token> deepComputeTokens = buildProgramTokens(pt, buildNestedParenTokens(pt, 400, true));
+        Program deepCompute = Parser.parse(deepComputeTokens, computeDepthBag);
+        assertNotNull(deepCompute);
+        assertTrue(hasErrorContaining(computeDepthBag, "Maximum nesting depth"));
+
+        DiagnosticBag ifDepthBag = new DiagnosticBag();
+        List<Token> deepIfTokens = buildProgramTokens(pt, buildNestedParenTokens(pt, 400, false));
+        Program deepIf = Parser.parse(deepIfTokens, ifDepthBag);
+        assertNotNull(deepIf);
+        assertTrue(hasErrorContaining(ifDepthBag, "Maximum nesting depth"));
+
+        // 400 nested NOTs and 300 nested IFs hit depth guard cleanly
+        ArrayList<Token> deepNotProc = new ArrayList<>();
+        deepNotProc.add(new Token(TokenType.IF, "IF", pt));
+        for (int i = 0; i < 400; i++) {
+            deepNotProc.add(new Token(TokenType.NOT, "NOT", pt));
+        }
+        deepNotProc.add(new Token(TokenType.IDENT, "A", pt));
+        deepNotProc.add(new Token(TokenType.EQ, "=", pt));
+        deepNotProc.add(new Token(TokenType.IDENT, "B", pt));
+        deepNotProc.add(new Token(TokenType.STOP, "STOP", pt));
+        deepNotProc.add(new Token(TokenType.RUN, "RUN", pt));
+        deepNotProc.add(new Token(TokenType.PERIOD, ".", pt));
+        DiagnosticBag deepNotBag = new DiagnosticBag();
+        assertNotNull(Parser.parse(buildProgramTokens(pt, deepNotProc), deepNotBag));
+        assertTrue(hasErrorContaining(deepNotBag, "Maximum nesting depth"));
+
+        ArrayList<Token> deepNestedIfProc = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            deepNestedIfProc.add(new Token(TokenType.IF, "IF", pt));
+            deepNestedIfProc.add(new Token(TokenType.IDENT, "A", pt));
+            deepNestedIfProc.add(new Token(TokenType.EQ, "=", pt));
+            deepNestedIfProc.add(new Token(TokenType.NUMBER, "1", pt));
+        }
+        deepNestedIfProc.add(new Token(TokenType.STOP, "STOP", pt));
+        deepNestedIfProc.add(new Token(TokenType.RUN, "RUN", pt));
+        deepNestedIfProc.add(new Token(TokenType.PERIOD, ".", pt));
+        DiagnosticBag deepNestedIfBag = new DiagnosticBag();
+        assertNotNull(Parser.parse(buildProgramTokens(pt, deepNestedIfProc), deepNestedIfBag));
+        assertTrue(hasErrorContaining(deepNestedIfBag, "Maximum nesting depth"));
+
+        // Also verify via fixed-format preprocessor using '-' continuations
+        StringBuilder continuedParens = new StringBuilder();
+        continuedParens.append(areaB("COMPUTE A = "));
+        String chunk = open400 + "1" + close400 + ".";
+        int offset = 0;
+        continuedParens.append(chunk, 0, 50).append('\n');
+        offset = 50;
+        while (offset < chunk.length()) {
+            int end = Math.min(chunk.length(), offset + 50);
+            continuedParens.append("      -    ").append(chunk, offset, end).append('\n');
+            offset = end;
+        }
+        continuedParens.append(areaB("STOP RUN."));
+        DiagnosticBag contDepthBag = new DiagnosticBag();
+        Program contDepth = parseProcedure(continuedParens.toString(), contDepthBag);
+        assertNotNull(contDepth);
+        assertTrue(hasErrorContaining(contDepthBag, "Maximum nesting depth"));
+        assertTrue(contDepth.statements().stream().anyMatch(StopRunStmt.class::isInstance));
+    }
+
+    private static List<Token> buildProgramTokens(SourceSpan pt, List<Token> procTokens) {
+        SourceSpan areaASpan = SourceSpan.point(new SourcePosition("stress.cbl", 1, 8));
+        ArrayList<Token> all = new ArrayList<>();
+        all.add(new Token(TokenType.IDENTIFICATION, "IDENTIFICATION", areaASpan));
+        all.add(new Token(TokenType.DIVISION, "DIVISION", areaASpan));
+        all.add(new Token(TokenType.PERIOD, ".", areaASpan));
+        all.add(new Token(TokenType.PROGRAM_ID, "PROGRAM-ID", areaASpan));
+        all.add(new Token(TokenType.PERIOD, ".", areaASpan));
+        all.add(new Token(TokenType.IDENT, "STRESS", areaASpan));
+        all.add(new Token(TokenType.PERIOD, ".", areaASpan));
+        all.add(new Token(TokenType.PROCEDURE, "PROCEDURE", areaASpan));
+        all.add(new Token(TokenType.DIVISION, "DIVISION", areaASpan));
+        all.add(new Token(TokenType.PERIOD, ".", areaASpan));
+        all.addAll(procTokens);
+        all.add(new Token(TokenType.EOF, "", pt));
+        return all;
+    }
+
+    private static List<Token> buildNestedParenTokens(SourceSpan pt, int depth, boolean forCompute) {
+        ArrayList<Token> list = new ArrayList<>();
+        if (forCompute) {
+            list.add(new Token(TokenType.COMPUTE, "COMPUTE", pt));
+            list.add(new Token(TokenType.IDENT, "A", pt));
+            list.add(new Token(TokenType.EQ, "=", pt));
+            for (int i = 0; i < depth; i++) {
+                list.add(new Token(TokenType.LPAREN, "(", pt));
+            }
+            list.add(new Token(TokenType.NUMBER, "1", pt));
+            for (int i = 0; i < depth; i++) {
+                list.add(new Token(TokenType.RPAREN, ")", pt));
+            }
+            list.add(new Token(TokenType.PERIOD, ".", pt));
+        } else {
+            list.add(new Token(TokenType.IF, "IF", pt));
+            for (int i = 0; i < depth; i++) {
+                list.add(new Token(TokenType.LPAREN, "(", pt));
+            }
+            list.add(new Token(TokenType.IDENT, "A", pt));
+            list.add(new Token(TokenType.EQ, "=", pt));
+            list.add(new Token(TokenType.IDENT, "B", pt));
+            for (int i = 0; i < depth; i++) {
+                list.add(new Token(TokenType.RPAREN, ")", pt));
+            }
+            list.add(new Token(TokenType.THEN, "THEN", pt));
+            list.add(new Token(TokenType.DISPLAY, "DISPLAY", pt));
+            list.add(new Token(TokenType.STRING, "OK", pt));
+            list.add(new Token(TokenType.END_IF, "END-IF", pt));
+            list.add(new Token(TokenType.PERIOD, ".", pt));
+        }
+        return list;
+    }
+}
