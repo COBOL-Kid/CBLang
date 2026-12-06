@@ -28,11 +28,11 @@ val e2eTestImplementation by configurations.getting
 val e2eTestRuntimeOnly by configurations.getting
 
 dependencies {
-    testImplementation(platform("org.junit:junit-bom:5.14.5"))
+    testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 
-    e2eTestImplementation(platform("org.junit:junit-bom:5.14.5"))
+    e2eTestImplementation(platform("org.junit:junit-bom:6.1.3"))
     e2eTestImplementation("org.junit.jupiter:junit-jupiter")
     e2eTestRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
