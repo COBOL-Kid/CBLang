@@ -55,232 +55,249 @@ import org.junit.jupiter.api.io.TempDir;
 
 class JavaCodeGeneratorTest {
 
-    private static final SourceSpan SPAN = new SourceSpan("direct.cbl", 1, 8, 1, 20);
+  private static final SourceSpan SPAN = new SourceSpan("direct.cbl", 1, 8, 1, 20);
 
-    @TempDir
-    Path tempDir;
+  @TempDir Path tempDir;
 
-    private static String areaA(String text) {
-        return "       " + text;
+  private static String areaA(String text) {
+    return "       " + text;
+  }
+
+  private static String areaB(String text) {
+    return "           " + text;
+  }
+
+  private static String fixedLines(String... lines) {
+    return String.join("\n", lines);
+  }
+
+  private static String programWithWs(String programId, String wsLines, String procLines) {
+    return fixedLines(
+        areaA("IDENTIFICATION DIVISION."),
+        areaA("PROGRAM-ID. " + programId + "."),
+        areaA("DATA DIVISION."),
+        areaA("WORKING-STORAGE SECTION."),
+        wsLines,
+        areaA("PROCEDURE DIVISION."),
+        procLines);
+  }
+
+  private static GeneratedJava transpile(String cobolSource) {
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource preprocessed =
+        FixedFormatPreprocessor.preprocess("test.cbl", cobolSource, bag);
+    List<Token> tokens = Lexer.tokenize(preprocessed, bag);
+    Program program = Parser.parse(tokens, bag);
+    AnalyzedProgram analyzed = SemanticAnalyzer.analyze(program, bag);
+    if (bag.hasErrors()) {
+      StringBuilder sb = new StringBuilder("Unexpected COBOL errors:\n");
+      for (Diagnostic d : bag.errors()) {
+        sb.append("  ").append(d.format()).append('\n');
+      }
+      fail(sb.toString());
     }
+    GeneratedJava generated = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(generated);
+    return generated;
+  }
 
-    private static String areaB(String text) {
-        return "           " + text;
+  private static void assertStandaloneInvariants(GeneratedJava generated) {
+    String src = generated.sourceCode();
+    assertFalse(src.contains("package "), "Generated Java must be in unnamed package:\n" + src);
+    assertFalse(
+        src.contains("dev.cblang"), "Generated Java must have zero dev.cblang references:\n" + src);
+    assertFalse(src.contains("\r"), "Generated Java must use LF line endings");
+    assertTrue(src.endsWith("\n"), "Generated Java must end with LF");
+    for (int i = 0; i < src.length(); i++) {
+      char ch = src.charAt(i);
+      assertTrue(
+          ch <= 0x7F,
+          "Generated Java must be pure 7-bit ASCII, found U+" + Integer.toHexString(ch));
     }
+  }
 
-    private static String fixedLines(String... lines) {
-        return String.join("\n", lines);
+  private Path compileIsolated(GeneratedJava generated) throws Exception {
+    Path dir = Files.createTempDirectory(tempDir, "gen-");
+    Path javaFile = dir.resolve(generated.className() + ".java");
+    Files.writeString(javaFile, generated.sourceCode(), StandardCharsets.UTF_8);
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertTrue(compiler != null, "System JavaCompiler must be available");
+    DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+    boolean success;
+    try (StandardJavaFileManager fileManager =
+        compiler.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8)) {
+      Iterable<? extends JavaFileObject> units =
+          fileManager.getJavaFileObjectsFromPaths(List.of(javaFile));
+      List<String> options =
+          List.of(
+              "-d",
+              dir.toString(),
+              "-classpath",
+              dir.toString(),
+              "-encoding",
+              "UTF-8",
+              "-Xlint:all",
+              "-Werror");
+      success =
+          Boolean.TRUE.equals(
+              compiler.getTask(null, fileManager, diagnostics, options, null, units).call());
     }
-
-    private static String programWithWs(String programId, String wsLines, String procLines) {
-        return fixedLines(
-                areaA("IDENTIFICATION DIVISION."),
-                areaA("PROGRAM-ID. " + programId + "."),
-                areaA("DATA DIVISION."),
-                areaA("WORKING-STORAGE SECTION."),
-                wsLines,
-                areaA("PROCEDURE DIVISION."),
-                procLines);
+    if (!success) {
+      StringBuilder msg =
+          new StringBuilder("javac compilation failed for ")
+              .append(generated.className())
+              .append(":\n");
+      for (javax.tools.Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
+        msg.append("  ")
+            .append(d.getKind())
+            .append(" line ")
+            .append(d.getLineNumber())
+            .append(": ")
+            .append(d.getMessage(Locale.ROOT))
+            .append('\n');
+      }
+      msg.append("--- Generated Source ---\n");
+      String[] lines = generated.sourceCode().split("\n", -1);
+      for (int i = 0; i < lines.length; i++) {
+        msg.append(String.format(Locale.ROOT, "%4d: %s%n", i + 1, lines[i]));
+      }
+      fail(msg.toString());
     }
+    return dir;
+  }
 
-    private static GeneratedJava transpile(String cobolSource) {
-        DiagnosticBag bag = new DiagnosticBag();
-        PreprocessedSource preprocessed = FixedFormatPreprocessor.preprocess("test.cbl", cobolSource, bag);
-        List<Token> tokens = Lexer.tokenize(preprocessed, bag);
-        Program program = Parser.parse(tokens, bag);
-        AnalyzedProgram analyzed = SemanticAnalyzer.analyze(program, bag);
-        if (bag.hasErrors()) {
-            StringBuilder sb = new StringBuilder("Unexpected COBOL errors:\n");
-            for (Diagnostic d : bag.errors()) {
-                sb.append("  ").append(d.format()).append('\n');
-            }
-            fail(sb.toString());
+  private String compileAndRun(GeneratedJava generated) throws Exception {
+    Path dir = compileIsolated(generated);
+    return runIsolated(dir, generated.className());
+  }
+
+  private String runIsolated(Path dir, String className) throws Exception {
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {dir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
+      Class<?> cls = Class.forName(className, true, loader);
+      Method main = cls.getMethod("main", String[].class);
+      ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      synchronized (System.out) {
+        PrintStream prev = System.out;
+        try (PrintStream capture = new PrintStream(baos, true, StandardCharsets.UTF_8)) {
+          System.setOut(capture);
+          main.invoke(null, (Object) new String[0]);
+        } finally {
+          System.setOut(prev);
         }
-        GeneratedJava generated = JavaCodeGenerator.generate(analyzed);
-        assertStandaloneInvariants(generated);
-        return generated;
+      }
+      return baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
     }
+  }
 
-    private static void assertStandaloneInvariants(GeneratedJava generated) {
-        String src = generated.sourceCode();
-        assertFalse(src.contains("package "), "Generated Java must be in unnamed package:\n" + src);
-        assertFalse(src.contains("dev.cblang"), "Generated Java must have zero dev.cblang references:\n" + src);
-        assertFalse(src.contains("\r"), "Generated Java must use LF line endings");
-        assertTrue(src.endsWith("\n"), "Generated Java must end with LF");
-        for (int i = 0; i < src.length(); i++) {
-            char ch = src.charAt(i);
-            assertTrue(ch <= 0x7F, "Generated Java must be pure 7-bit ASCII, found U+" + Integer.toHexString(ch));
+  private Throwable compileAndExpectRuntimeFailure(GeneratedJava generated) throws Exception {
+    Path dir = compileIsolated(generated);
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {dir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
+      Class<?> cls = Class.forName(generated.className(), true, loader);
+      Method main = cls.getMethod("main", String[].class);
+      ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      synchronized (System.out) {
+        PrintStream prev = System.out;
+        try (PrintStream capture = new PrintStream(baos, true, StandardCharsets.UTF_8)) {
+          System.setOut(capture);
+          InvocationTargetException ex =
+              assertThrows(
+                  InvocationTargetException.class, () -> main.invoke(null, (Object) new String[0]));
+          return ex.getCause();
+        } finally {
+          System.setOut(prev);
         }
+      }
     }
+  }
 
-    private Path compileIsolated(GeneratedJava generated) throws Exception {
-        Path dir = Files.createTempDirectory(tempDir, "gen-");
-        Path javaFile = dir.resolve(generated.className() + ".java");
-        Files.writeString(javaFile, generated.sourceCode(), StandardCharsets.UTF_8);
+  @Test
+  void emitsCleanStandaloneHelloWorldWithZeroImportsAndZeroHelpers() throws Exception {
+    String cobol =
+        fixedLines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. HELLO-WORLD."),
+            areaA("PROCEDURE DIVISION."),
+            areaB("DISPLAY \"Hello, World!\"."),
+            areaB("STOP RUN."));
 
-        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-        assertTrue(compiler != null, "System JavaCompiler must be available");
-        DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
-        boolean success;
-        try (StandardJavaFileManager fileManager =
-                compiler.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8)) {
-            Iterable<? extends JavaFileObject> units = fileManager.getJavaFileObjectsFromPaths(List.of(javaFile));
-            List<String> options = List.of(
-                    "-d", dir.toString(),
-                    "-classpath", dir.toString(),
-                    "-encoding", "UTF-8",
-                    "-Xlint:all",
-                    "-Werror");
-            success = Boolean.TRUE.equals(
-                    compiler.getTask(null, fileManager, diagnostics, options, null, units).call());
-        }
-        if (!success) {
-            StringBuilder msg = new StringBuilder("javac compilation failed for ")
-                    .append(generated.className())
-                    .append(":\n");
-            for (javax.tools.Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
-                msg.append("  ")
-                        .append(d.getKind())
-                        .append(" line ")
-                        .append(d.getLineNumber())
-                        .append(": ")
-                        .append(d.getMessage(Locale.ROOT))
-                        .append('\n');
-            }
-            msg.append("--- Generated Source ---\n");
-            String[] lines = generated.sourceCode().split("\n", -1);
-            for (int i = 0; i < lines.length; i++) {
-                msg.append(String.format(Locale.ROOT, "%4d: %s%n", i + 1, lines[i]));
-            }
-            fail(msg.toString());
-        }
-        return dir;
-    }
+    GeneratedJava gen = transpile(cobol);
+    assertEquals("HelloWorld", gen.className());
+    assertFalse(gen.sourceCode().contains("import "), "Hello World must have zero imports");
+    assertFalse(
+        gen.sourceCode().contains("private static"), "Hello World must have zero helper methods");
+    assertFalse(gen.sourceCode().contains("private "), "Hello World must have zero fields");
+    assertEquals(gen, transpile(cobol), "Code generation must be deterministic");
+    assertEquals("Hello, World!\n", compileAndRun(gen));
 
-    private String compileAndRun(GeneratedJava generated) throws Exception {
-        Path dir = compileIsolated(generated);
-        return runIsolated(dir, generated.className());
-    }
+    // Empty PROCEDURE DIVISION also compiles and runs cleanly.
+    String emptyProc =
+        fixedLines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. EMPTY-PROG."),
+            areaA("PROCEDURE DIVISION."));
+    GeneratedJava emptyGen = transpile(emptyProc);
+    assertFalse(emptyGen.sourceCode().contains("import "));
+    assertEquals("", compileAndRun(emptyGen));
 
-    private String runIsolated(Path dir, String className) throws Exception {
-        try (URLClassLoader loader =
-                new URLClassLoader(new URL[] {dir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
-            Class<?> cls = Class.forName(className, true, loader);
-            Method main = cls.getMethod("main", String[].class);
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            synchronized (System.out) {
-                PrintStream prev = System.out;
-                try (PrintStream capture = new PrintStream(baos, true, StandardCharsets.UTF_8)) {
-                    System.setOut(capture);
-                    main.invoke(null, (Object) new String[0]);
-                } finally {
-                    System.setOut(prev);
-                }
-            }
-            return baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
-        }
-    }
+    // Null and defensive contract checks.
+    assertThrows(NullPointerException.class, () -> JavaCodeGenerator.generate(null));
+    assertThrows(NullPointerException.class, () -> new GeneratedJava(null, ""));
+    assertThrows(IllegalArgumentException.class, () -> new GeneratedJava("   ", ""));
+    assertThrows(NullPointerException.class, () -> new GeneratedJava("Foo", null));
 
-    private Throwable compileAndExpectRuntimeFailure(GeneratedJava generated) throws Exception {
-        Path dir = compileIsolated(generated);
-        try (URLClassLoader loader =
-                new URLClassLoader(new URL[] {dir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
-            Class<?> cls = Class.forName(generated.className(), true, loader);
-            Method main = cls.getMethod("main", String[].class);
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            synchronized (System.out) {
-                PrintStream prev = System.out;
-                try (PrintStream capture = new PrintStream(baos, true, StandardCharsets.UTF_8)) {
-                    System.setOut(capture);
-                    InvocationTargetException ex = assertThrows(
-                            InvocationTargetException.class,
-                            () -> main.invoke(null, (Object) new String[0]));
-                    return ex.getCause();
-                } finally {
-                    System.setOut(prev);
-                }
-            }
-        }
-    }
+    // Direct AST with unresolved identifier fails cleanly with IllegalArgumentException.
+    Program broken =
+        new Program(
+            "BROKEN",
+            SPAN,
+            List.of(),
+            List.of(new DisplayStmt(List.of(new IdentifierRef("MISSING", SPAN)), false, SPAN)),
+            SPAN);
+    AnalyzedProgram brokenAnalyzed = new AnalyzedProgram(broken, "Broken", SymbolTable.empty());
+    assertThrows(IllegalArgumentException.class, () -> JavaCodeGenerator.generate(brokenAnalyzed));
+  }
 
-    @Test
-    void emitsCleanStandaloneHelloWorldWithZeroImportsAndZeroHelpers() throws Exception {
-        String cobol = fixedLines(
-                areaA("IDENTIFICATION DIVISION."),
-                areaA("PROGRAM-ID. HELLO-WORLD."),
-                areaA("PROCEDURE DIVISION."),
-                areaB("DISPLAY \"Hello, World!\"."),
-                areaB("STOP RUN."));
+  @Test
+  void generatesDisplayFormattingAcrossAllTypesLiteralsAndNoAdvancing() throws Exception {
+    String ws =
+        fixedLines(
+            areaA("01 WS-X PIC X(5) VALUE \"HI\"."),
+            areaA("01 WS-A PIC A(4) VALUE \"AB\"."),
+            areaA("01 WS-U4 PIC 9(4) VALUE 42."),
+            areaA("01 WS-U0 PIC 9(4)."),
+            areaA("01 WS-S4 PIC S9(4) VALUE -42."),
+            areaA("01 WS-S4P PIC S9(4) VALUE 42."),
+            areaA("01 WS-D32 PIC 9(3)V99 VALUE 12.34."),
+            areaA("01 WS-SD32 PIC S9(3)V99 VALUE -12.34."),
+            areaA("01 WS-V2 PIC V9(2) VALUE .25."),
+            areaA("01 WS-SV2 PIC SV9(2) VALUE -.25."),
+            areaA("01 WS-SV0 PIC SV9(2) VALUE -0.00."),
+            areaA("01 WS-TINY PIC 9(1)V9(7) VALUE 0.0000001."),
+            areaA("01 WS-TINY0 PIC 9(1)V9(7)."),
+            areaA("01 WS-C3 PIC S9(4) COMP-3 VALUE -7."),
+            areaA("01 WS-W19 PIC 9(19) VALUE 1234567890123456789."),
+            areaA("01 WS-F COMP-1 VALUE 1.5."),
+            areaA("01 WS-D COMP-2 VALUE 2.5."));
+    String proc =
+        fixedLines(
+            areaB("DISPLAY \"[\" WS-X \"][\" WS-A \"]\"."),
+            areaB("DISPLAY WS-U4 \"|\" WS-U0 \"|\" WS-S4 \"|\" WS-S4P."),
+            areaB("DISPLAY WS-D32 \"|\" WS-SD32 \"|\" WS-V2 \"|\" WS-SV2 \"|\" WS-SV0."),
+            areaB("DISPLAY WS-TINY \"|\" WS-TINY0 \"|\" WS-C3 \"|\" WS-W19."),
+            areaB("DISPLAY WS-F WS-D."),
+            areaB("DISPLAY +42 \"|\" -42 \"|\" 0042 \"|\" .5 \"|\" -.5"),
+            areaB("    \"|\" 3.140 \"|\" -0 \"|\" -0.00."),
+            areaB("DISPLAY \"A\" SPACE \"B\" ZERO \"C\"."),
+            areaB("DISPLAY \"PART1-\" WITH NO ADVANCING."),
+            areaB("DISPLAY \"PART2\"."),
+            areaB("STOP RUN."));
 
-        GeneratedJava gen = transpile(cobol);
-        assertEquals("HelloWorld", gen.className());
-        assertFalse(gen.sourceCode().contains("import "), "Hello World must have zero imports");
-        assertFalse(gen.sourceCode().contains("private static"), "Hello World must have zero helper methods");
-        assertFalse(gen.sourceCode().contains("private "), "Hello World must have zero fields");
-        assertEquals(gen, transpile(cobol), "Code generation must be deterministic");
-        assertEquals("Hello, World!\n", compileAndRun(gen));
-
-        // Empty PROCEDURE DIVISION also compiles and runs cleanly.
-        String emptyProc = fixedLines(
-                areaA("IDENTIFICATION DIVISION."),
-                areaA("PROGRAM-ID. EMPTY-PROG."),
-                areaA("PROCEDURE DIVISION."));
-        GeneratedJava emptyGen = transpile(emptyProc);
-        assertFalse(emptyGen.sourceCode().contains("import "));
-        assertEquals("", compileAndRun(emptyGen));
-
-        // Null and defensive contract checks.
-        assertThrows(NullPointerException.class, () -> JavaCodeGenerator.generate(null));
-        assertThrows(NullPointerException.class, () -> new GeneratedJava(null, ""));
-        assertThrows(IllegalArgumentException.class, () -> new GeneratedJava("   ", ""));
-        assertThrows(NullPointerException.class, () -> new GeneratedJava("Foo", null));
-
-        // Direct AST with unresolved identifier fails cleanly with IllegalArgumentException.
-        Program broken = new Program(
-                "BROKEN",
-                SPAN,
-                List.of(),
-                List.of(new DisplayStmt(List.of(new IdentifierRef("MISSING", SPAN)), false, SPAN)),
-                SPAN);
-        AnalyzedProgram brokenAnalyzed = new AnalyzedProgram(broken, "Broken", SymbolTable.empty());
-        assertThrows(IllegalArgumentException.class, () -> JavaCodeGenerator.generate(brokenAnalyzed));
-    }
-
-    @Test
-    void generatesDisplayFormattingAcrossAllTypesLiteralsAndNoAdvancing() throws Exception {
-        String ws = fixedLines(
-                areaA("01 WS-X PIC X(5) VALUE \"HI\"."),
-                areaA("01 WS-A PIC A(4) VALUE \"AB\"."),
-                areaA("01 WS-U4 PIC 9(4) VALUE 42."),
-                areaA("01 WS-U0 PIC 9(4)."),
-                areaA("01 WS-S4 PIC S9(4) VALUE -42."),
-                areaA("01 WS-S4P PIC S9(4) VALUE 42."),
-                areaA("01 WS-D32 PIC 9(3)V99 VALUE 12.34."),
-                areaA("01 WS-SD32 PIC S9(3)V99 VALUE -12.34."),
-                areaA("01 WS-V2 PIC V9(2) VALUE .25."),
-                areaA("01 WS-SV2 PIC SV9(2) VALUE -.25."),
-                areaA("01 WS-SV0 PIC SV9(2) VALUE -0.00."),
-                areaA("01 WS-TINY PIC 9(1)V9(7) VALUE 0.0000001."),
-                areaA("01 WS-TINY0 PIC 9(1)V9(7)."),
-                areaA("01 WS-C3 PIC S9(4) COMP-3 VALUE -7."),
-                areaA("01 WS-W19 PIC 9(19) VALUE 1234567890123456789."),
-                areaA("01 WS-F COMP-1 VALUE 1.5."),
-                areaA("01 WS-D COMP-2 VALUE 2.5."));
-        String proc = fixedLines(
-                areaB("DISPLAY \"[\" WS-X \"][\" WS-A \"]\"."),
-                areaB("DISPLAY WS-U4 \"|\" WS-U0 \"|\" WS-S4 \"|\" WS-S4P."),
-                areaB("DISPLAY WS-D32 \"|\" WS-SD32 \"|\" WS-V2 \"|\" WS-SV2 \"|\" WS-SV0."),
-                areaB("DISPLAY WS-TINY \"|\" WS-TINY0 \"|\" WS-C3 \"|\" WS-W19."),
-                areaB("DISPLAY WS-F WS-D."),
-                areaB("DISPLAY +42 \"|\" -42 \"|\" 0042 \"|\" .5 \"|\" -.5"),
-                areaB("    \"|\" 3.140 \"|\" -0 \"|\" -0.00."),
-                areaB("DISPLAY \"A\" SPACE \"B\" ZERO \"C\"."),
-                areaB("DISPLAY \"PART1-\" WITH NO ADVANCING."),
-                areaB("DISPLAY \"PART2\"."),
-                areaB("STOP RUN."));
-
-        GeneratedJava gen = transpile(programWithWs("DISP-MATRIX", ws, proc));
-        String expected = String.join(
+    GeneratedJava gen = transpile(programWithWs("DISP-MATRIX", ws, proc));
+    String expected =
+        String.join(
                 "\n",
                 "[HI   ][AB  ]",
                 "0042|0000|-0042|0042",
@@ -290,62 +307,65 @@ class JavaCodeGeneratorTest {
                 "42|-42|42|0.5|-0.5|3.140|0|0.00",
                 "A B0C",
                 "PART1-PART2")
-                + "\n";
-        assertEquals(expected, compileAndRun(gen));
-    }
+            + "\n";
+    assertEquals(expected, compileAndRun(gen));
+  }
 
-    @Test
-    void generatesInitialValuesAndMoveSemanticsWithTruncationPaddingAndAliasing() throws Exception {
-        String ws = fixedLines(
-                areaA("01 WS-WIDE-INIT PIC 9(2) VALUE 9999."),
-                areaA("01 WS-FRAC-INIT PIC 9(3) VALUE 1.99."),
-                areaA("01 WS-NEGZ-INIT PIC 9(3)V99 VALUE -0.00."),
-                areaA("01 WS-X6 PIC X(6)."),
-                areaA("01 WS-X2 PIC X(2)."),
-                areaA("01 WS-A4 PIC A(4) VALUE \"ABCDEF\"."),
-                areaA("01 WS-S4 PIC S9(4) VALUE -42."),
-                areaA("01 WS-U3 PIC 9(3)."),
-                areaA("01 WS-C3 PIC S9(4) COMP-3 VALUE -15."),
-                areaA("01 WS-DEC PIC 9(2)V99."),
-                areaA("01 WS-SDEC PIC S9(2)V99 VALUE -12.34."),
-                areaA("01 WS-F COMP-1 VALUE 0.29."),
-                areaA("01 WS-D COMP-2 VALUE 100000000000000000000."),
-                areaA("01 WS-L4 PIC 9(4)."),
-                areaA("01 WS-B4 PIC 9(4) VALUE 77."));
-        String proc = fixedLines(
-                areaB("DISPLAY WS-WIDE-INIT \"|\" WS-FRAC-INIT"),
-                areaB("    \"|\" WS-NEGZ-INIT \"|\" WS-A4."),
-                // Integer numeric (signed LONG, COMP-3, integer NumericLiteral) -> PIC X(n)
-                areaB("MOVE WS-S4 TO WS-X6 WS-X2."),
-                areaB("DISPLAY \"[\" WS-X6 \"][\" WS-X2 \"]\"."),
-                areaB("MOVE WS-C3 TO WS-X6."),
-                areaB("DISPLAY \"[\" WS-X6 \"]\"."),
-                areaB("MOVE -42 TO WS-X6."),
-                areaB("DISPLAY \"[\" WS-X6 \"]\"."),
-                areaB("MOVE 007 TO WS-X6."),
-                areaB("DISPLAY \"[\" WS-X6 \"]\"."),
-                // Float 0.29f -> PIC 9(2)V99 must preserve 00.29 (not 00.28!)
-                areaB("MOVE WS-F TO WS-DEC."),
-                areaB("DISPLAY WS-DEC."),
-                // Double 1e20 -> PIC 9(4) must left-truncate to 0000 (not Long.MAX_VALUE!)
-                areaB("MOVE WS-D TO WS-L4."),
-                areaB("DISPLAY WS-L4."),
-                // Signed negative -> unsigned strips sign & left-truncates
-                areaB("MOVE WS-SDEC TO WS-DEC WS-U3."),
-                areaB("DISPLAY WS-DEC \"|\" WS-U3."),
-                // Heterogeneous multi-target aliasing: MOVE WS-B4 TO WS-B4 WS-X6 WS-DEC WS-F
-                areaB("MOVE 1234 TO WS-B4."),
-                areaB("MOVE WS-B4 TO WS-B4 WS-U3 WS-X6 WS-DEC WS-F."),
-                areaB("DISPLAY WS-B4 \"|\" WS-U3 \"|[\" WS-X6 \"]|\" WS-DEC \"|\" WS-F."),
-                // Figurative moves
-                areaB("MOVE ZERO TO WS-X6 WS-U3 WS-DEC WS-F WS-D."),
-                areaB("DISPLAY \"[\" WS-X6 \"]|\" WS-U3 \"|\" WS-DEC \"|\" WS-F \"|\" WS-D."),
-                areaB("MOVE SPACE TO WS-X6 WS-A4."),
-                areaB("DISPLAY \"[\" WS-X6 \"][\" WS-A4 \"]\"."),
-                areaB("STOP RUN."));
+  @Test
+  void generatesInitialValuesAndMoveSemanticsWithTruncationPaddingAndAliasing() throws Exception {
+    String ws =
+        fixedLines(
+            areaA("01 WS-WIDE-INIT PIC 9(2) VALUE 9999."),
+            areaA("01 WS-FRAC-INIT PIC 9(3) VALUE 1.99."),
+            areaA("01 WS-NEGZ-INIT PIC 9(3)V99 VALUE -0.00."),
+            areaA("01 WS-X6 PIC X(6)."),
+            areaA("01 WS-X2 PIC X(2)."),
+            areaA("01 WS-A4 PIC A(4) VALUE \"ABCDEF\"."),
+            areaA("01 WS-S4 PIC S9(4) VALUE -42."),
+            areaA("01 WS-U3 PIC 9(3)."),
+            areaA("01 WS-C3 PIC S9(4) COMP-3 VALUE -15."),
+            areaA("01 WS-DEC PIC 9(2)V99."),
+            areaA("01 WS-SDEC PIC S9(2)V99 VALUE -12.34."),
+            areaA("01 WS-F COMP-1 VALUE 0.29."),
+            areaA("01 WS-D COMP-2 VALUE 100000000000000000000."),
+            areaA("01 WS-L4 PIC 9(4)."),
+            areaA("01 WS-B4 PIC 9(4) VALUE 77."));
+    String proc =
+        fixedLines(
+            areaB("DISPLAY WS-WIDE-INIT \"|\" WS-FRAC-INIT"),
+            areaB("    \"|\" WS-NEGZ-INIT \"|\" WS-A4."),
+            // Integer numeric (signed LONG, COMP-3, integer NumericLiteral) -> PIC X(n)
+            areaB("MOVE WS-S4 TO WS-X6 WS-X2."),
+            areaB("DISPLAY \"[\" WS-X6 \"][\" WS-X2 \"]\"."),
+            areaB("MOVE WS-C3 TO WS-X6."),
+            areaB("DISPLAY \"[\" WS-X6 \"]\"."),
+            areaB("MOVE -42 TO WS-X6."),
+            areaB("DISPLAY \"[\" WS-X6 \"]\"."),
+            areaB("MOVE 007 TO WS-X6."),
+            areaB("DISPLAY \"[\" WS-X6 \"]\"."),
+            // Float 0.29f -> PIC 9(2)V99 must preserve 00.29 (not 00.28!)
+            areaB("MOVE WS-F TO WS-DEC."),
+            areaB("DISPLAY WS-DEC."),
+            // Double 1e20 -> PIC 9(4) must left-truncate to 0000 (not Long.MAX_VALUE!)
+            areaB("MOVE WS-D TO WS-L4."),
+            areaB("DISPLAY WS-L4."),
+            // Signed negative -> unsigned strips sign & left-truncates
+            areaB("MOVE WS-SDEC TO WS-DEC WS-U3."),
+            areaB("DISPLAY WS-DEC \"|\" WS-U3."),
+            // Heterogeneous multi-target aliasing: MOVE WS-B4 TO WS-B4 WS-X6 WS-DEC WS-F
+            areaB("MOVE 1234 TO WS-B4."),
+            areaB("MOVE WS-B4 TO WS-B4 WS-U3 WS-X6 WS-DEC WS-F."),
+            areaB("DISPLAY WS-B4 \"|\" WS-U3 \"|[\" WS-X6 \"]|\" WS-DEC \"|\" WS-F."),
+            // Figurative moves
+            areaB("MOVE ZERO TO WS-X6 WS-U3 WS-DEC WS-F WS-D."),
+            areaB("DISPLAY \"[\" WS-X6 \"]|\" WS-U3 \"|\" WS-DEC \"|\" WS-F \"|\" WS-D."),
+            areaB("MOVE SPACE TO WS-X6 WS-A4."),
+            areaB("DISPLAY \"[\" WS-X6 \"][\" WS-A4 \"]\"."),
+            areaB("STOP RUN."));
 
-        GeneratedJava gen = transpile(programWithWs("MOVE-MATRIX", ws, proc));
-        String expected = String.join(
+    GeneratedJava gen = transpile(programWithWs("MOVE-MATRIX", ws, proc));
+    String expected =
+        String.join(
                 "\n",
                 "99|001|000.00|ABCD",
                 "[0042  ][00]",
@@ -358,59 +378,63 @@ class JavaCodeGeneratorTest {
                 "1234|234|[1234  ]|34.00|1234.0",
                 "[000000]|000|00.00|0.0|0.0",
                 "[      ][    ]")
-                + "\n";
-        assertEquals(expected, compileAndRun(gen));
-    }
+            + "\n";
+    assertEquals(expected, compileAndRun(gen));
+  }
 
-    @Test
-    void generatesAddSubtractMultiplyWithAliasingAndPrecision() throws Exception {
-        String ws = fixedLines(
-                areaA("01 WS-A PIC 9(4) VALUE 10."),
-                areaA("01 WS-B PIC 9(4) VALUE 5."),
-                areaA("01 WS-C PIC S9(4)."),
-                areaA("01 WS-D PIC S9(4)."),
-                areaA("01 WS-L18 PIC 9(18) VALUE 500000000000000000."),
-                areaA("01 WS-W40 PIC 9(40)"),
-                areaB("VALUE 1000000000000000000000000000000000000001."),
-                areaA("01 WS-C3 PIC S9(5)V99 COMP-3 VALUE 12.35."),
-                areaA("01 WS-F1 COMP-2 VALUE 10.0."),
-                areaA("01 WS-F2 COMP-2 VALUE 3.0."),
-                areaA("01 WS-F3 COMP-2 VALUE 2.0."),
-                areaA("01 WS-FR COMP-2."));
-        String proc = fixedLines(
-                // ADD aliasing: ADD A TO A B -> A=20, B=15
-                areaB("ADD WS-A TO WS-A WS-B."),
-                areaB("DISPLAY WS-A \"|\" WS-B."),
-                // ADD A TO A A -> initial A=20 added twice -> 60
-                areaB("ADD WS-A TO WS-A WS-A."),
-                areaB("DISPLAY WS-A."),
-                // ADD Form 3: ADD a1 a2 TO b GIVING c d
-                areaB("ADD 1 2 TO WS-B GIVING WS-C WS-D."),
-                areaB("DISPLAY WS-C \"|\" WS-D."),
-                // SUBTRACT aliasing: SUBTRACT B FROM B A (B=15, A=60 -> B=0, A=45)
-                areaB("SUBTRACT WS-B FROM WS-B WS-A."),
-                areaB("DISPLAY WS-B \"|\" WS-A."),
-                // SUBTRACT multi-subtrahend in double mode must parenthesize: 10 - (3 + 2) = 5.0
-                areaB("SUBTRACT WS-F2 WS-F3 FROM WS-F1 GIVING WS-FR."),
-                areaB("DISPLAY WS-FR."),
-                // MULTIPLY aliasing: MULTIPLY A BY A B (A=45, B=0 -> move 3 to B first; A=4 -> A=16, B=12)
-                areaB("MOVE 4 TO WS-A."),
-                areaB("MOVE 3 TO WS-B."),
-                areaB("MULTIPLY WS-A BY WS-A WS-B."),
-                areaB("DISPLAY WS-A \"|\" WS-B."),
-                // PIC 9(18) non-wraparound: 5e17 * 20 = 1e19 -> left-truncated mod 10^18 = 0
-                areaB("MULTIPLY 20 BY WS-L18."),
-                areaB("DISPLAY WS-L18."),
-                // PIC 9(40) exact addition
-                areaB("ADD 9 TO WS-W40."),
-                areaB("DISPLAY WS-W40."),
-                // COMP-3 exact arithmetic
-                areaB("ADD 0.65 TO WS-C3."),
-                areaB("DISPLAY WS-C3."),
-                areaB("STOP RUN."));
+  @Test
+  void generatesAddSubtractMultiplyWithAliasingAndPrecision() throws Exception {
+    String ws =
+        fixedLines(
+            areaA("01 WS-A PIC 9(4) VALUE 10."),
+            areaA("01 WS-B PIC 9(4) VALUE 5."),
+            areaA("01 WS-C PIC S9(4)."),
+            areaA("01 WS-D PIC S9(4)."),
+            areaA("01 WS-L18 PIC 9(18) VALUE 500000000000000000."),
+            areaA("01 WS-W40 PIC 9(40)"),
+            areaB("VALUE 1000000000000000000000000000000000000001."),
+            areaA("01 WS-C3 PIC S9(5)V99 COMP-3 VALUE 12.35."),
+            areaA("01 WS-F1 COMP-2 VALUE 10.0."),
+            areaA("01 WS-F2 COMP-2 VALUE 3.0."),
+            areaA("01 WS-F3 COMP-2 VALUE 2.0."),
+            areaA("01 WS-FR COMP-2."));
+    String proc =
+        fixedLines(
+            // ADD aliasing: ADD A TO A B -> A=20, B=15
+            areaB("ADD WS-A TO WS-A WS-B."),
+            areaB("DISPLAY WS-A \"|\" WS-B."),
+            // ADD A TO A A -> initial A=20 added twice -> 60
+            areaB("ADD WS-A TO WS-A WS-A."),
+            areaB("DISPLAY WS-A."),
+            // ADD Form 3: ADD a1 a2 TO b GIVING c d
+            areaB("ADD 1 2 TO WS-B GIVING WS-C WS-D."),
+            areaB("DISPLAY WS-C \"|\" WS-D."),
+            // SUBTRACT aliasing: SUBTRACT B FROM B A (B=15, A=60 -> B=0, A=45)
+            areaB("SUBTRACT WS-B FROM WS-B WS-A."),
+            areaB("DISPLAY WS-B \"|\" WS-A."),
+            // SUBTRACT multi-subtrahend in double mode must parenthesize: 10 - (3 + 2) = 5.0
+            areaB("SUBTRACT WS-F2 WS-F3 FROM WS-F1 GIVING WS-FR."),
+            areaB("DISPLAY WS-FR."),
+            // MULTIPLY aliasing: MULTIPLY A BY A B (A=45, B=0 -> move 3 to B first; A=4 -> A=16,
+            // B=12)
+            areaB("MOVE 4 TO WS-A."),
+            areaB("MOVE 3 TO WS-B."),
+            areaB("MULTIPLY WS-A BY WS-A WS-B."),
+            areaB("DISPLAY WS-A \"|\" WS-B."),
+            // PIC 9(18) non-wraparound: 5e17 * 20 = 1e19 -> left-truncated mod 10^18 = 0
+            areaB("MULTIPLY 20 BY WS-L18."),
+            areaB("DISPLAY WS-L18."),
+            // PIC 9(40) exact addition
+            areaB("ADD 9 TO WS-W40."),
+            areaB("DISPLAY WS-W40."),
+            // COMP-3 exact arithmetic
+            areaB("ADD 0.65 TO WS-C3."),
+            areaB("DISPLAY WS-C3."),
+            areaB("STOP RUN."));
 
-        GeneratedJava gen = transpile(programWithWs("ARITH-OPS", ws, proc));
-        String expected = String.join(
+    GeneratedJava gen = transpile(programWithWs("ARITH-OPS", ws, proc));
+    String expected =
+        String.join(
                 "\n",
                 "0020|0015",
                 "0060",
@@ -421,104 +445,108 @@ class JavaCodeGeneratorTest {
                 "000000000000000000",
                 "1000000000000000000000000000000000000010",
                 "00013.00")
-                + "\n";
-        assertEquals(expected, compileAndRun(gen));
-    }
+            + "\n";
+    assertEquals(expected, compileAndRun(gen));
+  }
 
-    @Test
-    void generatesDivideAllFormsRemainderAliasingAndZeroDivision() throws Exception {
-        String ws = fixedLines(
-                areaA("01 WS-A PIC S9(3) VALUE 10."),
-                areaA("01 WS-B PIC S9(3) VALUE 3."),
-                areaA("01 WS-Q PIC S9(3)."),
-                areaA("01 WS-R PIC S9(3)."),
-                areaA("01 WS-UQ2 PIC 9(2)."),
-                areaA("01 WS-UR2 PIC 9(2)."),
-                areaA("01 WS-SR2 PIC S9(2)."),
-                areaA("01 WS-SR4 PIC S9(4)."),
-                areaA("01 WS-QD PIC 9(2)V9."),
-                areaA("01 WS-RD PIC 9(2)V99."),
-                areaA("01 WS-SRD PIC S9(2)V99."),
-                areaA("01 WS-UQC3 PIC 9(2)V9 COMP-3."),
-                areaA("01 WS-SRC3 PIC S9(2)V99 COMP-3."),
-                areaA("01 WS-QV2 PIC V9(2)."),
-                areaA("01 WS-F1 COMP-1."),
-                areaA("01 WS-DFQ COMP-2."),
-                areaA("01 WS-DFR COMP-2."),
-                areaA("01 WS-D1 COMP-2 VALUE 1.0."),
-                areaA("01 WS-D2 COMP-2 VALUE 2.0."),
-                areaA("01 WS-D3 COMP-2 VALUE 3.0."),
-                areaA("01 WS-D10 COMP-2 VALUE 10.0."),
-                areaA("01 WS-DN10 COMP-2 VALUE -10.0."),
-                areaA("01 WS-D1000 COMP-2 VALUE 1000.0."),
-                areaA("01 WS-W40 PIC 9(40)"),
-                areaB("VALUE 1234567890123456789012345678901234567899."),
-                areaA("01 WS-Q40 PIC 9(40)."),
-                areaA("01 WS-R40 PIC 9(40)."),
-                areaA("01 WS-X PIC 9(3) VALUE 12."),
-                areaA("01 WS-Y PIC 9(3) VALUE 3."));
-        String proc = fixedLines(
-                // Form 1: DIVIDE INTO with aliasing (DIVIDE Y INTO Y X -> Y=1, X=4)
-                areaB("DIVIDE WS-Y INTO WS-Y WS-X."),
-                areaB("DISPLAY WS-Y \"|\" WS-X."),
-                // Form 2/3: DIVIDE BY GIVING REMAINDER with aliasing (A=10, B=3 -> A=3, B=1)
-                areaB("DIVIDE WS-A BY WS-B GIVING WS-A REMAINDER WS-B."),
-                areaB("DISPLAY WS-A \"|\" WS-B."),
-                // Extreme aliasing: DIVIDE 10 BY 3 GIVING Q REMAINDER Q -> Q ends up with remainder 1
-                areaB("DIVIDE 10 BY 3 GIVING WS-Q REMAINDER WS-Q."),
-                areaB("DISPLAY WS-Q."),
-                // Negative dividend & decimal quotient/remainder
-                areaB("DIVIDE 3 INTO -10 GIVING WS-Q REMAINDER WS-R."),
-                areaB("DISPLAY WS-Q \"|\" WS-R."),
-                areaB("DIVIDE 3 INTO 10 GIVING WS-QD REMAINDER WS-RD."),
-                areaB("DISPLAY WS-QD \"|\" WS-RD."),
-                // Unsigned & narrow/left-truncated Q must compute REMAINDER from signed scale-truncated quotient
-                areaB("DIVIDE 3 INTO -10 GIVING WS-UQ2 REMAINDER WS-SR2."),
-                areaB("DISPLAY WS-UQ2 \"|\" WS-SR2."),
-                areaB("DIVIDE -3 INTO 10 GIVING WS-UQ2 REMAINDER WS-SR2."),
-                areaB("DISPLAY WS-UQ2 \"|\" WS-SR2."),
-                areaB("DIVIDE 3 INTO -10 GIVING WS-UQ2 REMAINDER WS-UR2."),
-                areaB("DISPLAY WS-UQ2 \"|\" WS-UR2."),
-                areaB("DIVIDE 3 INTO -10 GIVING WS-QD REMAINDER WS-SRD."),
-                areaB("DISPLAY WS-QD \"|\" WS-SRD."),
-                areaB("DIVIDE 3.2 INTO -10.5 GIVING WS-UQC3 REMAINDER WS-SRC3."),
-                areaB("DISPLAY WS-UQC3 \"|\" WS-SRC3."),
-                areaB("DIVIDE 0.3 INTO -1 GIVING WS-UQ2 REMAINDER WS-SRD."),
-                areaB("DISPLAY WS-UQ2 \"|\" WS-SRD."),
-                areaB("DIVIDE 3 INTO 1000 GIVING WS-UQ2 REMAINDER WS-SR4."),
-                areaB("DISPLAY WS-UQ2 \"|\" WS-SR4."),
-                areaB("DIVIDE 3 INTO 10 GIVING WS-QV2 REMAINDER WS-SRD."),
-                areaB("DISPLAY WS-QV2 \"|\" WS-SRD."),
-                // Same intermediate-quotient REMAINDER rules in COMP-2 (useDouble) mode
-                areaB("DIVIDE WS-D3 INTO WS-DN10 GIVING WS-UQ2 REMAINDER WS-SR2."),
-                areaB("DISPLAY WS-UQ2 \"|\" WS-SR2."),
-                areaB("DIVIDE WS-D3 INTO WS-DN10 GIVING WS-QD REMAINDER WS-SRD."),
-                areaB("DISPLAY WS-QD \"|\" WS-SRD."),
-                areaB("DIVIDE WS-D3 INTO WS-D1000 GIVING WS-UQ2 REMAINDER WS-SR4."),
-                areaB("DISPLAY WS-UQ2 \"|\" WS-SR4."),
-                areaB("DIVIDE WS-D3 INTO WS-D10 GIVING WS-QV2 REMAINDER WS-SRD."),
-                areaB("DISPLAY WS-QV2 \"|\" WS-SRD."),
-                areaB("DIVIDE WS-D3 INTO WS-DN10 GIVING WS-UQ2 REMAINDER WS-DFR."),
-                areaB("DISPLAY WS-UQ2 \"|\" WS-DFR."),
-                // Floating-point GIVING & REMAINDER pairs (verifies zero -Xlint:cast warnings too)
-                areaB("DIVIDE 2 INTO 1 GIVING WS-F1 REMAINDER WS-DFR."),
-                areaB("DISPLAY WS-F1 \"|\" WS-DFR."),
-                areaB("DIVIDE 2 INTO 1 GIVING WS-DFQ REMAINDER WS-F1."),
-                areaB("DISPLAY WS-DFQ \"|\" WS-F1."),
-                areaB("DIVIDE WS-D2 INTO WS-D1 GIVING WS-F1 REMAINDER WS-DFR."),
-                areaB("DISPLAY WS-F1 \"|\" WS-DFR."),
-                areaB("DIVIDE WS-D2 INTO WS-D1 GIVING WS-DFQ REMAINDER WS-F1."),
-                areaB("DISPLAY WS-DFQ \"|\" WS-F1."),
-                // DIVIDE 2 INTO 1 GIVING COMP-1 must yield 0.5 (not 0.0!)
-                areaB("DIVIDE 2 INTO 1 GIVING WS-F1."),
-                areaB("DISPLAY WS-F1."),
-                // Exact 40-digit DIVIDE ... REMAINDER (no DECIMAL128 34-digit corruption)
-                areaB("DIVIDE 1 INTO WS-W40 GIVING WS-Q40 REMAINDER WS-R40."),
-                areaB("DISPLAY WS-Q40 \"|\" WS-R40."),
-                areaB("STOP RUN."));
+  @Test
+  void generatesDivideAllFormsRemainderAliasingAndZeroDivision() throws Exception {
+    String ws =
+        fixedLines(
+            areaA("01 WS-A PIC S9(3) VALUE 10."),
+            areaA("01 WS-B PIC S9(3) VALUE 3."),
+            areaA("01 WS-Q PIC S9(3)."),
+            areaA("01 WS-R PIC S9(3)."),
+            areaA("01 WS-UQ2 PIC 9(2)."),
+            areaA("01 WS-UR2 PIC 9(2)."),
+            areaA("01 WS-SR2 PIC S9(2)."),
+            areaA("01 WS-SR4 PIC S9(4)."),
+            areaA("01 WS-QD PIC 9(2)V9."),
+            areaA("01 WS-RD PIC 9(2)V99."),
+            areaA("01 WS-SRD PIC S9(2)V99."),
+            areaA("01 WS-UQC3 PIC 9(2)V9 COMP-3."),
+            areaA("01 WS-SRC3 PIC S9(2)V99 COMP-3."),
+            areaA("01 WS-QV2 PIC V9(2)."),
+            areaA("01 WS-F1 COMP-1."),
+            areaA("01 WS-DFQ COMP-2."),
+            areaA("01 WS-DFR COMP-2."),
+            areaA("01 WS-D1 COMP-2 VALUE 1.0."),
+            areaA("01 WS-D2 COMP-2 VALUE 2.0."),
+            areaA("01 WS-D3 COMP-2 VALUE 3.0."),
+            areaA("01 WS-D10 COMP-2 VALUE 10.0."),
+            areaA("01 WS-DN10 COMP-2 VALUE -10.0."),
+            areaA("01 WS-D1000 COMP-2 VALUE 1000.0."),
+            areaA("01 WS-W40 PIC 9(40)"),
+            areaB("VALUE 1234567890123456789012345678901234567899."),
+            areaA("01 WS-Q40 PIC 9(40)."),
+            areaA("01 WS-R40 PIC 9(40)."),
+            areaA("01 WS-X PIC 9(3) VALUE 12."),
+            areaA("01 WS-Y PIC 9(3) VALUE 3."));
+    String proc =
+        fixedLines(
+            // Form 1: DIVIDE INTO with aliasing (DIVIDE Y INTO Y X -> Y=1, X=4)
+            areaB("DIVIDE WS-Y INTO WS-Y WS-X."),
+            areaB("DISPLAY WS-Y \"|\" WS-X."),
+            // Form 2/3: DIVIDE BY GIVING REMAINDER with aliasing (A=10, B=3 -> A=3, B=1)
+            areaB("DIVIDE WS-A BY WS-B GIVING WS-A REMAINDER WS-B."),
+            areaB("DISPLAY WS-A \"|\" WS-B."),
+            // Extreme aliasing: DIVIDE 10 BY 3 GIVING Q REMAINDER Q -> Q ends up with remainder 1
+            areaB("DIVIDE 10 BY 3 GIVING WS-Q REMAINDER WS-Q."),
+            areaB("DISPLAY WS-Q."),
+            // Negative dividend & decimal quotient/remainder
+            areaB("DIVIDE 3 INTO -10 GIVING WS-Q REMAINDER WS-R."),
+            areaB("DISPLAY WS-Q \"|\" WS-R."),
+            areaB("DIVIDE 3 INTO 10 GIVING WS-QD REMAINDER WS-RD."),
+            areaB("DISPLAY WS-QD \"|\" WS-RD."),
+            // Unsigned & narrow/left-truncated Q must compute REMAINDER from signed scale-truncated
+            // quotient
+            areaB("DIVIDE 3 INTO -10 GIVING WS-UQ2 REMAINDER WS-SR2."),
+            areaB("DISPLAY WS-UQ2 \"|\" WS-SR2."),
+            areaB("DIVIDE -3 INTO 10 GIVING WS-UQ2 REMAINDER WS-SR2."),
+            areaB("DISPLAY WS-UQ2 \"|\" WS-SR2."),
+            areaB("DIVIDE 3 INTO -10 GIVING WS-UQ2 REMAINDER WS-UR2."),
+            areaB("DISPLAY WS-UQ2 \"|\" WS-UR2."),
+            areaB("DIVIDE 3 INTO -10 GIVING WS-QD REMAINDER WS-SRD."),
+            areaB("DISPLAY WS-QD \"|\" WS-SRD."),
+            areaB("DIVIDE 3.2 INTO -10.5 GIVING WS-UQC3 REMAINDER WS-SRC3."),
+            areaB("DISPLAY WS-UQC3 \"|\" WS-SRC3."),
+            areaB("DIVIDE 0.3 INTO -1 GIVING WS-UQ2 REMAINDER WS-SRD."),
+            areaB("DISPLAY WS-UQ2 \"|\" WS-SRD."),
+            areaB("DIVIDE 3 INTO 1000 GIVING WS-UQ2 REMAINDER WS-SR4."),
+            areaB("DISPLAY WS-UQ2 \"|\" WS-SR4."),
+            areaB("DIVIDE 3 INTO 10 GIVING WS-QV2 REMAINDER WS-SRD."),
+            areaB("DISPLAY WS-QV2 \"|\" WS-SRD."),
+            // Same intermediate-quotient REMAINDER rules in COMP-2 (useDouble) mode
+            areaB("DIVIDE WS-D3 INTO WS-DN10 GIVING WS-UQ2 REMAINDER WS-SR2."),
+            areaB("DISPLAY WS-UQ2 \"|\" WS-SR2."),
+            areaB("DIVIDE WS-D3 INTO WS-DN10 GIVING WS-QD REMAINDER WS-SRD."),
+            areaB("DISPLAY WS-QD \"|\" WS-SRD."),
+            areaB("DIVIDE WS-D3 INTO WS-D1000 GIVING WS-UQ2 REMAINDER WS-SR4."),
+            areaB("DISPLAY WS-UQ2 \"|\" WS-SR4."),
+            areaB("DIVIDE WS-D3 INTO WS-D10 GIVING WS-QV2 REMAINDER WS-SRD."),
+            areaB("DISPLAY WS-QV2 \"|\" WS-SRD."),
+            areaB("DIVIDE WS-D3 INTO WS-DN10 GIVING WS-UQ2 REMAINDER WS-DFR."),
+            areaB("DISPLAY WS-UQ2 \"|\" WS-DFR."),
+            // Floating-point GIVING & REMAINDER pairs (verifies zero -Xlint:cast warnings too)
+            areaB("DIVIDE 2 INTO 1 GIVING WS-F1 REMAINDER WS-DFR."),
+            areaB("DISPLAY WS-F1 \"|\" WS-DFR."),
+            areaB("DIVIDE 2 INTO 1 GIVING WS-DFQ REMAINDER WS-F1."),
+            areaB("DISPLAY WS-DFQ \"|\" WS-F1."),
+            areaB("DIVIDE WS-D2 INTO WS-D1 GIVING WS-F1 REMAINDER WS-DFR."),
+            areaB("DISPLAY WS-F1 \"|\" WS-DFR."),
+            areaB("DIVIDE WS-D2 INTO WS-D1 GIVING WS-DFQ REMAINDER WS-F1."),
+            areaB("DISPLAY WS-DFQ \"|\" WS-F1."),
+            // DIVIDE 2 INTO 1 GIVING COMP-1 must yield 0.5 (not 0.0!)
+            areaB("DIVIDE 2 INTO 1 GIVING WS-F1."),
+            areaB("DISPLAY WS-F1."),
+            // Exact 40-digit DIVIDE ... REMAINDER (no DECIMAL128 34-digit corruption)
+            areaB("DIVIDE 1 INTO WS-W40 GIVING WS-Q40 REMAINDER WS-R40."),
+            areaB("DISPLAY WS-Q40 \"|\" WS-R40."),
+            areaB("STOP RUN."));
 
-        GeneratedJava gen = transpile(programWithWs("DIV-OPS", ws, proc));
-        String expected = String.join(
+    GeneratedJava gen = transpile(programWithWs("DIV-OPS", ws, proc));
+    String expected =
+        String.join(
                 "\n",
                 "001|004",
                 "003|001",
@@ -544,129 +572,154 @@ class JavaCodeGeneratorTest {
                 "0.5|0.0",
                 "0.5",
                 "1234567890123456789012345678901234567899|0000000000000000000000000000000000000000")
-                + "\n";
-        assertEquals(expected, compileAndRun(gen));
+            + "\n";
+    assertEquals(expected, compileAndRun(gen));
 
-        // Atomic failure: COMP-1 / COMP-2 quotient overflow with fixed-point REMAINDER must throw
-        // ArithmeticException WITHOUT mutating Q or R.
-        GeneratedJava atomicFloat = transpile(programWithWs(
+    // Atomic failure: COMP-1 / COMP-2 quotient overflow with fixed-point REMAINDER must throw
+    // ArithmeticException WITHOUT mutating Q or R.
+    GeneratedJava atomicFloat =
+        transpile(
+            programWithWs(
                 "DIV-OVF-FLT",
                 fixedLines(
-                        areaA("01 H40 PIC 9(40)"),
-                        areaB("VALUE 1000000000000000000000000000000000000000."),
-                        areaA("01 Q COMP-1 VALUE 7.5."),
-                        areaA("01 R PIC 9(4) VALUE 88.")),
-                fixedLines(
-                        areaB("DIVIDE 1 INTO H40 GIVING Q REMAINDER R."),
-                        areaB("STOP RUN."))));
-        assertDivideRemainderAtomicFailure(atomicFloat, "q", 7.5f, "r", 88L);
+                    areaA("01 H40 PIC 9(40)"),
+                    areaB("VALUE 1000000000000000000000000000000000000000."),
+                    areaA("01 Q COMP-1 VALUE 7.5."),
+                    areaA("01 R PIC 9(4) VALUE 88.")),
+                fixedLines(areaB("DIVIDE 1 INTO H40 GIVING Q REMAINDER R."), areaB("STOP RUN."))));
+    assertDivideRemainderAtomicFailure(atomicFloat, "q", 7.5f, "r", 88L);
 
-        GeneratedJava atomicDouble = transpile(programWithWs(
+    GeneratedJava atomicDouble =
+        transpile(
+            programWithWs(
                 "DIV-OVF-DBL",
                 fixedLines(
-                        areaA("01 D1 COMP-2 VALUE 10.0."),
-                        areaA("01 D2 COMP-2 VALUE 10.0."),
-                        areaA("01 Q COMP-2 VALUE 7.5."),
-                        areaA("01 R PIC 9(4) VALUE 88.")),
+                    areaA("01 D1 COMP-2 VALUE 10.0."),
+                    areaA("01 D2 COMP-2 VALUE 10.0."),
+                    areaA("01 Q COMP-2 VALUE 7.5."),
+                    areaA("01 R PIC 9(4) VALUE 88.")),
                 fixedLines(
-                        areaB("COMPUTE D1 = D1 ** 300."),
-                        areaB("COMPUTE D2 = D2 ** -300."),
-                        areaB("DIVIDE D2 INTO D1 GIVING Q REMAINDER R."),
-                        areaB("STOP RUN."))));
-        assertDivideRemainderAtomicFailure(atomicDouble, "q", 7.5d, "r", 88L);
+                    areaB("COMPUTE D1 = D1 ** 300."),
+                    areaB("COMPUTE D2 = D2 ** -300."),
+                    areaB("DIVIDE D2 INTO D1 GIVING Q REMAINDER R."),
+                    areaB("STOP RUN."))));
+    assertDivideRemainderAtomicFailure(atomicDouble, "q", 7.5d, "r", 88L);
 
-        // Division by zero must throw java.lang.ArithmeticException across LONG, BIG_DECIMAL, COMP-1, COMP-2.
-        String[][] divZeroCases = {
-                {"01 WS-Z PIC 9(2) VALUE 0.\n" + areaA("01 WS-N PIC 9(2) VALUE 10."), "DIVIDE WS-Z INTO WS-N."},
-                {"01 WS-Z PIC 9(2)V9 VALUE 0.\n" + areaA("01 WS-N PIC 9(2)V9 VALUE 10."), "DIVIDE WS-Z INTO WS-N."},
-                {"01 WS-Z COMP-1 VALUE 0.\n" + areaA("01 WS-N COMP-1 VALUE 10."), "DIVIDE WS-Z INTO WS-N."},
-                {"01 WS-Z COMP-2 VALUE 0.\n" + areaA("01 WS-N COMP-2 VALUE 10."), "DIVIDE WS-Z INTO WS-N."}
-        };
-        for (int i = 0; i < divZeroCases.length; i++) {
-            GeneratedJava dz = transpile(programWithWs("DIV-ZERO-" + i, areaA(divZeroCases[i][0]), areaB(divZeroCases[i][1])));
-            Throwable cause = compileAndExpectRuntimeFailure(dz);
-            assertInstanceOf(ArithmeticException.class, cause, "Case " + i + " must throw ArithmeticException");
-        }
+    // Division by zero must throw java.lang.ArithmeticException across LONG, BIG_DECIMAL, COMP-1,
+    // COMP-2.
+    String[][] divZeroCases = {
+      {
+        "01 WS-Z PIC 9(2) VALUE 0.\n" + areaA("01 WS-N PIC 9(2) VALUE 10."),
+        "DIVIDE WS-Z INTO WS-N."
+      },
+      {
+        "01 WS-Z PIC 9(2)V9 VALUE 0.\n" + areaA("01 WS-N PIC 9(2)V9 VALUE 10."),
+        "DIVIDE WS-Z INTO WS-N."
+      },
+      {"01 WS-Z COMP-1 VALUE 0.\n" + areaA("01 WS-N COMP-1 VALUE 10."), "DIVIDE WS-Z INTO WS-N."},
+      {"01 WS-Z COMP-2 VALUE 0.\n" + areaA("01 WS-N COMP-2 VALUE 10."), "DIVIDE WS-Z INTO WS-N."}
+    };
+    for (int i = 0; i < divZeroCases.length; i++) {
+      GeneratedJava dz =
+          transpile(
+              programWithWs("DIV-ZERO-" + i, areaA(divZeroCases[i][0]), areaB(divZeroCases[i][1])));
+      Throwable cause = compileAndExpectRuntimeFailure(dz);
+      assertInstanceOf(
+          ArithmeticException.class, cause, "Case " + i + " must throw ArithmeticException");
     }
+  }
 
-    private void assertDivideRemainderAtomicFailure(
-            GeneratedJava generated, String qFieldName, Object expectedQ, String rFieldName, Object expectedR)
-            throws Exception {
-        Path dir = compileIsolated(generated);
-        try (URLClassLoader loader =
-                new URLClassLoader(new URL[] {dir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
-            Class<?> cls = Class.forName(generated.className(), true, loader);
-            Object instance = cls.getDeclaredConstructor().newInstance();
-            Method run = cls.getMethod("run");
-            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () -> run.invoke(instance));
-            assertInstanceOf(ArithmeticException.class, ex.getCause());
-            Field qField = cls.getDeclaredField(qFieldName);
-            Field rField = cls.getDeclaredField(rFieldName);
-            qField.setAccessible(true);
-            rField.setAccessible(true);
-            assertEquals(expectedQ, qField.get(instance), "qTarget must not be mutated on overflow failure");
-            assertEquals(expectedR, rField.get(instance), "rTarget must not be mutated on overflow failure");
-        }
+  private void assertDivideRemainderAtomicFailure(
+      GeneratedJava generated,
+      String qFieldName,
+      Object expectedQ,
+      String rFieldName,
+      Object expectedR)
+      throws Exception {
+    Path dir = compileIsolated(generated);
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {dir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
+      Class<?> cls = Class.forName(generated.className(), true, loader);
+      Object instance = cls.getDeclaredConstructor().newInstance();
+      Method run = cls.getMethod("run");
+      InvocationTargetException ex =
+          assertThrows(InvocationTargetException.class, () -> run.invoke(instance));
+      assertInstanceOf(ArithmeticException.class, ex.getCause());
+      Field qField = cls.getDeclaredField(qFieldName);
+      Field rField = cls.getDeclaredField(rFieldName);
+      qField.setAccessible(true);
+      rField.setAccessible(true);
+      assertEquals(
+          expectedQ, qField.get(instance), "qTarget must not be mutated on overflow failure");
+      assertEquals(
+          expectedR, rField.get(instance), "rTarget must not be mutated on overflow failure");
     }
+  }
 
-    @Test
-    void generatesComputePrecedenceAssociativityDecimalAndPowEdgeCases() throws Exception {
-        String ws = fixedLines(
-                areaA("01 WS-R1 PIC S9(6)V9(4)."),
-                areaA("01 WS-R2 PIC S9(6)V9(4)."),
-                areaA("01 WS-BIG PIC 9(35)."),
-                areaA("01 WS-SIGN PIC S9(2)."),
-                areaA("01 WS-L4 PIC 9(4)."),
-                areaA("01 WS-D42 PIC 9(4)V9(2)."),
-                areaA("01 WS-D22 PIC 9(2)V9(2)."),
-                areaA("01 WS-N PIC S9(4) VALUE 5."),
-                areaA("01 WS-F COMP-2 VALUE 5.0."),
-                areaA("01 WS-FR COMP-2."));
-        String proc = fixedLines(
-                // Left-associative **: 2 ** 3 ** 2 = 64; unary tighter than **: -2 ** 2 = 4; 2 ** -3 = 0.125
-                areaB("COMPUTE WS-R1 = 2 ** 3 ** 2."),
-                areaB("DISPLAY WS-R1."),
-                areaB("COMPUTE WS-R1 = -2 ** 2."),
-                areaB("DISPLAY WS-R1."),
-                areaB("COMPUTE WS-R1 = 2 ** -3."),
-                areaB("DISPLAY WS-R1."),
-                // Double unary -- in both BigDecimal and double modes
-                areaB("COMPUTE WS-R1 = - - WS-N."),
-                areaB("COMPUTE WS-FR = - - WS-F."),
-                areaB("DISPLAY WS-R1 \"|\" WS-FR."),
-                // DECIMAL128 intermediate division: (1 / 2) * 10 = 5
-                areaB("COMPUTE WS-R1 WS-R2 = (1 / 2) * 10."),
-                areaB("DISPLAY WS-R1 \"|\" WS-R2."),
-                // Valid ** edge cases: 0**0=1, 0**5=0, (-2)**3=-8, 4**0.5=2, 2**100, 1**2e9=1, (-1)**2000000001=-1
-                areaB("COMPUTE WS-R1 = 0 ** 0."),
-                areaB("COMPUTE WS-R2 = 0 ** 5."),
-                areaB("DISPLAY WS-R1 \"|\" WS-R2."),
-                areaB("COMPUTE WS-R1 = (-2) ** 3."),
-                areaB("COMPUTE WS-R2 = 4 ** 0.5."),
-                areaB("DISPLAY WS-R1 \"|\" WS-R2."),
-                areaB("COMPUTE WS-BIG = 2 ** 100."),
-                areaB("DISPLAY WS-BIG."),
-                areaB("COMPUTE WS-SIGN = 1 ** 2000000000."),
-                areaB("DISPLAY WS-SIGN."),
-                areaB("COMPUTE WS-SIGN = (-1) ** 2000000001."),
-                areaB("DISPLAY WS-SIGN."),
-                // O(1) large-scale BigDecimal fitting & (-1) ** large-power parity (no hang/OOM/overflow)
-                areaB("COMPUTE WS-L4 = 10 ** 999999999."),
-                areaB("COMPUTE WS-D42 = 10 ** 999999999."),
-                areaB("DISPLAY WS-L4 \"|\" WS-D42."),
-                areaB("COMPUTE WS-D22 = 10 ** -999999999."),
-                areaB("DISPLAY WS-D22."),
-                areaB("COMPUTE WS-D22 = 0.0001 ** 1000000."),
-                areaB("DISPLAY WS-D22."),
-                areaB("COMPUTE WS-SIGN = (-1) ** (10 ** 10000000)."),
-                areaB("DISPLAY WS-SIGN."),
-                // Negative zero normalization on float compute: -0.0 -> 0.0
-                areaB("COMPUTE WS-FR = -(WS-F - WS-F)."),
-                areaB("DISPLAY WS-FR."),
-                areaB("STOP RUN."));
+  @Test
+  void generatesComputePrecedenceAssociativityDecimalAndPowEdgeCases() throws Exception {
+    String ws =
+        fixedLines(
+            areaA("01 WS-R1 PIC S9(6)V9(4)."),
+            areaA("01 WS-R2 PIC S9(6)V9(4)."),
+            areaA("01 WS-BIG PIC 9(35)."),
+            areaA("01 WS-SIGN PIC S9(2)."),
+            areaA("01 WS-L4 PIC 9(4)."),
+            areaA("01 WS-D42 PIC 9(4)V9(2)."),
+            areaA("01 WS-D22 PIC 9(2)V9(2)."),
+            areaA("01 WS-N PIC S9(4) VALUE 5."),
+            areaA("01 WS-F COMP-2 VALUE 5.0."),
+            areaA("01 WS-FR COMP-2."));
+    String proc =
+        fixedLines(
+            // Left-associative **: 2 ** 3 ** 2 = 64; unary tighter than **: -2 ** 2 = 4; 2 ** -3 =
+            // 0.125
+            areaB("COMPUTE WS-R1 = 2 ** 3 ** 2."),
+            areaB("DISPLAY WS-R1."),
+            areaB("COMPUTE WS-R1 = -2 ** 2."),
+            areaB("DISPLAY WS-R1."),
+            areaB("COMPUTE WS-R1 = 2 ** -3."),
+            areaB("DISPLAY WS-R1."),
+            // Double unary -- in both BigDecimal and double modes
+            areaB("COMPUTE WS-R1 = - - WS-N."),
+            areaB("COMPUTE WS-FR = - - WS-F."),
+            areaB("DISPLAY WS-R1 \"|\" WS-FR."),
+            // DECIMAL128 intermediate division: (1 / 2) * 10 = 5
+            areaB("COMPUTE WS-R1 WS-R2 = (1 / 2) * 10."),
+            areaB("DISPLAY WS-R1 \"|\" WS-R2."),
+            // Valid ** edge cases: 0**0=1, 0**5=0, (-2)**3=-8, 4**0.5=2, 2**100, 1**2e9=1,
+            // (-1)**2000000001=-1
+            areaB("COMPUTE WS-R1 = 0 ** 0."),
+            areaB("COMPUTE WS-R2 = 0 ** 5."),
+            areaB("DISPLAY WS-R1 \"|\" WS-R2."),
+            areaB("COMPUTE WS-R1 = (-2) ** 3."),
+            areaB("COMPUTE WS-R2 = 4 ** 0.5."),
+            areaB("DISPLAY WS-R1 \"|\" WS-R2."),
+            areaB("COMPUTE WS-BIG = 2 ** 100."),
+            areaB("DISPLAY WS-BIG."),
+            areaB("COMPUTE WS-SIGN = 1 ** 2000000000."),
+            areaB("DISPLAY WS-SIGN."),
+            areaB("COMPUTE WS-SIGN = (-1) ** 2000000001."),
+            areaB("DISPLAY WS-SIGN."),
+            // O(1) large-scale BigDecimal fitting & (-1) ** large-power parity (no
+            // hang/OOM/overflow)
+            areaB("COMPUTE WS-L4 = 10 ** 999999999."),
+            areaB("COMPUTE WS-D42 = 10 ** 999999999."),
+            areaB("DISPLAY WS-L4 \"|\" WS-D42."),
+            areaB("COMPUTE WS-D22 = 10 ** -999999999."),
+            areaB("DISPLAY WS-D22."),
+            areaB("COMPUTE WS-D22 = 0.0001 ** 1000000."),
+            areaB("DISPLAY WS-D22."),
+            areaB("COMPUTE WS-SIGN = (-1) ** (10 ** 10000000)."),
+            areaB("DISPLAY WS-SIGN."),
+            // Negative zero normalization on float compute: -0.0 -> 0.0
+            areaB("COMPUTE WS-FR = -(WS-F - WS-F)."),
+            areaB("DISPLAY WS-FR."),
+            areaB("STOP RUN."));
 
-        GeneratedJava gen = transpile(programWithWs("COMPUTE-OPS", ws, proc));
-        String expected = String.join(
+    GeneratedJava gen = transpile(programWithWs("COMPUTE-OPS", ws, proc));
+    String expected =
+        String.join(
                 "\n",
                 "000064.0000",
                 "000004.0000",
@@ -683,69 +736,77 @@ class JavaCodeGeneratorTest {
                 "00.00",
                 "01",
                 "0.0")
-                + "\n";
-        assertEquals(expected, compileAndRun(gen));
+            + "\n";
+    assertEquals(expected, compileAndRun(gen));
 
-        // Failing COMPUTE edge cases must throw ArithmeticException (no silent NaN on infinite exponents).
-        String[] badExprs = {
-                "COMPUTE WS-R = 0 ** -1.",
-                "COMPUTE WS-R = (-2) ** 0.5.",
-                "COMPUTE WS-R = 2 ** 2000000000.",
-                "COMPUTE WS-F = 1.0 / (WS-F - WS-F).",
-                "COMPUTE WS-F = (WS-F - WS-F) ** -1.",
-                "COMPUTE WS-F = (-WS-F) ** 0.5.",
-                "COMPUTE WS-F = (-1.0) ** (WS-F10 ** 309).",
-                "COMPUTE WS-F = 1.0 ** (WS-F10 ** 309)."
-        };
-        for (int i = 0; i < badExprs.length; i++) {
-            String badWs = fixedLines(
-                    areaA("01 WS-R PIC S9(6)V99."),
-                    areaA("01 WS-F COMP-2 VALUE 2.0."),
-                    areaA("01 WS-F10 COMP-2 VALUE 10.0."));
-            GeneratedJava bad = transpile(programWithWs("COMPUTE-ERR-" + i, badWs, areaB(badExprs[i])));
-            Throwable cause = compileAndExpectRuntimeFailure(bad);
-            assertInstanceOf(ArithmeticException.class, cause, "Expr " + badExprs[i] + " must throw ArithmeticException");
-        }
+    // Failing COMPUTE edge cases must throw ArithmeticException (no silent NaN on infinite
+    // exponents).
+    String[] badExprs = {
+      "COMPUTE WS-R = 0 ** -1.",
+      "COMPUTE WS-R = (-2) ** 0.5.",
+      "COMPUTE WS-R = 2 ** 2000000000.",
+      "COMPUTE WS-F = 1.0 / (WS-F - WS-F).",
+      "COMPUTE WS-F = (WS-F - WS-F) ** -1.",
+      "COMPUTE WS-F = (-WS-F) ** 0.5.",
+      "COMPUTE WS-F = (-1.0) ** (WS-F10 ** 309).",
+      "COMPUTE WS-F = 1.0 ** (WS-F10 ** 309)."
+    };
+    for (int i = 0; i < badExprs.length; i++) {
+      String badWs =
+          fixedLines(
+              areaA("01 WS-R PIC S9(6)V99."),
+              areaA("01 WS-F COMP-2 VALUE 2.0."),
+              areaA("01 WS-F10 COMP-2 VALUE 10.0."));
+      GeneratedJava bad = transpile(programWithWs("COMPUTE-ERR-" + i, badWs, areaB(badExprs[i])));
+      Throwable cause = compileAndExpectRuntimeFailure(bad);
+      assertInstanceOf(
+          ArithmeticException.class,
+          cause,
+          "Expr " + badExprs[i] + " must throw ArithmeticException");
     }
+  }
 
-    @Test
-    void generatesIfElsePeriodTerminationAndAllComparisonMatrices() throws Exception {
-        String ws = fixedLines(
-                areaA("01 WS-N1 PIC 9(3) VALUE 10."),
-                areaA("01 WS-D1 PIC 9(2)V99 VALUE 1.50."),
-                areaA("01 WS-D2 PIC 9(2)V9 VALUE 1.5."),
-                areaA("01 WS-F COMP-2 VALUE 0.1."),
-                areaA("01 WS-Z COMP-2 VALUE -0.0."),
-                areaA("01 WS-X5 PIC X(5) VALUE \"HI\"."),
-                areaA("01 WS-XS PIC X(4) VALUE SPACE."),
-                areaA("01 WS-XZ PIC X(4) VALUE ZERO."));
-        String proc = fixedLines(
-                // BigDecimal compareTo across scales (1.50 == 1.5)
-                areaB("IF WS-D1 = WS-D2 DISPLAY \"BD-EQ\" ELSE DISPLAY \"BD-NE\" END-IF."),
-                // Float/double comparisons: 0.1 == 0.1, -0.0 == 0
-                areaB("IF WS-F = 0.1 AND WS-Z = 0 DISPLAY \"FP-EQ\" END-IF."),
-                // Right-space-padded alpha + SPACE + symmetric ZERO vs PIC X & StringLiteral
-                areaB("IF WS-X5 = \"HI\" AND WS-XS = SPACE DISPLAY \"ALPHA-EQ\" END-IF."),
-                areaB("IF WS-XZ = ZERO AND ZERO = WS-XZ AND \"000\" = ZERO"),
-                areaB("    DISPLAY \"ZERO-EQ\" END-IF."),
-                areaB("IF \"\" = ZERO DISPLAY \"EMPTY-ZERO-BAD\""),
-                areaB("ELSE DISPLAY \"EMPTY-ZERO-OK\" END-IF."),
-                // English ops, NOT, OR, parens, double negation
-                areaB("IF NOT (WS-N1 IS NOT GREATER THAN OR EQUAL TO 10)"),
-                areaB("    OR WS-N1 < 0"),
-                areaB("    DISPLAY \"ENG-OK\""),
-                areaB("END-IF."),
-                // Period-terminated nested IF/ELSE
-                areaB("IF WS-N1 > 5"),
-                areaB("    IF WS-N1 = 10"),
-                areaB("        DISPLAY \"NESTED-TRUE\""),
-                areaB("    ELSE"),
-                areaB("        DISPLAY \"NESTED-FALSE\"."),
-                areaB("DISPLAY \"AFTER-PERIOD\"."),
-                areaB("STOP RUN."));
+  @Test
+  void generatesIfElsePeriodTerminationAndAllComparisonMatrices() throws Exception {
+    String ws =
+        fixedLines(
+            areaA("01 WS-N1 PIC 9(3) VALUE 10."),
+            areaA("01 WS-D1 PIC 9(2)V99 VALUE 1.50."),
+            areaA("01 WS-D2 PIC 9(2)V9 VALUE 1.5."),
+            areaA("01 WS-F COMP-2 VALUE 0.1."),
+            areaA("01 WS-Z COMP-2 VALUE -0.0."),
+            areaA("01 WS-X5 PIC X(5) VALUE \"HI\"."),
+            areaA("01 WS-XS PIC X(4) VALUE SPACE."),
+            areaA("01 WS-XZ PIC X(4) VALUE ZERO."));
+    String proc =
+        fixedLines(
+            // BigDecimal compareTo across scales (1.50 == 1.5)
+            areaB("IF WS-D1 = WS-D2 DISPLAY \"BD-EQ\" ELSE DISPLAY \"BD-NE\" END-IF."),
+            // Float/double comparisons: 0.1 == 0.1, -0.0 == 0
+            areaB("IF WS-F = 0.1 AND WS-Z = 0 DISPLAY \"FP-EQ\" END-IF."),
+            // Right-space-padded alpha + SPACE + symmetric ZERO vs PIC X & StringLiteral
+            areaB("IF WS-X5 = \"HI\" AND WS-XS = SPACE DISPLAY \"ALPHA-EQ\" END-IF."),
+            areaB("IF WS-XZ = ZERO AND ZERO = WS-XZ AND \"000\" = ZERO"),
+            areaB("    DISPLAY \"ZERO-EQ\" END-IF."),
+            areaB("IF \"\" = ZERO DISPLAY \"EMPTY-ZERO-BAD\""),
+            areaB("ELSE DISPLAY \"EMPTY-ZERO-OK\" END-IF."),
+            // English ops, NOT, OR, parens, double negation
+            areaB("IF NOT (WS-N1 IS NOT GREATER THAN OR EQUAL TO 10)"),
+            areaB("    OR WS-N1 < 0"),
+            areaB("    DISPLAY \"ENG-OK\""),
+            areaB("END-IF."),
+            // Period-terminated nested IF/ELSE
+            areaB("IF WS-N1 > 5"),
+            areaB("    IF WS-N1 = 10"),
+            areaB("        DISPLAY \"NESTED-TRUE\""),
+            areaB("    ELSE"),
+            areaB("        DISPLAY \"NESTED-FALSE\"."),
+            areaB("DISPLAY \"AFTER-PERIOD\"."),
+            areaB("STOP RUN."));
 
-        GeneratedJava gen = transpile(programWithWs("IF-MATRIX", ws, proc));
-        String expected = String.join(
+    GeneratedJava gen = transpile(programWithWs("IF-MATRIX", ws, proc));
+    String expected =
+        String.join(
                 "\n",
                 "BD-EQ",
                 "FP-EQ",
@@ -755,399 +816,464 @@ class JavaCodeGeneratorTest {
                 "ENG-OK",
                 "NESTED-TRUE",
                 "AFTER-PERIOD")
-                + "\n";
-        assertEquals(expected, compileAndRun(gen));
-    }
+            + "\n";
+    assertEquals(expected, compileAndRun(gen));
+  }
 
-    @Test
-    void generatesStopRunCleanlyAndEliminatesUnreachableCode() throws Exception {
-        // 1. Straight-line STOP RUN omits dead statements and pulls ZERO helpers/imports from dead code.
-        String straight = programWithWs(
-                "STOP-STRAIGHT",
-                areaA("01 WS-D PIC 9(3)V99 VALUE 1.00."),
-                fixedLines(
-                        areaB("DISPLAY \"ALIVE\"."),
-                        areaB("STOP RUN."),
-                        areaB("COMPUTE WS-D = WS-D ** 2."),
-                        areaB("DISPLAY WS-D.")));
-        GeneratedJava straightGen = transpile(straight);
-        assertFalse(straightGen.sourceCode().contains("_cblPow"), "Dead code after STOP RUN must not emit _cblPow");
-        assertFalse(straightGen.sourceCode().contains("_cblFmtDec"), "Dead code after STOP RUN must not emit _cblFmtDec");
-        assertEquals("ALIVE\n", compileAndRun(straightGen));
+  @Test
+  void generatesStopRunCleanlyAndEliminatesUnreachableCode() throws Exception {
+    // 1. Straight-line STOP RUN omits dead statements and pulls ZERO helpers/imports from dead
+    // code.
+    String straight =
+        programWithWs(
+            "STOP-STRAIGHT",
+            areaA("01 WS-D PIC 9(3)V99 VALUE 1.00."),
+            fixedLines(
+                areaB("DISPLAY \"ALIVE\"."),
+                areaB("STOP RUN."),
+                areaB("COMPUTE WS-D = WS-D ** 2."),
+                areaB("DISPLAY WS-D.")));
+    GeneratedJava straightGen = transpile(straight);
+    assertFalse(
+        straightGen.sourceCode().contains("_cblPow"),
+        "Dead code after STOP RUN must not emit _cblPow");
+    assertFalse(
+        straightGen.sourceCode().contains("_cblFmtDec"),
+        "Dead code after STOP RUN must not emit _cblFmtDec");
+    assertEquals("ALIVE\n", compileAndRun(straightGen));
 
-        // 2. Both branches of IF/ELSE (and nested IF/ELSE) terminating + dead code after IF/ELSE + temp scoping.
-        String branched = programWithWs(
-                "STOP-BRANCH",
-                fixedLines(
-                        areaA("01 WS-A PIC 9(2) VALUE 1."),
-                        areaA("01 WS-B PIC 9(2) VALUE 2.")),
-                fixedLines(
-                        areaB("IF WS-A = 1"),
-                        areaB("    ADD WS-A TO WS-A WS-B"),
-                        areaB("    IF WS-B = 3"),
-                        areaB("        DISPLAY \"INNER-THEN\""),
-                        areaB("        STOP RUN"),
-                        areaB("    ELSE"),
-                        areaB("        STOP RUN"),
-                        areaB("    END-IF"),
-                        areaB("    DISPLAY \"DEAD-INNER\""),
-                        areaB("ELSE"),
-                        areaB("    ADD WS-A TO WS-A WS-B"),
-                        areaB("    STOP RUN"),
-                        areaB("END-IF."),
-                        areaB("DISPLAY \"DEAD-OUTER\".")));
-        GeneratedJava branchedGen = transpile(branched);
-        assertFalse(branchedGen.sourceCode().contains("DEAD-INNER"));
-        assertFalse(branchedGen.sourceCode().contains("DEAD-OUTER"));
-        assertEquals("INNER-THEN\n", compileAndRun(branchedGen));
+    // 2. Both branches of IF/ELSE (and nested IF/ELSE) terminating + dead code after IF/ELSE + temp
+    // scoping.
+    String branched =
+        programWithWs(
+            "STOP-BRANCH",
+            fixedLines(areaA("01 WS-A PIC 9(2) VALUE 1."), areaA("01 WS-B PIC 9(2) VALUE 2.")),
+            fixedLines(
+                areaB("IF WS-A = 1"),
+                areaB("    ADD WS-A TO WS-A WS-B"),
+                areaB("    IF WS-B = 3"),
+                areaB("        DISPLAY \"INNER-THEN\""),
+                areaB("        STOP RUN"),
+                areaB("    ELSE"),
+                areaB("        STOP RUN"),
+                areaB("    END-IF"),
+                areaB("    DISPLAY \"DEAD-INNER\""),
+                areaB("ELSE"),
+                areaB("    ADD WS-A TO WS-A WS-B"),
+                areaB("    STOP RUN"),
+                areaB("END-IF."),
+                areaB("DISPLAY \"DEAD-OUTER\".")));
+    GeneratedJava branchedGen = transpile(branched);
+    assertFalse(branchedGen.sourceCode().contains("DEAD-INNER"));
+    assertFalse(branchedGen.sourceCode().contains("DEAD-OUTER"));
+    assertEquals("INNER-THEN\n", compileAndRun(branchedGen));
 
-        // 3. Single-branch IF with STOP RUN (no ELSE) must still execute following statements.
-        String partial = programWithWs(
-                "STOP-PARTIAL",
-                areaA("01 WS-A PIC 9(2) VALUE 2."),
-                fixedLines(
-                        areaB("IF WS-A = 1 STOP RUN END-IF."),
-                        areaB("DISPLAY \"STILL-RUNNING\"."),
-                        areaB("STOP RUN.")));
-        assertEquals("STILL-RUNNING\n", compileAndRun(transpile(partial)));
-    }
+    // 3. Single-branch IF with STOP RUN (no ELSE) must still execute following statements.
+    String partial =
+        programWithWs(
+            "STOP-PARTIAL",
+            areaA("01 WS-A PIC 9(2) VALUE 2."),
+            fixedLines(
+                areaB("IF WS-A = 1 STOP RUN END-IF."),
+                areaB("DISPLAY \"STILL-RUNNING\"."),
+                areaB("STOP RUN.")));
+    assertEquals("STILL-RUNNING\n", compileAndRun(transpile(partial)));
+  }
 
-    @Test
-    void handlesJavaCompilationHazardsEscapingHugeWidthsAndExtremeLiterals() throws Exception {
-        // 1. Huge PIC X(70000) VALUE / MOVE / IF = SPACE / IF = ZERO + extreme COMP-1/COMP-2 literals
-        String huge40 = "9".repeat(40);
-        String huge310 = "9".repeat(310);
-        String tiny50 = "0." + "0".repeat(49) + "1";
-        String tiny330 = "0." + "0".repeat(329) + "1";
-        String cobolWs = fixedLines(
-                areaA("01 WS-HUGE PIC X(70000) VALUE \"HI\"."),
-                areaA("01 WS-HUGE-Z PIC X(70000) VALUE ZERO."),
-                areaA("01 WS-F-INF COMP-1"),
-                areaB("VALUE " + huge40 + "."),
-                areaA("01 WS-F-TINY COMP-1"),
-                areaB("VALUE " + tiny50 + "."),
-                areaA("01 WS-F-NEGZ COMP-1 VALUE -0.0."),
-                areaA("01 WS-D-NEGZ COMP-2 VALUE -0.0."));
-        String cobolProc = fixedLines(
-                areaB("IF WS-HUGE = \"HI\" DISPLAY \"HUGE-HI\" END-IF."),
-                areaB("IF WS-HUGE-Z = ZERO DISPLAY \"HUGE-ZERO\" END-IF."),
-                areaB("MOVE SPACE TO WS-HUGE."),
-                areaB("IF WS-HUGE = SPACE DISPLAY \"HUGE-SPACE\" END-IF."),
-                areaB("DISPLAY WS-F-INF \"|\" WS-F-TINY \"|\" WS-F-NEGZ \"|\" WS-D-NEGZ."),
-                areaB("DISPLAY \"Q:\"\" B:\\u000a\"."),
-                areaB("STOP RUN."));
-        GeneratedJava gen1 = transpile(programWithWs("HAZARD-ONE", cobolWs, cobolProc));
-        String expected1 = String.join(
+  @Test
+  void handlesJavaCompilationHazardsEscapingHugeWidthsAndExtremeLiterals() throws Exception {
+    // 1. Huge PIC X(70000) VALUE / MOVE / IF = SPACE / IF = ZERO + extreme COMP-1/COMP-2 literals
+    String huge40 = "9".repeat(40);
+    String huge310 = "9".repeat(310);
+    String tiny50 = "0." + "0".repeat(49) + "1";
+    String tiny330 = "0." + "0".repeat(329) + "1";
+    String cobolWs =
+        fixedLines(
+            areaA("01 WS-HUGE PIC X(70000) VALUE \"HI\"."),
+            areaA("01 WS-HUGE-Z PIC X(70000) VALUE ZERO."),
+            areaA("01 WS-F-INF COMP-1"),
+            areaB("VALUE " + huge40 + "."),
+            areaA("01 WS-F-TINY COMP-1"),
+            areaB("VALUE " + tiny50 + "."),
+            areaA("01 WS-F-NEGZ COMP-1 VALUE -0.0."),
+            areaA("01 WS-D-NEGZ COMP-2 VALUE -0.0."));
+    String cobolProc =
+        fixedLines(
+            areaB("IF WS-HUGE = \"HI\" DISPLAY \"HUGE-HI\" END-IF."),
+            areaB("IF WS-HUGE-Z = ZERO DISPLAY \"HUGE-ZERO\" END-IF."),
+            areaB("MOVE SPACE TO WS-HUGE."),
+            areaB("IF WS-HUGE = SPACE DISPLAY \"HUGE-SPACE\" END-IF."),
+            areaB("DISPLAY WS-F-INF \"|\" WS-F-TINY \"|\" WS-F-NEGZ \"|\" WS-D-NEGZ."),
+            areaB("DISPLAY \"Q:\"\" B:\\u000a\"."),
+            areaB("STOP RUN."));
+    GeneratedJava gen1 = transpile(programWithWs("HAZARD-ONE", cobolWs, cobolProc));
+    String expected1 =
+        String.join(
                 "\n",
                 "HUGE-HI",
                 "HUGE-ZERO",
                 "HUGE-SPACE",
                 "Infinity|0.0|0.0|0.0",
                 "Q:\" B:\\u000a")
-                + "\n";
-        assertEquals(expected1, compileAndRun(gen1));
+            + "\n";
+    assertEquals(expected1, compileAndRun(gen1));
 
-        // 2. Direct AST: control chars (\n, \r, \t, \b, \f, \0+'1', \u001f, \u007f, non-ASCII, emoji),
-        //    70,000-char StringLiteral chunking, >32 DISPLAY operands, and 310/330-digit COMP-2 overflow/underflow.
-        String tricky = "a\"b\\c\nd\re\tf\bg\fh\0001\u001f\u007f\u00e9\ud83d\ude00\\u000a";
-        String long70k = "X".repeat(70_000);
-        List<Operand> manyOps = new ArrayList<>(40);
-        for (int i = 0; i < 40; i++) {
-            manyOps.add(new StringLiteral("O", SPAN));
-        }
-        DataItem dInf = new DataItem(1, "WS-D-INF", null, Usage.COMP_2, NumericLiteral.of(huge310, SPAN), SPAN);
-        DataItem dTiny = new DataItem(1, "WS-D-TINY", null, Usage.COMP_2, NumericLiteral.of(tiny330, SPAN), SPAN);
-        Program directProgram = new Program(
-                "HAZARD-TWO",
-                SPAN,
-                List.of(dInf, dTiny),
-                List.of(
-                        new DisplayStmt(List.of(new StringLiteral(tricky, SPAN)), false, SPAN),
-                        new DisplayStmt(List.of(new StringLiteral(long70k, SPAN)), false, SPAN),
-                        new DisplayStmt(manyOps, false, SPAN),
-                        new DisplayStmt(
-                                List.of(
-                                        new IdentifierRef("WS-D-INF", SPAN),
-                                        new StringLiteral("|", SPAN),
-                                        new IdentifierRef("WS-D-TINY", SPAN)),
-                                false,
-                                SPAN),
-                        new StopRunStmt(SPAN)),
-                SPAN);
-        DiagnosticBag bag = new DiagnosticBag();
-        AnalyzedProgram analyzedDirect = SemanticAnalyzer.analyze(directProgram, bag);
-        assertFalse(bag.hasErrors());
-        GeneratedJava gen2 = JavaCodeGenerator.generate(analyzedDirect);
-        assertStandaloneInvariants(gen2);
-        String out2 = compileAndRun(gen2);
-        String expected2 = tricky.replace("\r\n", "\n")
-                + "\n"
-                + long70k
-                + "\n"
-                + "O".repeat(40)
-                + "\n"
-                + "Infinity|0.0\n";
-        assertEquals(expected2, out2);
-
-        // 3. Surrogate-pair boundary across MAX_STRING_CHUNK (16,000): high surrogate at index 15,999 must not split.
-        String surrogateBoundary = "A".repeat(15_999) + "\uD83D\uDE00" + "B".repeat(50);
-        String escapedSurrogate = CodegenHelpers.escapeJavaString(surrogateBoundary);
-        assertTrue(escapedSurrogate.startsWith("String.join(\"\", "), escapedSurrogate);
-        assertTrue(escapedSurrogate.contains("\\ud83d\\ude00"), "Surrogate pair must stay intact inside one chunk");
-        Program surrogateProg = new Program(
-                "SURROGATE-CHUNK",
-                SPAN,
-                List.of(),
-                List.of(
-                        new DisplayStmt(List.of(new StringLiteral(surrogateBoundary, SPAN)), false, SPAN),
-                        new StopRunStmt(SPAN)),
-                SPAN);
-        DiagnosticBag surBag = new DiagnosticBag();
-        GeneratedJava surGen = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(surrogateProg, surBag));
-        assertFalse(surBag.hasErrors());
-        assertStandaloneInvariants(surGen);
-        assertEquals(surrogateBoundary + "\n", compileAndRun(surGen));
-
-        // 4. BUG-2b: Multi-operand ADD/SUBTRACT <=32 stays inline, >32 & 3,000 operands use flat accumulators
-        //    (O(1) javac AST depth) across BigDecimal & double modes and aliasing multi-target statements.
-        List<Operand> ops32 = new ArrayList<>(32);
-        List<Operand> ops33 = new ArrayList<>(33);
-        List<Operand> ops500 = new ArrayList<>(500);
-        List<Operand> ops3000 = new ArrayList<>(3000);
-        for (int i = 0; i < 3000; i++) {
-            NumericLiteral one = NumericLiteral.of("1", SPAN);
-            if (i < 32) {
-                ops32.add(one);
-            }
-            if (i < 33) {
-                ops33.add(one);
-            }
-            if (i < 500) {
-                ops500.add(one);
-            }
-            ops3000.add(one);
-        }
-        PicClause pic9_6 = new PicClause("9(6)", DataCategory.NUMERIC, false, 6, 0, SPAN);
-        DataItem sum32Item = new DataItem(1, "WS-S32", pic9_6, Usage.DISPLAY, null, SPAN);
-        DataItem sum33Item = new DataItem(1, "WS-S33", pic9_6, Usage.DISPLAY, null, SPAN);
-        DataItem sumA = new DataItem(1, "WS-A", pic9_6, Usage.DISPLAY, NumericLiteral.of("10", SPAN), SPAN);
-        DataItem sumAlias = new DataItem(1, "WS-ALIAS", pic9_6, Usage.DISPLAY, null, SPAN);
-        DataItem sumB = new DataItem(1, "WS-B", pic9_6, Usage.DISPLAY, NumericLiteral.of("5000", SPAN), SPAN);
-        DataItem sumF = new DataItem(1, "WS-F", null, Usage.COMP_2, NumericLiteral.of("0.5", SPAN), SPAN);
-        DataItem sumF2 = new DataItem(1, "WS-F2", null, Usage.COMP_2, null, SPAN);
-
-        // Verify <= 32 stays inline (no accumulator _tmp) on single target, while >32 uses _tmp.
-        Program inline32Prog = new Program(
-                "INLINE-ADD-32",
-                SPAN,
-                List.of(sum32Item),
-                List.of(
-                        new AddStmt(ops32, List.of(new IdentifierRef("WS-S32", SPAN)), List.of(), SPAN),
-                        new DisplayStmt(List.of(new IdentifierRef("WS-S32", SPAN)), false, SPAN),
-                        new StopRunStmt(SPAN)),
-                SPAN);
-        DiagnosticBag b32 = new DiagnosticBag();
-        GeneratedJava gen32 = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(inline32Prog, b32));
-        assertFalse(b32.hasErrors());
-        assertFalse(gen32.sourceCode().contains("_tmp"), "32-operand single-target ADD must remain inline");
-        assertEquals("000032\n", compileAndRun(gen32));
-
-        // 3,000-operand single ADD compiles & runs cleanly with O(1) javac AST depth (no StackOverflowError).
-        Program add3000Prog = new Program(
-                "FLAT-ADD-3000",
-                SPAN,
-                List.of(sum32Item),
-                List.of(
-                        new AddStmt(ops3000, List.of(), List.of(new IdentifierRef("WS-S32", SPAN)), SPAN),
-                        new DisplayStmt(List.of(new IdentifierRef("WS-S32", SPAN)), false, SPAN),
-                        new StopRunStmt(SPAN)),
-                SPAN);
-        DiagnosticBag b3000 = new DiagnosticBag();
-        GeneratedJava gen3000 = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(add3000Prog, b3000));
-        assertFalse(b3000.hasErrors());
-        assertStandaloneInvariants(gen3000);
-        assertTrue(gen3000.sourceCode().contains("_tmp"), ">32-operand ADD must use flat accumulator");
-        assertEquals("003000\n", compileAndRun(gen3000));
-
-        // All 6 flat-accumulator ADD/SUBTRACT forms (BigDecimal & double, TO/FROM/GIVING, aliasing multi-target).
-        List<Operand> aliasingOps33 = new ArrayList<>(ops33);
-        aliasingOps33.set(0, new IdentifierRef("WS-A", SPAN)); // snapshot 10 + 32*1 = 42 -> WS-A=52, WS-ALIAS=42
-        List<Statement> flatStmts = List.of(
-                new AddStmt(ops33, List.of(new IdentifierRef("WS-S33", SPAN)), List.of(), SPAN),
-                new AddStmt(aliasingOps33, List.of(new IdentifierRef("WS-A", SPAN), new IdentifierRef("WS-ALIAS", SPAN)), List.of(), SPAN),
-                new AddStmt(ops500, List.of(), List.of(new IdentifierRef("WS-S32", SPAN)), SPAN),
-                new SubtractStmt(ops500, List.of(new IdentifierRef("WS-B", SPAN)), List.of(), SPAN),
-                new AddStmt(ops500, List.of(new IdentifierRef("WS-F", SPAN)), List.of(), SPAN),
-                new SubtractStmt(ops500, List.of(NumericLiteral.of("1500.5", SPAN)), List.of(new IdentifierRef("WS-F2", SPAN)), SPAN),
+    // 2. Direct AST: control chars (\n, \r, \t, \b, \f, \0+'1', \u001f, \u007f, non-ASCII, emoji),
+    //    70,000-char StringLiteral chunking, >32 DISPLAY operands, and 310/330-digit COMP-2
+    // overflow/underflow.
+    String tricky = "a\"b\\c\nd\re\tf\bg\fh\0001\u001f\u007f\u00e9\ud83d\ude00\\u000a";
+    String long70k = "X".repeat(70_000);
+    List<Operand> manyOps = new ArrayList<>(40);
+    for (int i = 0; i < 40; i++) {
+      manyOps.add(new StringLiteral("O", SPAN));
+    }
+    DataItem dInf =
+        new DataItem(1, "WS-D-INF", null, Usage.COMP_2, NumericLiteral.of(huge310, SPAN), SPAN);
+    DataItem dTiny =
+        new DataItem(1, "WS-D-TINY", null, Usage.COMP_2, NumericLiteral.of(tiny330, SPAN), SPAN);
+    Program directProgram =
+        new Program(
+            "HAZARD-TWO",
+            SPAN,
+            List.of(dInf, dTiny),
+            List.of(
+                new DisplayStmt(List.of(new StringLiteral(tricky, SPAN)), false, SPAN),
+                new DisplayStmt(List.of(new StringLiteral(long70k, SPAN)), false, SPAN),
+                new DisplayStmt(manyOps, false, SPAN),
                 new DisplayStmt(
-                        List.of(
-                                new IdentifierRef("WS-S33", SPAN), new StringLiteral("|", SPAN),
-                                new IdentifierRef("WS-A", SPAN), new StringLiteral("|", SPAN),
-                                new IdentifierRef("WS-ALIAS", SPAN), new StringLiteral("|", SPAN),
-                                new IdentifierRef("WS-S32", SPAN), new StringLiteral("|", SPAN),
-                                new IdentifierRef("WS-B", SPAN), new StringLiteral("|", SPAN),
-                                new IdentifierRef("WS-F", SPAN), new StringLiteral("|", SPAN),
-                                new IdentifierRef("WS-F2", SPAN)),
-                        false,
-                        SPAN),
-                new StopRunStmt(SPAN));
-        Program flat500Prog = new Program(
-                "FLAT-ARITH-500",
-                SPAN,
-                List.of(sum32Item, sum33Item, sumA, sumAlias, sumB, sumF, sumF2),
-                flatStmts,
-                SPAN);
-        DiagnosticBag b500 = new DiagnosticBag();
-        GeneratedJava gen500 = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(flat500Prog, b500));
-        assertFalse(b500.hasErrors());
-        assertStandaloneInvariants(gen500);
-        assertTrue(gen500.sourceCode().contains("_tmp"), ">32-operand ADD/SUBTRACT must use flat accumulator");
-        assertEquals("000033|000052|000042|000500|004500|500.5|1000.5\n", compileAndRun(gen500));
+                    List.of(
+                        new IdentifierRef("WS-D-INF", SPAN),
+                        new StringLiteral("|", SPAN),
+                        new IdentifierRef("WS-D-TINY", SPAN)),
+                    false,
+                    SPAN),
+                new StopRunStmt(SPAN)),
+            SPAN);
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzedDirect = SemanticAnalyzer.analyze(directProgram, bag);
+    assertFalse(bag.hasErrors());
+    GeneratedJava gen2 = JavaCodeGenerator.generate(analyzedDirect);
+    assertStandaloneInvariants(gen2);
+    String out2 = compileAndRun(gen2);
+    String expected2 =
+        tricky.replace("\r\n", "\n")
+            + "\n"
+            + long70k
+            + "\n"
+            + "O".repeat(40)
+            + "\n"
+            + "Infinity|0.0\n";
+    assertEquals(expected2, out2);
+
+    // 3. Surrogate-pair boundary across MAX_STRING_CHUNK (16,000): high surrogate at index 15,999
+    // must not split.
+    String surrogateBoundary = "A".repeat(15_999) + "\uD83D\uDE00" + "B".repeat(50);
+    String escapedSurrogate = CodegenHelpers.escapeJavaString(surrogateBoundary);
+    assertTrue(escapedSurrogate.startsWith("String.join(\"\", "), escapedSurrogate);
+    assertTrue(
+        escapedSurrogate.contains("\\ud83d\\ude00"),
+        "Surrogate pair must stay intact inside one chunk");
+    Program surrogateProg =
+        new Program(
+            "SURROGATE-CHUNK",
+            SPAN,
+            List.of(),
+            List.of(
+                new DisplayStmt(List.of(new StringLiteral(surrogateBoundary, SPAN)), false, SPAN),
+                new StopRunStmt(SPAN)),
+            SPAN);
+    DiagnosticBag surBag = new DiagnosticBag();
+    GeneratedJava surGen =
+        JavaCodeGenerator.generate(SemanticAnalyzer.analyze(surrogateProg, surBag));
+    assertFalse(surBag.hasErrors());
+    assertStandaloneInvariants(surGen);
+    assertEquals(surrogateBoundary + "\n", compileAndRun(surGen));
+
+    // 4. BUG-2b: Multi-operand ADD/SUBTRACT <=32 stays inline, >32 & 3,000 operands use flat
+    // accumulators
+    //    (O(1) javac AST depth) across BigDecimal & double modes and aliasing multi-target
+    // statements.
+    List<Operand> ops32 = new ArrayList<>(32);
+    List<Operand> ops33 = new ArrayList<>(33);
+    List<Operand> ops500 = new ArrayList<>(500);
+    List<Operand> ops3000 = new ArrayList<>(3000);
+    for (int i = 0; i < 3000; i++) {
+      NumericLiteral one = NumericLiteral.of("1", SPAN);
+      if (i < 32) {
+        ops32.add(one);
+      }
+      if (i < 33) {
+        ops33.add(one);
+      }
+      if (i < 500) {
+        ops500.add(one);
+      }
+      ops3000.add(one);
     }
+    PicClause pic9_6 = new PicClause("9(6)", DataCategory.NUMERIC, false, 6, 0, SPAN);
+    DataItem sum32Item = new DataItem(1, "WS-S32", pic9_6, Usage.DISPLAY, null, SPAN);
+    DataItem sum33Item = new DataItem(1, "WS-S33", pic9_6, Usage.DISPLAY, null, SPAN);
+    DataItem sumA =
+        new DataItem(1, "WS-A", pic9_6, Usage.DISPLAY, NumericLiteral.of("10", SPAN), SPAN);
+    DataItem sumAlias = new DataItem(1, "WS-ALIAS", pic9_6, Usage.DISPLAY, null, SPAN);
+    DataItem sumB =
+        new DataItem(1, "WS-B", pic9_6, Usage.DISPLAY, NumericLiteral.of("5000", SPAN), SPAN);
+    DataItem sumF =
+        new DataItem(1, "WS-F", null, Usage.COMP_2, NumericLiteral.of("0.5", SPAN), SPAN);
+    DataItem sumF2 = new DataItem(1, "WS-F2", null, Usage.COMP_2, null, SPAN);
 
-    @Test
-    void preventsProgramIdAndFieldNameShadowingCollisions() throws Exception {
-        // 1. PROGRAM-ID. ARITHMETIC-EXCEPTION. + 01 JAVA PIC X(5). + division-by-zero!
-        //    Verifies JLS 6.5.1 TypeName `java.lang.ArithmeticException` compiles under -Xlint:all -Werror
-        //    even when BOTH class `ArithmeticException` and field `java` exist!
-        String shadowDivZero = programWithWs(
-                "ARITHMETIC-EXCEPTION",
-                fixedLines(
-                        areaA("01 JAVA PIC X(5) VALUE \"JDK21\"."),
-                        areaA("01 WS-A COMP-2 VALUE 10.0."),
-                        areaA("01 WS-Z COMP-2 VALUE 0.0.")),
-                fixedLines(
-                        areaB("DISPLAY JAVA."),
-                        areaB("DIVIDE WS-Z INTO WS-A."),
-                        areaB("STOP RUN.")));
-        GeneratedJava aeGen = transpile(shadowDivZero);
-        assertEquals("ArithmeticException", aeGen.className());
-        Throwable cause = compileAndExpectRuntimeFailure(aeGen);
-        assertInstanceOf(ArithmeticException.class, cause);
+    // Verify <= 32 stays inline (no accumulator _tmp) on single target, while >32 uses _tmp.
+    Program inline32Prog =
+        new Program(
+            "INLINE-ADD-32",
+            SPAN,
+            List.of(sum32Item),
+            List.of(
+                new AddStmt(ops32, List.of(new IdentifierRef("WS-S32", SPAN)), List.of(), SPAN),
+                new DisplayStmt(List.of(new IdentifierRef("WS-S32", SPAN)), false, SPAN),
+                new StopRunStmt(SPAN)),
+            SPAN);
+    DiagnosticBag b32 = new DiagnosticBag();
+    GeneratedJava gen32 = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(inline32Prog, b32));
+    assertFalse(b32.hasErrors());
+    assertFalse(
+        gen32.sourceCode().contains("_tmp"), "32-operand single-target ADD must remain inline");
+    assertEquals("000032\n", compileAndRun(gen32));
 
-        // 2. PROGRAM-ID. JAVA. + fields JAVA / LANG / MATH / SYSTEM / CLASS / SWITCH / MAIN / ARGS / 1ST-VAL / A-1 / A1
-        String javaShadow = programWithWs(
-                "JAVA",
-                fixedLines(
-                        areaA("01 JAVA PIC X(3) VALUE \"ABC\"."),
-                        areaA("01 LANG PIC 9(3)V99 VALUE 1.25."),
-                        areaA("01 MATH COMP-2 VALUE 4.0."),
-                        areaA("01 SYSTEM PIC 9(4) VALUE 42."),
-                        areaA("01 CLASS PIC X(2) VALUE \"OK\"."),
-                        areaA("01 SWITCH PIC 9(2) VALUE 1."),
-                        areaA("01 MAIN PIC 9(2) VALUE 2."),
-                        areaA("01 ARGS PIC 9(2) VALUE 3."),
-                        areaA("01 1ST-VAL PIC 9(2) VALUE 4."),
-                        areaA("01 A-1 PIC 9(2) VALUE 5."),
-                        areaA("01 A1 PIC 9(2) VALUE 6.")),
-                fixedLines(
-                        areaB("COMPUTE LANG = LANG ** 2."),
-                        areaB("COMPUTE MATH = MATH ** 0.5."),
-                        areaB("DISPLAY JAVA \"|\" LANG \"|\" MATH \"|\" SYSTEM \"|\" CLASS."),
-                        areaB("DISPLAY SWITCH MAIN ARGS 1ST-VAL A-1 A1."),
-                        areaB("STOP RUN.")));
-        GeneratedJava javaGen = transpile(javaShadow);
-        assertEquals("Java", javaGen.className());
-        assertEquals("ABC|001.56|2.0|0042|OK\n010203040506\n", compileAndRun(javaGen));
+    // 3,000-operand single ADD compiles & runs cleanly with O(1) javac AST depth (no
+    // StackOverflowError).
+    Program add3000Prog =
+        new Program(
+            "FLAT-ADD-3000",
+            SPAN,
+            List.of(sum32Item),
+            List.of(
+                new AddStmt(ops3000, List.of(), List.of(new IdentifierRef("WS-S32", SPAN)), SPAN),
+                new DisplayStmt(List.of(new IdentifierRef("WS-S32", SPAN)), false, SPAN),
+                new StopRunStmt(SPAN)),
+            SPAN);
+    DiagnosticBag b3000 = new DiagnosticBag();
+    GeneratedJava gen3000 =
+        JavaCodeGenerator.generate(SemanticAnalyzer.analyze(add3000Prog, b3000));
+    assertFalse(b3000.hasErrors());
+    assertStandaloneInvariants(gen3000);
+    assertTrue(gen3000.sourceCode().contains("_tmp"), ">32-operand ADD must use flat accumulator");
+    assertEquals("003000\n", compileAndRun(gen3000));
 
-        // 3. Guarded & ordinary PROGRAM-IDs: STRING, BIG-DECIMAL, DOUBLE, MAIN, PROCESS, ERROR, EXCEPTION, RECORD
-        String[] progIds = {"STRING", "BIG-DECIMAL", "DOUBLE", "MAIN", "PROCESS", "ERROR", "EXCEPTION", "RECORD"};
-        for (String pid : progIds) {
-            String src = programWithWs(
-                    pid,
-                    fixedLines(areaA("01 WS-X PIC 9(2)V9 VALUE 1.5."), areaA("01 WS-S PIC X(2) VALUE \"OK\".")),
-                    fixedLines(areaB("DISPLAY WS-S \"-\" WS-X."), areaB("STOP RUN.")));
-            assertEquals("OK-01.5\n", compileAndRun(transpile(src)));
-        }
+    // All 6 flat-accumulator ADD/SUBTRACT forms (BigDecimal & double, TO/FROM/GIVING, aliasing
+    // multi-target).
+    List<Operand> aliasingOps33 = new ArrayList<>(ops33);
+    aliasingOps33.set(
+        0, new IdentifierRef("WS-A", SPAN)); // snapshot 10 + 32*1 = 42 -> WS-A=52, WS-ALIAS=42
+    List<Statement> flatStmts =
+        List.of(
+            new AddStmt(ops33, List.of(new IdentifierRef("WS-S33", SPAN)), List.of(), SPAN),
+            new AddStmt(
+                aliasingOps33,
+                List.of(new IdentifierRef("WS-A", SPAN), new IdentifierRef("WS-ALIAS", SPAN)),
+                List.of(),
+                SPAN),
+            new AddStmt(ops500, List.of(), List.of(new IdentifierRef("WS-S32", SPAN)), SPAN),
+            new SubtractStmt(ops500, List.of(new IdentifierRef("WS-B", SPAN)), List.of(), SPAN),
+            new AddStmt(ops500, List.of(new IdentifierRef("WS-F", SPAN)), List.of(), SPAN),
+            new SubtractStmt(
+                ops500,
+                List.of(NumericLiteral.of("1500.5", SPAN)),
+                List.of(new IdentifierRef("WS-F2", SPAN)),
+                SPAN),
+            new DisplayStmt(
+                List.of(
+                    new IdentifierRef("WS-S33", SPAN),
+                    new StringLiteral("|", SPAN),
+                    new IdentifierRef("WS-A", SPAN),
+                    new StringLiteral("|", SPAN),
+                    new IdentifierRef("WS-ALIAS", SPAN),
+                    new StringLiteral("|", SPAN),
+                    new IdentifierRef("WS-S32", SPAN),
+                    new StringLiteral("|", SPAN),
+                    new IdentifierRef("WS-B", SPAN),
+                    new StringLiteral("|", SPAN),
+                    new IdentifierRef("WS-F", SPAN),
+                    new StringLiteral("|", SPAN),
+                    new IdentifierRef("WS-F2", SPAN)),
+                false,
+                SPAN),
+            new StopRunStmt(SPAN));
+    Program flat500Prog =
+        new Program(
+            "FLAT-ARITH-500",
+            SPAN,
+            List.of(sum32Item, sum33Item, sumA, sumAlias, sumB, sumF, sumF2),
+            flatStmts,
+            SPAN);
+    DiagnosticBag b500 = new DiagnosticBag();
+    GeneratedJava gen500 = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(flat500Prog, b500));
+    assertFalse(b500.hasErrors());
+    assertStandaloneInvariants(gen500);
+    assertTrue(
+        gen500.sourceCode().contains("_tmp"), ">32-operand ADD/SUBTRACT must use flat accumulator");
+    assertEquals("000033|000052|000042|000500|004500|500.5|1000.5\n", compileAndRun(gen500));
+  }
+
+  @Test
+  void preventsProgramIdAndFieldNameShadowingCollisions() throws Exception {
+    // 1. PROGRAM-ID. ARITHMETIC-EXCEPTION. + 01 JAVA PIC X(5). + division-by-zero!
+    //    Verifies JLS 6.5.1 TypeName `java.lang.ArithmeticException` compiles under -Xlint:all
+    // -Werror
+    //    even when BOTH class `ArithmeticException` and field `java` exist!
+    String shadowDivZero =
+        programWithWs(
+            "ARITHMETIC-EXCEPTION",
+            fixedLines(
+                areaA("01 JAVA PIC X(5) VALUE \"JDK21\"."),
+                areaA("01 WS-A COMP-2 VALUE 10.0."),
+                areaA("01 WS-Z COMP-2 VALUE 0.0.")),
+            fixedLines(
+                areaB("DISPLAY JAVA."), areaB("DIVIDE WS-Z INTO WS-A."), areaB("STOP RUN.")));
+    GeneratedJava aeGen = transpile(shadowDivZero);
+    assertEquals("ArithmeticException", aeGen.className());
+    Throwable cause = compileAndExpectRuntimeFailure(aeGen);
+    assertInstanceOf(ArithmeticException.class, cause);
+
+    // 2. PROGRAM-ID. JAVA. + fields JAVA / LANG / MATH / SYSTEM / CLASS / SWITCH / MAIN / ARGS /
+    // 1ST-VAL / A-1 / A1
+    String javaShadow =
+        programWithWs(
+            "JAVA",
+            fixedLines(
+                areaA("01 JAVA PIC X(3) VALUE \"ABC\"."),
+                areaA("01 LANG PIC 9(3)V99 VALUE 1.25."),
+                areaA("01 MATH COMP-2 VALUE 4.0."),
+                areaA("01 SYSTEM PIC 9(4) VALUE 42."),
+                areaA("01 CLASS PIC X(2) VALUE \"OK\"."),
+                areaA("01 SWITCH PIC 9(2) VALUE 1."),
+                areaA("01 MAIN PIC 9(2) VALUE 2."),
+                areaA("01 ARGS PIC 9(2) VALUE 3."),
+                areaA("01 1ST-VAL PIC 9(2) VALUE 4."),
+                areaA("01 A-1 PIC 9(2) VALUE 5."),
+                areaA("01 A1 PIC 9(2) VALUE 6.")),
+            fixedLines(
+                areaB("COMPUTE LANG = LANG ** 2."),
+                areaB("COMPUTE MATH = MATH ** 0.5."),
+                areaB("DISPLAY JAVA \"|\" LANG \"|\" MATH \"|\" SYSTEM \"|\" CLASS."),
+                areaB("DISPLAY SWITCH MAIN ARGS 1ST-VAL A-1 A1."),
+                areaB("STOP RUN.")));
+    GeneratedJava javaGen = transpile(javaShadow);
+    assertEquals("Java", javaGen.className());
+    assertEquals("ABC|001.56|2.0|0042|OK\n010203040506\n", compileAndRun(javaGen));
+
+    // 3. Guarded & ordinary PROGRAM-IDs: STRING, BIG-DECIMAL, DOUBLE, MAIN, PROCESS, ERROR,
+    // EXCEPTION, RECORD
+    String[] progIds = {
+      "STRING", "BIG-DECIMAL", "DOUBLE", "MAIN", "PROCESS", "ERROR", "EXCEPTION", "RECORD"
+    };
+    for (String pid : progIds) {
+      String src =
+          programWithWs(
+              pid,
+              fixedLines(
+                  areaA("01 WS-X PIC 9(2)V9 VALUE 1.5."), areaA("01 WS-S PIC X(2) VALUE \"OK\".")),
+              fixedLines(areaB("DISPLAY WS-S \"-\" WS-X."), areaB("STOP RUN.")));
+      assertEquals("OK-01.5\n", compileAndRun(transpile(src)));
     }
+  }
 
-    @Test
-    void handlesHelperOnDemandEmissionAndTurkishLocaleInvariance() throws Exception {
-        // Pure-long MOVE + IF + DISPLAY emits zero java.math imports and only _cblFmtLong.
-        String pureLong = programWithWs(
-                "PURE-LONG",
-                fixedLines(areaA("01 WS-A PIC 9(4) VALUE 12."), areaA("01 WS-B PIC 9(4).")),
-                fixedLines(
-                        areaB("MOVE WS-A TO WS-B."),
-                        areaB("IF WS-B = 12 DISPLAY WS-B END-IF."),
-                        areaB("STOP RUN.")));
-        GeneratedJava longGen = transpile(pureLong);
-        assertFalse(longGen.sourceCode().contains("import "), "Pure-long MOVE/IF/DISPLAY must have zero imports");
-        assertTrue(longGen.sourceCode().contains("_cblFmtLong"));
-        assertFalse(longGen.sourceCode().contains("_cblFixDec"));
-        assertFalse(longGen.sourceCode().contains("_cblCmpAlpha"));
-        assertEquals("0012\n", compileAndRun(longGen));
-        assertNoUnusedImports(longGen);
+  @Test
+  void handlesHelperOnDemandEmissionAndTurkishLocaleInvariance() throws Exception {
+    // Pure-long MOVE + IF + DISPLAY emits zero java.math imports and only _cblFmtLong.
+    String pureLong =
+        programWithWs(
+            "PURE-LONG",
+            fixedLines(areaA("01 WS-A PIC 9(4) VALUE 12."), areaA("01 WS-B PIC 9(4).")),
+            fixedLines(
+                areaB("MOVE WS-A TO WS-B."),
+                areaB("IF WS-B = 12 DISPLAY WS-B END-IF."),
+                areaB("STOP RUN.")));
+    GeneratedJava longGen = transpile(pureLong);
+    assertFalse(
+        longGen.sourceCode().contains("import "),
+        "Pure-long MOVE/IF/DISPLAY must have zero imports");
+    assertTrue(longGen.sourceCode().contains("_cblFmtLong"));
+    assertFalse(longGen.sourceCode().contains("_cblFixDec"));
+    assertFalse(longGen.sourceCode().contains("_cblCmpAlpha"));
+    assertEquals("0012\n", compileAndRun(longGen));
+    assertNoUnusedImports(longGen);
 
-        // Pure-PIC X program emits zero java.math imports and only _cblFixAlpha / _cblCmpAlpha when used.
-        String pureAlpha = programWithWs(
-                "PURE-ALPHA",
-                fixedLines(areaA("01 WS-A PIC X(4) VALUE \"HI\"."), areaA("01 WS-B PIC X(6).")),
-                fixedLines(
-                        areaB("MOVE WS-A TO WS-B."),
-                        areaB("IF WS-B = \"HI\" DISPLAY WS-B END-IF."),
-                        areaB("STOP RUN.")));
-        GeneratedJava alphaGen = transpile(pureAlpha);
-        assertFalse(alphaGen.sourceCode().contains("import "), "Pure-PIC X program must have zero imports");
-        assertTrue(alphaGen.sourceCode().contains("_cblFixAlpha"));
-        assertTrue(alphaGen.sourceCode().contains("_cblCmpAlpha"));
-        assertFalse(alphaGen.sourceCode().contains("_cblFmtLong"));
-        assertEquals("HI    \n", compileAndRun(alphaGen));
-        assertNoUnusedImports(alphaGen);
+    // Pure-PIC X program emits zero java.math imports and only _cblFixAlpha / _cblCmpAlpha when
+    // used.
+    String pureAlpha =
+        programWithWs(
+            "PURE-ALPHA",
+            fixedLines(areaA("01 WS-A PIC X(4) VALUE \"HI\"."), areaA("01 WS-B PIC X(6).")),
+            fixedLines(
+                areaB("MOVE WS-A TO WS-B."),
+                areaB("IF WS-B = \"HI\" DISPLAY WS-B END-IF."),
+                areaB("STOP RUN.")));
+    GeneratedJava alphaGen = transpile(pureAlpha);
+    assertFalse(
+        alphaGen.sourceCode().contains("import "), "Pure-PIC X program must have zero imports");
+    assertTrue(alphaGen.sourceCode().contains("_cblFixAlpha"));
+    assertTrue(alphaGen.sourceCode().contains("_cblCmpAlpha"));
+    assertFalse(alphaGen.sourceCode().contains("_cblFmtLong"));
+    assertEquals("HI    \n", compileAndRun(alphaGen));
+    assertNoUnusedImports(alphaGen);
 
-        // Non-** BigDecimal program must not emit _cblPow or MathContext.
-        String decNoPow = programWithWs(
-                "DEC-NO-POW",
-                areaA("01 WS-D PIC 9(3)V99 VALUE 1.25."),
-                fixedLines(areaB("ADD 2.50 TO WS-D."), areaB("DISPLAY WS-D."), areaB("STOP RUN.")));
-        GeneratedJava decGen = transpile(decNoPow);
-        assertFalse(decGen.sourceCode().contains("_cblPow"));
-        assertFalse(decGen.sourceCode().contains("MathContext"));
-        assertEquals("003.75\n", compileAndRun(decGen));
-        assertNoUnusedImports(decGen);
+    // Non-** BigDecimal program must not emit _cblPow or MathContext.
+    String decNoPow =
+        programWithWs(
+            "DEC-NO-POW",
+            areaA("01 WS-D PIC 9(3)V99 VALUE 1.25."),
+            fixedLines(areaB("ADD 2.50 TO WS-D."), areaB("DISPLAY WS-D."), areaB("STOP RUN.")));
+    GeneratedJava decGen = transpile(decNoPow);
+    assertFalse(decGen.sourceCode().contains("_cblPow"));
+    assertFalse(decGen.sourceCode().contains("MathContext"));
+    assertEquals("003.75\n", compileAndRun(decGen));
+    assertNoUnusedImports(decGen);
 
-        // Turkish locale (tr-TR) byte-for-byte invariance.
-        String richProgram = programWithWs(
-                "INIT-ITEM-ID",
-                fixedLines(
-                        areaA("01 ITEM-ID PIC X(6) VALUE \"hi\"."),
-                        areaA("01 WS-IDX PIC S9(4)V99 VALUE -12.34."),
-                        areaA("01 WS-INT PIC 9(4) VALUE 7."),
-                        areaA("01 WS-FLT COMP-1 VALUE 1.5.")),
-                fixedLines(
-                        areaB("COMPUTE WS-IDX = WS-IDX ** 2 / 3."),
-                        areaB("IF ITEM-ID = \"hi\""),
-                        areaB("    DISPLAY ITEM-ID WS-IDX WS-INT WS-FLT END-IF."),
-                        areaB("STOP RUN.")));
-        Locale prev = Locale.getDefault();
-        try {
-            Locale.setDefault(Locale.US);
-            GeneratedJava usGen = transpile(richProgram);
-            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
-            GeneratedJava trGen = transpile(richProgram);
-            assertEquals(usGen, trGen, "Generated Java must be byte-for-byte identical under tr-TR locale");
-            assertEquals("hi    0050.7500071.5\n", compileAndRun(trGen));
-            assertNoUnusedImports(trGen);
-        } finally {
-            Locale.setDefault(prev);
-        }
+    // Turkish locale (tr-TR) byte-for-byte invariance.
+    String richProgram =
+        programWithWs(
+            "INIT-ITEM-ID",
+            fixedLines(
+                areaA("01 ITEM-ID PIC X(6) VALUE \"hi\"."),
+                areaA("01 WS-IDX PIC S9(4)V99 VALUE -12.34."),
+                areaA("01 WS-INT PIC 9(4) VALUE 7."),
+                areaA("01 WS-FLT COMP-1 VALUE 1.5.")),
+            fixedLines(
+                areaB("COMPUTE WS-IDX = WS-IDX ** 2 / 3."),
+                areaB("IF ITEM-ID = \"hi\""),
+                areaB("    DISPLAY ITEM-ID WS-IDX WS-INT WS-FLT END-IF."),
+                areaB("STOP RUN.")));
+    Locale prev = Locale.getDefault();
+    try {
+      Locale.setDefault(Locale.US);
+      GeneratedJava usGen = transpile(richProgram);
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+      GeneratedJava trGen = transpile(richProgram);
+      assertEquals(
+          usGen, trGen, "Generated Java must be byte-for-byte identical under tr-TR locale");
+      assertEquals("hi    0050.7500071.5\n", compileAndRun(trGen));
+      assertNoUnusedImports(trGen);
+    } finally {
+      Locale.setDefault(prev);
     }
+  }
 
-    private static void assertNoUnusedImports(GeneratedJava generated) {
-        String src = generated.sourceCode();
-        int classIdx = src.indexOf("public class ");
-        assertTrue(classIdx >= 0, "Missing public class declaration");
-        String header = src.substring(0, classIdx);
-        String body = src.substring(classIdx);
-        for (String line : header.split("\n")) {
-            String trimmed = line.trim();
-            if (trimmed.startsWith("import ") && trimmed.endsWith(";")) {
-                String fqn = trimmed.substring("import ".length(), trimmed.length() - 1).trim();
-                String simpleName = fqn.substring(fqn.lastIndexOf('.') + 1);
-                assertTrue(
-                        body.contains(simpleName),
-                        () -> "Unused import '" + fqn + "' in " + generated.className() + ":\n" + src);
-            }
-        }
+  private static void assertNoUnusedImports(GeneratedJava generated) {
+    String src = generated.sourceCode();
+    int classIdx = src.indexOf("public class ");
+    assertTrue(classIdx >= 0, "Missing public class declaration");
+    String header = src.substring(0, classIdx);
+    String body = src.substring(classIdx);
+    for (String line : header.split("\n")) {
+      String trimmed = line.trim();
+      if (trimmed.startsWith("import ") && trimmed.endsWith(";")) {
+        String fqn = trimmed.substring("import ".length(), trimmed.length() - 1).trim();
+        String simpleName = fqn.substring(fqn.lastIndexOf('.') + 1);
+        assertTrue(
+            body.contains(simpleName),
+            () -> "Unused import '" + fqn + "' in " + generated.className() + ":\n" + src);
+      }
     }
+  }
 }

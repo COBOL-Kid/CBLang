@@ -1,9 +1,9 @@
 package dev.cblang.ast;
 
 public enum BinaryOp {
-    ADD,
-    SUB,
-    MUL,
-    DIV,
-    POW
+  ADD,
+  SUB,
+  MUL,
+  DIV,
+  POW
 }

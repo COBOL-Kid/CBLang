@@ -34,5 +34,5 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
-      - name: Run unit and E2E tests
+      - name: Run formatting check, unit tests, and E2E tests
         run: ./gradlew check e2eTest

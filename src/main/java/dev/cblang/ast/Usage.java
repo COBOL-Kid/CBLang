@@ -1,12 +1,12 @@
 package dev.cblang.ast;
 
 public enum Usage {
-    DISPLAY,
-    COMP,
-    COMP_1,
-    COMP_2,
-    COMP_3,
-    COMP_4,
-    BINARY,
-    PACKED_DECIMAL
+  DISPLAY,
+  COMP,
+  COMP_1,
+  COMP_2,
+  COMP_3,
+  COMP_4,
+  BINARY,
+  PACKED_DECIMAL
 }

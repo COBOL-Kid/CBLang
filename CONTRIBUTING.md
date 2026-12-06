@@ -8,14 +8,20 @@ Thank you for your interest in contributing to CBLang!
 
 ## Local Development & Verification
 
-Run both test suites before opening a pull request:
+Format Java sources and run the verification suites before opening a pull request:
 
 ```bash
-# Unit and fixture tests
-./gradlew test
+# Format Java sources with Spotless (Google Java Format)
+./gradlew spotlessApply
+
+# Verify formatting alongside unit and fixture tests (matches CI's ./gradlew check e2eTest)
+./gradlew check
 
 # Full opaque-box CLI E2E test suite (runs installDist automatically)
 ./gradlew e2eTest
+
+# Optional: run JetBrains Qodana static analysis locally (requires Docker)
+./gradlew qodanaScan
 ```
 
 ## Guidelines

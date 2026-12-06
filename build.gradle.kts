@@ -1,5 +1,7 @@
 plugins {
     application
+    id("com.diffplug.spotless") version "8.12.0"
+    id("org.jetbrains.qodana") version "2026.3.2"
 }
 
 group = "dev.cblang"
@@ -35,6 +37,13 @@ dependencies {
     e2eTestImplementation(platform("org.junit:junit-bom:6.1.3"))
     e2eTestImplementation("org.junit.jupiter:junit-jupiter")
     e2eTestRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+spotless {
+    java {
+        googleJavaFormat("2.0.0")
+        formatAnnotations()
+    }
 }
 
 tasks.withType<JavaCompile>().configureEach {
