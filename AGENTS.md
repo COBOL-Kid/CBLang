@@ -2,7 +2,19 @@
 
 ## Project
 
-CBLang is a Java-based transpiler for a hybrid COBOL language (classic COBOL compatibility with modern extensions) that emits Java source and executes it on the JVM, with future z/OS considerations in mind. The repo is currently in early planning; see [README.md](README.md) for the high-level overview and roadmap. Update this section with the actual module/package layout once code structure is established.
+CBLang is a Java 21 transpiler for a hybrid COBOL language (classic COBOL compatibility with modern extensions) that emits standalone Java source and executes it on the JVM, with future z/OS considerations in mind. Built with Gradle Kotlin DSL (`build.gradle.kts`, `settings.gradle.kts`) and `./gradlew` with zero external runtime dependencies. See [README.md](README.md) for usage and roadmap, and [docs/phase-1-design.md](docs/phase-1-design.md) for the Phase 1 specification.
+
+Module and package layout:
+- `src/main/java/dev/cblang/cli/` — entrypoint (`Main`), CLI argument parsing (`CliOptions`), and `build`/`run` dispatch
+- `src/main/java/dev/cblang/diagnostic/` — diagnostic model (`SourcePosition`, `SourceSpan`, `Severity`, `Diagnostic`, `DiagnosticBag`)
+- `src/main/java/dev/cblang/frontend/` — classic 80-column fixed-format preprocessor (`FixedFormatPreprocessor`) and lexer (`Lexer`, `Token`, `TokenType`)
+- `src/main/java/dev/cblang/ast/` — immutable Java 21 `record`/`sealed interface` AST nodes
+- `src/main/java/dev/cblang/parser/` — `PicParser` and hand-written recursive descent `Parser` (including Area A/B warnings)
+- `src/main/java/dev/cblang/semantic/` — symbol table, `NamingUtil`, `PIC`/`USAGE`/`VALUE` and type validation (`SemanticAnalyzer`)
+- `src/main/java/dev/cblang/codegen/` — standalone unnamed-package Java 21 source emitter (`JavaCodeGenerator`, `GeneratedJava`)
+- `src/main/java/dev/cblang/compiler/` — in-process `javax.tools.JavaCompiler` wrapper (`JavaSourceCompiler`) and child JVM runner (`ProgramRunner`)
+- `src/test/` — JUnit 5 unit tests per package plus focused fixture E2E tests (`./gradlew test`)
+- `src/e2eTest/` — isolated opaque-box CLI E2E test suite (`./gradlew e2eTest`, runs `installDist` automatically)
 
 ## Implementation style
 

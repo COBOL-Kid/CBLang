@@ -1,0 +1,175 @@
+package dev.cblang.semantic;
+
+import java.util.Objects;
+import java.util.Set;
+
+public final class NamingUtil {
+    // 51 JLS 21 reserved keywords (including '_'), 3 reserved literals, and 5 restricted type identifiers.
+    private static final Set<String> JAVA_KEYWORDS_AND_RESTRICTED = Set.of(
+            "abstract", "assert", "boolean", "break", "byte",
+            "case", "catch", "char", "class", "const",
+            "continue", "default", "do", "double", "else",
+            "enum", "extends", "final", "finally", "float",
+            "for", "goto", "if", "implements", "import",
+            "instanceof", "int", "interface", "long", "native",
+            "new", "package", "private", "protected", "public",
+            "return", "short", "static", "strictfp", "super",
+            "switch", "synchronized", "this", "throw", "throws",
+            "transient", "try", "void", "volatile", "while",
+            "_",
+            "true", "false", "null",
+            "var", "yield", "record", "sealed", "permits");
+
+    // Generated class member/parameter names that instance fields must not shadow.
+    private static final Set<String> RESERVED_CLASS_MEMBERS = Set.of("run", "main", "args");
+
+    // Core java.math and java.lang types that standalone generated classes must not shadow.
+    private static final Set<String> JDK_SHADOWED_TYPES = Set.of(
+            "BigDecimal", "BigInteger", "MathContext", "RoundingMode",
+            "String", "StringBuilder", "StringBuffer", "System",
+            "Math", "StrictMath", "Object", "Integer", "Character");
+
+    private NamingUtil() {}
+
+    public static String toPascalCaseClassName(String programId) {
+        Objects.requireNonNull(programId, "programId");
+        StringBuilder sb = new StringBuilder(programId.length());
+        boolean startOfSegment = true;
+        for (int i = 0; i < programId.length(); i++) {
+            char ch = programId.charAt(i);
+            if (isAsciiAlnum(ch)) {
+                sb.append(startOfSegment ? toAsciiUpper(ch) : toAsciiLower(ch));
+                startOfSegment = false;
+            } else {
+                startOfSegment = true;
+            }
+        }
+        if (sb.isEmpty()) {
+            return "CobolProgram";
+        }
+        if (isAsciiDigit(sb.charAt(0))) {
+            sb.insert(0, 'P');
+        }
+        String candidate = sb.toString();
+        if (JAVA_KEYWORDS_AND_RESTRICTED.contains(toAsciiLowerString(candidate))
+                || JDK_SHADOWED_TYPES.contains(candidate)) {
+            return candidate + "Program";
+        }
+        return candidate;
+    }
+
+    public static String toCamelCaseFieldName(String cobolName) {
+        Objects.requireNonNull(cobolName, "cobolName");
+        StringBuilder sb = new StringBuilder(cobolName.length());
+        boolean inFirstSegment = true;
+        boolean startOfSegment = true;
+        for (int i = 0; i < cobolName.length(); i++) {
+            char ch = cobolName.charAt(i);
+            if (isAsciiAlnum(ch)) {
+                if (inFirstSegment) {
+                    sb.append(toAsciiLower(ch));
+                } else {
+                    sb.append(startOfSegment ? toAsciiUpper(ch) : toAsciiLower(ch));
+                }
+                startOfSegment = false;
+            } else if (!startOfSegment) {
+                // Only advance past the first segment after seeing at least one alphanumeric char.
+                inFirstSegment = false;
+                startOfSegment = true;
+            }
+        }
+        if (sb.isEmpty()) {
+            return "field";
+        }
+        if (isAsciiDigit(sb.charAt(0))) {
+            sb.insert(0, '_');
+        }
+        String candidate = sb.toString();
+        if (isReservedFieldName(candidate)) {
+            return candidate + "_";
+        }
+        return candidate;
+    }
+
+    public static String resolveUniqueFieldName(String cobolName, Set<String> usedFieldNames) {
+        Objects.requireNonNull(cobolName, "cobolName");
+        Objects.requireNonNull(usedFieldNames, "usedFieldNames");
+        String base = toCamelCaseFieldName(cobolName);
+        if (!usedFieldNames.contains(base)) {
+            return base;
+        }
+        // Avoid double underscores when base already ends with '_' (e.g., class_ -> class_2).
+        String prefix = base.endsWith("_") ? base : base + "_";
+        int suffix = 2;
+        while (true) {
+            String candidate = prefix + suffix;
+            if (!usedFieldNames.contains(candidate) && !isReservedFieldName(candidate)) {
+                return candidate;
+            }
+            suffix++;
+        }
+    }
+
+    // Pure-ASCII uppercasing avoids Turkish tr-TR locale bugs and Unicode expansions ('ß' -> "SS").
+    public static String canonicalCobolKey(String cobolName) {
+        Objects.requireNonNull(cobolName, "cobolName");
+        int len = cobolName.length();
+        StringBuilder sb = null;
+        for (int i = 0; i < len; i++) {
+            char ch = cobolName.charAt(i);
+            if (ch >= 'a' && ch <= 'z') {
+                if (sb == null) {
+                    sb = new StringBuilder(len);
+                    sb.append(cobolName, 0, i);
+                }
+                sb.append((char) (ch - ('a' - 'A')));
+            } else if (sb != null) {
+                sb.append(ch);
+            }
+        }
+        return sb == null ? cobolName : sb.toString();
+    }
+
+    private static boolean isReservedFieldName(String candidate) {
+        return JAVA_KEYWORDS_AND_RESTRICTED.contains(candidate)
+                || RESERVED_CLASS_MEMBERS.contains(candidate);
+    }
+
+    private static String toAsciiLowerString(String value) {
+        int len = value.length();
+        StringBuilder sb = null;
+        for (int i = 0; i < len; i++) {
+            char ch = value.charAt(i);
+            if (ch >= 'A' && ch <= 'Z') {
+                if (sb == null) {
+                    sb = new StringBuilder(len);
+                    sb.append(value, 0, i);
+                }
+                sb.append((char) (ch + ('a' - 'A')));
+            } else if (sb != null) {
+                sb.append(ch);
+            }
+        }
+        return sb == null ? value : sb.toString();
+    }
+
+    private static boolean isAsciiLetter(char ch) {
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+    }
+
+    private static boolean isAsciiDigit(char ch) {
+        return ch >= '0' && ch <= '9';
+    }
+
+    private static boolean isAsciiAlnum(char ch) {
+        return isAsciiLetter(ch) || isAsciiDigit(ch);
+    }
+
+    private static char toAsciiUpper(char ch) {
+        return (ch >= 'a' && ch <= 'z') ? (char) (ch - ('a' - 'A')) : ch;
+    }
+
+    private static char toAsciiLower(char ch) {
+        return (ch >= 'A' && ch <= 'Z') ? (char) (ch + ('a' - 'A')) : ch;
+    }
+}
