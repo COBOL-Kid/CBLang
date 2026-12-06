@@ -117,3 +117,7 @@ Core challenges to address in Phases 2 and 3:
 - **Runtime Dependencies:** Zero external dependencies (standard JDK 21 only, including `javax.tools.JavaCompiler` and a hand-written CLI argument parser)
 - **Testing:** JUnit 5 (`5.14.5`) across unit/fixture tests (`src/test/`) and an isolated opaque-box CLI E2E suite (`src/e2eTest/`)
 - **Target Output:** Standalone Java 21 source (`<ClassName>.java`) running directly on the JVM with no runtime jar
+
+## License
+
+CBLang is licensed under the [MIT License](LICENSE).
