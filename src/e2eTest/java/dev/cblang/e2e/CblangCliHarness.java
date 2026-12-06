@@ -1,5 +1,11 @@
 package dev.cblang.e2e;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -20,873 +26,927 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
-
 /**
- * 100% opaque-box CLI and standalone JDK execution harness for CBLang E2E tests.
- * Interacts exclusively with the packaged {@code cblang} executable and standard JDK {@code javac}/{@code java}.
+ * 100% opaque-box CLI and standalone JDK execution harness for CBLang E2E tests. Interacts
+ * exclusively with the packaged {@code cblang} executable and standard JDK {@code javac}/{@code
+ * java}.
  */
 public final class CblangCliHarness {
 
-    public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
+  public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
 
-    private static final Pattern PACKAGE_DECL_PATTERN = Pattern.compile("\\bpackage\\s+");
-    private static final Pattern IMPORT_DECL_PATTERN =
-            Pattern.compile("\\bimport\\s+(?:static\\s+)?([^;]++);");
-    private static final Pattern RUN_METHOD_PATTERN =
-            Pattern.compile("\\bpublic\\s+void\\s+run\\s*\\(\\s*\\)");
-    private static final Pattern MAIN_METHOD_PATTERN = Pattern.compile(
-            "\\bpublic\\s+static\\s+void\\s+main\\s*\\(\\s*(?:final\\s+)?String(?:\\s*\\[\\s*\\]|\\s*\\.\\.\\.)\\s+\\w+\\s*\\)"
-                    + "|\\bpublic\\s+static\\s+void\\s+main\\s*\\(\\s*(?:final\\s+)?String\\s+\\w+\\s*\\[\\s*\\]\\s*\\)");
-    private static final Pattern DEV_CBLANG_REF_PATTERN = Pattern.compile("\\bdev\\s*\\.\\s*cblang\\b");
-    private static final Pattern METHOD_DECL_PATTERN = Pattern.compile(
-            "(?:^|[{};])\\s*+"
-                    + "(?:(?:(?:public|private|protected|static|final|synchronized|strictfp)(?:\\s++|(?=@)))"
-                    + "|(?:@[\\w$.]++(?:\\s*+\\([^();]*+(?:\\([^();]*+\\)[^();]*+)*+\\))?\\s*+))*+"
-                    + "(?:<(?:[^<>{};]++|<[^<>{};]*+>)++>\\s*+)?"
-                    + "(?!new\\b|else\\b|return\\b|throw\\b|case\\b|do\\b|try\\b)"
-                    + "[\\w$.]++"
-                    + "(?:\\s*+<(?:[^<>{};]++|<[^<>{};]*+>)++>(?:\\s*+\\[\\s*+\\])*+\\s*+"
-                    + "|(?:\\s*+\\[\\s*+\\])++\\s*+"
-                    + "|\\s++)"
-                    + "([A-Za-z_$][\\w$]*+)\\s*+"
-                    + "\\(([^;{}()]*+(?:\\((?:[^;()]*+(?:\\([^;()]*+\\)[^;()]*+)*+)\\)[^;{}()]*+)*+)\\)\\s*+"
-                    + "(?:\\[\\s*+\\]\\s*+)*+"
-                    + "(?:throws\\s++[\\w$,.\\s]++)?\\{"
-    );
-    private static final Pattern ALLOWED_MAIN_PARAMS_PATTERN = Pattern.compile(
-            "^(?:final\\s+)?String(?:\\s*\\[\\s*\\]|\\s*\\.\\.\\.)\\s+\\w+$"
-                    + "|^(?:final\\s+)?String\\s+\\w+\\s*\\[\\s*\\]$"
-    );
-    private static final Set<String> JAVA_CONTROL_KEYWORDS = Set.of(
-            "if", "for", "while", "switch", "catch", "synchronized"
-    );
-    private static final Pattern RUNTIME_DIV_ZERO_PATTERN = Pattern.compile(
-            "(?i)(/\\s*by\\s+zero|division\\s+by\\s+zero|division\\s+undefined|divide\\s+by\\s+zero)"
-    );
-    private static final Pattern NON_ARITHMETIC_THREAD_CRASH_PATTERN = Pattern.compile(
-            "(?m)^\\s*Exception in thread \"[^\"]+\"\\s+(?!(?:java\\.lang\\.)?ArithmeticException\\b)"
-    );
+  private static final Pattern PACKAGE_DECL_PATTERN = Pattern.compile("\\bpackage\\s+");
+  private static final Pattern IMPORT_DECL_PATTERN =
+      Pattern.compile("\\bimport\\s+(?:static\\s+)?([^;]++);");
+  private static final Pattern RUN_METHOD_PATTERN =
+      Pattern.compile("\\bpublic\\s+void\\s+run\\s*\\(\\s*\\)");
+  private static final Pattern MAIN_METHOD_PATTERN =
+      Pattern.compile(
+          "\\bpublic\\s+static\\s+void\\s+main\\s*\\(\\s*(?:final\\s+)?String(?:\\s*\\[\\s*\\]|\\s*\\.\\.\\.)\\s+\\w+\\s*\\)"
+              + "|\\bpublic\\s+static\\s+void\\s+main\\s*\\(\\s*(?:final\\s+)?String\\s+\\w+\\s*\\[\\s*\\]\\s*\\)");
+  private static final Pattern DEV_CBLANG_REF_PATTERN =
+      Pattern.compile("\\bdev\\s*\\.\\s*cblang\\b");
+  private static final Pattern METHOD_DECL_PATTERN =
+      Pattern.compile(
+          "(?:^|[{};])\\s*+"
+              + "(?:(?:(?:public|private|protected|static|final|synchronized|strictfp)(?:\\s++|(?=@)))"
+              + "|(?:@[\\w$.]++(?:\\s*+\\([^();]*+(?:\\([^();]*+\\)[^();]*+)*+\\))?\\s*+))*+"
+              + "(?:<(?:[^<>{};]++|<[^<>{};]*+>)++>\\s*+)?"
+              + "(?!new\\b|else\\b|return\\b|throw\\b|case\\b|do\\b|try\\b)"
+              + "[\\w$.]++"
+              + "(?:\\s*+<(?:[^<>{};]++|<[^<>{};]*+>)++>(?:\\s*+\\[\\s*+\\])*+\\s*+"
+              + "|(?:\\s*+\\[\\s*+\\])++\\s*+"
+              + "|\\s++)"
+              + "([A-Za-z_$][\\w$]*+)\\s*+"
+              + "\\(([^;{}()]*+(?:\\((?:[^;()]*+(?:\\([^;()]*+\\)[^;()]*+)*+)\\)[^;{}()]*+)*+)\\)\\s*+"
+              + "(?:\\[\\s*+\\]\\s*+)*+"
+              + "(?:throws\\s++[\\w$,.\\s]++)?\\{");
+  private static final Pattern ALLOWED_MAIN_PARAMS_PATTERN =
+      Pattern.compile(
+          "^(?:final\\s+)?String(?:\\s*\\[\\s*\\]|\\s*\\.\\.\\.)\\s+\\w+$"
+              + "|^(?:final\\s+)?String\\s+\\w+\\s*\\[\\s*\\]$");
+  private static final Set<String> JAVA_CONTROL_KEYWORDS =
+      Set.of("if", "for", "while", "switch", "catch", "synchronized");
+  private static final Pattern RUNTIME_DIV_ZERO_PATTERN =
+      Pattern.compile(
+          "(?i)(/\\s*by\\s+zero|division\\s+by\\s+zero|division\\s+undefined|divide\\s+by\\s+zero)");
+  private static final Pattern NON_ARITHMETIC_THREAD_CRASH_PATTERN =
+      Pattern.compile(
+          "(?m)^\\s*Exception in thread \"[^\"]+\"\\s+(?!(?:java\\.lang\\.)?ArithmeticException\\b)");
 
-    private static final Pattern FORMATTED_ERROR_PATTERN =
-            Pattern.compile("(?m)^.*:\\d+:\\d+:\\s+error:\\s+.+$");
-    private static final Pattern FORMATTED_WARNING_PATTERN =
-            Pattern.compile("(?m)^.*:\\d+:\\d+:\\s+warning:\\s+.+$");
+  private static final Pattern FORMATTED_ERROR_PATTERN =
+      Pattern.compile("(?m)^.*:\\d+:\\d+:\\s+error:\\s+.+$");
+  private static final Pattern FORMATTED_WARNING_PATTERN =
+      Pattern.compile("(?m)^.*:\\d+:\\d+:\\s+warning:\\s+.+$");
 
-    private static final String EXCEPTION_IN_THREAD_MARKER = "Exception in thread \"";
+  private static final String EXCEPTION_IN_THREAD_MARKER = "Exception in thread \"";
 
-    // ArithmeticException is excluded because runtime divide-by-zero legitimately raises it in the child JVM.
-    private static final List<String> UNHANDLED_JAVA_CRASH_MARKERS = List.of(
-            "NullPointerException",
-            "ArrayIndexOutOfBoundsException",
-            "StringIndexOutOfBoundsException",
-            "IndexOutOfBoundsException",
-            "ClassCastException",
-            "StackOverflowError",
-            "AssertionError",
-            EXCEPTION_IN_THREAD_MARKER,
-            "\tat dev.cblang.",
-            "ClassNotFoundException",
-            "NoClassDefFoundError",
-            "Could not find or load main class",
-            "NoSuchMethodError",
-            "NoSuchFileException",
-            "IllegalStateException",
-            "IllegalArgumentException",
-            "NumberFormatException",
-            "NoSuchElementException",
-            "UncheckedIOException"
-    );
+  // ArithmeticException is excluded because runtime divide-by-zero legitimately raises it in the
+  // child JVM.
+  private static final List<String> UNHANDLED_JAVA_CRASH_MARKERS =
+      List.of(
+          "NullPointerException",
+          "ArrayIndexOutOfBoundsException",
+          "StringIndexOutOfBoundsException",
+          "IndexOutOfBoundsException",
+          "ClassCastException",
+          "StackOverflowError",
+          "AssertionError",
+          EXCEPTION_IN_THREAD_MARKER,
+          "\tat dev.cblang.",
+          "ClassNotFoundException",
+          "NoClassDefFoundError",
+          "Could not find or load main class",
+          "NoSuchMethodError",
+          "NoSuchFileException",
+          "IllegalStateException",
+          "IllegalArgumentException",
+          "NumberFormatException",
+          "NoSuchElementException",
+          "UncheckedIOException");
 
-    private CblangCliHarness() {
+  private CblangCliHarness() {}
+
+  public record ProcessResult(int exitCode, String stdout, String stderr) {
+    public boolean isSuccess() {
+      return exitCode == 0;
     }
 
-    public record ProcessResult(int exitCode, String stdout, String stderr) {
-        public boolean isSuccess() {
-            return exitCode == 0;
+    public String normalizedStdout() {
+      return stdout.replace("\r\n", "\n");
+    }
+
+    public String normalizedStderr() {
+      return stderr.replace("\r\n", "\n");
+    }
+  }
+
+  public record StandaloneResult(
+      ProcessResult buildResult,
+      Path javaFile,
+      String javaSource,
+      ProcessResult javacResult,
+      ProcessResult javaResult) {}
+
+  // -------------------------------------------------------------------------
+  // Binary & JDK Tool Resolution
+  // -------------------------------------------------------------------------
+
+  private static boolean isWindows() {
+    return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+  }
+
+  public static Path resolveCblangBin() {
+    String configured = System.getProperty("cblang.bin", "build/install/cblang/bin/cblang");
+    Path bin = Path.of(configured);
+    if (!bin.isAbsolute()) {
+      Path base = Path.of(System.getProperty("cblang.projectDir", System.getProperty("user.dir")));
+      bin = base.resolve(bin);
+    }
+    bin = bin.toAbsolutePath().normalize();
+    if (isWindows()
+        && !Files.isRegularFile(bin)
+        && !bin.toString().toLowerCase(Locale.ROOT).endsWith(".bat")) {
+      Path bat = Path.of(bin + ".bat");
+      if (Files.isRegularFile(bat)) {
+        bin = bat;
+      }
+    }
+    Path resolvedBin = bin;
+    assertTrue(
+        Files.isRegularFile(resolvedBin),
+        () ->
+            "cblang CLI binary not found at: "
+                + resolvedBin
+                + " (run ./gradlew installDist or pass -Dcblang.bin=<path>)");
+    return resolvedBin;
+  }
+
+  public static Path resolveJdkTool(String toolName) {
+    String fileName = isWindows() ? toolName + ".exe" : toolName;
+    Path tool =
+        Path.of(System.getProperty("java.home"), "bin", fileName).toAbsolutePath().normalize();
+    assertTrue(Files.isRegularFile(tool), () -> "JDK tool not found at: " + tool);
+    return tool;
+  }
+
+  // -------------------------------------------------------------------------
+  // Deadlock-Free Process Execution
+  // -------------------------------------------------------------------------
+
+  public static ProcessResult exec(
+      List<String> command,
+      Path workingDir,
+      Map<String, String> extraEnv,
+      boolean stripClasspath,
+      Duration timeout) {
+    ProcessBuilder pb = new ProcessBuilder(command);
+    pb.directory(workingDir.toFile());
+    Map<String, String> env = pb.environment();
+    if (stripClasspath) {
+      env.remove("CLASSPATH");
+    }
+    if (extraEnv != null) {
+      env.putAll(extraEnv);
+    }
+
+    Process process;
+    try {
+      process = pb.start();
+    } catch (IOException e) {
+      return fail(
+          "Failed to start process " + command + " in " + workingDir + ": " + e.getMessage(), e);
+    }
+
+    try {
+      process.getOutputStream().close();
+    } catch (IOException ignored) {
+      // Child process may already have exited before stdin was closed.
+    }
+
+    AtomicReference<String> stdoutRef = new AtomicReference<>("");
+    AtomicReference<String> stderrRef = new AtomicReference<>("");
+
+    Thread stdoutDrainer =
+        Thread.ofVirtual().start(() -> stdoutRef.set(readAllUtf8(process.getInputStream())));
+    Thread stderrDrainer =
+        Thread.ofVirtual().start(() -> stderrRef.set(readAllUtf8(process.getErrorStream())));
+
+    try {
+      boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+      if (!finished) {
+        process.descendants().forEach(ProcessHandle::destroyForcibly);
+        process.destroyForcibly();
+        stdoutDrainer.join(2000);
+        stderrDrainer.join(2000);
+        fail(
+            "Process timed out after "
+                + timeout.toSeconds()
+                + "s: "
+                + command
+                + "\nstdout:\n"
+                + stdoutRef.get()
+                + "\nstderr:\n"
+                + stderrRef.get());
+      }
+      stdoutDrainer.join(5000);
+      stderrDrainer.join(5000);
+      return new ProcessResult(process.exitValue(), stdoutRef.get(), stderrRef.get());
+    } catch (InterruptedException e) {
+      process.descendants().forEach(ProcessHandle::destroyForcibly);
+      process.destroyForcibly();
+      Thread.currentThread().interrupt();
+      return fail("Interrupted while waiting for process " + command, e);
+    }
+  }
+
+  public static ProcessResult exec(List<String> command, Path workingDir) {
+    return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT);
+  }
+
+  private static String readAllUtf8(InputStream in) {
+    try (InputStream stream = in) {
+      return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      return "<stream read error: " + e.getMessage() + ">";
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // CLI Invocation Wrappers & Temp/CWD Hygiene
+  // -------------------------------------------------------------------------
+
+  public static ProcessResult runRawCli(Path workingDir, String... args) {
+    List<String> command = new ArrayList<>(args.length + 1);
+    command.add(resolveCblangBin().toString());
+    command.addAll(List.of(args));
+    return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT);
+  }
+
+  public static ProcessResult buildInCwd(Path cobolFile, Path workingDir) {
+    return runRawCli(workingDir, "build", cobolFile.toString());
+  }
+
+  public static ProcessResult buildWithOutAfter(Path cobolFile, Path outDir, Path workingDir) {
+    return runRawCli(workingDir, "build", cobolFile.toString(), "-o", outDir.toString());
+  }
+
+  public static ProcessResult buildWithOutBefore(Path cobolFile, Path outDir, Path workingDir) {
+    return runRawCli(workingDir, "build", "-o", outDir.toString(), cobolFile.toString());
+  }
+
+  public static ProcessResult build(Path cobolFile, Path outDir, Path workingDir) {
+    return buildWithOutAfter(cobolFile, outDir, workingDir);
+  }
+
+  public static ProcessResult runWithIsolatedTmp(
+      Path cobolFile, Path workingDir, Path isolatedTmp) {
+    try {
+      Files.createDirectories(isolatedTmp);
+    } catch (IOException e) {
+      return fail("Failed to create isolated temp dir " + isolatedTmp, e);
+    }
+    String tmpPath = isolatedTmp.toAbsolutePath().normalize().toString();
+    String tmpProp = "-Djava.io.tmpdir=" + tmpPath;
+    String tmpArg = tmpProp.contains(" ") ? "\"" + tmpProp + "\"" : tmpProp;
+
+    Map<String, String> env = new HashMap<>();
+    env.put("JAVA_OPTS", appendJvmOption(System.getenv("JAVA_OPTS"), tmpArg));
+    env.put("CBLANG_OPTS", appendJvmOption(System.getenv("CBLANG_OPTS"), tmpArg));
+    env.put("CBLANG_TMPDIR", tmpPath);
+
+    List<String> command = List.of(resolveCblangBin().toString(), "run", cobolFile.toString());
+    return exec(command, workingDir, env, false, DEFAULT_TIMEOUT);
+  }
+
+  private static String appendJvmOption(String existing, String option) {
+    if (existing == null || existing.isBlank()) {
+      return option;
+    }
+    return existing.trim() + " " + option;
+  }
+
+  /**
+   * Executes {@code cblang run <cobolFile>} and enforces that neither {@code workingDir} nor an
+   * isolated {@code java.io.tmpdir} contains leftover artifacts after exit (success or error).
+   */
+  public static ProcessResult runClean(Path cobolFile, Path workingDir) {
+    Set<String> cwdBefore = snapshotTree(workingDir);
+    Path isolatedTmp;
+    try {
+      isolatedTmp = Files.createTempDirectory("cblang-e2e-tmp-");
+    } catch (IOException e) {
+      return fail("Failed to create isolated temporary directory", e);
+    }
+    try {
+      ProcessResult result = runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp);
+      Set<String> cwdAfter = snapshotTree(workingDir);
+      assertEquals(
+          cwdBefore,
+          cwdAfter,
+          () ->
+              "cblang run modified working directory "
+                  + workingDir
+                  + "\nstdout:\n"
+                  + result.stdout()
+                  + "\nstderr:\n"
+                  + result.stderr());
+      Set<String> tmpAfter = snapshotTree(isolatedTmp);
+      assertTrue(
+          tmpAfter.isEmpty(),
+          () ->
+              "cblang run leaked temporary artifacts in "
+                  + isolatedTmp
+                  + ": "
+                  + tmpAfter
+                  + "\nexitCode="
+                  + result.exitCode()
+                  + "\nstderr:\n"
+                  + result.stderr());
+      return result;
+    } finally {
+      deleteQuietly(isolatedTmp);
+    }
+  }
+
+  public static ProcessResult runAndAssertExactStdout(
+      Path cobolFile, Path workingDir, String expectedStdout) {
+    ProcessResult result = runClean(cobolFile, workingDir);
+    assertEquals(
+        0,
+        result.exitCode(),
+        () ->
+            "Expected exit code 0 for "
+                + cobolFile.getFileName()
+                + " but got "
+                + result.exitCode()
+                + "\nstdout:\n"
+                + result.stdout()
+                + "\nstderr:\n"
+                + result.stderr());
+    assertEquals(
+        "",
+        result.normalizedStderr(),
+        () ->
+            "Expected empty stderr for "
+                + cobolFile.getFileName()
+                + " but got:\n"
+                + result.stderr());
+    assertEquals(
+        expectedStdout,
+        result.normalizedStdout(),
+        () -> "Unexpected stdout for " + cobolFile.getFileName());
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Standalone javac / java & Emitted Java Contract Assertions
+  // -------------------------------------------------------------------------
+
+  public static ProcessResult javacStandalone(Path javaFile, Path outDir) {
+    List<String> command =
+        List.of(
+            resolveJdkTool("javac").toString(),
+            "-encoding",
+            "UTF-8",
+            "-cp",
+            "",
+            javaFile.getFileName().toString());
+    return exec(command, outDir, Map.of(), true, DEFAULT_TIMEOUT);
+  }
+
+  public static ProcessResult javaStandalone(String className, Path classesDir) {
+    List<String> command =
+        List.of(
+            resolveJdkTool("java").toString(),
+            "-cp",
+            classesDir.toAbsolutePath().normalize().toString(),
+            className);
+    return exec(command, classesDir, Map.of(), true, DEFAULT_TIMEOUT);
+  }
+
+  // O(N)-time, O(1)-stack linear scanner avoids regex recursion StackOverflowError on long
+  // literals.
+  private static String stripJavaLiteralsAndComments(String javaSource) {
+    String s = javaSource.replace("\r\n", "\n");
+    int n = s.length();
+    StringBuilder out = new StringBuilder(n);
+    int i = 0;
+    while (i < n) {
+      char c = s.charAt(i);
+      if (c == '/' && i + 1 < n && s.charAt(i + 1) == '/') {
+        out.append(' ');
+        i += 2;
+        while (i < n && s.charAt(i) != '\n') {
+          i++;
         }
-
-        public String normalizedStdout() {
-            return stdout.replace("\r\n", "\n");
+      } else if (c == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
+        out.append(' ');
+        i += 2;
+        while (i + 1 < n && !(s.charAt(i) == '*' && s.charAt(i + 1) == '/')) {
+          i++;
         }
-
-        public String normalizedStderr() {
-            return stderr.replace("\r\n", "\n");
-        }
-    }
-
-    public record StandaloneResult(
-            ProcessResult buildResult,
-            Path javaFile,
-            String javaSource,
-            ProcessResult javacResult,
-            ProcessResult javaResult
-    ) {
-    }
-
-    // -------------------------------------------------------------------------
-    // Binary & JDK Tool Resolution
-    // -------------------------------------------------------------------------
-
-    private static boolean isWindows() {
-        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-    }
-
-    public static Path resolveCblangBin() {
-        String configured = System.getProperty("cblang.bin", "build/install/cblang/bin/cblang");
-        Path bin = Path.of(configured);
-        if (!bin.isAbsolute()) {
-            Path base = Path.of(System.getProperty("cblang.projectDir", System.getProperty("user.dir")));
-            bin = base.resolve(bin);
-        }
-        bin = bin.toAbsolutePath().normalize();
-        if (isWindows() && !Files.isRegularFile(bin) && !bin.toString().toLowerCase(Locale.ROOT).endsWith(".bat")) {
-            Path bat = Path.of(bin + ".bat");
-            if (Files.isRegularFile(bat)) {
-                bin = bat;
-            }
-        }
-        Path resolvedBin = bin;
-        assertTrue(
-                Files.isRegularFile(resolvedBin),
-                () -> "cblang CLI binary not found at: " + resolvedBin
-                        + " (run ./gradlew installDist or pass -Dcblang.bin=<path>)"
-        );
-        return resolvedBin;
-    }
-
-    public static Path resolveJdkTool(String toolName) {
-        String fileName = isWindows() ? toolName + ".exe" : toolName;
-        Path tool = Path.of(System.getProperty("java.home"), "bin", fileName).toAbsolutePath().normalize();
-        assertTrue(Files.isRegularFile(tool), () -> "JDK tool not found at: " + tool);
-        return tool;
-    }
-
-    // -------------------------------------------------------------------------
-    // Deadlock-Free Process Execution
-    // -------------------------------------------------------------------------
-
-    public static ProcessResult exec(
-            List<String> command,
-            Path workingDir,
-            Map<String, String> extraEnv,
-            boolean stripClasspath,
-            Duration timeout
-    ) {
-        ProcessBuilder pb = new ProcessBuilder(command);
-        pb.directory(workingDir.toFile());
-        Map<String, String> env = pb.environment();
-        if (stripClasspath) {
-            env.remove("CLASSPATH");
-        }
-        if (extraEnv != null) {
-            env.putAll(extraEnv);
-        }
-
-        Process process;
-        try {
-            process = pb.start();
-        } catch (IOException e) {
-            return fail("Failed to start process " + command + " in " + workingDir + ": " + e.getMessage(), e);
-        }
-
-        try {
-            process.getOutputStream().close();
-        } catch (IOException ignored) {
-            // Child process may already have exited before stdin was closed.
-        }
-
-        AtomicReference<String> stdoutRef = new AtomicReference<>("");
-        AtomicReference<String> stderrRef = new AtomicReference<>("");
-
-        Thread stdoutDrainer = Thread.ofVirtual().start(() -> stdoutRef.set(readAllUtf8(process.getInputStream())));
-        Thread stderrDrainer = Thread.ofVirtual().start(() -> stderrRef.set(readAllUtf8(process.getErrorStream())));
-
-        try {
-            boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
-            if (!finished) {
-                process.descendants().forEach(ProcessHandle::destroyForcibly);
-                process.destroyForcibly();
-                stdoutDrainer.join(2000);
-                stderrDrainer.join(2000);
-                fail("Process timed out after " + timeout.toSeconds() + "s: " + command
-                        + "\nstdout:\n" + stdoutRef.get()
-                        + "\nstderr:\n" + stderrRef.get());
-            }
-            stdoutDrainer.join(5000);
-            stderrDrainer.join(5000);
-            return new ProcessResult(process.exitValue(), stdoutRef.get(), stderrRef.get());
-        } catch (InterruptedException e) {
-            process.descendants().forEach(ProcessHandle::destroyForcibly);
-            process.destroyForcibly();
-            Thread.currentThread().interrupt();
-            return fail("Interrupted while waiting for process " + command, e);
-        }
-    }
-
-    public static ProcessResult exec(List<String> command, Path workingDir) {
-        return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT);
-    }
-
-    private static String readAllUtf8(InputStream in) {
-        try (InputStream stream = in) {
-            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            return "<stream read error: " + e.getMessage() + ">";
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // CLI Invocation Wrappers & Temp/CWD Hygiene
-    // -------------------------------------------------------------------------
-
-    public static ProcessResult runRawCli(Path workingDir, String... args) {
-        List<String> command = new ArrayList<>(args.length + 1);
-        command.add(resolveCblangBin().toString());
-        command.addAll(List.of(args));
-        return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT);
-    }
-
-    public static ProcessResult buildInCwd(Path cobolFile, Path workingDir) {
-        return runRawCli(workingDir, "build", cobolFile.toString());
-    }
-
-    public static ProcessResult buildWithOutAfter(Path cobolFile, Path outDir, Path workingDir) {
-        return runRawCli(workingDir, "build", cobolFile.toString(), "-o", outDir.toString());
-    }
-
-    public static ProcessResult buildWithOutBefore(Path cobolFile, Path outDir, Path workingDir) {
-        return runRawCli(workingDir, "build", "-o", outDir.toString(), cobolFile.toString());
-    }
-
-    public static ProcessResult build(Path cobolFile, Path outDir, Path workingDir) {
-        return buildWithOutAfter(cobolFile, outDir, workingDir);
-    }
-
-    public static ProcessResult runWithIsolatedTmp(Path cobolFile, Path workingDir, Path isolatedTmp) {
-        try {
-            Files.createDirectories(isolatedTmp);
-        } catch (IOException e) {
-            return fail("Failed to create isolated temp dir " + isolatedTmp, e);
-        }
-        String tmpPath = isolatedTmp.toAbsolutePath().normalize().toString();
-        String tmpProp = "-Djava.io.tmpdir=" + tmpPath;
-        String tmpArg = tmpProp.contains(" ") ? "\"" + tmpProp + "\"" : tmpProp;
-
-        Map<String, String> env = new HashMap<>();
-        env.put("JAVA_OPTS", appendJvmOption(System.getenv("JAVA_OPTS"), tmpArg));
-        env.put("CBLANG_OPTS", appendJvmOption(System.getenv("CBLANG_OPTS"), tmpArg));
-        env.put("CBLANG_TMPDIR", tmpPath);
-
-        List<String> command = List.of(resolveCblangBin().toString(), "run", cobolFile.toString());
-        return exec(command, workingDir, env, false, DEFAULT_TIMEOUT);
-    }
-
-    private static String appendJvmOption(String existing, String option) {
-        if (existing == null || existing.isBlank()) {
-            return option;
-        }
-        return existing.trim() + " " + option;
-    }
-
-    /**
-     * Executes {@code cblang run <cobolFile>} and enforces that neither {@code workingDir}
-     * nor an isolated {@code java.io.tmpdir} contains leftover artifacts after exit (success or error).
-     */
-    public static ProcessResult runClean(Path cobolFile, Path workingDir) {
-        Set<String> cwdBefore = snapshotTree(workingDir);
-        Path isolatedTmp;
-        try {
-            isolatedTmp = Files.createTempDirectory("cblang-e2e-tmp-");
-        } catch (IOException e) {
-            return fail("Failed to create isolated temporary directory", e);
-        }
-        try {
-            ProcessResult result = runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp);
-            Set<String> cwdAfter = snapshotTree(workingDir);
-            assertEquals(
-                    cwdBefore,
-                    cwdAfter,
-                    () -> "cblang run modified working directory " + workingDir
-                            + "\nstdout:\n" + result.stdout()
-                            + "\nstderr:\n" + result.stderr()
-            );
-            Set<String> tmpAfter = snapshotTree(isolatedTmp);
-            assertTrue(
-                    tmpAfter.isEmpty(),
-                    () -> "cblang run leaked temporary artifacts in " + isolatedTmp + ": " + tmpAfter
-                            + "\nexitCode=" + result.exitCode()
-                            + "\nstderr:\n" + result.stderr()
-            );
-            return result;
-        } finally {
-            deleteQuietly(isolatedTmp);
-        }
-    }
-
-    public static ProcessResult runAndAssertExactStdout(Path cobolFile, Path workingDir, String expectedStdout) {
-        ProcessResult result = runClean(cobolFile, workingDir);
-        assertEquals(
-                0,
-                result.exitCode(),
-                () -> "Expected exit code 0 for " + cobolFile.getFileName()
-                        + " but got " + result.exitCode()
-                        + "\nstdout:\n" + result.stdout()
-                        + "\nstderr:\n" + result.stderr()
-        );
-        assertEquals(
-                "",
-                result.normalizedStderr(),
-                () -> "Expected empty stderr for " + cobolFile.getFileName() + " but got:\n" + result.stderr()
-        );
-        assertEquals(
-                expectedStdout,
-                result.normalizedStdout(),
-                () -> "Unexpected stdout for " + cobolFile.getFileName()
-        );
-        return result;
-    }
-
-    // -------------------------------------------------------------------------
-    // Standalone javac / java & Emitted Java Contract Assertions
-    // -------------------------------------------------------------------------
-
-    public static ProcessResult javacStandalone(Path javaFile, Path outDir) {
-        List<String> command = List.of(
-                resolveJdkTool("javac").toString(),
-                "-encoding", "UTF-8",
-                "-cp", "",
-                javaFile.getFileName().toString()
-        );
-        return exec(command, outDir, Map.of(), true, DEFAULT_TIMEOUT);
-    }
-
-    public static ProcessResult javaStandalone(String className, Path classesDir) {
-        List<String> command = List.of(
-                resolveJdkTool("java").toString(),
-                "-cp", classesDir.toAbsolutePath().normalize().toString(),
-                className
-        );
-        return exec(command, classesDir, Map.of(), true, DEFAULT_TIMEOUT);
-    }
-
-    // O(N)-time, O(1)-stack linear scanner avoids regex recursion StackOverflowError on long literals.
-    private static String stripJavaLiteralsAndComments(String javaSource) {
-        String s = javaSource.replace("\r\n", "\n");
-        int n = s.length();
-        StringBuilder out = new StringBuilder(n);
-        int i = 0;
+        i = (i + 1 < n) ? i + 2 : n;
+      } else if (c == '"' && i + 2 < n && s.charAt(i + 1) == '"' && s.charAt(i + 2) == '"') {
+        out.append(' ');
+        i += 3;
         while (i < n) {
-            char c = s.charAt(i);
-            if (c == '/' && i + 1 < n && s.charAt(i + 1) == '/') {
-                out.append(' ');
-                i += 2;
-                while (i < n && s.charAt(i) != '\n') {
-                    i++;
-                }
-            } else if (c == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
-                out.append(' ');
-                i += 2;
-                while (i + 1 < n && !(s.charAt(i) == '*' && s.charAt(i + 1) == '/')) {
-                    i++;
-                }
-                i = (i + 1 < n) ? i + 2 : n;
-            } else if (c == '"' && i + 2 < n && s.charAt(i + 1) == '"' && s.charAt(i + 2) == '"') {
-                out.append(' ');
-                i += 3;
-                while (i < n) {
-                    if (s.charAt(i) == '\\' && i + 1 < n) {
-                        i += 2;
-                    } else if (i + 2 < n
-                            && s.charAt(i) == '"'
-                            && s.charAt(i + 1) == '"'
-                            && s.charAt(i + 2) == '"') {
-                        while (i + 3 < n && s.charAt(i + 3) == '"') {
-                            i++;
-                        }
-                        i += 3;
-                        break;
-                    } else {
-                        i++;
-                    }
-                }
-            } else if (c == '"' || c == '\'') {
-                char quote = c;
-                out.append(' ');
-                i++;
-                while (i < n) {
-                    char ch = s.charAt(i);
-                    if (ch == '\\' && i + 1 < n) {
-                        i += 2;
-                    } else if (ch == quote) {
-                        i++;
-                        break;
-                    } else if (ch == '\n') {
-                        break;
-                    } else {
-                        i++;
-                    }
-                }
-            } else {
-                out.append(c);
-                i++;
+          if (s.charAt(i) == '\\' && i + 1 < n) {
+            i += 2;
+          } else if (i + 2 < n
+              && s.charAt(i) == '"'
+              && s.charAt(i + 1) == '"'
+              && s.charAt(i + 2) == '"') {
+            while (i + 3 < n && s.charAt(i + 3) == '"') {
+              i++;
             }
+            i += 3;
+            break;
+          } else {
+            i++;
+          }
         }
-        return out.toString();
+      } else if (c == '"' || c == '\'') {
+        char quote = c;
+        out.append(' ');
+        i++;
+        while (i < n) {
+          char ch = s.charAt(i);
+          if (ch == '\\' && i + 1 < n) {
+            i += 2;
+          } else if (ch == quote) {
+            i++;
+            break;
+          } else if (ch == '\n') {
+            break;
+          } else {
+            i++;
+          }
+        }
+      } else {
+        out.append(c);
+        i++;
+      }
+    }
+    return out.toString();
+  }
+
+  public static void assertStandaloneJavaContract(
+      String javaSource, String expectedClassName, boolean requireZeroHelpersAndImports) {
+    String stripped = stripJavaLiteralsAndComments(javaSource);
+
+    assertFalse(
+        stripped.contains("dev.cblang") || DEV_CBLANG_REF_PATTERN.matcher(stripped).find(),
+        () -> "Standalone Java must not reference dev.cblang:\n" + javaSource);
+
+    assertFalse(
+        PACKAGE_DECL_PATTERN.matcher(stripped).find(),
+        () ->
+            "Generated Java must be in the unnamed package (no package declaration):\n"
+                + javaSource);
+
+    Matcher importMatcher = IMPORT_DECL_PATTERN.matcher(stripped);
+    List<String> imports = new ArrayList<>();
+    while (importMatcher.find()) {
+      String target = importMatcher.group(1).replaceAll("\\s+", "");
+      imports.add(target);
+      assertTrue(
+          target.startsWith("java."),
+          () -> "Generated Java may only import standard java.* classes, found: " + target);
     }
 
-    public static void assertStandaloneJavaContract(
-            String javaSource,
-            String expectedClassName,
-            boolean requireZeroHelpersAndImports
-    ) {
-        String stripped = stripJavaLiteralsAndComments(javaSource);
+    Pattern classDecl =
+        Pattern.compile(
+            "(?m)\\bpublic\\s+(?:final\\s+)?class\\s+" + Pattern.quote(expectedClassName) + "\\b");
+    assertTrue(
+        classDecl.matcher(stripped).find(),
+        () -> "Generated Java missing public class " + expectedClassName + ":\n" + javaSource);
+    assertTrue(
+        RUN_METHOD_PATTERN.matcher(stripped).find(),
+        () -> "Generated Java missing public void run():\n" + javaSource);
+    assertTrue(
+        MAIN_METHOD_PATTERN.matcher(stripped).find(),
+        () -> "Generated Java missing public static void main(String[] args):\n" + javaSource);
 
-        assertFalse(
-                stripped.contains("dev.cblang") || DEV_CBLANG_REF_PATTERN.matcher(stripped).find(),
-                () -> "Standalone Java must not reference dev.cblang:\n" + javaSource
-        );
-
-        assertFalse(
-                PACKAGE_DECL_PATTERN.matcher(stripped).find(),
-                () -> "Generated Java must be in the unnamed package (no package declaration):\n" + javaSource
-        );
-
-        Matcher importMatcher = IMPORT_DECL_PATTERN.matcher(stripped);
-        List<String> imports = new ArrayList<>();
-        while (importMatcher.find()) {
-            String target = importMatcher.group(1).replaceAll("\\s+", "");
-            imports.add(target);
-            assertTrue(
-                    target.startsWith("java."),
-                    () -> "Generated Java may only import standard java.* classes, found: " + target
-            );
+    if (requireZeroHelpersAndImports) {
+      assertTrue(
+          imports.isEmpty(),
+          () ->
+              "Minimal generated Java must contain zero imports, found: "
+                  + imports
+                  + "\n"
+                  + javaSource);
+      Matcher methodMatcher = METHOD_DECL_PATTERN.matcher(stripped);
+      List<String> unexpectedMethods = new ArrayList<>();
+      while (methodMatcher.find()) {
+        String methodName = methodMatcher.group(1);
+        if (JAVA_CONTROL_KEYWORDS.contains(methodName) || methodName.equals(expectedClassName)) {
+          continue;
         }
+        String params = methodMatcher.group(2).trim();
+        boolean allowed =
+            ("run".equals(methodName) && params.isEmpty())
+                || ("main".equals(methodName)
+                    && ALLOWED_MAIN_PARAMS_PATTERN.matcher(params).matches());
+        if (!allowed) {
+          unexpectedMethods.add(methodName + "(" + params + ")");
+        }
+      }
+      assertTrue(
+          unexpectedMethods.isEmpty(),
+          () ->
+              "Minimal generated Java must only declare run() and main(), found unexpected methods "
+                  + unexpectedMethods
+                  + ":\n"
+                  + javaSource);
+    }
+  }
 
-        Pattern classDecl = Pattern.compile(
-                "(?m)\\bpublic\\s+(?:final\\s+)?class\\s+" + Pattern.quote(expectedClassName) + "\\b"
-        );
-        assertTrue(
-                classDecl.matcher(stripped).find(),
-                () -> "Generated Java missing public class " + expectedClassName + ":\n" + javaSource
-        );
-        assertTrue(
-                RUN_METHOD_PATTERN.matcher(stripped).find(),
-                () -> "Generated Java missing public void run():\n" + javaSource
-        );
-        assertTrue(
-                MAIN_METHOD_PATTERN.matcher(stripped).find(),
-                () -> "Generated Java missing public static void main(String[] args):\n" + javaSource
-        );
+  public static StandaloneResult buildCompileAndRunStandalone(
+      Path cobolFile,
+      Path outDir,
+      Path workingDir,
+      String expectedClassName,
+      boolean requireZeroHelpersAndImports,
+      boolean allowWarnings) {
+    ProcessResult buildResult = build(cobolFile, outDir, workingDir);
+    assertEquals(
+        0,
+        buildResult.exitCode(),
+        () ->
+            "cblang build failed for "
+                + cobolFile
+                + "\nstdout:\n"
+                + buildResult.stdout()
+                + "\nstderr:\n"
+                + buildResult.stderr());
+    if (!allowWarnings) {
+      assertEquals(
+          "",
+          buildResult.normalizedStderr(),
+          () -> "Expected empty stderr from cblang build, got:\n" + buildResult.stderr());
+    }
 
-        if (requireZeroHelpersAndImports) {
-            assertTrue(
-                    imports.isEmpty(),
-                    () -> "Minimal generated Java must contain zero imports, found: " + imports + "\n" + javaSource
-            );
-            Matcher methodMatcher = METHOD_DECL_PATTERN.matcher(stripped);
-            List<String> unexpectedMethods = new ArrayList<>();
-            while (methodMatcher.find()) {
-                String methodName = methodMatcher.group(1);
-                if (JAVA_CONTROL_KEYWORDS.contains(methodName) || methodName.equals(expectedClassName)) {
-                    continue;
-                }
-                String params = methodMatcher.group(2).trim();
-                boolean allowed = ("run".equals(methodName) && params.isEmpty())
-                        || ("main".equals(methodName) && ALLOWED_MAIN_PARAMS_PATTERN.matcher(params).matches());
-                if (!allowed) {
-                    unexpectedMethods.add(methodName + "(" + params + ")");
-                }
+    Path javaFile = outDir.resolve(expectedClassName + ".java");
+    assertTrue(Files.isRegularFile(javaFile), () -> "Expected generated Java file at " + javaFile);
+
+    String javaSource;
+    try {
+      javaSource = Files.readString(javaFile, StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      return fail("Failed to read generated Java file " + javaFile, e);
+    }
+
+    assertStandaloneJavaContract(javaSource, expectedClassName, requireZeroHelpersAndImports);
+
+    ProcessResult javacResult = javacStandalone(javaFile, outDir);
+    assertEquals(
+        0,
+        javacResult.exitCode(),
+        () ->
+            "Standalone javac failed for "
+                + javaFile
+                + "\nstderr:\n"
+                + javacResult.stderr()
+                + "\nsource:\n"
+                + javaSource);
+
+    ProcessResult javaResult = javaStandalone(expectedClassName, outDir);
+    return new StandaloneResult(buildResult, javaFile, javaSource, javacResult, javaResult);
+  }
+
+  public static StandaloneResult buildCompileAndRunStandalone(
+      Path cobolFile, Path outDir, Path workingDir, String expectedClassName) {
+    return buildCompileAndRunStandalone(
+        cobolFile, outDir, workingDir, expectedClassName, false, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Diagnostic, Field-Type & Filesystem Hygiene Assertions
+  // -------------------------------------------------------------------------
+
+  public static void assertDiagnosticAt(
+      String stderr, String fileName, int line, int col, String severity) {
+    String normalized = stderr.replace("\r\n", "\n");
+    Pattern pattern =
+        Pattern.compile(
+            "(?m)^.*"
+                + Pattern.quote(fileName)
+                + ":"
+                + line
+                + ":"
+                + col
+                + ":\\s+"
+                + Pattern.quote(severity)
+                + ":\\s+.+$");
+    assertTrue(
+        pattern.matcher(normalized).find(),
+        () ->
+            "Expected "
+                + severity
+                + " diagnostic at "
+                + fileName
+                + ":"
+                + line
+                + ":"
+                + col
+                + " in stderr, but got:\n"
+                + stderr);
+  }
+
+  public static void assertHasFormattedError(String stderr) {
+    String normalized = stderr.replace("\r\n", "\n");
+    assertTrue(
+        FORMATTED_ERROR_PATTERN.matcher(normalized).find(),
+        () -> "Expected formatted '<file>:<line>:<col>: error: <msg>' on stderr, got:\n" + stderr);
+  }
+
+  public static void assertHasFormattedWarning(String stderr) {
+    String normalized = stderr.replace("\r\n", "\n");
+    assertTrue(
+        FORMATTED_WARNING_PATTERN.matcher(normalized).find(),
+        () ->
+            "Expected formatted '<file>:<line>:<col>: warning: <msg>' on stderr, got:\n" + stderr);
+  }
+
+  public static void assertNoFormattedError(String stderr) {
+    String normalized = stderr.replace("\r\n", "\n");
+    assertFalse(
+        FORMATTED_ERROR_PATTERN.matcher(normalized).find(),
+        () -> "Expected no ': error:' diagnostic on stderr, got:\n" + stderr);
+  }
+
+  public static void assertNoUnhandledJavaCrash(String stderr) {
+    for (String marker : UNHANDLED_JAVA_CRASH_MARKERS) {
+      assertFalse(
+          stderr.contains(marker),
+          () -> "Unexpected unhandled Java crash (" + marker + ") in stderr:\n" + stderr);
+    }
+  }
+
+  public static void assertRuntimeDivideByZeroStderr(String stderr, String context) {
+    assertFalse(
+        stderr.isBlank(),
+        () -> "Expected runtime divide-by-zero error on stderr (" + context + ")");
+    for (String marker : UNHANDLED_JAVA_CRASH_MARKERS) {
+      if (EXCEPTION_IN_THREAD_MARKER.equals(marker)) {
+        continue;
+      }
+      assertFalse(
+          stderr.contains(marker),
+          () ->
+              "Unexpected unhandled Java crash ("
+                  + marker
+                  + ") instead of runtime divide-by-zero ("
+                  + context
+                  + "):\n"
+                  + stderr);
+    }
+    String normalized = stderr.replace("\r\n", "\n");
+    assertFalse(
+        NON_ARITHMETIC_THREAD_CRASH_PATTERN.matcher(normalized).find(),
+        () ->
+            "Unexpected unhandled non-ArithmeticException JVM crash instead of runtime divide-by-zero ("
+                + context
+                + "):\n"
+                + stderr);
+    assertFalse(
+        FORMATTED_ERROR_PATTERN.matcher(normalized).find(),
+        () ->
+            "Unexpected compile/source error instead of runtime divide-by-zero ("
+                + context
+                + "):\n"
+                + stderr);
+    assertTrue(
+        RUNTIME_DIV_ZERO_PATTERN.matcher(normalized).find(),
+        () -> "Expected divide-by-zero diagnostic on stderr (" + context + "), got:\n" + stderr);
+  }
+
+  public static void assertNoJavaFiles(Path dir) {
+    if (!Files.exists(dir)) {
+      return;
+    }
+    try (Stream<Path> walk = Files.walk(dir)) {
+      List<Path> found =
+          walk.filter(Files::isRegularFile)
+              .filter(p -> p.getFileName().toString().endsWith(".java"))
+              .toList();
+      assertTrue(
+          found.isEmpty(), () -> "Expected zero .java files in " + dir + ", found: " + found);
+    } catch (IOException e) {
+      fail("Failed to inspect directory " + dir, e);
+    }
+  }
+
+  public static void assertSourceErrorOnBuildAndRun(Path cobolFile, Path workDir) {
+    try {
+      Files.createDirectories(workDir);
+    } catch (IOException e) {
+      fail("Failed to create working directory " + workDir, e);
+    }
+    Path outDir = workDir.resolve("out");
+    ProcessResult buildRes = build(cobolFile, outDir, workDir);
+    assertNotEquals(
+        0,
+        buildRes.exitCode(),
+        () ->
+            "Expected non-zero exit from cblang build for invalid source "
+                + cobolFile.getFileName()
+                + "\nstdout:\n"
+                + buildRes.stdout()
+                + "\nstderr:\n"
+                + buildRes.stderr());
+    assertHasFormattedError(buildRes.stderr());
+    assertNoUnhandledJavaCrash(buildRes.stderr());
+    assertNoJavaFiles(outDir);
+
+    ProcessResult runRes = runClean(cobolFile, workDir);
+    assertNotEquals(
+        0,
+        runRes.exitCode(),
+        () ->
+            "Expected non-zero exit from cblang run for invalid source "
+                + cobolFile.getFileName()
+                + "\nstdout:\n"
+                + runRes.stdout()
+                + "\nstderr:\n"
+                + runRes.stderr());
+    assertHasFormattedError(runRes.stderr());
+    assertNoUnhandledJavaCrash(runRes.stderr());
+  }
+
+  public static void assertFieldType(String javaSource, String camelFieldName, String typeRegex) {
+    Pattern pattern =
+        Pattern.compile(
+            "(?m)^\\s*(?:(?:private|protected|public)\\s+)?"
+                + typeRegex
+                + "\\s+"
+                + Pattern.quote(camelFieldName)
+                + "\\b");
+    assertTrue(
+        pattern.matcher(javaSource).find(),
+        () ->
+            "Expected field '"
+                + camelFieldName
+                + "' with type matching /"
+                + typeRegex
+                + "/ in generated Java:\n"
+                + javaSource);
+  }
+
+  // -------------------------------------------------------------------------
+  // Resource & File Helpers
+  // -------------------------------------------------------------------------
+
+  public static Path copyResource(String resourcePath, Path targetDir) {
+    String normalized = resourcePath.startsWith("/") ? resourcePath : "/" + resourcePath;
+    String fileName = Path.of(normalized).getFileName().toString();
+    Path target = targetDir.resolve(fileName);
+    try (InputStream in = CblangCliHarness.class.getResourceAsStream(normalized)) {
+      assertTrue(in != null, () -> "Missing test resource on classpath: " + normalized);
+      Files.createDirectories(targetDir);
+      Files.write(target, in.readAllBytes());
+      return target;
+    } catch (IOException e) {
+      return fail("Failed to copy resource " + normalized + " to " + target, e);
+    }
+  }
+
+  public static Path writeCobol(Path dir, String fileName, String content) {
+    Path file = dir.resolve(fileName);
+    try {
+      Files.createDirectories(file.getParent());
+      Files.writeString(file, content, StandardCharsets.UTF_8);
+      return file;
+    } catch (IOException e) {
+      return fail("Failed to write COBOL file " + file, e);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Fixed-Format COBOL Line Builders (1-based columns: 1-6 seq, 7 ind, 8-11 A, 12-72 B, 73+ ID)
+  // -------------------------------------------------------------------------
+
+  public static String areaA(String text) {
+    if (text.length() > 65) {
+      throw new IllegalArgumentException(
+          "Area A line exceeds column 72 (length=" + (7 + text.length()) + "): " + text);
+    }
+    return "       " + text;
+  }
+
+  public static String areaB(String text) {
+    if (text.length() > 61) {
+      throw new IllegalArgumentException(
+          "Area B line exceeds column 72 (length=" + (11 + text.length()) + "): " + text);
+    }
+    return "           " + text;
+  }
+
+  public static String atCol(int col1Based, String text) {
+    if (col1Based < 1) {
+      throw new IllegalArgumentException("Column must be >= 1, got: " + col1Based);
+    }
+    return " ".repeat(col1Based - 1) + text;
+  }
+
+  public static String comment(String text) {
+    return text.isEmpty() ? "      *" : "      * " + text;
+  }
+
+  public static String pageComment(String text) {
+    return text.isEmpty() ? "      /" : "      / " + text;
+  }
+
+  public static String debugLine(String text) {
+    return text.isEmpty() ? "      D" : "      D " + text;
+  }
+
+  public static String debugLineLower(String text) {
+    return text.isEmpty() ? "      d" : "      d " + text;
+  }
+
+  public static String cont(String text) {
+    if (text.length() > 61) {
+      throw new IllegalArgumentException(
+          "Continuation Area B line exceeds column 72 (length="
+              + (11 + text.length())
+              + "): "
+              + text);
+    }
+    return "      -    " + text;
+  }
+
+  public static String withSeqAndId(String seq6, char indicator, String codeCols8To72, String id8) {
+    if (seq6.length() != 6) {
+      throw new IllegalArgumentException("Sequence area must be 6 chars, got: '" + seq6 + "'");
+    }
+    if (codeCols8To72.length() > 65) {
+      throw new IllegalArgumentException(
+          "Code area (cols 8-72) exceeds 65 chars (len="
+              + codeCols8To72.length()
+              + "): "
+              + codeCols8To72);
+    }
+    String paddedCode = codeCols8To72 + " ".repeat(65 - codeCols8To72.length());
+    return seq6 + indicator + paddedCode + id8;
+  }
+
+  public static String withSeqAndIdAreaA(String seq6, String textAreaA, String id8) {
+    return withSeqAndId(seq6, ' ', textAreaA, id8);
+  }
+
+  public static String withSeqAndIdAreaB(String seq6, String textAreaB, String id8) {
+    if (textAreaB.length() > 61) {
+      throw new IllegalArgumentException(
+          "Area B text exceeds 61 chars (len=" + textAreaB.length() + "): " + textAreaB);
+    }
+    return withSeqAndId(seq6, ' ', "    " + textAreaB, id8);
+  }
+
+  public static String lines(String... ls) {
+    return String.join("\n", ls) + "\n";
+  }
+
+  public static String minimalProgram(String programId, String... procLines) {
+    List<String> all = new ArrayList<>();
+    all.add(areaA("IDENTIFICATION DIVISION."));
+    all.add(areaA("PROGRAM-ID. " + programId + "."));
+    all.add(areaA("PROCEDURE DIVISION."));
+    all.addAll(List.of(procLines));
+    return String.join("\n", all) + "\n";
+  }
+
+  public static String programWithData(
+      String programId, List<String> dataLines, List<String> procLines) {
+    List<String> all = new ArrayList<>();
+    all.add(areaA("IDENTIFICATION DIVISION."));
+    all.add(areaA("PROGRAM-ID. " + programId + "."));
+    all.add(areaA("DATA DIVISION."));
+    all.add(areaA("WORKING-STORAGE SECTION."));
+    all.addAll(dataLines);
+    all.add(areaA("PROCEDURE DIVISION."));
+    all.addAll(procLines);
+    return String.join("\n", all) + "\n";
+  }
+
+  // -------------------------------------------------------------------------
+  // Internal Filesystem Utilities
+  // -------------------------------------------------------------------------
+
+  private static Set<String> snapshotTree(Path root) {
+    Set<String> entries = new TreeSet<>();
+    if (!Files.exists(root)) {
+      return entries;
+    }
+    try (Stream<Path> walk = Files.walk(root)) {
+      walk.forEach(p -> {
+        String rel = root.relativize(p).toString();
+        if (!rel.isEmpty()) {
+          entries.add(rel);
+        }
+      });
+    } catch (IOException e) {
+      fail("Failed to snapshot directory " + root, e);
+    }
+    return entries;
+  }
+
+  public static void deleteQuietly(Path root) {
+    if (!Files.exists(root)) {
+      return;
+    }
+    try (Stream<Path> walk = Files.walk(root)) {
+      walk.sorted(Comparator.reverseOrder())
+          .forEach(p -> {
+            try {
+              Files.deleteIfExists(p);
+            } catch (IOException ignored) {
+              // Best-effort cleanup of test-created isolated temp directory.
             }
-            assertTrue(
-                    unexpectedMethods.isEmpty(),
-                    () -> "Minimal generated Java must only declare run() and main(), found unexpected methods "
-                            + unexpectedMethods + ":\n" + javaSource
-            );
-        }
+          });
+    } catch (IOException ignored) {
+      // Best-effort cleanup.
     }
-
-    public static StandaloneResult buildCompileAndRunStandalone(
-            Path cobolFile,
-            Path outDir,
-            Path workingDir,
-            String expectedClassName,
-            boolean requireZeroHelpersAndImports,
-            boolean allowWarnings
-    ) {
-        ProcessResult buildResult = build(cobolFile, outDir, workingDir);
-        assertEquals(
-                0,
-                buildResult.exitCode(),
-                () -> "cblang build failed for " + cobolFile
-                        + "\nstdout:\n" + buildResult.stdout()
-                        + "\nstderr:\n" + buildResult.stderr()
-        );
-        if (!allowWarnings) {
-            assertEquals(
-                    "",
-                    buildResult.normalizedStderr(),
-                    () -> "Expected empty stderr from cblang build, got:\n" + buildResult.stderr()
-            );
-        }
-
-        Path javaFile = outDir.resolve(expectedClassName + ".java");
-        assertTrue(
-                Files.isRegularFile(javaFile),
-                () -> "Expected generated Java file at " + javaFile
-        );
-
-        String javaSource;
-        try {
-            javaSource = Files.readString(javaFile, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            return fail("Failed to read generated Java file " + javaFile, e);
-        }
-
-        assertStandaloneJavaContract(javaSource, expectedClassName, requireZeroHelpersAndImports);
-
-        ProcessResult javacResult = javacStandalone(javaFile, outDir);
-        assertEquals(
-                0,
-                javacResult.exitCode(),
-                () -> "Standalone javac failed for " + javaFile
-                        + "\nstderr:\n" + javacResult.stderr()
-                        + "\nsource:\n" + javaSource
-        );
-
-        ProcessResult javaResult = javaStandalone(expectedClassName, outDir);
-        return new StandaloneResult(buildResult, javaFile, javaSource, javacResult, javaResult);
-    }
-
-    public static StandaloneResult buildCompileAndRunStandalone(
-            Path cobolFile,
-            Path outDir,
-            Path workingDir,
-            String expectedClassName
-    ) {
-        return buildCompileAndRunStandalone(cobolFile, outDir, workingDir, expectedClassName, false, false);
-    }
-
-    // -------------------------------------------------------------------------
-    // Diagnostic, Field-Type & Filesystem Hygiene Assertions
-    // -------------------------------------------------------------------------
-
-    public static void assertDiagnosticAt(
-            String stderr,
-            String fileName,
-            int line,
-            int col,
-            String severity
-    ) {
-        String normalized = stderr.replace("\r\n", "\n");
-        Pattern pattern = Pattern.compile(
-                "(?m)^.*" + Pattern.quote(fileName) + ":" + line + ":" + col
-                        + ":\\s+" + Pattern.quote(severity) + ":\\s+.+$"
-        );
-        assertTrue(
-                pattern.matcher(normalized).find(),
-                () -> "Expected " + severity + " diagnostic at " + fileName + ":" + line + ":" + col
-                        + " in stderr, but got:\n" + stderr
-        );
-    }
-
-    public static void assertHasFormattedError(String stderr) {
-        String normalized = stderr.replace("\r\n", "\n");
-        assertTrue(
-                FORMATTED_ERROR_PATTERN.matcher(normalized).find(),
-                () -> "Expected formatted '<file>:<line>:<col>: error: <msg>' on stderr, got:\n" + stderr
-        );
-    }
-
-    public static void assertHasFormattedWarning(String stderr) {
-        String normalized = stderr.replace("\r\n", "\n");
-        assertTrue(
-                FORMATTED_WARNING_PATTERN.matcher(normalized).find(),
-                () -> "Expected formatted '<file>:<line>:<col>: warning: <msg>' on stderr, got:\n" + stderr
-        );
-    }
-
-    public static void assertNoFormattedError(String stderr) {
-        String normalized = stderr.replace("\r\n", "\n");
-        assertFalse(
-                FORMATTED_ERROR_PATTERN.matcher(normalized).find(),
-                () -> "Expected no ': error:' diagnostic on stderr, got:\n" + stderr
-        );
-    }
-
-    public static void assertNoUnhandledJavaCrash(String stderr) {
-        for (String marker : UNHANDLED_JAVA_CRASH_MARKERS) {
-            assertFalse(
-                    stderr.contains(marker),
-                    () -> "Unexpected unhandled Java crash (" + marker + ") in stderr:\n" + stderr
-            );
-        }
-    }
-
-    public static void assertRuntimeDivideByZeroStderr(String stderr, String context) {
-        assertFalse(
-                stderr.isBlank(),
-                () -> "Expected runtime divide-by-zero error on stderr (" + context + ")"
-        );
-        for (String marker : UNHANDLED_JAVA_CRASH_MARKERS) {
-            if (EXCEPTION_IN_THREAD_MARKER.equals(marker)) {
-                continue;
-            }
-            assertFalse(
-                    stderr.contains(marker),
-                    () -> "Unexpected unhandled Java crash (" + marker + ") instead of runtime divide-by-zero ("
-                            + context + "):\n" + stderr
-            );
-        }
-        String normalized = stderr.replace("\r\n", "\n");
-        assertFalse(
-                NON_ARITHMETIC_THREAD_CRASH_PATTERN.matcher(normalized).find(),
-                () -> "Unexpected unhandled non-ArithmeticException JVM crash instead of runtime divide-by-zero ("
-                        + context + "):\n" + stderr
-        );
-        assertFalse(
-                FORMATTED_ERROR_PATTERN.matcher(normalized).find(),
-                () -> "Unexpected compile/source error instead of runtime divide-by-zero (" + context + "):\n" + stderr
-        );
-        assertTrue(
-                RUNTIME_DIV_ZERO_PATTERN.matcher(normalized).find(),
-                () -> "Expected divide-by-zero diagnostic on stderr (" + context + "), got:\n"
-                        + stderr
-        );
-    }
-
-    public static void assertNoJavaFiles(Path dir) {
-        if (!Files.exists(dir)) {
-            return;
-        }
-        try (Stream<Path> walk = Files.walk(dir)) {
-            List<Path> found = walk
-                    .filter(Files::isRegularFile)
-                    .filter(p -> p.getFileName().toString().endsWith(".java"))
-                    .toList();
-            assertTrue(found.isEmpty(), () -> "Expected zero .java files in " + dir + ", found: " + found);
-        } catch (IOException e) {
-            fail("Failed to inspect directory " + dir, e);
-        }
-    }
-
-    public static void assertSourceErrorOnBuildAndRun(Path cobolFile, Path workDir) {
-        try {
-            Files.createDirectories(workDir);
-        } catch (IOException e) {
-            fail("Failed to create working directory " + workDir, e);
-        }
-        Path outDir = workDir.resolve("out");
-        ProcessResult buildRes = build(cobolFile, outDir, workDir);
-        assertNotEquals(
-                0,
-                buildRes.exitCode(),
-                () -> "Expected non-zero exit from cblang build for invalid source " + cobolFile.getFileName()
-                        + "\nstdout:\n" + buildRes.stdout()
-                        + "\nstderr:\n" + buildRes.stderr()
-        );
-        assertHasFormattedError(buildRes.stderr());
-        assertNoUnhandledJavaCrash(buildRes.stderr());
-        assertNoJavaFiles(outDir);
-
-        ProcessResult runRes = runClean(cobolFile, workDir);
-        assertNotEquals(
-                0,
-                runRes.exitCode(),
-                () -> "Expected non-zero exit from cblang run for invalid source " + cobolFile.getFileName()
-                        + "\nstdout:\n" + runRes.stdout()
-                        + "\nstderr:\n" + runRes.stderr()
-        );
-        assertHasFormattedError(runRes.stderr());
-        assertNoUnhandledJavaCrash(runRes.stderr());
-    }
-
-    public static void assertFieldType(String javaSource, String camelFieldName, String typeRegex) {
-        Pattern pattern = Pattern.compile(
-                "(?m)^\\s*(?:(?:private|protected|public)\\s+)?" + typeRegex
-                        + "\\s+" + Pattern.quote(camelFieldName) + "\\b"
-        );
-        assertTrue(
-                pattern.matcher(javaSource).find(),
-                () -> "Expected field '" + camelFieldName + "' with type matching /" + typeRegex
-                        + "/ in generated Java:\n" + javaSource
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // Resource & File Helpers
-    // -------------------------------------------------------------------------
-
-    public static Path copyResource(String resourcePath, Path targetDir) {
-        String normalized = resourcePath.startsWith("/") ? resourcePath : "/" + resourcePath;
-        String fileName = Path.of(normalized).getFileName().toString();
-        Path target = targetDir.resolve(fileName);
-        try (InputStream in = CblangCliHarness.class.getResourceAsStream(normalized)) {
-            assertTrue(in != null, () -> "Missing test resource on classpath: " + normalized);
-            Files.createDirectories(targetDir);
-            Files.write(target, in.readAllBytes());
-            return target;
-        } catch (IOException e) {
-            return fail("Failed to copy resource " + normalized + " to " + target, e);
-        }
-    }
-
-    public static Path writeCobol(Path dir, String fileName, String content) {
-        Path file = dir.resolve(fileName);
-        try {
-            Files.createDirectories(file.getParent());
-            Files.writeString(file, content, StandardCharsets.UTF_8);
-            return file;
-        } catch (IOException e) {
-            return fail("Failed to write COBOL file " + file, e);
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Fixed-Format COBOL Line Builders (1-based columns: 1-6 seq, 7 ind, 8-11 A, 12-72 B, 73+ ID)
-    // -------------------------------------------------------------------------
-
-    public static String areaA(String text) {
-        if (text.length() > 65) {
-            throw new IllegalArgumentException(
-                    "Area A line exceeds column 72 (length=" + (7 + text.length()) + "): " + text
-            );
-        }
-        return "       " + text;
-    }
-
-    public static String areaB(String text) {
-        if (text.length() > 61) {
-            throw new IllegalArgumentException(
-                    "Area B line exceeds column 72 (length=" + (11 + text.length()) + "): " + text
-            );
-        }
-        return "           " + text;
-    }
-
-    public static String atCol(int col1Based, String text) {
-        if (col1Based < 1) {
-            throw new IllegalArgumentException("Column must be >= 1, got: " + col1Based);
-        }
-        return " ".repeat(col1Based - 1) + text;
-    }
-
-    public static String comment(String text) {
-        return text.isEmpty() ? "      *" : "      * " + text;
-    }
-
-    public static String pageComment(String text) {
-        return text.isEmpty() ? "      /" : "      / " + text;
-    }
-
-    public static String debugLine(String text) {
-        return text.isEmpty() ? "      D" : "      D " + text;
-    }
-
-    public static String debugLineLower(String text) {
-        return text.isEmpty() ? "      d" : "      d " + text;
-    }
-
-    public static String cont(String text) {
-        if (text.length() > 61) {
-            throw new IllegalArgumentException(
-                    "Continuation Area B line exceeds column 72 (length=" + (11 + text.length()) + "): " + text
-            );
-        }
-        return "      -    " + text;
-    }
-
-    public static String withSeqAndId(String seq6, char indicator, String codeCols8To72, String id8) {
-        if (seq6.length() != 6) {
-            throw new IllegalArgumentException("Sequence area must be 6 chars, got: '" + seq6 + "'");
-        }
-        if (codeCols8To72.length() > 65) {
-            throw new IllegalArgumentException(
-                    "Code area (cols 8-72) exceeds 65 chars (len=" + codeCols8To72.length() + "): " + codeCols8To72
-            );
-        }
-        String paddedCode = codeCols8To72 + " ".repeat(65 - codeCols8To72.length());
-        return seq6 + indicator + paddedCode + id8;
-    }
-
-    public static String withSeqAndIdAreaA(String seq6, String textAreaA, String id8) {
-        return withSeqAndId(seq6, ' ', textAreaA, id8);
-    }
-
-    public static String withSeqAndIdAreaB(String seq6, String textAreaB, String id8) {
-        if (textAreaB.length() > 61) {
-            throw new IllegalArgumentException(
-                    "Area B text exceeds 61 chars (len=" + textAreaB.length() + "): " + textAreaB
-            );
-        }
-        return withSeqAndId(seq6, ' ', "    " + textAreaB, id8);
-    }
-
-    public static String lines(String... ls) {
-        return String.join("\n", ls) + "\n";
-    }
-
-    public static String minimalProgram(String programId, String... procLines) {
-        List<String> all = new ArrayList<>();
-        all.add(areaA("IDENTIFICATION DIVISION."));
-        all.add(areaA("PROGRAM-ID. " + programId + "."));
-        all.add(areaA("PROCEDURE DIVISION."));
-        all.addAll(List.of(procLines));
-        return String.join("\n", all) + "\n";
-    }
-
-    public static String programWithData(String programId, List<String> dataLines, List<String> procLines) {
-        List<String> all = new ArrayList<>();
-        all.add(areaA("IDENTIFICATION DIVISION."));
-        all.add(areaA("PROGRAM-ID. " + programId + "."));
-        all.add(areaA("DATA DIVISION."));
-        all.add(areaA("WORKING-STORAGE SECTION."));
-        all.addAll(dataLines);
-        all.add(areaA("PROCEDURE DIVISION."));
-        all.addAll(procLines);
-        return String.join("\n", all) + "\n";
-    }
-
-    // -------------------------------------------------------------------------
-    // Internal Filesystem Utilities
-    // -------------------------------------------------------------------------
-
-    private static Set<String> snapshotTree(Path root) {
-        Set<String> entries = new TreeSet<>();
-        if (!Files.exists(root)) {
-            return entries;
-        }
-        try (Stream<Path> walk = Files.walk(root)) {
-            walk.forEach(p -> {
-                String rel = root.relativize(p).toString();
-                if (!rel.isEmpty()) {
-                    entries.add(rel);
-                }
-            });
-        } catch (IOException e) {
-            fail("Failed to snapshot directory " + root, e);
-        }
-        return entries;
-    }
-
-    public static void deleteQuietly(Path root) {
-        if (!Files.exists(root)) {
-            return;
-        }
-        try (Stream<Path> walk = Files.walk(root)) {
-            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException ignored) {
-                    // Best-effort cleanup of test-created isolated temp directory.
-                }
-            });
-        } catch (IOException ignored) {
-            // Best-effort cleanup.
-        }
-    }
+  }
 }

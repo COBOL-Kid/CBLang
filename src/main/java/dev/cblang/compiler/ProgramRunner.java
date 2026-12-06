@@ -15,220 +15,221 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class ProgramRunner {
-    private static final int STREAM_BUFFER_SIZE = 8192;
-    private static final long TERMINATION_WAIT_SECONDS = 5L;
-    private static final long READER_JOIN_TIMEOUT_MILLIS = 1_000L;
+  private static final int STREAM_BUFFER_SIZE = 8192;
+  private static final long TERMINATION_WAIT_SECONDS = 5L;
+  private static final long READER_JOIN_TIMEOUT_MILLIS = 1_000L;
 
-    private ProgramRunner() {}
+  private ProgramRunner() {}
 
-    public static int run(Path classesDir, String className) throws IOException {
-        ProcessBuilder pb = createProcessBuilder(classesDir, className);
-        pb.inheritIO();
-        Process process = pb.start();
-        try {
-            return process.waitFor();
-        } catch (InterruptedException e) {
-            terminateProcess(process);
-            Thread.currentThread().interrupt();
-            throw interruptedIo(className, e);
-        } catch (Throwable t) {
-            terminateProcess(process);
-            throw t;
+  public static int run(Path classesDir, String className) throws IOException {
+    ProcessBuilder pb = createProcessBuilder(classesDir, className);
+    pb.inheritIO();
+    Process process = pb.start();
+    try {
+      return process.waitFor();
+    } catch (InterruptedException e) {
+      terminateProcess(process);
+      Thread.currentThread().interrupt();
+      throw interruptedIo(className, e);
+    } catch (Throwable t) {
+      terminateProcess(process);
+      throw t;
+    }
+  }
+
+  public static int run(Path classesDir, String className, PrintStream out, PrintStream err)
+      throws IOException {
+    Objects.requireNonNull(out, "out");
+    Objects.requireNonNull(err, "err");
+    return runStreaming(classesDir, className, out, err);
+  }
+
+  public static RunResult runCapturing(Path classesDir, String className) throws IOException {
+    ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
+    ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
+    int exitCode = runStreaming(classesDir, className, stdoutBuf, stderrBuf);
+    return new RunResult(
+        exitCode,
+        stdoutBuf.toString(StandardCharsets.UTF_8),
+        stderrBuf.toString(StandardCharsets.UTF_8));
+  }
+
+  static Path resolveJavaExecutable(String javaHome, String osName) {
+    if (javaHome == null || javaHome.isBlank()) {
+      throw new IllegalStateException("System property 'java.home' is not set");
+    }
+    // Use startsWith("win") with Locale.ROOT; "Darwin" contains "win" and Turkish locale breaks
+    // "I".
+    boolean isWindows = osName != null && osName.toLowerCase(Locale.ROOT).startsWith("win");
+    return Path.of(javaHome, "bin", isWindows ? "java.exe" : "java");
+  }
+
+  static void validateClassName(String className) {
+    Objects.requireNonNull(className, "className");
+    if (className.isBlank()) {
+      throw new IllegalArgumentException("className must not be blank");
+    }
+    int start = 0;
+    while (true) {
+      int dot = className.indexOf('.', start);
+      int end = (dot == -1) ? className.length() : dot;
+      if (!JavaSourceCompiler.isValidIdentifierSegment(className, start, end)) {
+        throw new IllegalArgumentException("Invalid Java class name: '" + className + "'");
+      }
+      if (dot == -1) {
+        if (JavaSourceCompiler.RESTRICTED_TYPE_NAMES.contains(className.substring(start, end))) {
+          throw new IllegalArgumentException("Invalid Java class name: '" + className + "'");
         }
+        break;
+      }
+      start = dot + 1;
+    }
+  }
+
+  private static ProcessBuilder createProcessBuilder(Path classesDir, String className) {
+    Objects.requireNonNull(classesDir, "classesDir");
+    validateClassName(className);
+
+    Path normalizedDir = classesDir.toAbsolutePath().normalize();
+    if (!Files.isDirectory(normalizedDir)) {
+      throw new IllegalArgumentException(
+          "classesDir does not exist or is not a directory: " + classesDir);
     }
 
-    public static int run(Path classesDir, String className, PrintStream out, PrintStream err)
-            throws IOException {
-        Objects.requireNonNull(out, "out");
-        Objects.requireNonNull(err, "err");
-        return runStreaming(classesDir, className, out, err);
-    }
+    Path javaBin =
+        resolveJavaExecutable(System.getProperty("java.home"), System.getProperty("os.name", ""));
+    ProcessBuilder pb =
+        new ProcessBuilder(
+            javaBin.toString(),
+            "-Dstdout.encoding=UTF-8",
+            "-Dstderr.encoding=UTF-8",
+            "-cp",
+            normalizedDir.toString(),
+            className);
+    pb.environment().remove("CLASSPATH");
+    return pb;
+  }
 
-    public static RunResult runCapturing(Path classesDir, String className) throws IOException {
-        ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
-        ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
-        int exitCode = runStreaming(classesDir, className, stdoutBuf, stderrBuf);
-        return new RunResult(
-                exitCode,
-                stdoutBuf.toString(StandardCharsets.UTF_8),
-                stderrBuf.toString(StandardCharsets.UTF_8));
-    }
+  private static int runStreaming(
+      Path classesDir, String className, OutputStream stdoutTarget, OutputStream stderrTarget)
+      throws IOException {
+    ProcessBuilder pb = createProcessBuilder(classesDir, className);
+    Process process = pb.start();
+    Thread stdoutThread = null;
+    Thread stderrThread = null;
+    try {
+      // Close child stdin immediately so a child reading System.in sees EOF instead of hanging.
+      try {
+        process.getOutputStream().close();
+      } catch (IOException ignored) {
+        // Child may have already exited.
+      }
 
-    static Path resolveJavaExecutable(String javaHome, String osName) {
-        if (javaHome == null || javaHome.isBlank()) {
-            throw new IllegalStateException("System property 'java.home' is not set");
+      AtomicReference<Throwable> streamFailure = new AtomicReference<>();
+      stdoutThread =
+          startPumpThread(
+              "cblang-stdout-reader", process.getInputStream(), stdoutTarget, streamFailure);
+      stderrThread =
+          startPumpThread(
+              "cblang-stderr-reader", process.getErrorStream(), stderrTarget, streamFailure);
+
+      int exitCode = process.waitFor();
+      stdoutThread.join();
+      stderrThread.join();
+
+      Throwable failure = streamFailure.get();
+      if (failure != null) {
+        if (failure instanceof IOException ioe) {
+          throw ioe;
         }
-        // Use startsWith("win") with Locale.ROOT; "Darwin" contains "win" and Turkish locale breaks "I".
-        boolean isWindows = osName != null && osName.toLowerCase(Locale.ROOT).startsWith("win");
-        return Path.of(javaHome, "bin", isWindows ? "java.exe" : "java");
-    }
-
-    static void validateClassName(String className) {
-        Objects.requireNonNull(className, "className");
-        if (className.isBlank()) {
-            throw new IllegalArgumentException("className must not be blank");
+        if (failure instanceof RuntimeException re) {
+          throw re;
         }
-        int start = 0;
-        while (true) {
-            int dot = className.indexOf('.', start);
-            int end = (dot == -1) ? className.length() : dot;
-            if (!JavaSourceCompiler.isValidIdentifierSegment(className, start, end)) {
-                throw new IllegalArgumentException("Invalid Java class name: '" + className + "'");
-            }
-            if (dot == -1) {
-                if (JavaSourceCompiler.RESTRICTED_TYPE_NAMES.contains(className.substring(start, end))) {
-                    throw new IllegalArgumentException("Invalid Java class name: '" + className + "'");
-                }
-                break;
-            }
-            start = dot + 1;
+        if (failure instanceof Error error) {
+          throw error;
         }
-    }
+        throw new RuntimeException(failure);
+      }
 
-    private static ProcessBuilder createProcessBuilder(Path classesDir, String className) {
-        Objects.requireNonNull(classesDir, "classesDir");
-        validateClassName(className);
-
-        Path normalizedDir = classesDir.toAbsolutePath().normalize();
-        if (!Files.isDirectory(normalizedDir)) {
-            throw new IllegalArgumentException(
-                    "classesDir does not exist or is not a directory: " + classesDir);
-        }
-
-        Path javaBin = resolveJavaExecutable(
-                System.getProperty("java.home"),
-                System.getProperty("os.name", ""));
-        ProcessBuilder pb = new ProcessBuilder(
-                javaBin.toString(),
-                "-Dstdout.encoding=UTF-8",
-                "-Dstderr.encoding=UTF-8",
-                "-cp",
-                normalizedDir.toString(),
-                className);
-        pb.environment().remove("CLASSPATH");
-        return pb;
-    }
-
-    private static int runStreaming(
-            Path classesDir, String className, OutputStream stdoutTarget, OutputStream stderrTarget)
-            throws IOException {
-        ProcessBuilder pb = createProcessBuilder(classesDir, className);
-        Process process = pb.start();
-        Thread stdoutThread = null;
-        Thread stderrThread = null;
-        try {
-            // Close child stdin immediately so a child reading System.in sees EOF instead of hanging.
-            try {
-                process.getOutputStream().close();
-            } catch (IOException ignored) {
-                // Child may have already exited.
-            }
-
-            AtomicReference<Throwable> streamFailure = new AtomicReference<>();
-            stdoutThread = startPumpThread(
-                    "cblang-stdout-reader", process.getInputStream(), stdoutTarget, streamFailure);
-            stderrThread = startPumpThread(
-                    "cblang-stderr-reader", process.getErrorStream(), stderrTarget, streamFailure);
-
-            int exitCode = process.waitFor();
-            stdoutThread.join();
-            stderrThread.join();
-
-            Throwable failure = streamFailure.get();
-            if (failure != null) {
-                if (failure instanceof IOException ioe) {
-                    throw ioe;
-                }
-                if (failure instanceof RuntimeException re) {
-                    throw re;
-                }
-                if (failure instanceof Error error) {
-                    throw error;
-                }
-                throw new RuntimeException(failure);
-            }
-
-            stdoutTarget.flush();
-            stderrTarget.flush();
-            return exitCode;
-        } catch (InterruptedException e) {
-            cleanupChildAndReaders(process, stdoutThread, stderrThread);
-            Thread.currentThread().interrupt();
-            throw interruptedIo(className, e);
-        } catch (Throwable t) {
-            if (process.isAlive()) {
-                cleanupChildAndReaders(process, stdoutThread, stderrThread);
-            } else {
-                stopReader(stdoutThread);
-                stopReader(stderrThread);
-            }
-            throw t;
-        }
-    }
-
-    private static Thread startPumpThread(
-            String name,
-            InputStream in,
-            OutputStream out,
-            AtomicReference<Throwable> streamFailure) {
-        return Thread.ofPlatform()
-                .daemon(true)
-                .name(name)
-                .start(() -> {
-                    byte[] buffer = new byte[STREAM_BUFFER_SIZE];
-                    try (InputStream source = in) {
-                        int read;
-                        while ((read = source.read(buffer)) != -1) {
-                            out.write(buffer, 0, read);
-                        }
-                    } catch (Throwable t) {
-                        streamFailure.compareAndSet(null, t);
-                    }
-                });
-    }
-
-    private static void cleanupChildAndReaders(
-            Process process, Thread stdoutThread, Thread stderrThread) {
-        terminateProcess(process);
+      stdoutTarget.flush();
+      stderrTarget.flush();
+      return exitCode;
+    } catch (InterruptedException e) {
+      cleanupChildAndReaders(process, stdoutThread, stderrThread);
+      Thread.currentThread().interrupt();
+      throw interruptedIo(className, e);
+    } catch (Throwable t) {
+      if (process.isAlive()) {
+        cleanupChildAndReaders(process, stdoutThread, stderrThread);
+      } else {
         stopReader(stdoutThread);
         stopReader(stderrThread);
+      }
+      throw t;
     }
+  }
 
-    private static void terminateProcess(Process process) {
-        process.destroyForcibly();
-        boolean interrupted = false;
-        try {
-            process.waitFor(TERMINATION_WAIT_SECONDS, TimeUnit.SECONDS);
-        } catch (InterruptedException ignored) {
-            interrupted = true;
-        } finally {
-            if (interrupted) {
-                Thread.currentThread().interrupt();
+  private static Thread startPumpThread(
+      String name, InputStream in, OutputStream out, AtomicReference<Throwable> streamFailure) {
+    return Thread.ofPlatform()
+        .daemon(true)
+        .name(name)
+        .start(() -> {
+          byte[] buffer = new byte[STREAM_BUFFER_SIZE];
+          try (InputStream source = in) {
+            int read;
+            while ((read = source.read(buffer)) != -1) {
+              out.write(buffer, 0, read);
             }
-        }
-    }
+          } catch (Throwable t) {
+            streamFailure.compareAndSet(null, t);
+          }
+        });
+  }
 
-    private static void stopReader(Thread reader) {
-        if (reader == null || !reader.isAlive()) {
-            return;
-        }
-        reader.interrupt();
-        boolean interrupted = false;
-        try {
-            reader.join(READER_JOIN_TIMEOUT_MILLIS);
-        } catch (InterruptedException ignored) {
-            interrupted = true;
-        } finally {
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
-        }
-    }
+  private static void cleanupChildAndReaders(
+      Process process, Thread stdoutThread, Thread stderrThread) {
+    terminateProcess(process);
+    stopReader(stdoutThread);
+    stopReader(stderrThread);
+  }
 
-    private static InterruptedIOException interruptedIo(String className, InterruptedException cause) {
-        InterruptedIOException ioException =
-                new InterruptedIOException("Interrupted while running Java class '" + className + "'");
-        ioException.initCause(cause);
-        return ioException;
+  private static void terminateProcess(Process process) {
+    process.destroyForcibly();
+    boolean interrupted = false;
+    try {
+      process.waitFor(TERMINATION_WAIT_SECONDS, TimeUnit.SECONDS);
+    } catch (InterruptedException ignored) {
+      interrupted = true;
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
+  }
+
+  private static void stopReader(Thread reader) {
+    if (reader == null || !reader.isAlive()) {
+      return;
+    }
+    reader.interrupt();
+    boolean interrupted = false;
+    try {
+      reader.join(READER_JOIN_TIMEOUT_MILLIS);
+    } catch (InterruptedException ignored) {
+      interrupted = true;
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  private static InterruptedIOException interruptedIo(
+      String className, InterruptedException cause) {
+    InterruptedIOException ioException =
+        new InterruptedIOException("Interrupted while running Java class '" + className + "'");
+    ioException.initCause(cause);
+    return ioException;
+  }
 }

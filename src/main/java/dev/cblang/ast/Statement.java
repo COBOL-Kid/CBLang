@@ -2,8 +2,8 @@ package dev.cblang.ast;
 
 import dev.cblang.diagnostic.SourceSpan;
 
-public sealed interface Statement permits
-        DisplayStmt,
+public sealed interface Statement
+    permits DisplayStmt,
         MoveStmt,
         AddStmt,
         SubtractStmt,
@@ -12,5 +12,5 @@ public sealed interface Statement permits
         ComputeStmt,
         IfStmt,
         StopRunStmt {
-    SourceSpan span();
+  SourceSpan span();
 }

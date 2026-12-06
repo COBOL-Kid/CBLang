@@ -15,413 +15,495 @@ import org.junit.jupiter.api.Test;
 
 class AstModelTest {
 
-    private static final SourceSpan SPAN = new SourceSpan("test.cbl", 1, 8, 1, 20);
+  private static final SourceSpan SPAN = new SourceSpan("test.cbl", 1, 8, 1, 20);
 
-    @Test
-    void picClauseHelpersAndValidation() {
-        PicClause alphaNum = new PicClause("X(20)", DataCategory.ALPHANUMERIC, false, 20, 0, SPAN);
-        assertEquals(20, alphaNum.totalDigits());
-        assertEquals(20, alphaNum.length());
+  @Test
+  void picClauseHelpersAndValidation() {
+    PicClause alphaNum = new PicClause("X(20)", DataCategory.ALPHANUMERIC, false, 20, 0, SPAN);
+    assertEquals(20, alphaNum.totalDigits());
+    assertEquals(20, alphaNum.length());
 
-        PicClause alpha = new PicClause("A(5)", DataCategory.ALPHABETIC, false, 5, 0, SPAN);
-        assertEquals(5, alpha.totalDigits());
-        assertEquals(5, alpha.length());
+    PicClause alpha = new PicClause("A(5)", DataCategory.ALPHABETIC, false, 5, 0, SPAN);
+    assertEquals(5, alpha.totalDigits());
+    assertEquals(5, alpha.length());
 
-        PicClause int18 = new PicClause("9(18)", DataCategory.NUMERIC, false, 18, 0, SPAN);
-        assertEquals(18, int18.totalDigits());
-        assertEquals(18, int18.length());
+    PicClause int18 = new PicClause("9(18)", DataCategory.NUMERIC, false, 18, 0, SPAN);
+    assertEquals(18, int18.totalDigits());
+    assertEquals(18, int18.length());
 
-        PicClause signedDec = new PicClause("S9(5)V9(2)", DataCategory.NUMERIC, true, 5, 2, SPAN);
-        assertEquals(7, signedDec.totalDigits());
-        assertEquals(7, signedDec.length());
-        assertTrue(signedDec.signed());
+    PicClause signedDec = new PicClause("S9(5)V9(2)", DataCategory.NUMERIC, true, 5, 2, SPAN);
+    assertEquals(7, signedDec.totalDigits());
+    assertEquals(7, signedDec.length());
+    assertTrue(signedDec.signed());
 
-        PicClause fracOnly = new PicClause("V9(2)", DataCategory.NUMERIC, false, 0, 2, SPAN);
-        assertEquals(2, fracOnly.totalDigits());
-        assertEquals(2, fracOnly.length());
+    PicClause fracOnly = new PicClause("V9(2)", DataCategory.NUMERIC, false, 0, 2, SPAN);
+    assertEquals(2, fracOnly.totalDigits());
+    assertEquals(2, fracOnly.length());
 
-        assertThrows(IllegalArgumentException.class,
-                () -> new PicClause("9", DataCategory.NUMERIC, false, -1, 1, SPAN));
-        assertThrows(IllegalArgumentException.class,
-                () -> new PicClause("9", DataCategory.NUMERIC, false, 1, -1, SPAN));
-        assertThrows(IllegalArgumentException.class,
-                () -> new PicClause("9", DataCategory.NUMERIC, false, 0, 0, SPAN));
-        assertThrows(IllegalArgumentException.class,
-                () -> new PicClause("9", DataCategory.NUMERIC, false, Integer.MAX_VALUE, 1, SPAN));
-        assertThrows(IllegalArgumentException.class,
-                () -> new PicClause("X(5)", DataCategory.ALPHANUMERIC, true, 5, 0, SPAN));
-        assertThrows(IllegalArgumentException.class,
-                () -> new PicClause("X(5)", DataCategory.ALPHANUMERIC, false, 5, 1, SPAN));
-        assertThrows(IllegalArgumentException.class,
-                () -> new PicClause("A(5)", DataCategory.ALPHABETIC, true, 5, 0, SPAN));
-        assertThrows(IllegalArgumentException.class,
-                () -> new PicClause("A(5)", DataCategory.ALPHABETIC, false, 5, 1, SPAN));
-        assertThrows(IllegalArgumentException.class,
-                () -> new PicClause("   ", DataCategory.NUMERIC, false, 1, 0, SPAN));
-        assertThrows(NullPointerException.class,
-                () -> new PicClause(null, DataCategory.NUMERIC, false, 1, 0, SPAN));
-        assertThrows(NullPointerException.class,
-                () -> new PicClause("9", null, false, 1, 0, SPAN));
-        assertThrows(NullPointerException.class,
-                () -> new PicClause("9", DataCategory.NUMERIC, false, 1, 0, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new PicClause("9", DataCategory.NUMERIC, false, -1, 1, SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new PicClause("9", DataCategory.NUMERIC, false, 1, -1, SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new PicClause("9", DataCategory.NUMERIC, false, 0, 0, SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new PicClause("9", DataCategory.NUMERIC, false, Integer.MAX_VALUE, 1, SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new PicClause("X(5)", DataCategory.ALPHANUMERIC, true, 5, 0, SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new PicClause("X(5)", DataCategory.ALPHANUMERIC, false, 5, 1, SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new PicClause("A(5)", DataCategory.ALPHABETIC, true, 5, 0, SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new PicClause("A(5)", DataCategory.ALPHABETIC, false, 5, 1, SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new PicClause("   ", DataCategory.NUMERIC, false, 1, 0, SPAN));
+    assertThrows(
+        NullPointerException.class,
+        () -> new PicClause(null, DataCategory.NUMERIC, false, 1, 0, SPAN));
+    assertThrows(NullPointerException.class, () -> new PicClause("9", null, false, 1, 0, SPAN));
+    assertThrows(
+        NullPointerException.class,
+        () -> new PicClause("9", DataCategory.NUMERIC, false, 1, 0, null));
+  }
+
+  @Test
+  void numericLiteralParsingAndInvariants() {
+    NumericLiteral plusDec = NumericLiteral.of("+12.34", SPAN);
+    assertEquals("+12.34", plusDec.raw());
+    assertEquals(new BigDecimal("12.34"), plusDec.value());
+    assertEquals("12.34", plusDec.value().toPlainString());
+    assertFalse(plusDec.isNegative());
+    assertEquals(SPAN, plusDec.span());
+
+    NumericLiteral negDec = NumericLiteral.of("-0.5", SPAN);
+    assertEquals("-0.5", negDec.value().toPlainString());
+    assertTrue(negDec.isNegative());
+
+    NumericLiteral leadDot = NumericLiteral.of(".5", SPAN);
+    assertEquals("0.5", leadDot.value().toPlainString());
+    assertFalse(leadDot.isNegative());
+
+    NumericLiteral negLeadDot = NumericLiteral.of("-.5", SPAN);
+    assertEquals("-0.5", negLeadDot.value().toPlainString());
+    assertTrue(negLeadDot.isNegative());
+
+    NumericLiteral posLeadDot = NumericLiteral.of("+.5", SPAN);
+    assertEquals("0.5", posLeadDot.value().toPlainString());
+    assertFalse(posLeadDot.isNegative());
+
+    NumericLiteral padded = NumericLiteral.of("0042", SPAN);
+    assertEquals("0042", padded.raw());
+    assertEquals("42", padded.value().toPlainString());
+    assertFalse(padded.isNegative());
+
+    NumericLiteral negZero = NumericLiteral.of("-0", SPAN);
+    assertEquals("0", negZero.value().toPlainString());
+    assertFalse(negZero.isNegative());
+
+    NumericLiteral negZeroDec = NumericLiteral.of("-0.00", SPAN);
+    assertEquals("0.00", negZeroDec.value().toPlainString());
+    assertFalse(negZeroDec.isNegative());
+
+    String big25 = "1234567890123456789012345";
+    NumericLiteral bigLit = NumericLiteral.of(big25, SPAN);
+    assertEquals(big25, bigLit.value().toPlainString());
+    assertFalse(bigLit.isNegative());
+
+    for (String invalid : List.of("", " ", "abc", "12.", ".", "-", "+", "1e5", " 42")) {
+      assertThrows(IllegalArgumentException.class, () -> NumericLiteral.of(invalid, SPAN), invalid);
     }
+    assertThrows(
+        IllegalArgumentException.class, () -> new NumericLiteral("5", BigDecimal.TEN, SPAN));
+    assertThrows(NullPointerException.class, () -> NumericLiteral.of(null, SPAN));
+    assertThrows(NullPointerException.class, () -> NumericLiteral.of("42", null));
+    assertThrows(NullPointerException.class, () -> new NumericLiteral("5", null, SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new NumericLiteral("5", BigDecimal.valueOf(5), null));
+  }
 
-    @Test
-    void numericLiteralParsingAndInvariants() {
-        NumericLiteral plusDec = NumericLiteral.of("+12.34", SPAN);
-        assertEquals("+12.34", plusDec.raw());
-        assertEquals(new BigDecimal("12.34"), plusDec.value());
-        assertEquals("12.34", plusDec.value().toPlainString());
-        assertFalse(plusDec.isNegative());
-        assertEquals(SPAN, plusDec.span());
+  @Test
+  void nullabilityContracts() {
+    DataItem comp1 = new DataItem(77, "WS-FLOAT", null, Usage.COMP_1, null, SPAN);
+    assertNull(comp1.pic());
+    assertNull(comp1.initialValue());
 
-        NumericLiteral negDec = NumericLiteral.of("-0.5", SPAN);
-        assertEquals("-0.5", negDec.value().toPlainString());
-        assertTrue(negDec.isNegative());
+    PicClause pic = new PicClause("9(4)", DataCategory.NUMERIC, false, 4, 0, SPAN);
+    DataItem noValue = new DataItem(1, "WS-COUNT", pic, Usage.DISPLAY, null, SPAN);
+    assertEquals(pic, noValue.pic());
+    assertNull(noValue.initialValue());
 
-        NumericLiteral leadDot = NumericLiteral.of(".5", SPAN);
-        assertEquals("0.5", leadDot.value().toPlainString());
-        assertFalse(leadDot.isNegative());
+    IdentifierRef a = new IdentifierRef("A", SPAN);
+    IdentifierRef b = new IdentifierRef("B", SPAN);
+    DivideStmt noRem = new DivideStmt(a, DivideForm.INTO, List.of(b), List.of(), null, SPAN);
+    assertNull(noRem.remainderTarget());
 
-        NumericLiteral negLeadDot = NumericLiteral.of("-.5", SPAN);
-        assertEquals("-0.5", negLeadDot.value().toPlainString());
-        assertTrue(negLeadDot.isNegative());
+    StringLiteral emptyStr = new StringLiteral("", SPAN);
+    assertEquals("", emptyStr.value());
 
-        NumericLiteral posLeadDot = NumericLiteral.of("+.5", SPAN);
-        assertEquals("0.5", posLeadDot.value().toPlainString());
-        assertFalse(posLeadDot.isNegative());
+    Program recoveryProg = new Program("", SPAN, List.of(), List.of(), SPAN);
+    assertEquals("", recoveryProg.programId());
 
-        NumericLiteral padded = NumericLiteral.of("0042", SPAN);
-        assertEquals("0042", padded.raw());
-        assertEquals("42", padded.value().toPlainString());
-        assertFalse(padded.isNegative());
+    assertThrows(
+        NullPointerException.class, () -> new Program(null, SPAN, List.of(), List.of(), SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new Program("P", null, List.of(), List.of(), SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new Program("P", SPAN, List.of(), List.of(), null));
+    assertThrows(
+        NullPointerException.class, () -> new DataItem(1, null, pic, Usage.DISPLAY, null, SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new DataItem(1, "  ", pic, Usage.DISPLAY, null, SPAN));
+    assertThrows(NullPointerException.class, () -> new DataItem(1, "WS-A", pic, null, null, SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new DataItem(1, "WS-A", pic, Usage.DISPLAY, null, null));
+    assertThrows(NullPointerException.class, () -> new IdentifierRef(null, SPAN));
+    assertThrows(IllegalArgumentException.class, () -> new IdentifierRef(" ", SPAN));
+    assertThrows(NullPointerException.class, () -> new IdentifierRef("WS-A", null));
+    assertThrows(NullPointerException.class, () -> new StringLiteral(null, SPAN));
+    assertThrows(NullPointerException.class, () -> new FigurativeLiteral(null, SPAN));
+    assertThrows(NullPointerException.class, () -> new OperandExpr(null, SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new UnaryExpr(null, new OperandExpr(a, SPAN), SPAN));
+    assertThrows(
+        NullPointerException.class,
+        () -> new BinaryExpr(new OperandExpr(a, SPAN), null, new OperandExpr(b, SPAN), SPAN));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            new ComparisonCondition(
+                new OperandExpr(a, SPAN), null, false, new OperandExpr(b, SPAN), SPAN));
+    assertThrows(NullPointerException.class, () -> new NotCondition(null, SPAN));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            new LogicalCondition(
+                null,
+                LogicalOp.AND,
+                new ComparisonCondition(
+                    new OperandExpr(a, SPAN),
+                    ComparisonOp.EQ,
+                    false,
+                    new OperandExpr(b, SPAN),
+                    SPAN),
+                SPAN));
+    assertThrows(NullPointerException.class, () -> new MoveStmt(null, List.of(a), SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new MultiplyStmt(null, List.of(a), List.of(), SPAN));
+    assertThrows(
+        NullPointerException.class,
+        () -> new DivideStmt(a, null, List.of(b), List.of(), null, SPAN));
+    assertThrows(NullPointerException.class, () -> new ComputeStmt(List.of(a), null, SPAN));
+    assertThrows(NullPointerException.class, () -> new IfStmt(null, List.of(), List.of(), SPAN));
+    assertThrows(NullPointerException.class, () -> new StopRunStmt(null));
+  }
 
-        NumericLiteral negZero = NumericLiteral.of("-0", SPAN);
-        assertEquals("0", negZero.value().toPlainString());
-        assertFalse(negZero.isNegative());
+  @Test
+  void defensiveImmutabilityOfListFields() {
+    IdentifierRef a = new IdentifierRef("A", SPAN);
+    IdentifierRef b = new IdentifierRef("B", SPAN);
+    IdentifierRef c = new IdentifierRef("C", SPAN);
+    StopRunStmt stop = new StopRunStmt(SPAN);
+    DataItem item = new DataItem(77, "A", null, Usage.COMP_2, null, SPAN);
+    Expr expr = new OperandExpr(a, SPAN);
+    Condition cond = new ComparisonCondition(expr, ComparisonOp.EQ, false, expr, SPAN);
 
-        NumericLiteral negZeroDec = NumericLiteral.of("-0.00", SPAN);
-        assertEquals("0.00", negZeroDec.value().toPlainString());
-        assertFalse(negZeroDec.isNegative());
+    ArrayList<DataItem> items = new ArrayList<>(List.of(item));
+    ArrayList<Statement> stmts = new ArrayList<>(List.of(stop));
+    Program program = new Program("TEST", SPAN, items, stmts, SPAN);
+    items.clear();
+    stmts.clear();
+    assertEquals(1, program.workingStorage().size());
+    assertEquals(1, program.statements().size());
+    assertThrows(UnsupportedOperationException.class, () -> program.workingStorage().add(item));
+    assertThrows(UnsupportedOperationException.class, () -> program.statements().add(stop));
 
-        String big25 = "1234567890123456789012345";
-        NumericLiteral bigLit = NumericLiteral.of(big25, SPAN);
-        assertEquals(big25, bigLit.value().toPlainString());
-        assertFalse(bigLit.isNegative());
+    ArrayList<Operand> ops1 = new ArrayList<>(List.of(a));
+    ArrayList<Operand> ops2 = new ArrayList<>(List.of(b));
+    ArrayList<IdentifierRef> targets = new ArrayList<>(List.of(c));
+    ArrayList<Statement> thenStmts = new ArrayList<>(List.of(stop));
+    ArrayList<Statement> elseStmts = new ArrayList<>(List.of(stop));
 
-        for (String invalid : List.of("", " ", "abc", "12.", ".", "-", "+", "1e5", " 42")) {
-            assertThrows(IllegalArgumentException.class, () -> NumericLiteral.of(invalid, SPAN), invalid);
-        }
-        assertThrows(IllegalArgumentException.class,
-                () -> new NumericLiteral("5", BigDecimal.TEN, SPAN));
-        assertThrows(NullPointerException.class, () -> NumericLiteral.of(null, SPAN));
-        assertThrows(NullPointerException.class, () -> NumericLiteral.of("42", null));
-        assertThrows(NullPointerException.class, () -> new NumericLiteral("5", null, SPAN));
-        assertThrows(NullPointerException.class, () -> new NumericLiteral("5", BigDecimal.valueOf(5), null));
-    }
+    DisplayStmt display = new DisplayStmt(ops1, false, SPAN);
+    MoveStmt move = new MoveStmt(a, targets, SPAN);
+    AddStmt add = new AddStmt(ops1, ops2, targets, SPAN);
+    SubtractStmt sub = new SubtractStmt(ops1, ops2, targets, SPAN);
+    MultiplyStmt mul = new MultiplyStmt(a, ops2, targets, SPAN);
+    DivideStmt div = new DivideStmt(a, DivideForm.BY, ops2, targets, null, SPAN);
+    ComputeStmt compute = new ComputeStmt(targets, expr, SPAN);
+    IfStmt ifStmt = new IfStmt(cond, thenStmts, elseStmts, SPAN);
 
-    @Test
-    void nullabilityContracts() {
-        DataItem comp1 = new DataItem(77, "WS-FLOAT", null, Usage.COMP_1, null, SPAN);
-        assertNull(comp1.pic());
-        assertNull(comp1.initialValue());
+    ops1.clear();
+    ops2.clear();
+    targets.clear();
+    thenStmts.clear();
+    elseStmts.clear();
 
-        PicClause pic = new PicClause("9(4)", DataCategory.NUMERIC, false, 4, 0, SPAN);
-        DataItem noValue = new DataItem(1, "WS-COUNT", pic, Usage.DISPLAY, null, SPAN);
-        assertEquals(pic, noValue.pic());
-        assertNull(noValue.initialValue());
+    assertEquals(1, display.operands().size());
+    assertEquals(1, move.targets().size());
+    assertEquals(1, add.addends().size());
+    assertEquals(1, add.toOperands().size());
+    assertEquals(1, add.givingTargets().size());
+    assertEquals(1, sub.subtrahends().size());
+    assertEquals(1, sub.fromOperands().size());
+    assertEquals(1, sub.givingTargets().size());
+    assertEquals(1, mul.byOperands().size());
+    assertEquals(1, mul.givingTargets().size());
+    assertEquals(1, div.secondOperands().size());
+    assertEquals(1, div.givingTargets().size());
+    assertEquals(1, compute.targets().size());
+    assertEquals(1, ifStmt.thenBranch().size());
+    assertEquals(1, ifStmt.elseBranch().size());
 
-        IdentifierRef a = new IdentifierRef("A", SPAN);
-        IdentifierRef b = new IdentifierRef("B", SPAN);
-        DivideStmt noRem = new DivideStmt(a, DivideForm.INTO, List.of(b), List.of(), null, SPAN);
-        assertNull(noRem.remainderTarget());
+    assertThrows(UnsupportedOperationException.class, () -> display.operands().clear());
+    assertThrows(UnsupportedOperationException.class, () -> move.targets().clear());
+    assertThrows(UnsupportedOperationException.class, () -> add.addends().clear());
+    assertThrows(UnsupportedOperationException.class, () -> add.toOperands().clear());
+    assertThrows(UnsupportedOperationException.class, () -> add.givingTargets().clear());
+    assertThrows(UnsupportedOperationException.class, () -> sub.subtrahends().clear());
+    assertThrows(UnsupportedOperationException.class, () -> sub.fromOperands().clear());
+    assertThrows(UnsupportedOperationException.class, () -> sub.givingTargets().clear());
+    assertThrows(UnsupportedOperationException.class, () -> mul.byOperands().clear());
+    assertThrows(UnsupportedOperationException.class, () -> mul.givingTargets().clear());
+    assertThrows(UnsupportedOperationException.class, () -> div.secondOperands().clear());
+    assertThrows(UnsupportedOperationException.class, () -> div.givingTargets().clear());
+    assertThrows(UnsupportedOperationException.class, () -> compute.targets().clear());
+    assertThrows(UnsupportedOperationException.class, () -> ifStmt.thenBranch().clear());
+    assertThrows(UnsupportedOperationException.class, () -> ifStmt.elseBranch().clear());
 
-        StringLiteral emptyStr = new StringLiteral("", SPAN);
-        assertEquals("", emptyStr.value());
+    List<Operand> nullOpList = Arrays.asList(a, null);
+    List<IdentifierRef> nullTargetList = Arrays.asList(c, null);
+    List<Statement> nullStmtList = Arrays.asList(stop, null);
+    List<DataItem> nullItemList = Arrays.asList(item, null);
 
-        Program recoveryProg = new Program("", SPAN, List.of(), List.of(), SPAN);
-        assertEquals("", recoveryProg.programId());
+    assertThrows(NullPointerException.class, () -> new Program("P", SPAN, null, List.of(), SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new Program("P", SPAN, nullItemList, List.of(), SPAN));
+    assertThrows(NullPointerException.class, () -> new Program("P", SPAN, List.of(), null, SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new Program("P", SPAN, List.of(), nullStmtList, SPAN));
+    assertThrows(NullPointerException.class, () -> new DisplayStmt(null, false, SPAN));
+    assertThrows(NullPointerException.class, () -> new DisplayStmt(nullOpList, false, SPAN));
+    assertThrows(NullPointerException.class, () -> new MoveStmt(a, null, SPAN));
+    assertThrows(NullPointerException.class, () -> new MoveStmt(a, nullTargetList, SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new AddStmt(nullOpList, List.of(), List.of(), SPAN));
+    assertThrows(NullPointerException.class, () -> new AddStmt(List.of(a), null, List.of(), SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new AddStmt(List.of(a), List.of(), nullTargetList, SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new SubtractStmt(null, List.of(b), List.of(), SPAN));
+    assertThrows(
+        NullPointerException.class,
+        () -> new SubtractStmt(List.of(a), nullOpList, List.of(), SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new SubtractStmt(List.of(a), List.of(b), null, SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new MultiplyStmt(a, nullOpList, List.of(), SPAN));
+    assertThrows(
+        NullPointerException.class, () -> new MultiplyStmt(a, List.of(b), nullTargetList, SPAN));
+    assertThrows(
+        NullPointerException.class,
+        () -> new DivideStmt(a, DivideForm.INTO, null, List.of(), null, SPAN));
+    assertThrows(
+        NullPointerException.class,
+        () -> new DivideStmt(a, DivideForm.INTO, List.of(b), nullTargetList, null, SPAN));
+    assertThrows(NullPointerException.class, () -> new ComputeStmt(nullTargetList, expr, SPAN));
+    assertThrows(NullPointerException.class, () -> new IfStmt(cond, nullStmtList, List.of(), SPAN));
+    assertThrows(NullPointerException.class, () -> new IfStmt(cond, List.of(), null, SPAN));
+  }
 
-        assertThrows(NullPointerException.class, () -> new Program(null, SPAN, List.of(), List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new Program("P", null, List.of(), List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new Program("P", SPAN, List.of(), List.of(), null));
-        assertThrows(NullPointerException.class, () -> new DataItem(1, null, pic, Usage.DISPLAY, null, SPAN));
-        assertThrows(IllegalArgumentException.class, () -> new DataItem(1, "  ", pic, Usage.DISPLAY, null, SPAN));
-        assertThrows(NullPointerException.class, () -> new DataItem(1, "WS-A", pic, null, null, SPAN));
-        assertThrows(NullPointerException.class, () -> new DataItem(1, "WS-A", pic, Usage.DISPLAY, null, null));
-        assertThrows(NullPointerException.class, () -> new IdentifierRef(null, SPAN));
-        assertThrows(IllegalArgumentException.class, () -> new IdentifierRef(" ", SPAN));
-        assertThrows(NullPointerException.class, () -> new IdentifierRef("WS-A", null));
-        assertThrows(NullPointerException.class, () -> new StringLiteral(null, SPAN));
-        assertThrows(NullPointerException.class, () -> new FigurativeLiteral(null, SPAN));
-        assertThrows(NullPointerException.class, () -> new OperandExpr(null, SPAN));
-        assertThrows(NullPointerException.class, () -> new UnaryExpr(null, new OperandExpr(a, SPAN), SPAN));
-        assertThrows(NullPointerException.class, () -> new BinaryExpr(new OperandExpr(a, SPAN), null, new OperandExpr(b, SPAN), SPAN));
-        assertThrows(NullPointerException.class, () -> new ComparisonCondition(new OperandExpr(a, SPAN), null, false, new OperandExpr(b, SPAN), SPAN));
-        assertThrows(NullPointerException.class, () -> new NotCondition(null, SPAN));
-        assertThrows(NullPointerException.class, () -> new LogicalCondition(null, LogicalOp.AND, new ComparisonCondition(new OperandExpr(a, SPAN), ComparisonOp.EQ, false, new OperandExpr(b, SPAN), SPAN), SPAN));
-        assertThrows(NullPointerException.class, () -> new MoveStmt(null, List.of(a), SPAN));
-        assertThrows(NullPointerException.class, () -> new MultiplyStmt(null, List.of(a), List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new DivideStmt(a, null, List.of(b), List.of(), null, SPAN));
-        assertThrows(NullPointerException.class, () -> new ComputeStmt(List.of(a), null, SPAN));
-        assertThrows(NullPointerException.class, () -> new IfStmt(null, List.of(), List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new StopRunStmt(null));
-    }
+  @Test
+  void exhaustiveSwitchOverOperandAndLiteral() {
+    List<Literal> literals =
+        List.of(
+            NumericLiteral.of("42", SPAN),
+            new StringLiteral("HELLO", SPAN),
+            new FigurativeLiteral(FigurativeKind.SPACE, SPAN),
+            new FigurativeLiteral(FigurativeKind.ZERO, SPAN));
 
-    @Test
-    void defensiveImmutabilityOfListFields() {
-        IdentifierRef a = new IdentifierRef("A", SPAN);
-        IdentifierRef b = new IdentifierRef("B", SPAN);
-        IdentifierRef c = new IdentifierRef("C", SPAN);
-        StopRunStmt stop = new StopRunStmt(SPAN);
-        DataItem item = new DataItem(77, "A", null, Usage.COMP_2, null, SPAN);
-        Expr expr = new OperandExpr(a, SPAN);
-        Condition cond = new ComparisonCondition(expr, ComparisonOp.EQ, false, expr, SPAN);
-
-        ArrayList<DataItem> items = new ArrayList<>(List.of(item));
-        ArrayList<Statement> stmts = new ArrayList<>(List.of(stop));
-        Program program = new Program("TEST", SPAN, items, stmts, SPAN);
-        items.clear();
-        stmts.clear();
-        assertEquals(1, program.workingStorage().size());
-        assertEquals(1, program.statements().size());
-        assertThrows(UnsupportedOperationException.class, () -> program.workingStorage().add(item));
-        assertThrows(UnsupportedOperationException.class, () -> program.statements().add(stop));
-
-        ArrayList<Operand> ops1 = new ArrayList<>(List.of(a));
-        ArrayList<Operand> ops2 = new ArrayList<>(List.of(b));
-        ArrayList<IdentifierRef> targets = new ArrayList<>(List.of(c));
-        ArrayList<Statement> thenStmts = new ArrayList<>(List.of(stop));
-        ArrayList<Statement> elseStmts = new ArrayList<>(List.of(stop));
-
-        DisplayStmt display = new DisplayStmt(ops1, false, SPAN);
-        MoveStmt move = new MoveStmt(a, targets, SPAN);
-        AddStmt add = new AddStmt(ops1, ops2, targets, SPAN);
-        SubtractStmt sub = new SubtractStmt(ops1, ops2, targets, SPAN);
-        MultiplyStmt mul = new MultiplyStmt(a, ops2, targets, SPAN);
-        DivideStmt div = new DivideStmt(a, DivideForm.BY, ops2, targets, null, SPAN);
-        ComputeStmt compute = new ComputeStmt(targets, expr, SPAN);
-        IfStmt ifStmt = new IfStmt(cond, thenStmts, elseStmts, SPAN);
-
-        ops1.clear();
-        ops2.clear();
-        targets.clear();
-        thenStmts.clear();
-        elseStmts.clear();
-
-        assertEquals(1, display.operands().size());
-        assertEquals(1, move.targets().size());
-        assertEquals(1, add.addends().size());
-        assertEquals(1, add.toOperands().size());
-        assertEquals(1, add.givingTargets().size());
-        assertEquals(1, sub.subtrahends().size());
-        assertEquals(1, sub.fromOperands().size());
-        assertEquals(1, sub.givingTargets().size());
-        assertEquals(1, mul.byOperands().size());
-        assertEquals(1, mul.givingTargets().size());
-        assertEquals(1, div.secondOperands().size());
-        assertEquals(1, div.givingTargets().size());
-        assertEquals(1, compute.targets().size());
-        assertEquals(1, ifStmt.thenBranch().size());
-        assertEquals(1, ifStmt.elseBranch().size());
-
-        assertThrows(UnsupportedOperationException.class, () -> display.operands().clear());
-        assertThrows(UnsupportedOperationException.class, () -> move.targets().clear());
-        assertThrows(UnsupportedOperationException.class, () -> add.addends().clear());
-        assertThrows(UnsupportedOperationException.class, () -> add.toOperands().clear());
-        assertThrows(UnsupportedOperationException.class, () -> add.givingTargets().clear());
-        assertThrows(UnsupportedOperationException.class, () -> sub.subtrahends().clear());
-        assertThrows(UnsupportedOperationException.class, () -> sub.fromOperands().clear());
-        assertThrows(UnsupportedOperationException.class, () -> sub.givingTargets().clear());
-        assertThrows(UnsupportedOperationException.class, () -> mul.byOperands().clear());
-        assertThrows(UnsupportedOperationException.class, () -> mul.givingTargets().clear());
-        assertThrows(UnsupportedOperationException.class, () -> div.secondOperands().clear());
-        assertThrows(UnsupportedOperationException.class, () -> div.givingTargets().clear());
-        assertThrows(UnsupportedOperationException.class, () -> compute.targets().clear());
-        assertThrows(UnsupportedOperationException.class, () -> ifStmt.thenBranch().clear());
-        assertThrows(UnsupportedOperationException.class, () -> ifStmt.elseBranch().clear());
-
-        List<Operand> nullOpList = Arrays.asList(a, null);
-        List<IdentifierRef> nullTargetList = Arrays.asList(c, null);
-        List<Statement> nullStmtList = Arrays.asList(stop, null);
-        List<DataItem> nullItemList = Arrays.asList(item, null);
-
-        assertThrows(NullPointerException.class, () -> new Program("P", SPAN, null, List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new Program("P", SPAN, nullItemList, List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new Program("P", SPAN, List.of(), null, SPAN));
-        assertThrows(NullPointerException.class, () -> new Program("P", SPAN, List.of(), nullStmtList, SPAN));
-        assertThrows(NullPointerException.class, () -> new DisplayStmt(null, false, SPAN));
-        assertThrows(NullPointerException.class, () -> new DisplayStmt(nullOpList, false, SPAN));
-        assertThrows(NullPointerException.class, () -> new MoveStmt(a, null, SPAN));
-        assertThrows(NullPointerException.class, () -> new MoveStmt(a, nullTargetList, SPAN));
-        assertThrows(NullPointerException.class, () -> new AddStmt(nullOpList, List.of(), List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new AddStmt(List.of(a), null, List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new AddStmt(List.of(a), List.of(), nullTargetList, SPAN));
-        assertThrows(NullPointerException.class, () -> new SubtractStmt(null, List.of(b), List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new SubtractStmt(List.of(a), nullOpList, List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new SubtractStmt(List.of(a), List.of(b), null, SPAN));
-        assertThrows(NullPointerException.class, () -> new MultiplyStmt(a, nullOpList, List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new MultiplyStmt(a, List.of(b), nullTargetList, SPAN));
-        assertThrows(NullPointerException.class, () -> new DivideStmt(a, DivideForm.INTO, null, List.of(), null, SPAN));
-        assertThrows(NullPointerException.class, () -> new DivideStmt(a, DivideForm.INTO, List.of(b), nullTargetList, null, SPAN));
-        assertThrows(NullPointerException.class, () -> new ComputeStmt(nullTargetList, expr, SPAN));
-        assertThrows(NullPointerException.class, () -> new IfStmt(cond, nullStmtList, List.of(), SPAN));
-        assertThrows(NullPointerException.class, () -> new IfStmt(cond, List.of(), null, SPAN));
-    }
-
-    @Test
-    void exhaustiveSwitchOverOperandAndLiteral() {
-        List<Literal> literals = List.of(
-                NumericLiteral.of("42", SPAN),
-                new StringLiteral("HELLO", SPAN),
-                new FigurativeLiteral(FigurativeKind.SPACE, SPAN),
-                new FigurativeLiteral(FigurativeKind.ZERO, SPAN));
-
-        List<String> litLabels = literals.stream()
-                .map(lit -> switch (lit) {
-                    case NumericLiteral n -> "NUM:" + n.raw();
-                    case StringLiteral s -> "STR:" + s.value();
-                    case FigurativeLiteral f -> "FIG:" + switch (f.kind()) {
-                        case SPACE -> "SPACE";
-                        case ZERO -> "ZERO";
-                    };
+    List<String> litLabels =
+        literals.stream()
+            .map(lit ->
+                switch (lit) {
+                  case NumericLiteral n -> "NUM:" + n.raw();
+                  case StringLiteral s -> "STR:" + s.value();
+                  case FigurativeLiteral f ->
+                      "FIG:"
+                          + switch (f.kind()) {
+                            case SPACE -> "SPACE";
+                            case ZERO -> "ZERO";
+                          };
                 })
-                .toList();
-        assertEquals(List.of("NUM:42", "STR:HELLO", "FIG:SPACE", "FIG:ZERO"), litLabels);
+            .toList();
+    assertEquals(List.of("NUM:42", "STR:HELLO", "FIG:SPACE", "FIG:ZERO"), litLabels);
 
-        List<Operand> operands = List.of(
-                new IdentifierRef("WS-NAME", SPAN),
-                literals.get(0),
-                literals.get(1),
-                literals.get(2));
+    List<Operand> operands =
+        List.of(
+            new IdentifierRef("WS-NAME", SPAN), literals.get(0), literals.get(1), literals.get(2));
 
-        for (Operand op : operands) {
-            assertEquals(SPAN, op.span());
-            String coarse = switch (op) {
-                case IdentifierRef id -> "ID:" + id.name();
-                case Literal l -> "LIT";
-            };
-            String flat = switch (op) {
-                case IdentifierRef id -> "ID:" + id.name();
-                case NumericLiteral n -> "NUM:" + n.raw();
-                case StringLiteral s -> "STR:" + s.value();
-                case FigurativeLiteral f -> "FIG:" + f.kind();
-            };
-            assertFalse(coarse.isEmpty());
-            assertFalse(flat.isEmpty());
-        }
+    for (Operand op : operands) {
+      assertEquals(SPAN, op.span());
+      String coarse =
+          switch (op) {
+            case IdentifierRef id -> "ID:" + id.name();
+            case Literal l -> "LIT";
+          };
+      String flat =
+          switch (op) {
+            case IdentifierRef id -> "ID:" + id.name();
+            case NumericLiteral n -> "NUM:" + n.raw();
+            case StringLiteral s -> "STR:" + s.value();
+            case FigurativeLiteral f -> "FIG:" + f.kind();
+          };
+      assertFalse(coarse.isEmpty());
+      assertFalse(flat.isEmpty());
+    }
+  }
+
+  @Test
+  void exhaustiveSwitchOverExprAndCondition() {
+    Expr base = new OperandExpr(new IdentifierRef("WS-X", SPAN), SPAN);
+    List<Expr> exprs = new ArrayList<>();
+    exprs.add(base);
+    for (UnaryOp op : UnaryOp.values()) {
+      exprs.add(new UnaryExpr(op, base, SPAN));
+    }
+    for (BinaryOp op : BinaryOp.values()) {
+      exprs.add(new BinaryExpr(base, op, base, SPAN));
     }
 
-    @Test
-    void exhaustiveSwitchOverExprAndCondition() {
-        Expr base = new OperandExpr(new IdentifierRef("WS-X", SPAN), SPAN);
-        List<Expr> exprs = new ArrayList<>();
-        exprs.add(base);
-        for (UnaryOp op : UnaryOp.values()) {
-            exprs.add(new UnaryExpr(op, base, SPAN));
-        }
-        for (BinaryOp op : BinaryOp.values()) {
-            exprs.add(new BinaryExpr(base, op, base, SPAN));
-        }
+    for (Expr expr : exprs) {
+      assertEquals(SPAN, expr.span());
+      String tag =
+          switch (expr) {
+            case OperandExpr o -> "OP";
+            case UnaryExpr u -> "UNARY:" + u.op();
+            case BinaryExpr b -> "BIN:" + b.op();
+          };
+      assertFalse(tag.isEmpty());
+    }
+    assertEquals(1 + UnaryOp.values().length + BinaryOp.values().length, exprs.size());
 
-        for (Expr expr : exprs) {
-            assertEquals(SPAN, expr.span());
-            String tag = switch (expr) {
-                case OperandExpr o -> "OP";
-                case UnaryExpr u -> "UNARY:" + u.op();
-                case BinaryExpr b -> "BIN:" + b.op();
-            };
-            assertFalse(tag.isEmpty());
-        }
-        assertEquals(1 + UnaryOp.values().length + BinaryOp.values().length, exprs.size());
-
-        List<Condition> conditions = new ArrayList<>();
-        for (ComparisonOp op : ComparisonOp.values()) {
-            conditions.add(new ComparisonCondition(base, op, false, base, SPAN));
-            conditions.add(new ComparisonCondition(base, op, true, base, SPAN));
-        }
-        Condition first = conditions.get(0);
-        conditions.add(new NotCondition(first, SPAN));
-        for (LogicalOp op : LogicalOp.values()) {
-            conditions.add(new LogicalCondition(first, op, conditions.get(1), SPAN));
-        }
-
-        for (Condition cond : conditions) {
-            assertEquals(SPAN, cond.span());
-            String tag = switch (cond) {
-                case ComparisonCondition c -> (c.negated() ? "NOT_" : "") + c.op();
-                case NotCondition n -> "NOT";
-                case LogicalCondition l -> "LOG:" + l.op();
-            };
-            assertFalse(tag.isEmpty());
-        }
-        assertEquals(ComparisonOp.values().length * 2 + 1 + LogicalOp.values().length, conditions.size());
+    List<Condition> conditions = new ArrayList<>();
+    for (ComparisonOp op : ComparisonOp.values()) {
+      conditions.add(new ComparisonCondition(base, op, false, base, SPAN));
+      conditions.add(new ComparisonCondition(base, op, true, base, SPAN));
+    }
+    Condition first = conditions.get(0);
+    conditions.add(new NotCondition(first, SPAN));
+    for (LogicalOp op : LogicalOp.values()) {
+      conditions.add(new LogicalCondition(first, op, conditions.get(1), SPAN));
     }
 
-    @Test
-    void exhaustiveSwitchOverAllStatements() {
-        IdentifierRef a = new IdentifierRef("WS-A", SPAN);
-        IdentifierRef b = new IdentifierRef("WS-B", SPAN);
-        IdentifierRef c = new IdentifierRef("WS-C", SPAN);
-        IdentifierRef r = new IdentifierRef("WS-R", SPAN);
-        Expr expr = new OperandExpr(a, SPAN);
-        Condition cond = new ComparisonCondition(expr, ComparisonOp.GT, false, expr, SPAN);
-
-        List<DataItem> items = Arrays.stream(Usage.values())
-                .map(u -> new DataItem(
-                        77,
-                        "WS-" + u.name(),
-                        (u == Usage.COMP_1 || u == Usage.COMP_2)
-                                ? null
-                                : new PicClause("9(4)", DataCategory.NUMERIC, false, 4, 0, SPAN),
-                        u,
-                        NumericLiteral.of("0", SPAN),
-                        SPAN))
-                .toList();
-
-        List<Statement> statements = List.of(
-                new DisplayStmt(List.of(a), false, SPAN),
-                new DisplayStmt(List.of(new StringLiteral("HI", SPAN)), true, SPAN),
-                new MoveStmt(NumericLiteral.of("1", SPAN), List.of(a, b), SPAN),
-                new AddStmt(List.of(a), List.of(b), List.of(), SPAN),
-                new AddStmt(List.of(a), List.of(b), List.of(c), SPAN),
-                new SubtractStmt(List.of(a), List.of(b), List.of(), SPAN),
-                new SubtractStmt(List.of(a), List.of(b), List.of(c), SPAN),
-                new MultiplyStmt(a, List.of(b), List.of(), SPAN),
-                new MultiplyStmt(a, List.of(b), List.of(c), SPAN),
-                new DivideStmt(a, DivideForm.INTO, List.of(b), List.of(), null, SPAN),
-                new DivideStmt(a, DivideForm.BY, List.of(b), List.of(c), r, SPAN),
-                new ComputeStmt(List.of(c), expr, SPAN),
-                new IfStmt(cond, List.of(new StopRunStmt(SPAN)), List.of(), SPAN),
-                new IfStmt(cond, List.of(new DisplayStmt(List.of(a), false, SPAN)), List.of(new StopRunStmt(SPAN)), SPAN),
-                new StopRunStmt(SPAN));
-
-        Program program = new Program("ALL-STMTS", SPAN, items, statements, SPAN);
-        assertEquals(Usage.values().length, program.workingStorage().size());
-
-        List<String> kinds = program.statements().stream()
-                .map(stmt -> {
-                    assertEquals(SPAN, stmt.span());
-                    return switch (stmt) {
-                        case DisplayStmt d -> d.noAdvancing() ? "DISPLAY_NO_ADV" : "DISPLAY";
-                        case MoveStmt m -> "MOVE";
-                        case AddStmt s -> s.givingTargets().isEmpty() ? "ADD" : "ADD_GIVING";
-                        case SubtractStmt s -> s.givingTargets().isEmpty() ? "SUB" : "SUB_GIVING";
-                        case MultiplyStmt s -> s.givingTargets().isEmpty() ? "MUL" : "MUL_GIVING";
-                        case DivideStmt d -> "DIV_" + d.form() + (d.remainderTarget() != null ? "_REM" : "");
-                        case ComputeStmt s -> "COMPUTE";
-                        case IfStmt i -> i.elseBranch().isEmpty() ? "IF" : "IF_ELSE";
-                        case StopRunStmt s -> "STOP_RUN";
-                    };
-                })
-                .toList();
-
-        assertEquals(
-                List.of(
-                        "DISPLAY", "DISPLAY_NO_ADV", "MOVE",
-                        "ADD", "ADD_GIVING", "SUB", "SUB_GIVING",
-                        "MUL", "MUL_GIVING", "DIV_INTO", "DIV_BY_REM",
-                        "COMPUTE", "IF", "IF_ELSE", "STOP_RUN"),
-                kinds);
+    for (Condition cond : conditions) {
+      assertEquals(SPAN, cond.span());
+      String tag =
+          switch (cond) {
+            case ComparisonCondition c -> (c.negated() ? "NOT_" : "") + c.op();
+            case NotCondition n -> "NOT";
+            case LogicalCondition l -> "LOG:" + l.op();
+          };
+      assertFalse(tag.isEmpty());
     }
+    assertEquals(
+        ComparisonOp.values().length * 2 + 1 + LogicalOp.values().length, conditions.size());
+  }
+
+  @Test
+  void exhaustiveSwitchOverAllStatements() {
+    IdentifierRef a = new IdentifierRef("WS-A", SPAN);
+    IdentifierRef b = new IdentifierRef("WS-B", SPAN);
+    IdentifierRef c = new IdentifierRef("WS-C", SPAN);
+    IdentifierRef r = new IdentifierRef("WS-R", SPAN);
+    Expr expr = new OperandExpr(a, SPAN);
+    Condition cond = new ComparisonCondition(expr, ComparisonOp.GT, false, expr, SPAN);
+
+    List<DataItem> items =
+        Arrays.stream(Usage.values())
+            .map(u ->
+                new DataItem(
+                    77,
+                    "WS-" + u.name(),
+                    (u == Usage.COMP_1 || u == Usage.COMP_2)
+                        ? null
+                        : new PicClause("9(4)", DataCategory.NUMERIC, false, 4, 0, SPAN),
+                    u,
+                    NumericLiteral.of("0", SPAN),
+                    SPAN))
+            .toList();
+
+    List<Statement> statements =
+        List.of(
+            new DisplayStmt(List.of(a), false, SPAN),
+            new DisplayStmt(List.of(new StringLiteral("HI", SPAN)), true, SPAN),
+            new MoveStmt(NumericLiteral.of("1", SPAN), List.of(a, b), SPAN),
+            new AddStmt(List.of(a), List.of(b), List.of(), SPAN),
+            new AddStmt(List.of(a), List.of(b), List.of(c), SPAN),
+            new SubtractStmt(List.of(a), List.of(b), List.of(), SPAN),
+            new SubtractStmt(List.of(a), List.of(b), List.of(c), SPAN),
+            new MultiplyStmt(a, List.of(b), List.of(), SPAN),
+            new MultiplyStmt(a, List.of(b), List.of(c), SPAN),
+            new DivideStmt(a, DivideForm.INTO, List.of(b), List.of(), null, SPAN),
+            new DivideStmt(a, DivideForm.BY, List.of(b), List.of(c), r, SPAN),
+            new ComputeStmt(List.of(c), expr, SPAN),
+            new IfStmt(cond, List.of(new StopRunStmt(SPAN)), List.of(), SPAN),
+            new IfStmt(
+                cond,
+                List.of(new DisplayStmt(List.of(a), false, SPAN)),
+                List.of(new StopRunStmt(SPAN)),
+                SPAN),
+            new StopRunStmt(SPAN));
+
+    Program program = new Program("ALL-STMTS", SPAN, items, statements, SPAN);
+    assertEquals(Usage.values().length, program.workingStorage().size());
+
+    List<String> kinds =
+        program.statements().stream()
+            .map(stmt -> {
+              assertEquals(SPAN, stmt.span());
+              return switch (stmt) {
+                case DisplayStmt d -> d.noAdvancing() ? "DISPLAY_NO_ADV" : "DISPLAY";
+                case MoveStmt m -> "MOVE";
+                case AddStmt s -> s.givingTargets().isEmpty() ? "ADD" : "ADD_GIVING";
+                case SubtractStmt s -> s.givingTargets().isEmpty() ? "SUB" : "SUB_GIVING";
+                case MultiplyStmt s -> s.givingTargets().isEmpty() ? "MUL" : "MUL_GIVING";
+                case DivideStmt d ->
+                    "DIV_" + d.form() + (d.remainderTarget() != null ? "_REM" : "");
+                case ComputeStmt s -> "COMPUTE";
+                case IfStmt i -> i.elseBranch().isEmpty() ? "IF" : "IF_ELSE";
+                case StopRunStmt s -> "STOP_RUN";
+              };
+            })
+            .toList();
+
+    assertEquals(
+        List.of(
+            "DISPLAY",
+            "DISPLAY_NO_ADV",
+            "MOVE",
+            "ADD",
+            "ADD_GIVING",
+            "SUB",
+            "SUB_GIVING",
+            "MUL",
+            "MUL_GIVING",
+            "DIV_INTO",
+            "DIV_BY_REM",
+            "COMPUTE",
+            "IF",
+            "IF_ELSE",
+            "STOP_RUN"),
+        kinds);
+  }
 }

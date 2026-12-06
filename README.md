@@ -81,6 +81,19 @@ javac out/HelloWorld.java && java -cp out HelloWorld
 ./gradlew e2eTest
 ```
 
+### Formatting & Static Analysis
+
+```bash
+# Format Java sources (Google Java Format: 2-space indent, 100-char line length)
+./gradlew spotlessApply
+
+# Verify Java formatting (also runs automatically via ./gradlew check)
+./gradlew spotlessCheck
+
+# Run JetBrains Qodana Community for JVM using qodana.yaml (requires Docker; outputs to build/qodana/results)
+./gradlew qodanaScan
+```
+
 ## High-Level Roadmap
 
 - **Phase 1 — MVP Transpiler & Runner *(Implemented)***

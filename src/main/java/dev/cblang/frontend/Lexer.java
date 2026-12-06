@@ -9,405 +9,408 @@ import java.util.Map;
 import java.util.Objects;
 
 public final class Lexer {
-    private static final Map<String, TokenType> KEYWORDS = Map.ofEntries(
-            // Structure (10)
-            Map.entry("IDENTIFICATION", TokenType.IDENTIFICATION),
-            Map.entry("ENVIRONMENT", TokenType.ENVIRONMENT),
-            Map.entry("DATA", TokenType.DATA),
-            Map.entry("PROCEDURE", TokenType.PROCEDURE),
-            Map.entry("DIVISION", TokenType.DIVISION),
-            Map.entry("SECTION", TokenType.SECTION),
-            Map.entry("PROGRAM-ID", TokenType.PROGRAM_ID),
-            Map.entry("WORKING-STORAGE", TokenType.WORKING_STORAGE),
-            Map.entry("CONFIGURATION", TokenType.CONFIGURATION),
-            Map.entry("INPUT-OUTPUT", TokenType.INPUT_OUTPUT),
-            // Data / Usage / Value (13)
-            Map.entry("PIC", TokenType.PIC),
-            Map.entry("PICTURE", TokenType.PICTURE),
-            Map.entry("IS", TokenType.IS),
-            Map.entry("USAGE", TokenType.USAGE),
-            Map.entry("DISPLAY", TokenType.DISPLAY),
-            Map.entry("COMP", TokenType.COMP),
-            Map.entry("COMP-1", TokenType.COMP_1),
-            Map.entry("COMP-2", TokenType.COMP_2),
-            Map.entry("COMP-3", TokenType.COMP_3),
-            Map.entry("COMP-4", TokenType.COMP_4),
-            Map.entry("BINARY", TokenType.BINARY),
-            Map.entry("PACKED-DECIMAL", TokenType.PACKED_DECIMAL),
-            Map.entry("VALUE", TokenType.VALUE),
-            // Figurative (5)
-            Map.entry("SPACE", TokenType.SPACE),
-            Map.entry("SPACES", TokenType.SPACES),
-            Map.entry("ZERO", TokenType.ZERO),
-            Map.entry("ZEROS", TokenType.ZEROS),
-            Map.entry("ZEROES", TokenType.ZEROES),
-            // Statements / Clauses (21)
-            Map.entry("WITH", TokenType.WITH),
-            Map.entry("NO", TokenType.NO),
-            Map.entry("ADVANCING", TokenType.ADVANCING),
-            Map.entry("MOVE", TokenType.MOVE),
-            Map.entry("TO", TokenType.TO),
-            Map.entry("ADD", TokenType.ADD),
-            Map.entry("GIVING", TokenType.GIVING),
-            Map.entry("SUBTRACT", TokenType.SUBTRACT),
-            Map.entry("FROM", TokenType.FROM),
-            Map.entry("MULTIPLY", TokenType.MULTIPLY),
-            Map.entry("BY", TokenType.BY),
-            Map.entry("DIVIDE", TokenType.DIVIDE),
-            Map.entry("INTO", TokenType.INTO),
-            Map.entry("REMAINDER", TokenType.REMAINDER),
-            Map.entry("COMPUTE", TokenType.COMPUTE),
-            Map.entry("IF", TokenType.IF),
-            Map.entry("THEN", TokenType.THEN),
-            Map.entry("ELSE", TokenType.ELSE),
-            Map.entry("END-IF", TokenType.END_IF),
-            Map.entry("STOP", TokenType.STOP),
-            Map.entry("RUN", TokenType.RUN),
-            // Relational / Logical (7)
-            Map.entry("EQUAL", TokenType.EQUAL),
-            Map.entry("GREATER", TokenType.GREATER),
-            Map.entry("THAN", TokenType.THAN),
-            Map.entry("LESS", TokenType.LESS),
-            Map.entry("OR", TokenType.OR),
-            Map.entry("AND", TokenType.AND),
-            Map.entry("NOT", TokenType.NOT));
+  private static final Map<String, TokenType> KEYWORDS =
+      Map.ofEntries(
+          // Structure (10)
+          Map.entry("IDENTIFICATION", TokenType.IDENTIFICATION),
+          Map.entry("ENVIRONMENT", TokenType.ENVIRONMENT),
+          Map.entry("DATA", TokenType.DATA),
+          Map.entry("PROCEDURE", TokenType.PROCEDURE),
+          Map.entry("DIVISION", TokenType.DIVISION),
+          Map.entry("SECTION", TokenType.SECTION),
+          Map.entry("PROGRAM-ID", TokenType.PROGRAM_ID),
+          Map.entry("WORKING-STORAGE", TokenType.WORKING_STORAGE),
+          Map.entry("CONFIGURATION", TokenType.CONFIGURATION),
+          Map.entry("INPUT-OUTPUT", TokenType.INPUT_OUTPUT),
+          // Data / Usage / Value (13)
+          Map.entry("PIC", TokenType.PIC),
+          Map.entry("PICTURE", TokenType.PICTURE),
+          Map.entry("IS", TokenType.IS),
+          Map.entry("USAGE", TokenType.USAGE),
+          Map.entry("DISPLAY", TokenType.DISPLAY),
+          Map.entry("COMP", TokenType.COMP),
+          Map.entry("COMP-1", TokenType.COMP_1),
+          Map.entry("COMP-2", TokenType.COMP_2),
+          Map.entry("COMP-3", TokenType.COMP_3),
+          Map.entry("COMP-4", TokenType.COMP_4),
+          Map.entry("BINARY", TokenType.BINARY),
+          Map.entry("PACKED-DECIMAL", TokenType.PACKED_DECIMAL),
+          Map.entry("VALUE", TokenType.VALUE),
+          // Figurative (5)
+          Map.entry("SPACE", TokenType.SPACE),
+          Map.entry("SPACES", TokenType.SPACES),
+          Map.entry("ZERO", TokenType.ZERO),
+          Map.entry("ZEROS", TokenType.ZEROS),
+          Map.entry("ZEROES", TokenType.ZEROES),
+          // Statements / Clauses (21)
+          Map.entry("WITH", TokenType.WITH),
+          Map.entry("NO", TokenType.NO),
+          Map.entry("ADVANCING", TokenType.ADVANCING),
+          Map.entry("MOVE", TokenType.MOVE),
+          Map.entry("TO", TokenType.TO),
+          Map.entry("ADD", TokenType.ADD),
+          Map.entry("GIVING", TokenType.GIVING),
+          Map.entry("SUBTRACT", TokenType.SUBTRACT),
+          Map.entry("FROM", TokenType.FROM),
+          Map.entry("MULTIPLY", TokenType.MULTIPLY),
+          Map.entry("BY", TokenType.BY),
+          Map.entry("DIVIDE", TokenType.DIVIDE),
+          Map.entry("INTO", TokenType.INTO),
+          Map.entry("REMAINDER", TokenType.REMAINDER),
+          Map.entry("COMPUTE", TokenType.COMPUTE),
+          Map.entry("IF", TokenType.IF),
+          Map.entry("THEN", TokenType.THEN),
+          Map.entry("ELSE", TokenType.ELSE),
+          Map.entry("END-IF", TokenType.END_IF),
+          Map.entry("STOP", TokenType.STOP),
+          Map.entry("RUN", TokenType.RUN),
+          // Relational / Logical (7)
+          Map.entry("EQUAL", TokenType.EQUAL),
+          Map.entry("GREATER", TokenType.GREATER),
+          Map.entry("THAN", TokenType.THAN),
+          Map.entry("LESS", TokenType.LESS),
+          Map.entry("OR", TokenType.OR),
+          Map.entry("AND", TokenType.AND),
+          Map.entry("NOT", TokenType.NOT));
 
-    private enum PicState {
-        NONE,
-        AFTER_PIC,
-        AFTER_PIC_IS
+  private enum PicState {
+    NONE,
+    AFTER_PIC,
+    AFTER_PIC_IS
+  }
+
+  private final PreprocessedSource source;
+  private final DiagnosticBag diagnostics;
+  private final int length;
+  private final List<Token> tokens = new ArrayList<>();
+  private int pos;
+  private PicState picState = PicState.NONE;
+
+  private Lexer(PreprocessedSource source, DiagnosticBag diagnostics) {
+    this.source = source;
+    this.diagnostics = diagnostics;
+    this.length = source.length();
+  }
+
+  public static List<Token> tokenize(PreprocessedSource source, DiagnosticBag diagnostics) {
+    Objects.requireNonNull(source, "source");
+    Objects.requireNonNull(diagnostics, "diagnostics");
+    return new Lexer(source, diagnostics).scanAll();
+  }
+
+  private List<Token> scanAll() {
+    while (!eof()) {
+      if (picState != PicState.NONE) {
+        scanPicMode();
+        continue;
+      }
+      skipWhitespace();
+      if (eof()) {
+        break;
+      }
+      char ch = peek();
+      if (ch == ',' || ch == ';') {
+        scanSeparator();
+      } else if (isAsciiLetter(ch)) {
+        scanWord();
+      } else if (isAsciiDigit(ch)) {
+        scanNumberOrDigitWord();
+      } else if (ch == '.') {
+        scanDotOrDecimal();
+      } else if (ch == '"' || ch == '\'') {
+        scanString();
+      } else {
+        scanOperatorOrError();
+      }
     }
+    tokens.add(new Token(TokenType.EOF, "", SourceSpan.point(source.eofPosition())));
+    return List.copyOf(tokens);
+  }
 
-    private final PreprocessedSource source;
-    private final DiagnosticBag diagnostics;
-    private final int length;
-    private final List<Token> tokens = new ArrayList<>();
-    private int pos;
-    private PicState picState = PicState.NONE;
-
-    private Lexer(PreprocessedSource source, DiagnosticBag diagnostics) {
-        this.source = source;
-        this.diagnostics = diagnostics;
-        this.length = source.length();
+  private void scanSeparator() {
+    char ch = peek();
+    if (isValidSeparatorAt(pos)) {
+      pos++;
+      return;
     }
+    diagnostics.error(
+        source.positionAt(pos), "Separator '" + ch + "' must be followed by whitespace");
+    pos++;
+  }
 
-    public static List<Token> tokenize(PreprocessedSource source, DiagnosticBag diagnostics) {
-        Objects.requireNonNull(source, "source");
-        Objects.requireNonNull(diagnostics, "diagnostics");
-        return new Lexer(source, diagnostics).scanAll();
+  private void scanWord() {
+    int start = pos;
+    while (!eof() && isWordChar(peek())) {
+      pos++;
     }
-
-    private List<Token> scanAll() {
-        while (!eof()) {
-            if (picState != PicState.NONE) {
-                scanPicMode();
-                continue;
-            }
-            skipWhitespace();
-            if (eof()) {
-                break;
-            }
-            char ch = peek();
-            if (ch == ',' || ch == ';') {
-                scanSeparator();
-            } else if (isAsciiLetter(ch)) {
-                scanWord();
-            } else if (isAsciiDigit(ch)) {
-                scanNumberOrDigitWord();
-            } else if (ch == '.') {
-                scanDotOrDecimal();
-            } else if (ch == '"' || ch == '\'') {
-                scanString();
-            } else {
-                scanOperatorOrError();
-            }
-        }
-        tokens.add(new Token(TokenType.EOF, "", SourceSpan.point(source.eofPosition())));
-        return List.copyOf(tokens);
+    String raw = source.substring(start, pos);
+    if (raw.charAt(raw.length() - 1) == '-') {
+      diagnostics.error(
+          source.positionAt(start),
+          "Invalid identifier '" + raw + "': COBOL words cannot end with '-'");
+      return;
     }
+    TokenType type = KEYWORDS.getOrDefault(raw.toUpperCase(Locale.ROOT), TokenType.IDENT);
+    tokens.add(new Token(type, raw, source.span(start, pos)));
+    if (type == TokenType.PIC || type == TokenType.PICTURE) {
+      picState = PicState.AFTER_PIC;
+    }
+  }
 
-    private void scanSeparator() {
-        char ch = peek();
-        if (isValidSeparatorAt(pos)) {
-            pos++;
-            return;
-        }
+  private void scanNumberOrDigitWord() {
+    int start = pos;
+    while (!eof() && isAsciiDigit(peek())) {
+      pos++;
+    }
+    if (!eof() && (isAsciiLetter(peek()) || peek() == '-')) {
+      while (!eof() && isWordChar(peek())) {
+        pos++;
+      }
+      String raw = source.substring(start, pos);
+      if (raw.charAt(raw.length() - 1) == '-') {
         diagnostics.error(
-                source.positionAt(pos),
-                "Separator '" + ch + "' must be followed by whitespace");
+            source.positionAt(start),
+            "Invalid identifier '" + raw + "': COBOL words cannot end with '-'");
+        return;
+      }
+      if (!containsAsciiLetter(raw)) {
+        diagnostics.error(
+            source.positionAt(start),
+            "Invalid token '"
+                + raw
+                + "': hyphenated COBOL identifiers must contain at least one letter");
+        return;
+      }
+      tokens.add(new Token(TokenType.IDENT, raw, source.span(start, pos)));
+      return;
+    }
+    if (!eof() && peek() == '.' && hasDigitAt(pos + 1)) {
+      pos++;
+      while (!eof() && isAsciiDigit(peek())) {
         pos++;
+      }
+      finishDecimalNumber(start);
+      return;
     }
+    tokens.add(new Token(TokenType.NUMBER, source.substring(start, pos), source.span(start, pos)));
+  }
 
-    private void scanWord() {
-        int start = pos;
-        while (!eof() && isWordChar(peek())) {
-            pos++;
-        }
-        String raw = source.substring(start, pos);
-        if (raw.charAt(raw.length() - 1) == '-') {
-            diagnostics.error(
-                    source.positionAt(start),
-                    "Invalid identifier '" + raw + "': COBOL words cannot end with '-'");
-            return;
-        }
-        TokenType type = KEYWORDS.getOrDefault(raw.toUpperCase(Locale.ROOT), TokenType.IDENT);
-        tokens.add(new Token(type, raw, source.span(start, pos)));
-        if (type == TokenType.PIC || type == TokenType.PICTURE) {
-            picState = PicState.AFTER_PIC;
-        }
-    }
-
-    private void scanNumberOrDigitWord() {
-        int start = pos;
-        while (!eof() && isAsciiDigit(peek())) {
-            pos++;
-        }
-        if (!eof() && (isAsciiLetter(peek()) || peek() == '-')) {
-            while (!eof() && isWordChar(peek())) {
-                pos++;
-            }
-            String raw = source.substring(start, pos);
-            if (raw.charAt(raw.length() - 1) == '-') {
-                diagnostics.error(
-                        source.positionAt(start),
-                        "Invalid identifier '" + raw + "': COBOL words cannot end with '-'");
-                return;
-            }
-            if (!containsAsciiLetter(raw)) {
-                diagnostics.error(
-                        source.positionAt(start),
-                        "Invalid token '" + raw
-                                + "': hyphenated COBOL identifiers must contain at least one letter");
-                return;
-            }
-            tokens.add(new Token(TokenType.IDENT, raw, source.span(start, pos)));
-            return;
-        }
-        if (!eof() && peek() == '.' && hasDigitAt(pos + 1)) {
-            pos++;
-            while (!eof() && isAsciiDigit(peek())) {
-                pos++;
-            }
-            finishDecimalNumber(start);
-            return;
-        }
-        tokens.add(new Token(TokenType.NUMBER, source.substring(start, pos), source.span(start, pos)));
-    }
-
-    private void scanDotOrDecimal() {
-        int start = pos;
-        if (hasDigitAt(pos + 1)) {
-            pos++;
-            while (!eof() && isAsciiDigit(peek())) {
-                pos++;
-            }
-            finishDecimalNumber(start);
-            return;
-        }
+  private void scanDotOrDecimal() {
+    int start = pos;
+    if (hasDigitAt(pos + 1)) {
+      pos++;
+      while (!eof() && isAsciiDigit(peek())) {
         pos++;
-        tokens.add(new Token(TokenType.PERIOD, ".", source.span(start, pos)));
+      }
+      finishDecimalNumber(start);
+      return;
     }
+    pos++;
+    tokens.add(new Token(TokenType.PERIOD, ".", source.span(start, pos)));
+  }
 
-    private void finishDecimalNumber(int start) {
-        if (!eof() && (isAsciiLetter(peek()) || (peek() == '.' && hasDigitAt(pos + 1)))) {
-            // Consume malformed numeric tail while preserving any trailing sentence period.
-            while (!eof() && (isWordChar(peek()) || (peek() == '.' && hasDigitAt(pos + 1)))) {
-                pos++;
-            }
-            String raw = source.substring(start, pos);
-            diagnostics.error(source.positionAt(start), "Invalid numeric literal '" + raw + "'");
-            return;
-        }
-        tokens.add(new Token(TokenType.NUMBER, source.substring(start, pos), source.span(start, pos)));
-    }
-
-    private void scanString() {
-        int start = pos;
-        char quote = peek();
+  private void finishDecimalNumber(int start) {
+    if (!eof() && (isAsciiLetter(peek()) || (peek() == '.' && hasDigitAt(pos + 1)))) {
+      // Consume malformed numeric tail while preserving any trailing sentence period.
+      while (!eof() && (isWordChar(peek()) || (peek() == '.' && hasDigitAt(pos + 1)))) {
         pos++;
-        StringBuilder value = new StringBuilder();
-        while (!eof()) {
-            char ch = peek();
-            if (ch == '\n' || ch == '\r') {
-                break;
-            }
-            if (ch == quote) {
-                if (pos + 1 < length && source.charAt(pos + 1) == quote) {
-                    value.append(quote);
-                    pos += 2;
-                } else {
-                    pos++;
-                    tokens.add(new Token(TokenType.STRING, value.toString(), source.span(start, pos)));
-                    return;
-                }
-            } else {
-                value.append(ch);
-                pos++;
-            }
-        }
-        diagnostics.error(source.positionAt(start), "Unterminated string literal");
+      }
+      String raw = source.substring(start, pos);
+      diagnostics.error(source.positionAt(start), "Invalid numeric literal '" + raw + "'");
+      return;
     }
+    tokens.add(new Token(TokenType.NUMBER, source.substring(start, pos), source.span(start, pos)));
+  }
 
-    private void scanOperatorOrError() {
-        int start = pos;
-        char ch = peek();
-        // Keep '+' and '-' as separate tokens so unary and binary forms stay unambiguous for the parser.
-        switch (ch) {
-            case '+' -> emitSingle(TokenType.PLUS, "+");
-            case '-' -> emitSingle(TokenType.MINUS, "-");
-            case '/' -> emitSingle(TokenType.SLASH, "/");
-            case '=' -> emitSingle(TokenType.EQ, "=");
-            case '(' -> emitSingle(TokenType.LPAREN, "(");
-            case ')' -> emitSingle(TokenType.RPAREN, ")");
-            case '*' -> {
-                if (pos + 1 < length && source.charAt(pos + 1) == '*') {
-                    pos += 2;
-                    tokens.add(new Token(TokenType.STAR_STAR, "**", source.span(start, pos)));
-                } else {
-                    emitSingle(TokenType.STAR, "*");
-                }
-            }
-            case '>' -> {
-                if (pos + 1 < length && source.charAt(pos + 1) == '=') {
-                    pos += 2;
-                    tokens.add(new Token(TokenType.GE, ">=", source.span(start, pos)));
-                } else {
-                    emitSingle(TokenType.GT, ">");
-                }
-            }
-            case '<' -> {
-                if (pos + 1 < length && source.charAt(pos + 1) == '=') {
-                    pos += 2;
-                    tokens.add(new Token(TokenType.LE, "<=", source.span(start, pos)));
-                } else {
-                    emitSingle(TokenType.LT, "<");
-                }
-            }
-            default -> {
-                diagnostics.error(
-                        source.positionAt(start),
-                        "Unexpected character '" + FixedFormatPreprocessor.formatChar(ch) + "'");
-                pos++;
-            }
+  private void scanString() {
+    int start = pos;
+    char quote = peek();
+    pos++;
+    StringBuilder value = new StringBuilder();
+    while (!eof()) {
+      char ch = peek();
+      if (ch == '\n' || ch == '\r') {
+        break;
+      }
+      if (ch == quote) {
+        if (pos + 1 < length && source.charAt(pos + 1) == quote) {
+          value.append(quote);
+          pos += 2;
+        } else {
+          pos++;
+          tokens.add(new Token(TokenType.STRING, value.toString(), source.span(start, pos)));
+          return;
         }
-    }
-
-    private void scanPicMode() {
-        skipWhitespaceAndValidSeparators();
-        if (eof()) {
-            picState = PicState.NONE;
-            return;
-        }
-        if (picState == PicState.AFTER_PIC && matchesOptionalPicIs()) {
-            int start = pos;
-            pos += 2;
-            tokens.add(new Token(TokenType.IS, source.substring(start, pos), source.span(start, pos)));
-            picState = PicState.AFTER_PIC_IS;
-            return;
-        }
-        int start = pos;
-        while (!eof() && !isWhitespace(peek()) && !isValidSeparatorAt(pos)) {
-            pos++;
-        }
-        // Strip at most one trailing sentence period so PERIOD is lexed separately.
-        if (pos > start && source.charAt(pos - 1) == '.') {
-            pos--;
-        }
-        picState = PicState.NONE;
-        if (pos > start) {
-            tokens.add(new Token(TokenType.PIC_STRING, source.substring(start, pos), source.span(start, pos)));
-        }
-    }
-
-    private boolean matchesOptionalPicIs() {
-        if (pos + 1 >= length) {
-            return false;
-        }
-        char c0 = source.charAt(pos);
-        char c1 = source.charAt(pos + 1);
-        if ((c0 != 'I' && c0 != 'i') || (c1 != 'S' && c1 != 's')) {
-            return false;
-        }
-        int after = pos + 2;
-        if (after >= length || isWhitespace(source.charAt(after)) || isValidSeparatorAt(after)) {
-            return true;
-        }
-        if (source.charAt(after) == '.') {
-            int afterDot = after + 1;
-            return afterDot >= length
-                    || isWhitespace(source.charAt(afterDot))
-                    || isValidSeparatorAt(afterDot);
-        }
-        return false;
-    }
-
-    private void emitSingle(TokenType type, String lexeme) {
-        int start = pos;
+      } else {
+        value.append(ch);
         pos++;
-        tokens.add(new Token(type, lexeme, source.span(start, pos)));
+      }
     }
+    diagnostics.error(source.positionAt(start), "Unterminated string literal");
+  }
 
-    private void skipWhitespace() {
-        while (!eof() && isWhitespace(peek())) {
-            pos++;
+  private void scanOperatorOrError() {
+    int start = pos;
+    char ch = peek();
+    // Keep '+' and '-' as separate tokens so unary and binary forms stay unambiguous for the
+    // parser.
+    switch (ch) {
+      case '+' -> emitSingle(TokenType.PLUS, "+");
+      case '-' -> emitSingle(TokenType.MINUS, "-");
+      case '/' -> emitSingle(TokenType.SLASH, "/");
+      case '=' -> emitSingle(TokenType.EQ, "=");
+      case '(' -> emitSingle(TokenType.LPAREN, "(");
+      case ')' -> emitSingle(TokenType.RPAREN, ")");
+      case '*' -> {
+        if (pos + 1 < length && source.charAt(pos + 1) == '*') {
+          pos += 2;
+          tokens.add(new Token(TokenType.STAR_STAR, "**", source.span(start, pos)));
+        } else {
+          emitSingle(TokenType.STAR, "*");
         }
-    }
-
-    private void skipWhitespaceAndValidSeparators() {
-        while (!eof()) {
-            if (isWhitespace(peek()) || isValidSeparatorAt(pos)) {
-                pos++;
-            } else {
-                break;
-            }
+      }
+      case '>' -> {
+        if (pos + 1 < length && source.charAt(pos + 1) == '=') {
+          pos += 2;
+          tokens.add(new Token(TokenType.GE, ">=", source.span(start, pos)));
+        } else {
+          emitSingle(TokenType.GT, ">");
         }
-    }
-
-    private boolean isValidSeparatorAt(int index) {
-        if (index >= length) {
-            return false;
+      }
+      case '<' -> {
+        if (pos + 1 < length && source.charAt(pos + 1) == '=') {
+          pos += 2;
+          tokens.add(new Token(TokenType.LE, "<=", source.span(start, pos)));
+        } else {
+          emitSingle(TokenType.LT, "<");
         }
-        char ch = source.charAt(index);
-        if (ch != ',' && ch != ';') {
-            return false;
-        }
-        return index + 1 >= length || isWhitespace(source.charAt(index + 1));
+      }
+      default -> {
+        diagnostics.error(
+            source.positionAt(start),
+            "Unexpected character '" + FixedFormatPreprocessor.formatChar(ch) + "'");
+        pos++;
+      }
     }
+  }
 
-    private boolean hasDigitAt(int index) {
-        return index < length && isAsciiDigit(source.charAt(index));
+  private void scanPicMode() {
+    skipWhitespaceAndValidSeparators();
+    if (eof()) {
+      picState = PicState.NONE;
+      return;
     }
+    if (picState == PicState.AFTER_PIC && matchesOptionalPicIs()) {
+      int start = pos;
+      pos += 2;
+      tokens.add(new Token(TokenType.IS, source.substring(start, pos), source.span(start, pos)));
+      picState = PicState.AFTER_PIC_IS;
+      return;
+    }
+    int start = pos;
+    while (!eof() && !isWhitespace(peek()) && !isValidSeparatorAt(pos)) {
+      pos++;
+    }
+    // Strip at most one trailing sentence period so PERIOD is lexed separately.
+    if (pos > start && source.charAt(pos - 1) == '.') {
+      pos--;
+    }
+    picState = PicState.NONE;
+    if (pos > start) {
+      tokens.add(
+          new Token(TokenType.PIC_STRING, source.substring(start, pos), source.span(start, pos)));
+    }
+  }
 
-    private boolean eof() {
-        return pos >= length;
+  private boolean matchesOptionalPicIs() {
+    if (pos + 1 >= length) {
+      return false;
     }
+    char c0 = source.charAt(pos);
+    char c1 = source.charAt(pos + 1);
+    if ((c0 != 'I' && c0 != 'i') || (c1 != 'S' && c1 != 's')) {
+      return false;
+    }
+    int after = pos + 2;
+    if (after >= length || isWhitespace(source.charAt(after)) || isValidSeparatorAt(after)) {
+      return true;
+    }
+    if (source.charAt(after) == '.') {
+      int afterDot = after + 1;
+      return afterDot >= length
+          || isWhitespace(source.charAt(afterDot))
+          || isValidSeparatorAt(afterDot);
+    }
+    return false;
+  }
 
-    private char peek() {
-        return source.charAt(pos);
-    }
+  private void emitSingle(TokenType type, String lexeme) {
+    int start = pos;
+    pos++;
+    tokens.add(new Token(type, lexeme, source.span(start, pos)));
+  }
 
-    private static boolean containsAsciiLetter(String text) {
-        for (int i = 0; i < text.length(); i++) {
-            if (isAsciiLetter(text.charAt(i))) {
-                return true;
-            }
-        }
-        return false;
+  private void skipWhitespace() {
+    while (!eof() && isWhitespace(peek())) {
+      pos++;
     }
+  }
 
-    private static boolean isWhitespace(char ch) {
-        return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+  private void skipWhitespaceAndValidSeparators() {
+    while (!eof()) {
+      if (isWhitespace(peek()) || isValidSeparatorAt(pos)) {
+        pos++;
+      } else {
+        break;
+      }
     }
+  }
 
-    private static boolean isAsciiLetter(char ch) {
-        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+  private boolean isValidSeparatorAt(int index) {
+    if (index >= length) {
+      return false;
     }
+    char ch = source.charAt(index);
+    if (ch != ',' && ch != ';') {
+      return false;
+    }
+    return index + 1 >= length || isWhitespace(source.charAt(index + 1));
+  }
 
-    private static boolean isAsciiDigit(char ch) {
-        return ch >= '0' && ch <= '9';
-    }
+  private boolean hasDigitAt(int index) {
+    return index < length && isAsciiDigit(source.charAt(index));
+  }
 
-    private static boolean isWordChar(char ch) {
-        return isAsciiLetter(ch) || isAsciiDigit(ch) || ch == '-';
+  private boolean eof() {
+    return pos >= length;
+  }
+
+  private char peek() {
+    return source.charAt(pos);
+  }
+
+  private static boolean containsAsciiLetter(String text) {
+    for (int i = 0; i < text.length(); i++) {
+      if (isAsciiLetter(text.charAt(i))) {
+        return true;
+      }
     }
+    return false;
+  }
+
+  private static boolean isWhitespace(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+  }
+
+  private static boolean isAsciiLetter(char ch) {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+  }
+
+  private static boolean isAsciiDigit(char ch) {
+    return ch >= '0' && ch <= '9';
+  }
+
+  private static boolean isWordChar(char ch) {
+    return isAsciiLetter(ch) || isAsciiDigit(ch) || ch == '-';
+  }
 }
