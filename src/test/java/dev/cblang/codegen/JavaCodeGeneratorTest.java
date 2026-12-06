@@ -7,14 +7,19 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
 import dev.cblang.ast.DisplayStmt;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.Operand;
+import dev.cblang.ast.PicClause;
 import dev.cblang.ast.Program;
+import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
 import dev.cblang.ast.StringLiteral;
+import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.Usage;
 import dev.cblang.diagnostic.Diagnostic;
 import dev.cblang.diagnostic.DiagnosticBag;
@@ -883,6 +888,121 @@ class JavaCodeGeneratorTest {
                 + "\n"
                 + "Infinity|0.0\n";
         assertEquals(expected2, out2);
+
+        // 3. Surrogate-pair boundary across MAX_STRING_CHUNK (16,000): high surrogate at index 15,999 must not split.
+        String surrogateBoundary = "A".repeat(15_999) + "\uD83D\uDE00" + "B".repeat(50);
+        String escapedSurrogate = CodegenHelpers.escapeJavaString(surrogateBoundary);
+        assertTrue(escapedSurrogate.startsWith("String.join(\"\", "), escapedSurrogate);
+        assertTrue(escapedSurrogate.contains("\\ud83d\\ude00"), "Surrogate pair must stay intact inside one chunk");
+        Program surrogateProg = new Program(
+                "SURROGATE-CHUNK",
+                SPAN,
+                List.of(),
+                List.of(
+                        new DisplayStmt(List.of(new StringLiteral(surrogateBoundary, SPAN)), false, SPAN),
+                        new StopRunStmt(SPAN)),
+                SPAN);
+        DiagnosticBag surBag = new DiagnosticBag();
+        GeneratedJava surGen = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(surrogateProg, surBag));
+        assertFalse(surBag.hasErrors());
+        assertStandaloneInvariants(surGen);
+        assertEquals(surrogateBoundary + "\n", compileAndRun(surGen));
+
+        // 4. BUG-2b: Multi-operand ADD/SUBTRACT <=32 stays inline, >32 & 3,000 operands use flat accumulators
+        //    (O(1) javac AST depth) across BigDecimal & double modes and aliasing multi-target statements.
+        List<Operand> ops32 = new ArrayList<>(32);
+        List<Operand> ops33 = new ArrayList<>(33);
+        List<Operand> ops500 = new ArrayList<>(500);
+        List<Operand> ops3000 = new ArrayList<>(3000);
+        for (int i = 0; i < 3000; i++) {
+            NumericLiteral one = NumericLiteral.of("1", SPAN);
+            if (i < 32) {
+                ops32.add(one);
+            }
+            if (i < 33) {
+                ops33.add(one);
+            }
+            if (i < 500) {
+                ops500.add(one);
+            }
+            ops3000.add(one);
+        }
+        PicClause pic9_6 = new PicClause("9(6)", DataCategory.NUMERIC, false, 6, 0, SPAN);
+        DataItem sum32Item = new DataItem(1, "WS-S32", pic9_6, Usage.DISPLAY, null, SPAN);
+        DataItem sum33Item = new DataItem(1, "WS-S33", pic9_6, Usage.DISPLAY, null, SPAN);
+        DataItem sumA = new DataItem(1, "WS-A", pic9_6, Usage.DISPLAY, NumericLiteral.of("10", SPAN), SPAN);
+        DataItem sumAlias = new DataItem(1, "WS-ALIAS", pic9_6, Usage.DISPLAY, null, SPAN);
+        DataItem sumB = new DataItem(1, "WS-B", pic9_6, Usage.DISPLAY, NumericLiteral.of("5000", SPAN), SPAN);
+        DataItem sumF = new DataItem(1, "WS-F", null, Usage.COMP_2, NumericLiteral.of("0.5", SPAN), SPAN);
+        DataItem sumF2 = new DataItem(1, "WS-F2", null, Usage.COMP_2, null, SPAN);
+
+        // Verify <= 32 stays inline (no accumulator _tmp) on single target, while >32 uses _tmp.
+        Program inline32Prog = new Program(
+                "INLINE-ADD-32",
+                SPAN,
+                List.of(sum32Item),
+                List.of(
+                        new AddStmt(ops32, List.of(new IdentifierRef("WS-S32", SPAN)), List.of(), SPAN),
+                        new DisplayStmt(List.of(new IdentifierRef("WS-S32", SPAN)), false, SPAN),
+                        new StopRunStmt(SPAN)),
+                SPAN);
+        DiagnosticBag b32 = new DiagnosticBag();
+        GeneratedJava gen32 = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(inline32Prog, b32));
+        assertFalse(b32.hasErrors());
+        assertFalse(gen32.sourceCode().contains("_tmp"), "32-operand single-target ADD must remain inline");
+        assertEquals("000032\n", compileAndRun(gen32));
+
+        // 3,000-operand single ADD compiles & runs cleanly with O(1) javac AST depth (no StackOverflowError).
+        Program add3000Prog = new Program(
+                "FLAT-ADD-3000",
+                SPAN,
+                List.of(sum32Item),
+                List.of(
+                        new AddStmt(ops3000, List.of(), List.of(new IdentifierRef("WS-S32", SPAN)), SPAN),
+                        new DisplayStmt(List.of(new IdentifierRef("WS-S32", SPAN)), false, SPAN),
+                        new StopRunStmt(SPAN)),
+                SPAN);
+        DiagnosticBag b3000 = new DiagnosticBag();
+        GeneratedJava gen3000 = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(add3000Prog, b3000));
+        assertFalse(b3000.hasErrors());
+        assertStandaloneInvariants(gen3000);
+        assertTrue(gen3000.sourceCode().contains("_tmp"), ">32-operand ADD must use flat accumulator");
+        assertEquals("003000\n", compileAndRun(gen3000));
+
+        // All 6 flat-accumulator ADD/SUBTRACT forms (BigDecimal & double, TO/FROM/GIVING, aliasing multi-target).
+        List<Operand> aliasingOps33 = new ArrayList<>(ops33);
+        aliasingOps33.set(0, new IdentifierRef("WS-A", SPAN)); // snapshot 10 + 32*1 = 42 -> WS-A=52, WS-ALIAS=42
+        List<Statement> flatStmts = List.of(
+                new AddStmt(ops33, List.of(new IdentifierRef("WS-S33", SPAN)), List.of(), SPAN),
+                new AddStmt(aliasingOps33, List.of(new IdentifierRef("WS-A", SPAN), new IdentifierRef("WS-ALIAS", SPAN)), List.of(), SPAN),
+                new AddStmt(ops500, List.of(), List.of(new IdentifierRef("WS-S32", SPAN)), SPAN),
+                new SubtractStmt(ops500, List.of(new IdentifierRef("WS-B", SPAN)), List.of(), SPAN),
+                new AddStmt(ops500, List.of(new IdentifierRef("WS-F", SPAN)), List.of(), SPAN),
+                new SubtractStmt(ops500, List.of(NumericLiteral.of("1500.5", SPAN)), List.of(new IdentifierRef("WS-F2", SPAN)), SPAN),
+                new DisplayStmt(
+                        List.of(
+                                new IdentifierRef("WS-S33", SPAN), new StringLiteral("|", SPAN),
+                                new IdentifierRef("WS-A", SPAN), new StringLiteral("|", SPAN),
+                                new IdentifierRef("WS-ALIAS", SPAN), new StringLiteral("|", SPAN),
+                                new IdentifierRef("WS-S32", SPAN), new StringLiteral("|", SPAN),
+                                new IdentifierRef("WS-B", SPAN), new StringLiteral("|", SPAN),
+                                new IdentifierRef("WS-F", SPAN), new StringLiteral("|", SPAN),
+                                new IdentifierRef("WS-F2", SPAN)),
+                        false,
+                        SPAN),
+                new StopRunStmt(SPAN));
+        Program flat500Prog = new Program(
+                "FLAT-ARITH-500",
+                SPAN,
+                List.of(sum32Item, sum33Item, sumA, sumAlias, sumB, sumF, sumF2),
+                flatStmts,
+                SPAN);
+        DiagnosticBag b500 = new DiagnosticBag();
+        GeneratedJava gen500 = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(flat500Prog, b500));
+        assertFalse(b500.hasErrors());
+        assertStandaloneInvariants(gen500);
+        assertTrue(gen500.sourceCode().contains("_tmp"), ">32-operand ADD/SUBTRACT must use flat accumulator");
+        assertEquals("000033|000052|000042|000500|004500|500.5|1000.5\n", compileAndRun(gen500));
     }
 
     @Test
@@ -957,6 +1077,7 @@ class JavaCodeGeneratorTest {
         assertFalse(longGen.sourceCode().contains("_cblFixDec"));
         assertFalse(longGen.sourceCode().contains("_cblCmpAlpha"));
         assertEquals("0012\n", compileAndRun(longGen));
+        assertNoUnusedImports(longGen);
 
         // Pure-PIC X program emits zero java.math imports and only _cblFixAlpha / _cblCmpAlpha when used.
         String pureAlpha = programWithWs(
@@ -972,6 +1093,7 @@ class JavaCodeGeneratorTest {
         assertTrue(alphaGen.sourceCode().contains("_cblCmpAlpha"));
         assertFalse(alphaGen.sourceCode().contains("_cblFmtLong"));
         assertEquals("HI    \n", compileAndRun(alphaGen));
+        assertNoUnusedImports(alphaGen);
 
         // Non-** BigDecimal program must not emit _cblPow or MathContext.
         String decNoPow = programWithWs(
@@ -982,6 +1104,7 @@ class JavaCodeGeneratorTest {
         assertFalse(decGen.sourceCode().contains("_cblPow"));
         assertFalse(decGen.sourceCode().contains("MathContext"));
         assertEquals("003.75\n", compileAndRun(decGen));
+        assertNoUnusedImports(decGen);
 
         // Turkish locale (tr-TR) byte-for-byte invariance.
         String richProgram = programWithWs(
@@ -1004,8 +1127,27 @@ class JavaCodeGeneratorTest {
             GeneratedJava trGen = transpile(richProgram);
             assertEquals(usGen, trGen, "Generated Java must be byte-for-byte identical under tr-TR locale");
             assertEquals("hi    0050.7500071.5\n", compileAndRun(trGen));
+            assertNoUnusedImports(trGen);
         } finally {
             Locale.setDefault(prev);
+        }
+    }
+
+    private static void assertNoUnusedImports(GeneratedJava generated) {
+        String src = generated.sourceCode();
+        int classIdx = src.indexOf("public class ");
+        assertTrue(classIdx >= 0, "Missing public class declaration");
+        String header = src.substring(0, classIdx);
+        String body = src.substring(classIdx);
+        for (String line : header.split("\n")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("import ") && trimmed.endsWith(";")) {
+                String fqn = trimmed.substring("import ".length(), trimmed.length() - 1).trim();
+                String simpleName = fqn.substring(fqn.lastIndexOf('.') + 1);
+                assertTrue(
+                        body.contains(simpleName),
+                        () -> "Unused import '" + fqn + "' in " + generated.className() + ":\n" + src);
+            }
         }
     }
 }

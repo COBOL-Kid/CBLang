@@ -580,6 +580,42 @@ class SemanticAnalyzerTest {
                 SPAN);
         SemanticAnalyzer.analyze(levelProg, levelBag);
         assertEquals(2, levelBag.errors().size(), "Only the 2 unsupported-level errors expected: " + levelBag.errors());
+
+        // 4. BUG-1: Oversized numeric (>1,000 digits) & alpha (>1,000,000 chars) PIC rejected cleanly
+        //    at pic.span() with cascading suppression, while exact boundaries (1,000 & 1,000,000) pass.
+        DiagnosticBag hugePicErrBag = new DiagnosticBag();
+        String hugePicWs = fixedLines(
+                areaA("01 WS-HUGE-F PIC V9(1000000000) VALUE .1."),
+                areaA("01 WS-HUGE-N PIC 9(1001)."),
+                areaA("01 WS-HUGE-SPLIT PIC 9(500)V9(501)."),
+                areaA("01 WS-HUGE-X PIC X(1000001)."),
+                areaA("01 WS-HUGE-A PIC A(1000001)."));
+        String hugePicProc = fixedLines(
+                areaB("MOVE 1 TO WS-HUGE-F WS-HUGE-N WS-HUGE-SPLIT."),
+                areaB("DISPLAY WS-HUGE-X WS-HUGE-A."),
+                areaB("STOP RUN."));
+        AnalyzedProgram hugeErrRes = analyzeWithWs("HUGE-PIC-ERR", hugePicWs, hugePicProc, hugePicErrBag);
+        assertEquals(5, hugePicErrBag.errors().size(), "Expected exactly 5 PIC-limit errors: " + hugePicErrBag.errors());
+        assertFalse(hasErrorContaining(hugePicErrBag, "Undefined variable"),
+                "Oversized PIC items must suppress cascading undefined errors: " + hugePicErrBag.errors());
+        assertTrue(hugeErrRes.symbols().items().isEmpty());
+        // Verify errors point at PIC clause line (lines 5..9 in programWithWs).
+        assertEquals(5, hugePicErrBag.errors().get(0).position().line());
+        assertTrue(hugePicErrBag.errors().get(0).message().contains("maximum supported digits (1000)"));
+        assertEquals(8, hugePicErrBag.errors().get(3).position().line());
+        assertTrue(hugePicErrBag.errors().get(3).message().contains("maximum supported length (1000000)"));
+
+        DiagnosticBag hugePicOkBag = new DiagnosticBag();
+        String boundaryWs = fixedLines(
+                areaA("01 WS-MAX-N PIC 9(1000)."),
+                areaA("01 WS-MAX-DEC PIC S9(500)V9(500)."),
+                areaA("01 WS-V34 PIC V9(34)."),
+                areaA("01 WS-S30V6 PIC S9(30)V9(6)."),
+                areaA("01 WS-MAX-X PIC X(1000000)."),
+                areaA("01 WS-MAX-A PIC A(1000000)."));
+        AnalyzedProgram hugeOkRes = analyzeWithWs("HUGE-PIC-OK", boundaryWs, areaB("STOP RUN."), hugePicOkBag);
+        assertFalse(hugePicOkBag.hasErrors(), "Exact boundary PICs must succeed: " + hugePicOkBag.errors());
+        assertEquals(6, hugeOkRes.symbols().items().size());
     }
 
     @Test

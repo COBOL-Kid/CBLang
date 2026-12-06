@@ -220,6 +220,52 @@ class FixedFormatPreprocessorTest {
         assertTrue(logical[2].endsWith("\"\""));
         assertEquals("    DISPLAY \"UNCLOSED", logical[3]); // uncontinued unclosed string is NOT padded
         assertEquals("    STOP RUN.", logical[4]);
+
+        // Case 3 (BUG-5): ANSI COBOL-85 split doubled-quote across col 72 -> continuation boundary:
+        // double quote, single quote, trailing """ closing at col 14, and 3-line split continuing onto line 3.
+        String splitD1 = padTo(line("000100", ' ', "    DISPLAY \"A"), 71) + "\""; // col 72 is '"'
+        String splitD2 = line("000200", '-', "    \"\"B\".");
+        String splitS1 = padTo(line("000300", ' ', "    DISPLAY 'A"), 71) + "'"; // col 72 is '\''
+        String splitS2 = line("000400", '-', "    ''B'.");
+        String splitClose1 = padTo(line("000500", ' ', "    DISPLAY \"Z"), 71) + "\"";
+        String splitClose2 = line("000600", '-', "    \"\"\".");
+        String split3L1 = padTo(line("000700", ' ', "    DISPLAY \"M"), 71) + "\"";
+        String split3L2 = line("000800", '-', "    \"\""); // len 13 -> pads 59 spaces (cols 14..72) onto line 3
+        String split3L3 = line("000900", '-', "    \"C\".");
+        String raw3 = String.join(
+                "\n",
+                splitD1, splitD2, splitS1, splitS2, splitClose1, splitClose2, split3L1, split3L2, split3L3);
+
+        DiagnosticBag bag3 = new DiagnosticBag();
+        PreprocessedSource out3 = FixedFormatPreprocessor.preprocess("split72.cbl", raw3, bag3);
+        assertFalse(bag3.hasErrors(), () -> "Errors: " + bag3.errors());
+        assertFalse(bag3.hasWarnings(), () -> "Warnings: " + bag3.warnings());
+        String[] splitLines = out3.text().split("\n", -1);
+        assertEquals(4, splitLines.length);
+        assertTrue(splitLines[0].endsWith(" \"\"B\".") || splitLines[0].endsWith("\"\"B\"."));
+        assertEquals(65 + "\"B\".".length(), splitLines[0].length());
+        assertTrue(splitLines[1].endsWith("''B'."));
+        assertEquals(65 + "'B'.".length(), splitLines[1].length());
+        assertTrue(splitLines[2].endsWith("\"\"\"."));
+        assertEquals(65 + "\"\".".length(), splitLines[2].length());
+        assertTrue(splitLines[3].endsWith("\"\"" + " ".repeat(59) + "C\"."));
+        assertEquals(65 + 1 + 59 + "C\".".length(), splitLines[3].length());
+        // Exact source coordinates across line 1 col 72 -> line 2 col 13.
+        assertEquals(new SourcePosition("split72.cbl", 1, 72), out3.positionAt(64));
+        assertEquals(new SourcePosition("split72.cbl", 2, 13), out3.positionAt(65));
+        assertEquals(new SourcePosition("split72.cbl", 2, 14), out3.positionAt(66));
+
+        // Col-72 closing quote followed by non-quote '-' continuation token (e.g. '.') still succeeds with 0 errors.
+        String col72ContDotRaw = String.join(
+                "\n",
+                padTo(line("000100", ' ', "    DISPLAY \"OK"), 71) + "\"",
+                line("000200", '-', "    ."));
+        DiagnosticBag col72ContDotBag = new DiagnosticBag();
+        PreprocessedSource col72ContDotOut = FixedFormatPreprocessor.preprocess("c72dot.cbl", col72ContDotRaw, col72ContDotBag);
+        assertFalse(col72ContDotBag.hasErrors(), () -> "Errors: " + col72ContDotBag.errors());
+        assertFalse(col72ContDotBag.hasWarnings(), () -> "Warnings: " + col72ContDotBag.warnings());
+        assertTrue(col72ContDotOut.text().endsWith("\"."));
+        assertEquals(66, col72ContDotOut.text().length());
     }
 
     @Test
@@ -254,7 +300,7 @@ class FixedFormatPreprocessorTest {
 
     @Test
     void warnsOnNonBlankAreaAInContinuationLinesAndRecovers() {
-        // Subcase 1: continuation quote placed in Area A (col 9)
+        // Subcase 1: continuation quote placed in Area A (col 9) -> warning only, recovers cleanly.
         String raw1 = String.join(
                 "\n",
                 padTo(line("000100", ' ', "    DISPLAY \"A"), 72),
@@ -266,20 +312,29 @@ class FixedFormatPreprocessorTest {
         assertEquals(new SourcePosition("a1.cbl", 2, 9), bag1.warnings().get(0).position());
         assertTrue(out1.text().endsWith("B\"."));
 
-        // Subcase 2: stray Area A text + valid Area B opening quote (col 12)
+        // Subcase 2 (BUG-4): stray non-quote Area A text before Area B quote MUST error at col 8 (no silent drop).
         String raw2 = String.join(
                 "\n",
                 padTo(line("000100", ' ', "    DISPLAY \"A"), 72),
                 line("000200", '-', "XX  \"B\"."));
         DiagnosticBag bag2 = new DiagnosticBag();
-        PreprocessedSource out2 = FixedFormatPreprocessor.preprocess("a2.cbl", raw2, bag2);
-        assertFalse(bag2.hasErrors());
+        FixedFormatPreprocessor.preprocess("a2.cbl", raw2, bag2);
+        assertEquals(1, bag2.errors().size(), () -> "Errors: " + bag2.errors());
+        assertEquals(new SourcePosition("a2.cbl", 2, 8), bag2.errors().get(0).position());
+        assertTrue(bag2.errors().get(0).message().contains("Expected opening quote"));
         assertEquals(1, bag2.warnings().size());
         assertEquals(new SourcePosition("a2.cbl", 2, 8), bag2.warnings().get(0).position());
-        assertTrue(out2.text().endsWith("B\"."));
-        assertFalse(out2.text().contains("XX"));
 
-        // Subcase 3: non-literal continuation content starting in Area A (col 10)
+        String raw2b = String.join(
+                "\n",
+                padTo(line("000100", ' ', "    DISPLAY \"A"), 72),
+                line("000200", '-', "B\"C \"B\"."));
+        DiagnosticBag bag2b = new DiagnosticBag();
+        FixedFormatPreprocessor.preprocess("a2b.cbl", raw2b, bag2b);
+        assertEquals(1, bag2b.errors().size(), () -> "Errors: " + bag2b.errors());
+        assertEquals(new SourcePosition("a2b.cbl", 2, 8), bag2b.errors().get(0).position());
+
+        // Subcase 3: non-literal continuation content starting in Area A (col 10) -> warning only, recovers cleanly.
         String raw3 = String.join(
                 "\n",
                 line("000100", ' ', "    MOVE WS-"),
@@ -312,6 +367,32 @@ class FixedFormatPreprocessorTest {
         assertEquals(new SourcePosition("orphan.cbl", 1, 7), orphanBag.errors().get(0).position());
         assertEquals(new SourcePosition("orphan.cbl", 5, 7), orphanBag.errors().get(1).position());
 
+        // BUG-3: Tab blankness consistency — tab-only line does NOT activate continuation; trailing tab
+        // is stripped on word continuation; Area B tab before continuation quote is skipped; tab in string preserved.
+        String tabOrphanRaw = String.join(
+                "\n",
+                line("000100", ' ', "\t"),
+                line("000200", '-', "    DISPLAY \"NO\"."));
+        DiagnosticBag tabOrphanBag = new DiagnosticBag();
+        FixedFormatPreprocessor.preprocess("taborphan.cbl", tabOrphanRaw, tabOrphanBag);
+        assertEquals(1, tabOrphanBag.errors().size(), () -> "Errors: " + tabOrphanBag.errors());
+        assertEquals(new SourcePosition("taborphan.cbl", 2, 7), tabOrphanBag.errors().get(0).position());
+        assertFalse(tabOrphanBag.hasWarnings());
+
+        String tabContRaw = String.join(
+                "\n",
+                line("000100", ' ', "    DISPLAY WS-\t"),
+                line("000200", '-', "    X."),
+                padTo(line("000300", ' ', "    DISPLAY \"A\t"), 72),
+                line("000400", '-', "    \t\"B\"."));
+        DiagnosticBag tabContBag = new DiagnosticBag();
+        PreprocessedSource tabContOut = FixedFormatPreprocessor.preprocess("tabcont.cbl", tabContRaw, tabContBag);
+        assertFalse(tabContBag.hasErrors(), () -> "Errors: " + tabContBag.errors());
+        assertFalse(tabContBag.hasWarnings(), () -> "Warnings: " + tabContBag.warnings());
+        String[] tabLines = tabContOut.text().split("\n", -1);
+        assertEquals("    DISPLAY WS-X.", tabLines[0]);
+        assertTrue(tabLines[1].startsWith("    DISPLAY \"A\t") && tabLines[1].endsWith("B\"."));
+
         // Malformed string continuations: blank, wrong quote, missing quote, Area A garbage + missing quote;
         // then recovery with valid continuation on line 6.
         String badStrRaw = String.join(
@@ -335,6 +416,50 @@ class FixedFormatPreprocessorTest {
         assertEquals(Severity.WARNING, areaAWarn.severity());
         assertEquals(new SourcePosition("badstr.cbl", 5, 8), areaAWarn.position());
         assertTrue(badStrOut.text().endsWith("!\"."));
+
+        // Col-72 closing quote followed by single matching quote on '-' continuation MUST error (no silent fusion).
+        String col72SingleDQ = String.join(
+                "\n",
+                padTo(line("000100", ' ', "    DISPLAY \"A"), 71) + "\"",
+                line("000200", '-', "    \"B\"."));
+        DiagnosticBag col72SingleDQBag = new DiagnosticBag();
+        PreprocessedSource col72SingleDQOut = FixedFormatPreprocessor.preprocess("c72dq.cbl", col72SingleDQ, col72SingleDQBag);
+        assertEquals(1, col72SingleDQBag.errors().size(), () -> "Errors: " + col72SingleDQBag.errors());
+        assertEquals(new SourcePosition("c72dq.cbl", 2, 12), col72SingleDQBag.errors().get(0).position());
+        assertTrue(col72SingleDQBag.errors().get(0).message().contains("doubled quote"));
+        assertFalse(col72SingleDQOut.text().contains("\"\"B"));
+
+        String col72SingleSQ = String.join(
+                "\n",
+                padTo(line("000100", ' ', "    DISPLAY 'A"), 71) + "'",
+                line("000200", '-', "    'B'."));
+        DiagnosticBag col72SingleSQBag = new DiagnosticBag();
+        FixedFormatPreprocessor.preprocess("c72sq.cbl", col72SingleSQ, col72SingleSQBag);
+        assertEquals(1, col72SingleSQBag.errors().size(), () -> "Errors: " + col72SingleSQBag.errors());
+        assertEquals(new SourcePosition("c72sq.cbl", 2, 12), col72SingleSQBag.errors().get(0).position());
+        assertTrue(col72SingleSQBag.errors().get(0).message().contains("doubled quote"));
+
+        String col72EmptySingleDQ = String.join(
+                "\n",
+                padTo(line("000100", ' ', "    DISPLAY "), 70) + "\"\"",
+                line("000200", '-', "    \"B\"."));
+        DiagnosticBag col72EmptyBag = new DiagnosticBag();
+        FixedFormatPreprocessor.preprocess("c72emp.cbl", col72EmptySingleDQ, col72EmptyBag);
+        assertEquals(1, col72EmptyBag.errors().size(), () -> "Errors: " + col72EmptyBag.errors());
+        assertEquals(new SourcePosition("c72emp.cbl", 2, 12), col72EmptyBag.errors().get(0).position());
+        assertTrue(col72EmptyBag.errors().get(0).message().contains("doubled quote"));
+
+        // Pre-col-72 closed string literal followed by matching quote on '-' continuation MUST error (no A"B fusion).
+        String preCol72Glue = String.join(
+                "\n",
+                line("000100", ' ', "    DISPLAY \"A\""),
+                line("000200", '-', "    \"B\"."));
+        DiagnosticBag preCol72GlueBag = new DiagnosticBag();
+        PreprocessedSource preCol72GlueOut = FixedFormatPreprocessor.preprocess("preglue.cbl", preCol72Glue, preCol72GlueBag);
+        assertEquals(1, preCol72GlueBag.errors().size(), () -> "Errors: " + preCol72GlueBag.errors());
+        assertEquals(new SourcePosition("preglue.cbl", 2, 12), preCol72GlueBag.errors().get(0).position());
+        assertTrue(preCol72GlueBag.errors().get(0).message().contains("Cannot continue closed string literal"));
+        assertFalse(preCol72GlueOut.text().contains("\"\"B"));
 
         DiagnosticBag bag = new DiagnosticBag();
         assertThrows(NullPointerException.class, () -> FixedFormatPreprocessor.preprocess(null, "", bag));

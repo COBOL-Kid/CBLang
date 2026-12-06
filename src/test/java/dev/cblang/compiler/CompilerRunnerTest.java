@@ -147,6 +147,25 @@ class CompilerRunnerTest {
         assertThrows(NullPointerException.class, () -> ProgramRunner.run(outDir, "HelloComp", sink, null));
         assertThrows(NullPointerException.class, () -> ProgramRunner.runCapturing(null, "HelloComp"));
         assertThrows(NullPointerException.class, () -> ProgramRunner.runCapturing(outDir, null));
+
+        // ProgramRunner.resolveJavaExecutable rejects missing/blank java.home.
+        assertThrows(IllegalStateException.class, () -> ProgramRunner.resolveJavaExecutable(null, "Linux"));
+        assertThrows(IllegalStateException.class, () -> ProgramRunner.resolveJavaExecutable("   ", "Linux"));
+
+        // Non-ASCII valid simple class name compiles cleanly via InMemoryJavaSource URI encoding.
+        Path nonAsciiOut = tempDir.resolve("non-ascii-class");
+        GeneratedJava cafe = new GeneratedJava(
+                "Caf\u00e9",
+                """
+                public class Caf\u00e9 {
+                    public static void main(String[] args) {
+                        System.out.println("CAFE-OK");
+                    }
+                }
+                """);
+        CompileResult cafeRes = JavaSourceCompiler.compile(cafe, nonAsciiOut);
+        assertTrue(cafeRes.success(), () -> "Non-ASCII class name compile failed: " + cafeRes.diagnostics());
+        assertTrue(Files.isRegularFile(nonAsciiOut.resolve("Caf\u00e9.class")));
     }
 
     @Test

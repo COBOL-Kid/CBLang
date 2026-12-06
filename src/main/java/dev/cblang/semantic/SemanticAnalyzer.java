@@ -41,6 +41,9 @@ import java.util.Optional;
 import java.util.Set;
 
 public final class SemanticAnalyzer {
+    private static final int MAX_NUMERIC_PIC_DIGITS = 1_000;
+    private static final int MAX_ALPHA_PIC_LENGTH = 1_000_000;
+
     private enum ExprKind {
         NUMERIC,
         ALPHANUMERIC,
@@ -118,6 +121,22 @@ public final class SemanticAnalyzer {
                             pic.span(),
                             "Data item '" + item.name() + "' with USAGE " + formatUsage(usage)
                                     + " requires a numeric PIC clause, found PIC " + pic.raw());
+                    invalidSymbols.add(key);
+                    continue;
+                }
+                if (pic.category() == DataCategory.NUMERIC && pic.totalDigits() > MAX_NUMERIC_PIC_DIGITS) {
+                    diagnostics.error(
+                            pic.span(),
+                            "Numeric PIC '" + pic.raw() + "' exceeds maximum supported digits ("
+                                    + MAX_NUMERIC_PIC_DIGITS + ")");
+                    invalidSymbols.add(key);
+                    continue;
+                }
+                if (pic.category() != DataCategory.NUMERIC && pic.length() > MAX_ALPHA_PIC_LENGTH) {
+                    diagnostics.error(
+                            pic.span(),
+                            "Alphanumeric/alphabetic PIC '" + pic.raw() + "' exceeds maximum supported length ("
+                                    + MAX_ALPHA_PIC_LENGTH + ")");
                     invalidSymbols.add(key);
                     continue;
                 }

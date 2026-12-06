@@ -47,7 +47,7 @@ import java.util.Objects;
 import java.util.Set;
 
 public final class Parser {
-    private static final int MAX_NESTING_DEPTH = 256;
+    private static final int MAX_NESTING_DEPTH = 128;
 
     private static final Set<String> UNSUPPORTED_DATA_CLAUSES = Set.of(
             "REDEFINES",
@@ -81,6 +81,8 @@ public final class Parser {
 
     private int pos;
     private int nestingDepth;
+    private int lastExprHeight;
+    private int lastCondHeight;
     private int openIfsWithoutElse;
     private boolean unterminatedIfAtProcedureEnd;
 
@@ -1514,6 +1516,7 @@ public final class Parser {
     // -------------------------------------------------------------------------
 
     private Expr parseExpr() {
+        lastExprHeight = 0;
         return parseAddExpr();
     }
 
@@ -1525,15 +1528,31 @@ public final class Parser {
         if (left == null) {
             return null;
         }
+        int leftHeight = lastExprHeight;
         while (at(TokenType.PLUS) || at(TokenType.MINUS)) {
             Token opTok = advance();
+            if (nestingDepth + leftHeight >= MAX_NESTING_DEPTH) {
+                diagnostics.error(
+                        opTok.span(),
+                        "Maximum nesting depth (" + MAX_NESTING_DEPTH + ") exceeded");
+                synchronizeToStatementOrPeriod();
+                return null;
+            }
             BinaryOp op = opTok.type() == TokenType.PLUS ? BinaryOp.ADD : BinaryOp.SUB;
-            Expr right = parseMulExpr();
+            nestingDepth++;
+            Expr right;
+            try {
+                right = parseMulExpr();
+            } finally {
+                nestingDepth--;
+            }
             if (right == null) {
                 return null;
             }
+            leftHeight = Math.max(leftHeight, lastExprHeight) + 1;
             left = new BinaryExpr(left, op, right, span(left.span(), right.span()));
         }
+        lastExprHeight = leftHeight;
         return left;
     }
 
@@ -1545,15 +1564,31 @@ public final class Parser {
         if (left == null) {
             return null;
         }
+        int leftHeight = lastExprHeight;
         while (at(TokenType.STAR) || at(TokenType.SLASH)) {
             Token opTok = advance();
+            if (nestingDepth + leftHeight >= MAX_NESTING_DEPTH) {
+                diagnostics.error(
+                        opTok.span(),
+                        "Maximum nesting depth (" + MAX_NESTING_DEPTH + ") exceeded");
+                synchronizeToStatementOrPeriod();
+                return null;
+            }
             BinaryOp op = opTok.type() == TokenType.STAR ? BinaryOp.MUL : BinaryOp.DIV;
-            Expr right = parsePowExpr();
+            nestingDepth++;
+            Expr right;
+            try {
+                right = parsePowExpr();
+            } finally {
+                nestingDepth--;
+            }
             if (right == null) {
                 return null;
             }
+            leftHeight = Math.max(leftHeight, lastExprHeight) + 1;
             left = new BinaryExpr(left, op, right, span(left.span(), right.span()));
         }
+        lastExprHeight = leftHeight;
         return left;
     }
 
@@ -1566,13 +1601,30 @@ public final class Parser {
             return null;
         }
         // Left-associative ** with unary +/- on RHS (e.g. -2 ** 2 == (-2) ** 2, 2 ** -3 == 2 ** (-3)).
-        while (match(TokenType.STAR_STAR)) {
-            Expr right = parseUnaryExpr();
+        int leftHeight = lastExprHeight;
+        while (at(TokenType.STAR_STAR)) {
+            Token opTok = advance();
+            if (nestingDepth + leftHeight >= MAX_NESTING_DEPTH) {
+                diagnostics.error(
+                        opTok.span(),
+                        "Maximum nesting depth (" + MAX_NESTING_DEPTH + ") exceeded");
+                synchronizeToStatementOrPeriod();
+                return null;
+            }
+            nestingDepth++;
+            Expr right;
+            try {
+                right = parseUnaryExpr();
+            } finally {
+                nestingDepth--;
+            }
             if (right == null) {
                 return null;
             }
+            leftHeight = Math.max(leftHeight, lastExprHeight) + 1;
             left = new BinaryExpr(left, BinaryOp.POW, right, span(left.span(), right.span()));
         }
+        lastExprHeight = leftHeight;
         return left;
     }
 
@@ -1593,6 +1645,7 @@ public final class Parser {
                 if (operand == null) {
                     return null;
                 }
+                lastExprHeight++;
                 return new UnaryExpr(op, operand, span(opTok.span(), operand.span()));
             } finally {
                 nestingDepth--;
@@ -1619,6 +1672,7 @@ public final class Parser {
                     if (!match(TokenType.RPAREN)) {
                         diagnostics.error(peek().span(), "Expected ')' to close parenthesized expression");
                     }
+                    // Preserve lastExprHeight from inner so enclosing tail loops see true subtree height.
                     yield inner;
                 } finally {
                     nestingDepth--;
@@ -1630,22 +1684,27 @@ public final class Parser {
                     yield null;
                 }
                 advance();
+                lastExprHeight = 0;
                 yield new OperandExpr(new IdentifierRef(tok.lexeme(), tok.span()), tok.span());
             }
             case NUMBER -> {
                 advance();
+                lastExprHeight = 0;
                 yield new OperandExpr(NumericLiteral.of(tok.lexeme(), tok.span()), tok.span());
             }
             case STRING -> {
                 advance();
+                lastExprHeight = 0;
                 yield new OperandExpr(new StringLiteral(tok.lexeme(), tok.span()), tok.span());
             }
             case SPACE, SPACES -> {
                 advance();
+                lastExprHeight = 0;
                 yield new OperandExpr(new FigurativeLiteral(FigurativeKind.SPACE, tok.span()), tok.span());
             }
             case ZERO, ZEROS, ZEROES -> {
                 advance();
+                lastExprHeight = 0;
                 yield new OperandExpr(new FigurativeLiteral(FigurativeKind.ZERO, tok.span()), tok.span());
             }
             default -> {
@@ -1666,6 +1725,7 @@ public final class Parser {
     private record JustCondition(Condition condition) implements ExprOrCondition {}
 
     private Condition parseOrCondition() {
+        lastCondHeight = 0;
         return parseOrTail(parseAndCondition());
     }
 
@@ -1673,13 +1733,30 @@ public final class Parser {
         if (left == null) {
             return null;
         }
-        while (match(TokenType.OR)) {
-            Condition right = parseAndCondition();
+        int leftHeight = lastCondHeight;
+        while (at(TokenType.OR)) {
+            Token opTok = advance();
+            if (nestingDepth + leftHeight >= MAX_NESTING_DEPTH) {
+                diagnostics.error(
+                        opTok.span(),
+                        "Maximum nesting depth (" + MAX_NESTING_DEPTH + ") exceeded");
+                synchronizeCondition();
+                return null;
+            }
+            nestingDepth++;
+            Condition right;
+            try {
+                right = parseAndCondition();
+            } finally {
+                nestingDepth--;
+            }
             if (right == null) {
                 return null;
             }
+            leftHeight = Math.max(leftHeight, lastCondHeight) + 1;
             left = new LogicalCondition(left, LogicalOp.OR, right, span(left.span(), right.span()));
         }
+        lastCondHeight = leftHeight;
         return left;
     }
 
@@ -1691,13 +1768,30 @@ public final class Parser {
         if (left == null) {
             return null;
         }
-        while (match(TokenType.AND)) {
-            Condition right = parseNotCondition();
+        int leftHeight = lastCondHeight;
+        while (at(TokenType.AND)) {
+            Token opTok = advance();
+            if (nestingDepth + leftHeight >= MAX_NESTING_DEPTH) {
+                diagnostics.error(
+                        opTok.span(),
+                        "Maximum nesting depth (" + MAX_NESTING_DEPTH + ") exceeded");
+                synchronizeCondition();
+                return null;
+            }
+            nestingDepth++;
+            Condition right;
+            try {
+                right = parseNotCondition();
+            } finally {
+                nestingDepth--;
+            }
             if (right == null) {
                 return null;
             }
+            leftHeight = Math.max(leftHeight, lastCondHeight) + 1;
             left = new LogicalCondition(left, LogicalOp.AND, right, span(left.span(), right.span()));
         }
+        lastCondHeight = leftHeight;
         return left;
     }
 
@@ -1713,6 +1807,7 @@ public final class Parser {
                 if (inner == null) {
                     return null;
                 }
+                lastCondHeight++;
                 return new NotCondition(inner, span(notTok.span(), inner.span()));
             } finally {
                 nestingDepth--;
@@ -1795,6 +1890,7 @@ public final class Parser {
     }
 
     private ComparisonCondition parseComparisonTail(Expr left) {
+        int leftExprHeight = lastExprHeight;
         boolean seenIs = match(TokenType.IS);
         boolean negated = match(TokenType.NOT);
         ComparisonOp op;
@@ -1871,6 +1967,7 @@ public final class Parser {
         if (right == null) {
             return null;
         }
+        lastCondHeight = Math.max(leftExprHeight, lastExprHeight);
         return new ComparisonCondition(left, op, negated, right, span(left.span(), right.span()));
     }
 

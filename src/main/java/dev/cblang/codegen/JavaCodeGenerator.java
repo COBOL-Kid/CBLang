@@ -46,6 +46,7 @@ public final class JavaCodeGenerator {
     private static final String IMPORT_MATH_CONTEXT = "java.math.MathContext";
     private static final String IMPORT_ROUNDING_MODE = "java.math.RoundingMode";
     private static final int DISPLAY_STRING_BUILDER_THRESHOLD = 32;
+    private static final int SUM_ACCUMULATOR_THRESHOLD = 32;
 
     private JavaCodeGenerator() {}
 
@@ -604,11 +605,14 @@ public final class JavaCodeGenerator {
                 boolean srcDouble = anyFloatingPoint(stmt.addends());
                 if (targets.size() == 1 && (srcDouble || targets.get(0).isFloatingPoint())) {
                     ResolvedDataItem target = targets.get(0);
-                    assignFromDouble(target, "(" + toDoubleItem(target) + " + " + sumDouble(stmt.addends()) + ")", indent);
+                    String sumExpr = sumDouble(stmt.addends(), indent);
+                    assignFromDouble(target, "(" + toDoubleItem(target) + " + " + sumExpr + ")", indent);
                     return;
                 }
-                String sumExpr = srcDouble ? sumDouble(stmt.addends()) : sumBigDecimal(stmt.addends());
-                if (targets.size() > 1) {
+                String sumExpr = srcDouble
+                        ? sumDouble(stmt.addends(), indent)
+                        : sumBigDecimal(stmt.addends(), indent);
+                if (targets.size() > 1 && stmt.addends().size() <= SUM_ACCUMULATOR_THRESHOLD) {
                     String tmp = nextTemp();
                     line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + sumExpr + ";");
                     sumExpr = tmp;
@@ -633,9 +637,23 @@ public final class JavaCodeGenerator {
             List<ResolvedDataItem> targets = resolveNumericTargets(stmt.givingTargets());
             boolean useDouble = anyFloatingPoint(allSources);
             if (useDouble) {
-                assignDoubleToTargets(sumDouble(allSources), targets, indent);
+                String sumExpr = sumDouble(allSources, indent);
+                if (allSources.size() > SUM_ACCUMULATOR_THRESHOLD) {
+                    for (ResolvedDataItem target : targets) {
+                        assignFromDouble(target, sumExpr, indent);
+                    }
+                } else {
+                    assignDoubleToTargets(sumExpr, targets, indent);
+                }
             } else {
-                assignBigDecimalToTargets(sumBigDecimal(allSources), targets, indent);
+                String sumExpr = sumBigDecimal(allSources, indent);
+                if (allSources.size() > SUM_ACCUMULATOR_THRESHOLD) {
+                    for (ResolvedDataItem target : targets) {
+                        assignFromBigDecimal(target, sumExpr, indent);
+                    }
+                } else {
+                    assignBigDecimalToTargets(sumExpr, targets, indent);
+                }
             }
         }
 
@@ -648,12 +666,14 @@ public final class JavaCodeGenerator {
                 boolean srcDouble = anyFloatingPoint(stmt.subtrahends());
                 if (targets.size() == 1 && (srcDouble || targets.get(0).isFloatingPoint())) {
                     ResolvedDataItem target = targets.get(0);
-                    assignFromDouble(
-                            target, "(" + toDoubleItem(target) + " - " + sumDouble(stmt.subtrahends()) + ")", indent);
+                    String subExpr = sumDouble(stmt.subtrahends(), indent);
+                    assignFromDouble(target, "(" + toDoubleItem(target) + " - " + subExpr + ")", indent);
                     return;
                 }
-                String subExpr = srcDouble ? sumDouble(stmt.subtrahends()) : sumBigDecimal(stmt.subtrahends());
-                if (targets.size() > 1) {
+                String subExpr = srcDouble
+                        ? sumDouble(stmt.subtrahends(), indent)
+                        : sumBigDecimal(stmt.subtrahends(), indent);
+                if (targets.size() > 1 && stmt.subtrahends().size() <= SUM_ACCUMULATOR_THRESHOLD) {
                     String tmp = nextTemp();
                     line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + subExpr + ";");
                     subExpr = tmp;
@@ -676,11 +696,13 @@ public final class JavaCodeGenerator {
             List<ResolvedDataItem> targets = resolveNumericTargets(stmt.givingTargets());
             boolean useDouble = anyFloatingPoint(stmt.subtrahends()) || isFloatingPoint(minuend);
             if (useDouble) {
+                String subExpr = sumDouble(stmt.subtrahends(), indent);
                 assignDoubleToTargets(
-                        "(" + toDoubleExpr(minuend) + " - " + sumDouble(stmt.subtrahends()) + ")", targets, indent);
+                        "(" + toDoubleExpr(minuend) + " - " + subExpr + ")", targets, indent);
             } else {
+                String subExpr = sumBigDecimal(stmt.subtrahends(), indent);
                 assignBigDecimalToTargets(
-                        toBigDecimalExpr(minuend) + ".subtract(" + sumBigDecimal(stmt.subtrahends()) + ")",
+                        toBigDecimalExpr(minuend) + ".subtract(" + subExpr + ")",
                         targets,
                         indent);
             }
@@ -1084,7 +1106,16 @@ public final class JavaCodeGenerator {
             };
         }
 
-        private String sumBigDecimal(List<Operand> operands) {
+        private String sumBigDecimal(List<Operand> operands, int indent) {
+            if (operands.size() > SUM_ACCUMULATOR_THRESHOLD) {
+                useImport(IMPORT_BIG_DECIMAL);
+                String tmp = nextTemp();
+                line(indent, "BigDecimal " + tmp + " = " + toBigDecimalExpr(operands.get(0)) + ";");
+                for (int i = 1; i < operands.size(); i++) {
+                    line(indent, tmp + " = " + tmp + ".add(" + toBigDecimalExpr(operands.get(i)) + ");");
+                }
+                return tmp;
+            }
             StringBuilder sb = new StringBuilder(toBigDecimalExpr(operands.get(0)));
             for (int i = 1; i < operands.size(); i++) {
                 sb.append(".add(").append(toBigDecimalExpr(operands.get(i))).append(')');
@@ -1092,7 +1123,15 @@ public final class JavaCodeGenerator {
             return sb.toString();
         }
 
-        private String sumDouble(List<Operand> operands) {
+        private String sumDouble(List<Operand> operands, int indent) {
+            if (operands.size() > SUM_ACCUMULATOR_THRESHOLD) {
+                String tmp = nextTemp();
+                line(indent, "double " + tmp + " = " + toDoubleExpr(operands.get(0)) + ";");
+                for (int i = 1; i < operands.size(); i++) {
+                    line(indent, tmp + " += " + toDoubleExpr(operands.get(i)) + ";");
+                }
+                return tmp;
+            }
             String expr = toDoubleExpr(operands.get(0));
             for (int i = 1; i < operands.size(); i++) {
                 expr = "(" + expr + " + " + toDoubleExpr(operands.get(i)) + ")";

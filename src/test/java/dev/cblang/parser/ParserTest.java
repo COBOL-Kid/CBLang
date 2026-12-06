@@ -1295,7 +1295,7 @@ class ParserTest {
         assertInstanceOf(DisplayStmt.class, rec.statements().get(0));
         assertInstanceOf(StopRunStmt.class, rec.statements().get(1));
 
-        // Stress nesting depth guard (> 256): 400 nested '(' in COMPUTE & IF, 400 NOT, 400 IF
+        // Stress nesting depth guard (> 128): 400 nested '(' in COMPUTE & IF, 400 NOT, 400 IF
         String open400 = "(".repeat(400);
         String close400 = ")".repeat(400);
         SourceSpan pt = SourceSpan.point(new SourcePosition("stress.cbl", 1, 12));
@@ -1361,6 +1361,257 @@ class ParserTest {
         assertNotNull(contDepth);
         assertTrue(hasErrorContaining(contDepthBag, "Maximum nesting depth"));
         assertTrue(contDepth.statements().stream().anyMatch(StopRunStmt.class::isInstance));
+
+        // BUG-2: Exact 128 pass vs 129 fail across all 5 left-associative binary/logical chains (+, *, **, OR, AND).
+        for (TokenType opType : List.of(TokenType.PLUS, TokenType.STAR, TokenType.STAR_STAR)) {
+            String lexeme = switch (opType) {
+                case PLUS -> "+";
+                case STAR -> "*";
+                case STAR_STAR -> "**";
+                default -> throw new AssertionError();
+            };
+            DiagnosticBag passBag = new DiagnosticBag();
+            Program passProg = Parser.parse(buildProgramTokens(pt, buildFlatExprChainTokens(pt, opType, lexeme, 128)), passBag);
+            assertFalse(passBag.hasErrors(), () -> "128 " + lexeme + " ops should pass: " + passBag.errors());
+            assertEquals(2, passProg.statements().size());
+
+            DiagnosticBag failBag = new DiagnosticBag();
+            Program failProg = Parser.parse(buildProgramTokens(pt, buildFlatExprChainTokens(pt, opType, lexeme, 129)), failBag);
+            assertTrue(hasErrorContaining(failBag, "Maximum nesting depth (128) exceeded"),
+                    () -> "129 " + lexeme + " ops should fail: " + failBag.errors());
+            assertTrue(failProg.statements().stream().anyMatch(StopRunStmt.class::isInstance),
+                    () -> "Trailing STOP RUN should recover after 129 " + lexeme + " ops");
+        }
+
+        for (TokenType opType : List.of(TokenType.OR, TokenType.AND)) {
+            String lexeme = opType == TokenType.OR ? "OR" : "AND";
+            // Outer IF consumes 1 nesting level, so 127 logical ops == total depth 128 (pass) and 128 == 129 (fail).
+            DiagnosticBag passBag = new DiagnosticBag();
+            Program passProg = Parser.parse(buildProgramTokens(pt, buildFlatCondChainTokens(pt, opType, lexeme, 127)), passBag);
+            assertFalse(passBag.hasErrors(), () -> "127 " + lexeme + " ops should pass: " + passBag.errors());
+            assertEquals(2, passProg.statements().size());
+
+            DiagnosticBag failBag = new DiagnosticBag();
+            Program failProg = Parser.parse(buildProgramTokens(pt, buildFlatCondChainTokens(pt, opType, lexeme, 128)), failBag);
+            assertTrue(hasErrorContaining(failBag, "Maximum nesting depth (128) exceeded"),
+                    () -> "128 " + lexeme + " ops should fail: " + failBag.errors());
+            assertTrue(failProg.statements().stream().anyMatch(StopRunStmt.class::isInstance),
+                    () -> "Trailing STOP RUN should recover after 128 " + lexeme + " ops");
+        }
+
+        // Combined IF (64) + '+' chain (64 pass vs 65 fail) + trailing STOP RUN recovery.
+        DiagnosticBag combinedPassBag = new DiagnosticBag();
+        Parser.parse(buildProgramTokens(pt, buildCombinedIfAndPlusTokens(pt, 64, 64)), combinedPassBag);
+        assertFalse(combinedPassBag.hasErrors(), () -> "Combined depth 128 should pass: " + combinedPassBag.errors());
+
+        DiagnosticBag combinedFailBag = new DiagnosticBag();
+        Program combinedFailProg = Parser.parse(buildProgramTokens(pt, buildCombinedIfAndPlusTokens(pt, 64, 65)), combinedFailBag);
+        assertTrue(hasErrorContaining(combinedFailBag, "Maximum nesting depth (128) exceeded"),
+                () -> "Combined depth 129 should fail: " + combinedFailBag.errors());
+        assertTrue(combinedFailProg.statements().stream().anyMatch(StopRunStmt.class::isInstance));
+
+        // Mixed-precedence left-spine AST height (no parens): 42 ** + 43 * + 43 + == 128 pass, 43+43+43 == 129 fail, 64+64+64 fail.
+        DiagnosticBag mixedPassBag = new DiagnosticBag();
+        Program mixedPass = Parser.parse(buildProgramTokens(pt, buildMixedPrecExprTokens(pt, 42, 43, 43)), mixedPassBag);
+        assertFalse(mixedPassBag.hasErrors(), () -> "Mixed precedence height 128 should pass: " + mixedPassBag.errors());
+        assertEquals(2, mixedPass.statements().size());
+
+        for (int[] counts : new int[][] {{43, 43, 43}, {64, 64, 64}}) {
+            DiagnosticBag mixedFailBag = new DiagnosticBag();
+            Program mixedFail = Parser.parse(
+                    buildProgramTokens(pt, buildMixedPrecExprTokens(pt, counts[0], counts[1], counts[2])),
+                    mixedFailBag);
+            assertTrue(hasErrorContaining(mixedFailBag, "Maximum nesting depth (128) exceeded"),
+                    () -> "Mixed precedence " + Arrays.toString(counts) + " should fail: " + mixedFailBag.errors());
+            assertTrue(mixedFail.statements().stream().anyMatch(StopRunStmt.class::isInstance));
+        }
+
+        // Parenthesized expression & condition left-spine compounding (10x20 and 20x20) must not bypass AST height limit.
+        for (int parens : new int[] {10, 20}) {
+            DiagnosticBag parenExprBag = new DiagnosticBag();
+            Program parenExprProg = Parser.parse(
+                    buildProgramTokens(pt, buildCompoundedParenPlusTokens(pt, parens, 20)), parenExprBag);
+            assertTrue(hasErrorContaining(parenExprBag, "Maximum nesting depth (128) exceeded"),
+                    () -> parens + "x20 paren '+' should fail: " + parenExprBag.errors());
+            assertTrue(parenExprProg.statements().stream().anyMatch(StopRunStmt.class::isInstance));
+
+            DiagnosticBag parenCondBag = new DiagnosticBag();
+            Program parenCondProg = Parser.parse(
+                    buildProgramTokens(pt, buildCompoundedParenOrTokens(pt, parens, 20)), parenCondBag);
+            assertTrue(hasErrorContaining(parenCondBag, "Maximum nesting depth (128) exceeded"),
+                    () -> parens + "x20 paren 'OR' should fail: " + parenCondBag.errors());
+            assertTrue(parenCondProg.statements().stream().anyMatch(StopRunStmt.class::isInstance));
+        }
+
+        // IF 1 ** 1 ** ... = 1: outer IF uses 1 depth, so 127 ** passes and 128 ** fails with STOP RUN recovery.
+        DiagnosticBag ifPowPassBag = new DiagnosticBag();
+        Program ifPowPass = Parser.parse(buildProgramTokens(pt, buildIfPowTokens(pt, 127)), ifPowPassBag);
+        assertFalse(ifPowPassBag.hasErrors(), () -> "IF with 127 ** should pass: " + ifPowPassBag.errors());
+        assertEquals(2, ifPowPass.statements().size());
+
+        DiagnosticBag ifPowFailBag = new DiagnosticBag();
+        Program ifPowFail = Parser.parse(buildProgramTokens(pt, buildIfPowTokens(pt, 128)), ifPowFailBag);
+        assertTrue(hasErrorContaining(ifPowFailBag, "Maximum nesting depth (128) exceeded"),
+                () -> "IF with 128 ** should fail: " + ifPowFailBag.errors());
+        assertTrue(ifPowFail.statements().stream().anyMatch(StopRunStmt.class::isInstance));
+    }
+
+    private static List<Token> buildFlatExprChainTokens(SourceSpan pt, TokenType opType, String lexeme, int opCount) {
+        ArrayList<Token> list = new ArrayList<>();
+        list.add(new Token(TokenType.COMPUTE, "COMPUTE", pt));
+        list.add(new Token(TokenType.IDENT, "A", pt));
+        list.add(new Token(TokenType.EQ, "=", pt));
+        list.add(new Token(TokenType.NUMBER, "1", pt));
+        for (int i = 0; i < opCount; i++) {
+            list.add(new Token(opType, lexeme, pt));
+            list.add(new Token(TokenType.NUMBER, "1", pt));
+        }
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        list.add(new Token(TokenType.STOP, "STOP", pt));
+        list.add(new Token(TokenType.RUN, "RUN", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        return list;
+    }
+
+    private static List<Token> buildFlatCondChainTokens(SourceSpan pt, TokenType opType, String lexeme, int opCount) {
+        ArrayList<Token> list = new ArrayList<>();
+        list.add(new Token(TokenType.IF, "IF", pt));
+        list.add(new Token(TokenType.IDENT, "A", pt));
+        list.add(new Token(TokenType.EQ, "=", pt));
+        list.add(new Token(TokenType.NUMBER, "0", pt));
+        for (int i = 0; i < opCount; i++) {
+            list.add(new Token(opType, lexeme, pt));
+            list.add(new Token(TokenType.IDENT, "A", pt));
+            list.add(new Token(TokenType.EQ, "=", pt));
+            list.add(new Token(TokenType.NUMBER, "0", pt));
+        }
+        list.add(new Token(TokenType.DISPLAY, "DISPLAY", pt));
+        list.add(new Token(TokenType.STRING, "OK", pt));
+        list.add(new Token(TokenType.END_IF, "END-IF", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        list.add(new Token(TokenType.STOP, "STOP", pt));
+        list.add(new Token(TokenType.RUN, "RUN", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        return list;
+    }
+
+    private static List<Token> buildCombinedIfAndPlusTokens(SourceSpan pt, int ifCount, int plusCount) {
+        ArrayList<Token> list = new ArrayList<>();
+        for (int i = 0; i < ifCount; i++) {
+            list.add(new Token(TokenType.IF, "IF", pt));
+            list.add(new Token(TokenType.IDENT, "A", pt));
+            list.add(new Token(TokenType.EQ, "=", pt));
+            list.add(new Token(TokenType.NUMBER, "1", pt));
+        }
+        list.add(new Token(TokenType.COMPUTE, "COMPUTE", pt));
+        list.add(new Token(TokenType.IDENT, "A", pt));
+        list.add(new Token(TokenType.EQ, "=", pt));
+        list.add(new Token(TokenType.NUMBER, "1", pt));
+        for (int i = 0; i < plusCount; i++) {
+            list.add(new Token(TokenType.PLUS, "+", pt));
+            list.add(new Token(TokenType.NUMBER, "1", pt));
+        }
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        list.add(new Token(TokenType.STOP, "STOP", pt));
+        list.add(new Token(TokenType.RUN, "RUN", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        return list;
+    }
+
+    private static List<Token> buildMixedPrecExprTokens(SourceSpan pt, int powCount, int mulCount, int addCount) {
+        ArrayList<Token> list = new ArrayList<>();
+        list.add(new Token(TokenType.COMPUTE, "COMPUTE", pt));
+        list.add(new Token(TokenType.IDENT, "A", pt));
+        list.add(new Token(TokenType.EQ, "=", pt));
+        list.add(new Token(TokenType.NUMBER, "1", pt));
+        for (int i = 0; i < powCount; i++) {
+            list.add(new Token(TokenType.STAR_STAR, "**", pt));
+            list.add(new Token(TokenType.NUMBER, "1", pt));
+        }
+        for (int i = 0; i < mulCount; i++) {
+            list.add(new Token(TokenType.STAR, "*", pt));
+            list.add(new Token(TokenType.NUMBER, "1", pt));
+        }
+        for (int i = 0; i < addCount; i++) {
+            list.add(new Token(TokenType.PLUS, "+", pt));
+            list.add(new Token(TokenType.NUMBER, "1", pt));
+        }
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        list.add(new Token(TokenType.STOP, "STOP", pt));
+        list.add(new Token(TokenType.RUN, "RUN", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        return list;
+    }
+
+    private static List<Token> buildCompoundedParenPlusTokens(SourceSpan pt, int parenLevels, int opsPerLevel) {
+        ArrayList<Token> list = new ArrayList<>();
+        list.add(new Token(TokenType.COMPUTE, "COMPUTE", pt));
+        list.add(new Token(TokenType.IDENT, "A", pt));
+        list.add(new Token(TokenType.EQ, "=", pt));
+        for (int i = 0; i < parenLevels; i++) {
+            list.add(new Token(TokenType.LPAREN, "(", pt));
+        }
+        list.add(new Token(TokenType.NUMBER, "1", pt));
+        for (int level = 0; level < parenLevels; level++) {
+            for (int i = 0; i < opsPerLevel; i++) {
+                list.add(new Token(TokenType.PLUS, "+", pt));
+                list.add(new Token(TokenType.NUMBER, "1", pt));
+            }
+            list.add(new Token(TokenType.RPAREN, ")", pt));
+        }
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        list.add(new Token(TokenType.STOP, "STOP", pt));
+        list.add(new Token(TokenType.RUN, "RUN", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        return list;
+    }
+
+    private static List<Token> buildCompoundedParenOrTokens(SourceSpan pt, int parenLevels, int opsPerLevel) {
+        ArrayList<Token> list = new ArrayList<>();
+        list.add(new Token(TokenType.IF, "IF", pt));
+        for (int i = 0; i < parenLevels; i++) {
+            list.add(new Token(TokenType.LPAREN, "(", pt));
+        }
+        list.add(new Token(TokenType.IDENT, "A", pt));
+        list.add(new Token(TokenType.EQ, "=", pt));
+        list.add(new Token(TokenType.NUMBER, "0", pt));
+        for (int level = 0; level < parenLevels; level++) {
+            for (int i = 0; i < opsPerLevel; i++) {
+                list.add(new Token(TokenType.OR, "OR", pt));
+                list.add(new Token(TokenType.IDENT, "A", pt));
+                list.add(new Token(TokenType.EQ, "=", pt));
+                list.add(new Token(TokenType.NUMBER, "0", pt));
+            }
+            list.add(new Token(TokenType.RPAREN, ")", pt));
+        }
+        list.add(new Token(TokenType.DISPLAY, "DISPLAY", pt));
+        list.add(new Token(TokenType.STRING, "OK", pt));
+        list.add(new Token(TokenType.END_IF, "END-IF", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        list.add(new Token(TokenType.STOP, "STOP", pt));
+        list.add(new Token(TokenType.RUN, "RUN", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        return list;
+    }
+
+    private static List<Token> buildIfPowTokens(SourceSpan pt, int powCount) {
+        ArrayList<Token> list = new ArrayList<>();
+        list.add(new Token(TokenType.IF, "IF", pt));
+        list.add(new Token(TokenType.NUMBER, "1", pt));
+        for (int i = 0; i < powCount; i++) {
+            list.add(new Token(TokenType.STAR_STAR, "**", pt));
+            list.add(new Token(TokenType.NUMBER, "1", pt));
+        }
+        list.add(new Token(TokenType.EQ, "=", pt));
+        list.add(new Token(TokenType.NUMBER, "1", pt));
+        list.add(new Token(TokenType.DISPLAY, "DISPLAY", pt));
+        list.add(new Token(TokenType.STRING, "OK", pt));
+        list.add(new Token(TokenType.END_IF, "END-IF", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        list.add(new Token(TokenType.STOP, "STOP", pt));
+        list.add(new Token(TokenType.RUN, "RUN", pt));
+        list.add(new Token(TokenType.PERIOD, ".", pt));
+        return list;
     }
 
     private static List<Token> buildProgramTokens(SourceSpan pt, List<Token> procTokens) {

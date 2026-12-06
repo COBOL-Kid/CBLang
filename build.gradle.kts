@@ -65,7 +65,9 @@ tasks.register<Test>("e2eTest") {
 
     systemProperty(
         "cblang.bin",
-        layout.buildDirectory.file("install/cblang/bin/cblang").get().asFile.absolutePath
+        providers.systemProperty("cblang.bin")
+            .orElse(layout.buildDirectory.file("install/cblang/bin/cblang").map { it.asFile.absolutePath })
+            .get()
     )
 
     useJUnitPlatform {

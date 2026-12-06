@@ -103,6 +103,15 @@ class CliTest {
             assertCleanCliError(res, Arrays.toString(args));
             assertTrue(res.stderr().contains("Usage:"), () -> "Expected usage hint in stderr: " + res.stderr());
         }
+
+        // NUL bytes in -o output dir (CliOptions InvalidPathException) and source file (Main InvalidPathException).
+        CliResult nulOutDir = runCli("build", "-o", "bad\0dir", "a.cbl");
+        assertCleanCliError(nulOutDir, "NUL in -o dir");
+        assertTrue(nulOutDir.stderr().contains("Usage:"), () -> "Expected usage hint: " + nulOutDir.stderr());
+        assertThrows(CliOptions.ParseException.class, () -> CliOptions.parse(new String[]{"build", "-o", "bad\0dir", "a.cbl"}));
+
+        CliResult nulSrcFile = runCli("build", "bad\0file.cbl");
+        assertCleanCliError(nulSrcFile, "NUL in source file");
     }
 
     @Test
@@ -279,6 +288,16 @@ class CliTest {
         assertCleanCliError(runMissing, "run missing file");
         List<Path> remainingErr = listEntries(isolatedTmp);
         assertTrue(remainingErr.isEmpty(), () -> "Leaked temp files: " + remainingErr);
+
+        // `run` with a non-existent java.io.tmpdir fails cleanly (covers Main.executeRun IOException catch).
+        // Spawned in a child JVM because JDK TempFileHelper caches java.io.tmpdir at class load time.
+        Path missingTmp = tempDir.resolve("nonexistent-tmpdir-parent");
+        CliResult badTmpRun = spawnMainJvm(tempDir, missingTmp, "run", validSrc.toAbsolutePath().toString());
+        assertTrue(badTmpRun.exitCode() != 0, "Expected non-zero exit for nonexistent java.io.tmpdir");
+        assertEquals("", badTmpRun.stdout());
+        assertTrue(badTmpRun.stderr().contains("error: failed to run program:"), badTmpRun.stderr());
+        assertFalse(badTmpRun.stderr().contains("\tat "), badTmpRun.stderr());
+        assertFalse(badTmpRun.stderr().contains("Exception"), badTmpRun.stderr());
     }
 
     @Test

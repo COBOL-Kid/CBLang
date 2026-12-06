@@ -33,6 +33,7 @@ public final class FixedFormatPreprocessor {
         int activeLineNum = 0;
         int activeLineEndCol = 0;
         char openQuote = 0;
+        char col72ClosingQuote = 0;
         int lastNonSpaceBufLen = 0;
 
         for (int idx = 0; idx < physicalLines.size(); idx++) {
@@ -62,14 +63,16 @@ public final class FixedFormatPreprocessor {
                     for (int i = 0; i < code.length(); i++) {
                         char ch = code.charAt(i);
                         buf.append(ch, lineNum, AREA_A_START + i);
-                        if (ch != ' ') {
+                        if (!isBlankChar(ch)) {
                             lastNonSpaceBufLen = buf.length();
                         }
                     }
                     hasActiveLine = true;
                     activeLineNum = lineNum;
                     activeLineEndCol = INDICATOR_COLUMN + code.length();
-                    openQuote = updateQuoteState((char) 0, code, 0);
+                    QuoteState qs = updateQuoteState((char) 0, code, 0);
+                    openQuote = qs.openQuote();
+                    col72ClosingQuote = qs.col72ClosingQuote();
                 }
                 case '-' -> {
                     if (!hasActiveLine) {
@@ -88,8 +91,7 @@ public final class FixedFormatPreprocessor {
 
                     int firstAll = findFirstNonSpace(code, 0, code.length());
                     if (openQuote != 0) {
-                        int quoteIdx = resolveContinuationQuote(code, openQuote, firstAreaAIdx, firstAll);
-                        if (quoteIdx == -1) {
+                        if (firstAll == -1 || code.charAt(firstAll) != openQuote) {
                             int errCol = firstAll == -1 ? INDICATOR_COLUMN : AREA_A_START + firstAll;
                             String msg = firstAll == -1
                                     ? "Missing opening quote (" + openQuote
@@ -105,31 +107,71 @@ public final class FixedFormatPreprocessor {
                         for (int col = activeLineEndCol + 1; col <= AREA_B_END; col++) {
                             buf.append(' ', activeLineNum, col);
                         }
-                        for (int i = quoteIdx + 1; i < code.length(); i++) {
+                        for (int i = firstAll + 1; i < code.length(); i++) {
                             char ch = code.charAt(i);
                             buf.append(ch, lineNum, AREA_A_START + i);
-                            if (ch != ' ') {
+                            if (!isBlankChar(ch)) {
                                 lastNonSpaceBufLen = buf.length();
                             }
                         }
                         activeLineNum = lineNum;
                         activeLineEndCol = INDICATOR_COLUMN + code.length();
-                        openQuote = updateQuoteState(openQuote, code, quoteIdx + 1);
+                        QuoteState qs = updateQuoteState(openQuote, code, firstAll + 1);
+                        openQuote = qs.openQuote();
+                        col72ClosingQuote = qs.col72ClosingQuote();
+                    } else if (col72ClosingQuote != 0
+                            && firstAll != -1
+                            && code.charAt(firstAll) == col72ClosingQuote) {
+                        if (firstAll + 1 < code.length() && code.charAt(firstAll + 1) == col72ClosingQuote) {
+                            // ANSI COBOL-85: doubled quote split across col 72 and continuation opener (e.g. ...A" + - ""B").
+                            for (int i = firstAll + 1; i < code.length(); i++) {
+                                char ch = code.charAt(i);
+                                buf.append(ch, lineNum, AREA_A_START + i);
+                                if (!isBlankChar(ch)) {
+                                    lastNonSpaceBufLen = buf.length();
+                                }
+                            }
+                            activeLineNum = lineNum;
+                            activeLineEndCol = INDICATOR_COLUMN + code.length();
+                            QuoteState qs = updateQuoteState(col72ClosingQuote, code, firstAll + 2);
+                            openQuote = qs.openQuote();
+                            col72ClosingQuote = qs.col72ClosingQuote();
+                        } else {
+                            diagnostics.error(
+                                    new SourcePosition(sourceName, lineNum, AREA_A_START + firstAll),
+                                    "Expected doubled quote (" + col72ClosingQuote + col72ClosingQuote
+                                            + ") on continuation line after quote in column 72");
+                            col72ClosingQuote = 0;
+                            continue;
+                        }
                     } else {
                         if (firstAll == -1) {
                             continue;
+                        }
+                        if (lastNonSpaceBufLen > 0) {
+                            char prevChar = buf.charAt(lastNonSpaceBufLen - 1);
+                            char nextChar = code.charAt(firstAll);
+                            if ((prevChar == '"' || prevChar == '\'') && nextChar == prevChar) {
+                                diagnostics.error(
+                                        new SourcePosition(sourceName, lineNum, AREA_A_START + firstAll),
+                                        "Cannot continue closed string literal with '" + nextChar + "'");
+                                col72ClosingQuote = 0;
+                                continue;
+                            }
                         }
                         buf.truncate(lastNonSpaceBufLen);
                         for (int i = firstAll; i < code.length(); i++) {
                             char ch = code.charAt(i);
                             buf.append(ch, lineNum, AREA_A_START + i);
-                            if (ch != ' ') {
+                            if (!isBlankChar(ch)) {
                                 lastNonSpaceBufLen = buf.length();
                             }
                         }
                         activeLineNum = lineNum;
                         activeLineEndCol = INDICATOR_COLUMN + code.length();
-                        openQuote = updateQuoteState((char) 0, code, firstAll);
+                        QuoteState qs = updateQuoteState((char) 0, code, firstAll);
+                        openQuote = qs.openQuote();
+                        col72ClosingQuote = qs.col72ClosingQuote();
                     }
                 }
                 default -> diagnostics.error(
@@ -141,24 +183,12 @@ public final class FixedFormatPreprocessor {
         return buf.build(sourceName, eofPosition);
     }
 
-    private static int resolveContinuationQuote(
-            String code, char openQuote, int firstAreaAIdx, int firstAll) {
-        if (firstAll != -1 && code.charAt(firstAll) == openQuote) {
-            return firstAll;
-        }
-        // Recover when stray Area A characters precede a valid opening quote in Area B.
-        if (firstAreaAIdx != -1) {
-            int firstAreaB = findFirstNonSpace(code, AREA_A_WIDTH, code.length());
-            if (firstAreaB != -1 && code.charAt(firstAreaB) == openQuote) {
-                return firstAreaB;
-            }
-        }
-        return -1;
-    }
+    private record QuoteState(char openQuote, char col72ClosingQuote) {}
 
-    private static char updateQuoteState(char openQuote, String text, int startIdx) {
+    private static QuoteState updateQuoteState(char openQuote, String text, int startIdx) {
         int i = startIdx;
         int len = text.length();
+        char col72ClosingQuote = 0;
         while (i < len) {
             char ch = text.charAt(i);
             if (openQuote == 0) {
@@ -170,6 +200,9 @@ public final class FixedFormatPreprocessor {
                 if (i + 1 < len && text.charAt(i + 1) == openQuote) {
                     i += 2;
                 } else {
+                    if (len == AREA_B_END - INDICATOR_COLUMN && i == len - 1) {
+                        col72ClosingQuote = openQuote;
+                    }
                     openQuote = 0;
                     i++;
                 }
@@ -177,12 +210,16 @@ public final class FixedFormatPreprocessor {
                 i++;
             }
         }
-        return openQuote;
+        return new QuoteState(openQuote, col72ClosingQuote);
+    }
+
+    private static boolean isBlankChar(char ch) {
+        return ch == ' ' || ch == '\t';
     }
 
     private static boolean isAllSpaces(String text) {
         for (int i = 0; i < text.length(); i++) {
-            if (text.charAt(i) != ' ') {
+            if (!isBlankChar(text.charAt(i))) {
                 return false;
             }
         }
@@ -191,7 +228,7 @@ public final class FixedFormatPreprocessor {
 
     private static int findFirstNonSpace(String text, int startIdx, int endIdxExclusive) {
         for (int i = startIdx; i < endIdxExclusive; i++) {
-            if (text.charAt(i) != ' ') {
+            if (!isBlankChar(text.charAt(i))) {
                 return i;
             }
         }
@@ -275,6 +312,10 @@ public final class FixedFormatPreprocessor {
 
         int length() {
             return size;
+        }
+
+        char charAt(int index) {
+            return text.charAt(index);
         }
 
         void truncate(int newLength) {
