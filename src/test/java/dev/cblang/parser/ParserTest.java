@@ -8,13 +8,17 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.cblang.ast.AcceptSource;
+import dev.cblang.ast.AcceptStmt;
 import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.BinaryOp;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
 import dev.cblang.ast.ComputeStmt;
 import dev.cblang.ast.Condition;
+import dev.cblang.ast.ContinueStmt;
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
 import dev.cblang.ast.DisplayStmt;
@@ -721,6 +725,44 @@ class ParserTest {
   }
 
   @Test
+  void suppressesAreaWarningsInFreeFormatAndPreservesThemInFixedSections() {
+    String mixed =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. FREE-CLEAN.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-NEG PIC S9(2) VALUE -",
+            "05.",
+            "01 WS-STR PIC X(10) VALUE \"HI \" & 'THERE'.",
+            "PROCEDURE DIVISION.",
+            "DISPLAY WS-STR WS-NEG.",
+            ">>SOURCE FORMAT FIXED",
+            "001200     DISPLAY \"FIXED-OK\".",
+            "001300 STOP RUN.");
+
+    DiagnosticBag bag = new DiagnosticBag();
+    var pre =
+        dev.cblang.frontend.SourcePreprocessor.preprocess(
+            "mixed.cbl", mixed, dev.cblang.frontend.SourceFormat.FIXED, bag);
+    var tokens = Lexer.tokenize(pre, bag);
+    Program p = Parser.parse(tokens, bag);
+
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    assertEquals("FREE-CLEAN", p.programId());
+    assertEquals(2, p.workingStorage().size());
+    assertEquals(
+        new BigDecimal("-5"), ((NumericLiteral) p.workingStorage().get(0).initialValue()).value());
+    assertEquals("HI THERE", ((StringLiteral) p.workingStorage().get(1).initialValue()).value());
+    // Only line 13 ("STOP RUN." at col 8 in FIXED mode) should emit an Area B warning.
+    assertEquals(
+        List.of(new SourcePosition("mixed.cbl", 13, 8)),
+        bag.warnings().stream().map(Diagnostic::position).toList());
+  }
+
+  @Test
   void parsesOperandsDisplayMoveAndStopRun() {
     DiagnosticBag bag = new DiagnosticBag();
     Program p =
@@ -907,9 +949,9 @@ class ParserTest {
             fixedLines(areaB("COMPUTE A B = 1 + 2."), areaB("COMPUTE C EQUAL A * 3.")), bag);
     assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
     ComputeStmt c1 = assertInstanceOf(ComputeStmt.class, p.statements().get(0));
-    assertEquals(List.of("A", "B"), c1.targets().stream().map(IdentifierRef::name).toList());
+    assertEquals(List.of("A", "B"), c1.targets().stream().map(ArithmeticTarget::name).toList());
     ComputeStmt c2 = assertInstanceOf(ComputeStmt.class, p.statements().get(1));
-    assertEquals(List.of("C"), c2.targets().stream().map(IdentifierRef::name).toList());
+    assertEquals(List.of("C"), c2.targets().stream().map(ArithmeticTarget::name).toList());
 
     // A + B * C == A + (B * C)
     BinaryExpr addMul = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("A + B * C"));
@@ -1269,37 +1311,20 @@ class ParserTest {
             fixedLines(
                 areaA("MAIN-SEC SECTION."),
                 areaA("MAIN-PARA."),
-                areaB("ADD A TO B ROUNDED."),
-                areaB("COMPUTE X ROUNDED = A + 1 ON SIZE ERROR DISPLAY \"ERR\"."),
-                areaB("SUBTRACT 1 FROM X NOT ON SIZE ERROR DISPLAY \"OK\"."),
                 areaB("PERFORM OTHER-PARA."),
                 areaB("GO TO OTHER-PARA."),
-                areaB("ACCEPT WS-IN."),
                 areaB("EVALUATE WS-X END-EVALUATE."),
-                areaB("CONTINUE."),
                 areaB("IF A = 1 NEXT SENTENCE END-IF."),
-                areaB("ADD 1 TO A END-ADD."),
-                areaB("DIVIDE A BY B GIVING Q END-DIVIDE."),
-                areaB("COMPUTE A = 1 END-COMPUTE."),
                 areaB("DISPLAY \"RECOVERED\"."),
                 areaB("STOP RUN.")),
             bag);
 
     assertTrue(hasErrorContaining(bag, "Sections in PROCEDURE DIVISION are not supported"));
     assertTrue(hasErrorContaining(bag, "Paragraphs in PROCEDURE DIVISION are not supported"));
-    assertTrue(hasErrorContaining(bag, "ROUNDED clause is not supported"));
-    assertTrue(hasErrorContaining(bag, "'ON SIZE ERROR' clause is not supported"));
     assertTrue(hasErrorContaining(bag, "'PERFORM' is not supported"));
     assertTrue(hasErrorContaining(bag, "'GO TO' is not supported"));
-    assertTrue(hasErrorContaining(bag, "'ACCEPT' is not supported"));
     assertTrue(hasErrorContaining(bag, "'EVALUATE' is not supported"));
-    assertTrue(hasErrorContaining(bag, "'CONTINUE' is not supported"));
-    // CONTINUE. must NOT be misclassified as a paragraph!
-    assertFalse(hasErrorContaining(bag, "found 'CONTINUE.'"));
     assertTrue(hasErrorContaining(bag, "'NEXT SENTENCE' is not supported"));
-    assertTrue(hasErrorContaining(bag, "Scope terminator 'END-ADD'"));
-    assertTrue(hasErrorContaining(bag, "Scope terminator 'END-DIVIDE'"));
-    assertTrue(hasErrorContaining(bag, "Scope terminator 'END-COMPUTE'"));
 
     // Valid trailing statements recovered cleanly
     Statement last = p.statements().get(p.statements().size() - 1);
@@ -1307,28 +1332,14 @@ class ParserTest {
     assertInstanceOf(DisplayStmt.class, secondLast);
     assertInstanceOf(StopRunStmt.class, last);
 
-    // Trailing GO TO and [NOT] [ON] SIZE ERROR still report exact Phase 2 diagnostics
+    // Trailing GO TO still reports exact Phase 2 diagnostics
     List<List<String>> trailingPhase2 =
         List.of(
             List.of("DISPLAY A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
             List.of("MOVE 1 TO A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
             List.of("MOVE 1 TO GO GO TO DONE.", "'GO TO' is not supported in Phase 1"),
             List.of("ADD 1 TO A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
-            List.of("IF A = 1 GO TO DONE END-IF.", "'GO TO' is not supported in Phase 1"),
-            List.of(
-                "ADD 1 TO A ON SIZE ERROR DISPLAY \"E\".",
-                "'ON SIZE ERROR' clause is not supported"),
-            List.of(
-                "ADD 1 TO A SIZE ERROR DISPLAY \"E\".", "'ON SIZE ERROR' clause is not supported"),
-            List.of(
-                "ADD 1 TO A NOT ON SIZE ERROR DISPLAY \"E\".",
-                "'ON SIZE ERROR' clause is not supported"),
-            List.of(
-                "COMPUTE A = B / C ON SIZE ERROR DISPLAY \"E\".",
-                "'ON SIZE ERROR' clause is not supported"),
-            List.of(
-                "DIVIDE A BY B GIVING Q REMAINDER R ON SIZE ERROR DISPLAY \"E\".",
-                "'ON SIZE ERROR' clause is not supported"));
+            List.of("IF A = 1 GO TO DONE END-IF.", "'GO TO' is not supported in Phase 1"));
     for (List<String> entry : trailingPhase2) {
       DiagnosticBag p2Bag = new DiagnosticBag();
       parseProcedure(areaB(entry.get(0)), p2Bag);
@@ -1402,7 +1413,7 @@ class ParserTest {
     assertEquals(
         "5", assertInstanceOf(NumericLiteral.class, addGo5Giving.toOperands().get(0)).raw());
     assertEquals(
-        List.of("ON"), addGo5Giving.givingTargets().stream().map(IdentifierRef::name).toList());
+        List.of("ON"), addGo5Giving.givingTargets().stream().map(ArithmeticTarget::name).toList());
 
     AddStmt addOnSizeErr = assertInstanceOf(AddStmt.class, validVars.statements().get(6));
     assertEquals(3, addOnSizeErr.addends().size());
@@ -1418,16 +1429,16 @@ class ParserTest {
     ComputeStmt compOnSizeErr = assertInstanceOf(ComputeStmt.class, validVars.statements().get(14));
     assertEquals(
         List.of("ON", "SIZE", "ERROR"),
-        compOnSizeErr.targets().stream().map(IdentifierRef::name).toList());
+        compOnSizeErr.targets().stream().map(ArithmeticTarget::name).toList());
 
     AddStmt addGivingSizeErr = assertInstanceOf(AddStmt.class, validVars.statements().get(15));
     assertEquals(
         List.of("SIZE", "ERROR"),
-        addGivingSizeErr.givingTargets().stream().map(IdentifierRef::name).toList());
+        addGivingSizeErr.givingTargets().stream().map(ArithmeticTarget::name).toList());
 
     DivideStmt divRemSize = assertInstanceOf(DivideStmt.class, validVars.statements().get(19));
     assertEquals(
-        List.of("ON"), divRemSize.givingTargets().stream().map(IdentifierRef::name).toList());
+        List.of("ON"), divRemSize.givingTargets().stream().map(ArithmeticTarget::name).toList());
     assertEquals("SIZE", divRemSize.remainderTarget().name());
 
     IfStmt ifGoOn = assertInstanceOf(IfStmt.class, validVars.statements().get(20));
@@ -1878,5 +1889,130 @@ class ParserTest {
       list.add(new Token(TokenType.PERIOD, ".", pt));
     }
     return list;
+  }
+
+  @Test
+  void parsesMilestone22RoundedSizeErrorTerminatorsContinueAndAccept() {
+    DiagnosticBag bag = new DiagnosticBag();
+    Program p =
+        parseProcedure(
+            fixedLines(
+                areaB("ADD 1.6 TO A ROUNDED B END-ADD."),
+                areaB("ADD 1 2 GIVING C ROUNDED D END-ADD."),
+                areaB("SUBTRACT 0.4 FROM A ROUNDED END-SUBTRACT."),
+                areaB("MULTIPLY 2 BY A ROUNDED B END-MULTIPLY."),
+                areaB("DIVIDE 3 INTO A ROUNDED END-DIVIDE."),
+                areaB("DIVIDE 11 BY 3 GIVING Q ROUNDED REMAINDER R END-DIVIDE."),
+                areaB("COMPUTE X ROUNDED Y = A + 1 END-COMPUTE."),
+                areaB("DISPLAY \"HI\" WITH NO ADVANCING END-DISPLAY."),
+                areaB("CONTINUE."),
+                areaB("ACCEPT WS-IN."),
+                areaB("ACCEPT WS-D1 FROM DATE."),
+                areaB("ACCEPT WS-D2 FROM DATE YYYYMMDD."),
+                areaB("ACCEPT WS-D3 FROM DAY."),
+                areaB("ACCEPT WS-D4 FROM DAY YYYYDDD."),
+                areaB("ACCEPT WS-D5 FROM DAY-OF-WEEK."),
+                areaB("ACCEPT WS-T FROM TIME."),
+                areaB("ADD 1 TO A"),
+                areaB("    ON SIZE ERROR"),
+                areaB("        IF B = 1"),
+                areaB("            CONTINUE"),
+                areaB("    NOT ON SIZE ERROR"),
+                areaB("        DISPLAY \"OK\""),
+                areaB("END-ADD."),
+                areaB("IF A = 1"),
+                areaB("    SUBTRACT 1 FROM B"),
+                areaB("        SIZE ERROR DISPLAY \"E\""),
+                areaB("        NOT SIZE ERROR DISPLAY \"N\""),
+                areaB("ELSE"),
+                areaB("    CONTINUE"),
+                areaB("END-IF."),
+                areaB("STOP RUN.")),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    assertFalse(bag.hasWarnings(), () -> "Warnings: " + bag.warnings());
+
+    AddStmt addInPlace = assertInstanceOf(AddStmt.class, p.statements().get(0));
+    assertTrue(addInPlace.isToRounded(0));
+    assertFalse(addInPlace.isToRounded(1));
+
+    AddStmt addGiving = assertInstanceOf(AddStmt.class, p.statements().get(1));
+    assertTrue(addGiving.givingTargets().get(0).rounded());
+    assertFalse(addGiving.givingTargets().get(1).rounded());
+
+    DivideStmt divRem = assertInstanceOf(DivideStmt.class, p.statements().get(5));
+    assertTrue(divRem.givingTargets().get(0).rounded());
+    assertEquals("R", divRem.remainderTarget().name());
+
+    ComputeStmt comp = assertInstanceOf(ComputeStmt.class, p.statements().get(6));
+    assertTrue(comp.targets().get(0).rounded());
+    assertFalse(comp.targets().get(1).rounded());
+
+    assertInstanceOf(DisplayStmt.class, p.statements().get(7));
+    assertInstanceOf(ContinueStmt.class, p.statements().get(8));
+
+    assertEquals(
+        AcceptSource.STDIN, assertInstanceOf(AcceptStmt.class, p.statements().get(9)).source());
+    assertEquals(
+        AcceptSource.DATE, assertInstanceOf(AcceptStmt.class, p.statements().get(10)).source());
+    assertEquals(
+        AcceptSource.DATE_YYYYMMDD,
+        assertInstanceOf(AcceptStmt.class, p.statements().get(11)).source());
+    assertEquals(
+        AcceptSource.DAY, assertInstanceOf(AcceptStmt.class, p.statements().get(12)).source());
+    assertEquals(
+        AcceptSource.DAY_YYYYDDD,
+        assertInstanceOf(AcceptStmt.class, p.statements().get(13)).source());
+    assertEquals(
+        AcceptSource.DAY_OF_WEEK,
+        assertInstanceOf(AcceptStmt.class, p.statements().get(14)).source());
+    assertEquals(
+        AcceptSource.TIME, assertInstanceOf(AcceptStmt.class, p.statements().get(15)).source());
+
+    AddStmt addSe = assertInstanceOf(AddStmt.class, p.statements().get(16));
+    assertEquals(1, addSe.onSizeError().size());
+    assertInstanceOf(IfStmt.class, addSe.onSizeError().get(0));
+    assertEquals(1, addSe.notOnSizeError().size());
+
+    IfStmt outerIf = assertInstanceOf(IfStmt.class, p.statements().get(17));
+    SubtractStmt innerSub = assertInstanceOf(SubtractStmt.class, outerIf.thenBranch().get(0));
+    assertEquals(1, innerSub.onSizeError().size());
+    assertEquals(1, innerSub.notOnSizeError().size());
+    assertInstanceOf(ContinueStmt.class, outerIf.elseBranch().get(0));
+  }
+
+  @Test
+  void rejectsInvalidMilestone22ConstructsWithCleanRecovery() {
+    List<List<String>> badCases =
+        List.of(
+            List.of("ADD 1 TO 2 ROUNDED.", "ROUNDED cannot be applied to a literal"),
+            List.of(
+                "ADD 1 TO A ROUNDED GIVING B.",
+                "ROUNDED is not allowed on TO operand when GIVING is specified"),
+            List.of(
+                "DIVIDE 10 BY 3 GIVING Q REMAINDER R ROUNDED.",
+                "ROUNDED is not allowed on REMAINDER target"),
+            List.of("COMPUTE A ROUNDED ROUNDED = 1.", "Duplicate ROUNDED clause"),
+            List.of(
+                "ADD 1 TO A ON SIZE ERROR END-ADD.",
+                "'ON SIZE ERROR' clause requires at least one statement"),
+            List.of(
+                "ADD 1 TO A NOT ON SIZE ERROR DISPLAY \"A\" ON SIZE ERROR DISPLAY \"B\" END-ADD.",
+                "'ON SIZE ERROR' must precede 'NOT ON SIZE ERROR'"),
+            List.of(
+                "ADD 1 TO A NOT ON SIZE ERROR DISPLAY \"A\" NOT ON SIZE ERROR DISPLAY \"B\".",
+                "Duplicate 'NOT ON SIZE ERROR'"),
+            List.of("END-ADD.", "Unexpected 'END-ADD' without matching 'ADD'"),
+            List.of("END-DISPLAY.", "Unexpected 'END-DISPLAY' without matching 'DISPLAY'"),
+            List.of("ACCEPT 123.", "Target of ACCEPT must be an identifier"),
+            List.of("ACCEPT WS-X FROM BOGUS.", "Expected 'DATE', 'DAY', 'DAY-OF-WEEK', or 'TIME'"));
+
+    for (List<String> entry : badCases) {
+      DiagnosticBag bag = new DiagnosticBag();
+      parseProcedure(fixedLines(areaB(entry.get(0)), areaB("STOP RUN.")), bag);
+      assertTrue(
+          hasErrorContaining(bag, entry.get(1)),
+          "Expected '" + entry.get(1) + "' for: " + entry.get(0) + ", got: " + bag.errors());
+    }
   }
 }

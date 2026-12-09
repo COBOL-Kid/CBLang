@@ -1795,19 +1795,6 @@ class Tier2BoundaryAndErrorTest {
                 areaB("END-PERFORM."),
                 areaB("STOP RUN."))),
         Arguments.of(
-            "rounded_clause",
-            programWithData(
-                "NG-ROUNDED",
-                List.of(areaA("01 WS-N PIC 9(2) VALUE 0.")),
-                List.of(areaB("ADD 1.6 TO WS-N ROUNDED."), areaB("STOP RUN.")))),
-        Arguments.of(
-            "on_size_error_clause",
-            programWithData(
-                "NG-SIZE-ERR",
-                List.of(areaA("01 WS-N PIC 9(2) VALUE 0.")),
-                List.of(
-                    areaB("ADD 999 TO WS-N ON SIZE ERROR DISPLAY \"OVF\"."), areaB("STOP RUN.")))),
-        Arguments.of(
             "file_section",
             lines(
                 areaA("IDENTIFICATION DIVISION."),
@@ -1838,12 +1825,6 @@ class Tier2BoundaryAndErrorTest {
                 List.of(areaA("01 WS-N PIC 9 VALUE 1.")),
                 List.of(
                     areaB("EVALUATE WS-N WHEN 1 DISPLAY \"ONE\" END-EVALUATE."),
-                    areaB("STOP RUN.")))),
-        Arguments.of(
-            "accept_statement",
-            programWithData(
-                "NG-ACCEPT",
-                List.of(areaA("01 WS-N PIC 9 VALUE 0.")),
-                List.of(areaB("ACCEPT WS-N."), areaB("STOP RUN.")))));
+                    areaB("STOP RUN.")))));
   }
 }

@@ -1,11 +1,15 @@
 package dev.cblang.codegen;
 
+import dev.cblang.ast.AcceptSource;
+import dev.cblang.ast.AcceptStmt;
 import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
 import dev.cblang.ast.ComputeStmt;
 import dev.cblang.ast.Condition;
+import dev.cblang.ast.ContinueStmt;
 import dev.cblang.ast.DisplayStmt;
 import dev.cblang.ast.DivideForm;
 import dev.cblang.ast.DivideStmt;
@@ -147,21 +151,26 @@ public final class JavaCodeGenerator {
       return item;
     }
 
-    private List<ResolvedDataItem> resolveNumericTargets(List<IdentifierRef> refs) {
-      List<ResolvedDataItem> result = new ArrayList<>(refs.size());
-      for (IdentifierRef ref : refs) {
-        result.add(resolveNumeric(ref));
+    private record ResolvedTarget(ResolvedDataItem item, boolean rounded) {}
+
+    private List<ResolvedTarget> resolveArithmeticTargets(List<ArithmeticTarget> targets) {
+      List<ResolvedTarget> result = new ArrayList<>(targets.size());
+      for (ArithmeticTarget target : targets) {
+        result.add(new ResolvedTarget(resolveNumeric(target.target()), target.rounded()));
       }
       return result;
     }
 
-    private List<ResolvedDataItem> resolveNumericOperandTargets(List<Operand> operands) {
-      List<ResolvedDataItem> result = new ArrayList<>(operands.size());
-      for (Operand op : operands) {
+    private List<ResolvedTarget> resolveOperandTargets(
+        List<Operand> operands, List<Boolean> roundedFlags) {
+      List<ResolvedTarget> result = new ArrayList<>(operands.size());
+      for (int i = 0; i < operands.size(); i++) {
+        Operand op = operands.get(i);
         if (!(op instanceof IdentifierRef ref)) {
           throw new IllegalArgumentException("Expected mutable numeric identifier target");
         }
-        result.add(resolveNumeric(ref));
+        boolean rounded = i < roundedFlags.size() && roundedFlags.get(i);
+        result.add(new ResolvedTarget(resolveNumeric(ref), rounded));
       }
       return result;
     }
@@ -281,30 +290,20 @@ public final class JavaCodeGenerator {
           emitMove(move, indent);
           yield false;
         }
-        case AddStmt add -> {
-          emitAdd(add, indent);
-          yield false;
-        }
-        case SubtractStmt sub -> {
-          emitSubtract(sub, indent);
-          yield false;
-        }
-        case MultiplyStmt mul -> {
-          emitMultiply(mul, indent);
-          yield false;
-        }
-        case DivideStmt div -> {
-          emitDivide(div, indent);
-          yield false;
-        }
-        case ComputeStmt compute -> {
-          emitCompute(compute, indent);
-          yield false;
-        }
+        case AddStmt add -> emitAdd(add, indent);
+        case SubtractStmt sub -> emitSubtract(sub, indent);
+        case MultiplyStmt mul -> emitMultiply(mul, indent);
+        case DivideStmt div -> emitDivide(div, indent);
+        case ComputeStmt compute -> emitCompute(compute, indent);
         case IfStmt ifStmt -> emitIf(ifStmt, indent);
         case StopRunStmt ignored -> {
           line(indent, "return;");
           yield true;
+        }
+        case ContinueStmt ignored -> false;
+        case AcceptStmt accept -> {
+          emitAccept(accept, indent);
+          yield false;
         }
       };
     }
@@ -729,20 +728,103 @@ public final class JavaCodeGenerator {
 
     // --- Arithmetic: ADD / SUBTRACT / MULTIPLY / DIVIDE / COMPUTE ---
 
-    private void emitAdd(AddStmt stmt, int indent) {
+    @FunctionalInterface
+    private interface SizeErrorBody {
+      void emit(String seVar, int bodyIndent);
+    }
+
+    private boolean emitWithSizeError(
+        boolean hasSizeError,
+        List<Statement> onSizeError,
+        List<Statement> notOnSizeError,
+        int indent,
+        SizeErrorBody body) {
+      if (!hasSizeError) {
+        body.emit(null, indent);
+        return false;
+      }
+      String seVar = nextTemp();
+      String excVar = nextTemp();
+      line(indent, "boolean " + seVar + " = false;");
+      line(indent, "try {");
+      body.emit(seVar, indent + 1);
+      line(indent, "} catch (java.lang.ArithmeticException " + excVar + ") {");
+      line(indent + 1, seVar + " = true;");
+      line(indent, "}");
+      return emitSizeErrorBranches(seVar, onSizeError, notOnSizeError, indent);
+    }
+
+    private boolean emitSizeErrorBranches(
+        String seVar, List<Statement> onSizeError, List<Statement> notOnSizeError, int indent) {
+      boolean hasOn = !onSizeError.isEmpty();
+      boolean hasNotOn = !notOnSizeError.isEmpty();
+      if (hasOn && hasNotOn) {
+        line(indent, "if (" + seVar + ") {");
+        boolean onTerm = emitStatements(onSizeError, indent + 1);
+        line(indent, "} else {");
+        boolean notOnTerm = emitStatements(notOnSizeError, indent + 1);
+        line(indent, "}");
+        return onTerm && notOnTerm;
+      }
+      if (hasOn) {
+        line(indent, "if (" + seVar + ") {");
+        emitStatements(onSizeError, indent + 1);
+        line(indent, "}");
+        return false;
+      }
+      if (hasNotOn) {
+        line(indent, "if (!" + seVar + ") {");
+        emitStatements(notOnSizeError, indent + 1);
+        line(indent, "}");
+        return false;
+      }
+      return false;
+    }
+
+    private void emitTargetAssignment(
+        String assignmentStmt, String seVar, boolean wrapPerTarget, int indent) {
+      if (seVar != null && wrapPerTarget) {
+        String excVar = nextTemp();
+        line(indent, "try {");
+        line(indent + 1, assignmentStmt);
+        line(indent, "} catch (java.lang.ArithmeticException " + excVar + ") {");
+        line(indent + 1, seVar + " = true;");
+        line(indent, "}");
+      } else {
+        line(indent, assignmentStmt);
+      }
+    }
+
+    private boolean emitAdd(AddStmt stmt, int indent) {
       if (stmt.addends().isEmpty()) {
         throw new IllegalArgumentException("ADD requires at least one addend");
       }
+      return emitWithSizeError(
+          stmt.hasSizeError(),
+          stmt.onSizeError(),
+          stmt.notOnSizeError(),
+          indent,
+          (seVar, bodyIndent) -> emitAddBody(stmt, seVar, bodyIndent));
+    }
+
+    private void emitAddBody(AddStmt stmt, String seVar, int indent) {
+      boolean checkOverflow = seVar != null;
       if (stmt.givingTargets().isEmpty()) {
         if (stmt.toOperands().isEmpty()) {
           throw new IllegalArgumentException("ADD without GIVING requires TO targets");
         }
-        List<ResolvedDataItem> targets = resolveNumericOperandTargets(stmt.toOperands());
+        List<ResolvedTarget> targets = resolveOperandTargets(stmt.toOperands(), stmt.toRounded());
         boolean srcDouble = anyFloatingPoint(stmt.addends());
-        if (targets.size() == 1 && (srcDouble || targets.get(0).isFloatingPoint())) {
-          ResolvedDataItem target = targets.get(0);
+        if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+          ResolvedTarget target = targets.get(0);
           String sumExpr = sumDouble(stmt.addends(), indent);
-          assignFromDouble(target, "(" + toDoubleItem(target) + " + " + sumExpr + ")", indent);
+          assignFromDouble(
+              target.item(),
+              "(" + toDoubleItem(target.item()) + " + " + sumExpr + ")",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
           return;
         }
         String sumExpr =
@@ -752,15 +834,33 @@ public final class JavaCodeGenerator {
           line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + sumExpr + ";");
           sumExpr = tmp;
         }
-        for (ResolvedDataItem target : targets) {
+        boolean wrapEach = checkOverflow && targets.size() > 1;
+        for (ResolvedTarget target : targets) {
+          ResolvedDataItem item = target.item();
           if (srcDouble) {
-            assignFromDouble(target, "(" + toDoubleItem(target) + " + " + sumExpr + ")", indent);
-          } else if (target.isFloatingPoint()) {
             assignFromDouble(
-                target, "(" + toDoubleItem(target) + " + " + sumExpr + ".doubleValue())", indent);
+                item,
+                "(" + toDoubleItem(item) + " + " + sumExpr + ")",
+                target.rounded(),
+                seVar,
+                wrapEach,
+                indent);
+          } else if (item.isFloatingPoint()) {
+            assignFromDouble(
+                item,
+                "(" + toDoubleItem(item) + " + " + sumExpr + ".doubleValue())",
+                target.rounded(),
+                seVar,
+                wrapEach,
+                indent);
           } else {
             assignFromBigDecimal(
-                target, toBigDecimalItem(target) + ".add(" + sumExpr + ")", indent);
+                item,
+                toBigDecimalItem(item) + ".add(" + sumExpr + ")",
+                target.rounded(),
+                seVar,
+                wrapEach,
+                indent);
           }
         }
         return;
@@ -771,40 +871,59 @@ public final class JavaCodeGenerator {
       List<Operand> allSources = new ArrayList<>(stmt.addends().size() + stmt.toOperands().size());
       allSources.addAll(stmt.addends());
       allSources.addAll(stmt.toOperands());
-      List<ResolvedDataItem> targets = resolveNumericTargets(stmt.givingTargets());
+      List<ResolvedTarget> targets = resolveArithmeticTargets(stmt.givingTargets());
       boolean useDouble = anyFloatingPoint(allSources);
       if (useDouble) {
         String sumExpr = sumDouble(allSources, indent);
         if (allSources.size() > SUM_ACCUMULATOR_THRESHOLD) {
-          for (ResolvedDataItem target : targets) {
-            assignFromDouble(target, sumExpr, indent);
+          boolean wrapEach = checkOverflow && targets.size() > 1;
+          for (ResolvedTarget target : targets) {
+            assignFromDouble(target.item(), sumExpr, target.rounded(), seVar, wrapEach, indent);
           }
         } else {
-          assignDoubleToTargets(sumExpr, targets, indent);
+          assignDoubleToTargets(sumExpr, targets, seVar, indent);
         }
       } else {
         String sumExpr = sumBigDecimal(allSources, indent);
         if (allSources.size() > SUM_ACCUMULATOR_THRESHOLD) {
-          for (ResolvedDataItem target : targets) {
-            assignFromBigDecimal(target, sumExpr, indent);
+          boolean wrapEach = checkOverflow && targets.size() > 1;
+          for (ResolvedTarget target : targets) {
+            assignFromBigDecimal(target.item(), sumExpr, target.rounded(), seVar, wrapEach, indent);
           }
         } else {
-          assignBigDecimalToTargets(sumExpr, targets, indent);
+          assignBigDecimalToTargets(sumExpr, targets, seVar, indent);
         }
       }
     }
 
-    private void emitSubtract(SubtractStmt stmt, int indent) {
+    private boolean emitSubtract(SubtractStmt stmt, int indent) {
       if (stmt.subtrahends().isEmpty() || stmt.fromOperands().isEmpty()) {
         throw new IllegalArgumentException("SUBTRACT requires subtrahends and FROM operands");
       }
+      return emitWithSizeError(
+          stmt.hasSizeError(),
+          stmt.onSizeError(),
+          stmt.notOnSizeError(),
+          indent,
+          (seVar, bodyIndent) -> emitSubtractBody(stmt, seVar, bodyIndent));
+    }
+
+    private void emitSubtractBody(SubtractStmt stmt, String seVar, int indent) {
+      boolean checkOverflow = seVar != null;
       if (stmt.givingTargets().isEmpty()) {
-        List<ResolvedDataItem> targets = resolveNumericOperandTargets(stmt.fromOperands());
+        List<ResolvedTarget> targets =
+            resolveOperandTargets(stmt.fromOperands(), stmt.fromRounded());
         boolean srcDouble = anyFloatingPoint(stmt.subtrahends());
-        if (targets.size() == 1 && (srcDouble || targets.get(0).isFloatingPoint())) {
-          ResolvedDataItem target = targets.get(0);
+        if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+          ResolvedTarget target = targets.get(0);
           String subExpr = sumDouble(stmt.subtrahends(), indent);
-          assignFromDouble(target, "(" + toDoubleItem(target) + " - " + subExpr + ")", indent);
+          assignFromDouble(
+              target.item(),
+              "(" + toDoubleItem(target.item()) + " - " + subExpr + ")",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
           return;
         }
         String subExpr =
@@ -816,15 +935,33 @@ public final class JavaCodeGenerator {
           line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + subExpr + ";");
           subExpr = tmp;
         }
-        for (ResolvedDataItem target : targets) {
+        boolean wrapEach = checkOverflow && targets.size() > 1;
+        for (ResolvedTarget target : targets) {
+          ResolvedDataItem item = target.item();
           if (srcDouble) {
-            assignFromDouble(target, "(" + toDoubleItem(target) + " - " + subExpr + ")", indent);
-          } else if (target.isFloatingPoint()) {
             assignFromDouble(
-                target, "(" + toDoubleItem(target) + " - " + subExpr + ".doubleValue())", indent);
+                item,
+                "(" + toDoubleItem(item) + " - " + subExpr + ")",
+                target.rounded(),
+                seVar,
+                wrapEach,
+                indent);
+          } else if (item.isFloatingPoint()) {
+            assignFromDouble(
+                item,
+                "(" + toDoubleItem(item) + " - " + subExpr + ".doubleValue())",
+                target.rounded(),
+                seVar,
+                wrapEach,
+                indent);
           } else {
             assignFromBigDecimal(
-                target, toBigDecimalItem(target) + ".subtract(" + subExpr + ")", indent);
+                item,
+                toBigDecimalItem(item) + ".subtract(" + subExpr + ")",
+                target.rounded(),
+                seVar,
+                wrapEach,
+                indent);
           }
         }
         return;
@@ -833,30 +970,44 @@ public final class JavaCodeGenerator {
         throw new IllegalArgumentException("SUBTRACT ... GIVING requires exactly one FROM operand");
       }
       Operand minuend = stmt.fromOperands().get(0);
-      List<ResolvedDataItem> targets = resolveNumericTargets(stmt.givingTargets());
+      List<ResolvedTarget> targets = resolveArithmeticTargets(stmt.givingTargets());
       boolean useDouble = anyFloatingPoint(stmt.subtrahends()) || isFloatingPoint(minuend);
       if (useDouble) {
         String subExpr = sumDouble(stmt.subtrahends(), indent);
-        assignDoubleToTargets("(" + toDoubleExpr(minuend) + " - " + subExpr + ")", targets, indent);
+        assignDoubleToTargets(
+            "(" + toDoubleExpr(minuend) + " - " + subExpr + ")", targets, seVar, indent);
       } else {
         String subExpr = sumBigDecimal(stmt.subtrahends(), indent);
         assignBigDecimalToTargets(
-            toBigDecimalExpr(minuend) + ".subtract(" + subExpr + ")", targets, indent);
+            toBigDecimalExpr(minuend) + ".subtract(" + subExpr + ")", targets, seVar, indent);
       }
     }
 
-    private void emitMultiply(MultiplyStmt stmt, int indent) {
+    private boolean emitMultiply(MultiplyStmt stmt, int indent) {
       if (stmt.byOperands().isEmpty()) {
         throw new IllegalArgumentException("MULTIPLY requires at least one BY operand");
       }
+      return emitWithSizeError(
+          stmt.hasSizeError(),
+          stmt.onSizeError(),
+          stmt.notOnSizeError(),
+          indent,
+          (seVar, bodyIndent) -> emitMultiplyBody(stmt, seVar, bodyIndent));
+    }
+
+    private void emitMultiplyBody(MultiplyStmt stmt, String seVar, int indent) {
+      boolean checkOverflow = seVar != null;
       if (stmt.givingTargets().isEmpty()) {
-        List<ResolvedDataItem> targets = resolveNumericOperandTargets(stmt.byOperands());
+        List<ResolvedTarget> targets = resolveOperandTargets(stmt.byOperands(), stmt.byRounded());
         boolean srcDouble = isFloatingPoint(stmt.factor());
-        if (targets.size() == 1 && (srcDouble || targets.get(0).isFloatingPoint())) {
-          ResolvedDataItem target = targets.get(0);
+        if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+          ResolvedTarget target = targets.get(0);
           assignFromDouble(
-              target,
-              "(" + toDoubleItem(target) + " * " + toDoubleExpr(stmt.factor()) + ")",
+              target.item(),
+              "(" + toDoubleItem(target.item()) + " * " + toDoubleExpr(stmt.factor()) + ")",
+              target.rounded(),
+              seVar,
+              false,
               indent);
           return;
         }
@@ -867,17 +1018,33 @@ public final class JavaCodeGenerator {
           line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + factorExpr + ";");
           factorExpr = tmp;
         }
-        for (ResolvedDataItem target : targets) {
+        boolean wrapEach = checkOverflow && targets.size() > 1;
+        for (ResolvedTarget target : targets) {
+          ResolvedDataItem item = target.item();
           if (srcDouble) {
-            assignFromDouble(target, "(" + toDoubleItem(target) + " * " + factorExpr + ")", indent);
-          } else if (target.isFloatingPoint()) {
             assignFromDouble(
-                target,
-                "(" + toDoubleItem(target) + " * " + factorExpr + ".doubleValue())",
+                item,
+                "(" + toDoubleItem(item) + " * " + factorExpr + ")",
+                target.rounded(),
+                seVar,
+                wrapEach,
+                indent);
+          } else if (item.isFloatingPoint()) {
+            assignFromDouble(
+                item,
+                "(" + toDoubleItem(item) + " * " + factorExpr + ".doubleValue())",
+                target.rounded(),
+                seVar,
+                wrapEach,
                 indent);
           } else {
             assignFromBigDecimal(
-                target, toBigDecimalItem(target) + ".multiply(" + factorExpr + ")", indent);
+                item,
+                toBigDecimalItem(item) + ".multiply(" + factorExpr + ")",
+                target.rounded(),
+                seVar,
+                wrapEach,
+                indent);
           }
         }
         return;
@@ -886,36 +1053,58 @@ public final class JavaCodeGenerator {
         throw new IllegalArgumentException("MULTIPLY ... GIVING requires exactly one BY operand");
       }
       Operand right = stmt.byOperands().get(0);
-      List<ResolvedDataItem> targets = resolveNumericTargets(stmt.givingTargets());
+      List<ResolvedTarget> targets = resolveArithmeticTargets(stmt.givingTargets());
       boolean useDouble = isFloatingPoint(stmt.factor()) || isFloatingPoint(right);
       if (useDouble) {
         assignDoubleToTargets(
-            "(" + toDoubleExpr(stmt.factor()) + " * " + toDoubleExpr(right) + ")", targets, indent);
+            "(" + toDoubleExpr(stmt.factor()) + " * " + toDoubleExpr(right) + ")",
+            targets,
+            seVar,
+            indent);
       } else {
         assignBigDecimalToTargets(
             toBigDecimalExpr(stmt.factor()) + ".multiply(" + toBigDecimalExpr(right) + ")",
             targets,
+            seVar,
             indent);
       }
     }
 
-    private void emitDivide(DivideStmt stmt, int indent) {
+    private boolean emitDivide(DivideStmt stmt, int indent) {
       if (stmt.secondOperands().isEmpty()) {
         throw new IllegalArgumentException("DIVIDE requires at least one second operand");
       }
+      return emitWithSizeError(
+          stmt.hasSizeError(),
+          stmt.onSizeError(),
+          stmt.notOnSizeError(),
+          indent,
+          (seVar, bodyIndent) -> emitDivideBody(stmt, seVar, bodyIndent));
+    }
+
+    private void emitDivideBody(DivideStmt stmt, String seVar, int indent) {
+      boolean checkOverflow = seVar != null;
       if (stmt.givingTargets().isEmpty()) {
         if (stmt.form() != DivideForm.INTO || stmt.remainderTarget() != null) {
           throw new IllegalArgumentException(
               "DIVIDE without GIVING requires INTO form and no REMAINDER");
         }
-        List<ResolvedDataItem> targets = resolveNumericOperandTargets(stmt.secondOperands());
+        List<ResolvedTarget> targets =
+            resolveOperandTargets(stmt.secondOperands(), stmt.secondRounded());
         boolean srcDouble = isFloatingPoint(stmt.first());
-        if (targets.size() == 1 && (srcDouble || targets.get(0).isFloatingPoint())) {
-          ResolvedDataItem target = targets.get(0);
+        if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+          ResolvedTarget target = targets.get(0);
           useHelper(Helper.DIV_DOUBLE);
           assignFromDouble(
-              target,
-              "_cblDivDouble(" + toDoubleItem(target) + ", " + toDoubleExpr(stmt.first()) + ")",
+              target.item(),
+              "_cblDivDouble("
+                  + toDoubleItem(target.item())
+                  + ", "
+                  + toDoubleExpr(stmt.first())
+                  + ")",
+              target.rounded(),
+              seVar,
+              false,
               indent);
           return;
         }
@@ -925,28 +1114,44 @@ public final class JavaCodeGenerator {
           line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + divExpr + ";");
           divExpr = tmp;
         }
-        for (ResolvedDataItem target : targets) {
+        boolean wrapEach = checkOverflow && targets.size() > 1;
+        for (ResolvedTarget target : targets) {
+          ResolvedDataItem item = target.item();
           if (srcDouble) {
             useHelper(Helper.DIV_DOUBLE);
             assignFromDouble(
-                target, "_cblDivDouble(" + toDoubleItem(target) + ", " + divExpr + ")", indent);
-          } else if (target.isFloatingPoint()) {
+                item,
+                "_cblDivDouble(" + toDoubleItem(item) + ", " + divExpr + ")",
+                target.rounded(),
+                seVar,
+                wrapEach,
+                indent);
+          } else if (item.isFloatingPoint()) {
             useHelper(Helper.DIV_DOUBLE);
             assignFromDouble(
-                target,
-                "_cblDivDouble(" + toDoubleItem(target) + ", " + divExpr + ".doubleValue())",
+                item,
+                "_cblDivDouble(" + toDoubleItem(item) + ", " + divExpr + ".doubleValue())",
+                target.rounded(),
+                seVar,
+                wrapEach,
                 indent);
           } else {
-            // Target-scale DOWN division stays exact past 34 digits (e.g. PIC 9(40), PIC V9(34)).
+            // Target-scale division stays exact past 34 digits (e.g. PIC 9(40), PIC V9(34)).
             useImport(IMPORT_ROUNDING_MODE);
+            String mode = target.rounded() ? "RoundingMode.HALF_UP" : "RoundingMode.DOWN";
             assignFromBigDecimal(
-                target,
-                toBigDecimalItem(target)
+                item,
+                toBigDecimalItem(item)
                     + ".divide("
                     + divExpr
                     + ", "
-                    + target.fractionalDigits()
-                    + ", RoundingMode.DOWN)",
+                    + item.fractionalDigits()
+                    + ", "
+                    + mode
+                    + ")",
+                target.rounded(),
+                seVar,
+                wrapEach,
                 indent);
           }
         }
@@ -967,33 +1172,42 @@ public final class JavaCodeGenerator {
           throw new IllegalArgumentException(
               "DIVIDE ... REMAINDER requires exactly one GIVING target");
         }
-        ResolvedDataItem qTarget = resolveNumeric(stmt.givingTargets().get(0));
+        ArithmeticTarget qAst = stmt.givingTargets().get(0);
+        ResolvedDataItem qTarget = resolveNumeric(qAst.target());
         ResolvedDataItem rTarget = resolveNumeric(stmt.remainderTarget());
-        emitDivideRemainder(dividend, divisor, qTarget, rTarget, useDouble, indent);
+        emitDivideRemainder(
+            dividend, divisor, qTarget, qAst.rounded(), rTarget, useDouble, seVar, indent);
         return;
       }
 
-      List<ResolvedDataItem> targets = resolveNumericTargets(stmt.givingTargets());
+      List<ResolvedTarget> targets = resolveArithmeticTargets(stmt.givingTargets());
       if (useDouble) {
         useHelper(Helper.DIV_DOUBLE);
         assignDoubleToTargets(
             "_cblDivDouble(" + toDoubleExpr(dividend) + ", " + toDoubleExpr(divisor) + ")",
             targets,
+            seVar,
             indent);
         return;
       }
 
       boolean hasFixed = false;
       boolean hasFloat = false;
+      boolean anyFixedRounded = false;
       int maxFixedScale = 0;
-      for (ResolvedDataItem t : targets) {
-        if (t.isFloatingPoint()) {
+      for (ResolvedTarget t : targets) {
+        if (t.item().isFloatingPoint()) {
           hasFloat = true;
         } else {
           hasFixed = true;
-          maxFixedScale = Math.max(maxFixedScale, t.fractionalDigits());
+          maxFixedScale = Math.max(maxFixedScale, t.item().fractionalDigits());
+          if (t.rounded()) {
+            anyFixedRounded = true;
+          }
         }
       }
+      // One extra DOWN digit preserves exact base-10 HALF_UP rounding with zero double-rounding.
+      int divideScale = anyFixedRounded ? maxFixedScale + 1 : maxFixedScale;
       if (!hasFloat) {
         useImport(IMPORT_ROUNDING_MODE);
         String qExpr =
@@ -1001,9 +1215,9 @@ public final class JavaCodeGenerator {
                 + ".divide("
                 + toBigDecimalExpr(divisor)
                 + ", "
-                + maxFixedScale
+                + divideScale
                 + ", RoundingMode.DOWN)";
-        assignBigDecimalToTargets(qExpr, targets, indent);
+        assignBigDecimalToTargets(qExpr, targets, seVar, indent);
       } else if (!hasFixed) {
         useImport(IMPORT_MATH_CONTEXT);
         String qExpr =
@@ -1011,7 +1225,7 @@ public final class JavaCodeGenerator {
                 + ".divide("
                 + toBigDecimalExpr(divisor)
                 + ", MathContext.DECIMAL128)";
-        assignBigDecimalToTargets(qExpr, targets, indent);
+        assignBigDecimalToTargets(qExpr, targets, seVar, indent);
       } else {
         // Mixed fixed-point and floating-point GIVING targets need separate precision modes.
         useImport(IMPORT_BIG_DECIMAL);
@@ -1032,7 +1246,7 @@ public final class JavaCodeGenerator {
                 + ".divide("
                 + divrVar
                 + ", "
-                + maxFixedScale
+                + divideScale
                 + ", RoundingMode.DOWN);");
         line(
             indent,
@@ -1043,8 +1257,15 @@ public final class JavaCodeGenerator {
                 + ".divide("
                 + divrVar
                 + ", MathContext.DECIMAL128);");
-        for (ResolvedDataItem t : targets) {
-          assignFromBigDecimal(t, t.isFloatingPoint() ? floatQ : fixedQ, indent);
+        boolean wrapEach = checkOverflow && targets.size() > 1;
+        for (ResolvedTarget t : targets) {
+          assignFromBigDecimal(
+              t.item(),
+              t.item().isFloatingPoint() ? floatQ : fixedQ,
+              t.rounded(),
+              seVar,
+              wrapEach,
+              indent);
         }
       }
     }
@@ -1053,15 +1274,18 @@ public final class JavaCodeGenerator {
         Operand dividend,
         Operand divisor,
         ResolvedDataItem qTarget,
+        boolean qRounded,
         ResolvedDataItem rTarget,
         boolean useDouble,
+        String seVar,
         int indent) {
-      // Compute both fitted quotient and remainder into locals before mutating either target:
-      // (1) REMAINDER uses the signed scale-truncated intermediate quotient before unsigned
-      // sign-stripping or integer left-truncation; (2) overflow stays atomic if conversion throws;
-      // (3) writing qTarget then rTarget preserves GIVING A REMAINDER A aliasing semantics.
+      // Compute fitted quotient first, then remainder from the truncated intermediate quotient:
+      // (1) REMAINDER always uses the signed scale-truncated intermediate quotient (even when Q is
+      // ROUNDED); (2) with ON SIZE ERROR, Q overflow leaves both Q and R unchanged while R overflow
+      // preserves R after updating Q; (3) writing qTarget then rTarget preserves aliasing.
+      boolean checkOverflow = seVar != null;
       String qValVar;
-      String rValVar;
+      String rAssignExpr;
       if (useDouble) {
         String divdVar = nextTemp();
         String divrVar = nextTemp();
@@ -1072,18 +1296,45 @@ public final class JavaCodeGenerator {
           useImport(IMPORT_BIG_DECIMAL);
           useImport(IMPORT_ROUNDING_MODE);
           useHelper(Helper.DOUBLE_TO_DEC);
-          String qIntVar = nextTemp();
-          line(
-              indent,
-              "BigDecimal "
-                  + qIntVar
-                  + " = _cblDoubleToDec(_cblDivDouble("
-                  + divdVar
-                  + ", "
-                  + divrVar
-                  + ")).setScale("
-                  + qTarget.fractionalDigits()
-                  + ", RoundingMode.DOWN);");
+          String qIntVar;
+          String qFitSource;
+          if (qRounded) {
+            String qFullVar = nextTemp();
+            line(
+                indent,
+                "BigDecimal "
+                    + qFullVar
+                    + " = _cblDoubleToDec(_cblDivDouble("
+                    + divdVar
+                    + ", "
+                    + divrVar
+                    + "));");
+            qIntVar = nextTemp();
+            line(
+                indent,
+                "BigDecimal "
+                    + qIntVar
+                    + " = "
+                    + qFullVar
+                    + ".setScale("
+                    + qTarget.fractionalDigits()
+                    + ", RoundingMode.DOWN);");
+            qFitSource = qFullVar;
+          } else {
+            qIntVar = nextTemp();
+            line(
+                indent,
+                "BigDecimal "
+                    + qIntVar
+                    + " = _cblDoubleToDec(_cblDivDouble("
+                    + divdVar
+                    + ", "
+                    + divrVar
+                    + ")).setScale("
+                    + qTarget.fractionalDigits()
+                    + ", RoundingMode.DOWN);");
+            qFitSource = qIntVar;
+          }
           qValVar = nextTemp();
           line(
               indent,
@@ -1091,9 +1342,8 @@ public final class JavaCodeGenerator {
                   + " "
                   + qValVar
                   + " = "
-                  + fitFromBigDecimal(qTarget, qIntVar)
+                  + fitFromBigDecimal(qTarget, qFitSource, qRounded, checkOverflow)
                   + ";");
-          rValVar = nextTemp();
           if (!rTarget.isFloatingPoint()) {
             String remBd =
                 "_cblDoubleToDec("
@@ -1103,24 +1353,10 @@ public final class JavaCodeGenerator {
                     + ".multiply(_cblDoubleToDec("
                     + divrVar
                     + ")))";
-            line(
-                indent,
-                javaTypeName(rTarget.javaType())
-                    + " "
-                    + rValVar
-                    + " = "
-                    + fitFromBigDecimal(rTarget, remBd)
-                    + ";");
+            rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
           } else {
             String remDbl = "(" + divdVar + " - (" + qIntVar + ".doubleValue() * " + divrVar + "))";
-            line(
-                indent,
-                javaTypeName(rTarget.javaType())
-                    + " "
-                    + rValVar
-                    + " = "
-                    + fitFromDouble(rTarget, remDbl)
-                    + ";");
+            rAssignExpr = fitFromDouble(rTarget, remDbl, false, checkOverflow);
           }
         } else {
           qValVar = nextTemp();
@@ -1130,9 +1366,12 @@ public final class JavaCodeGenerator {
                   + " "
                   + qValVar
                   + " = "
-                  + fitFromDouble(qTarget, "_cblDivDouble(" + divdVar + ", " + divrVar + ")")
+                  + fitFromDouble(
+                      qTarget,
+                      "_cblDivDouble(" + divdVar + ", " + divrVar + ")",
+                      qRounded,
+                      checkOverflow)
                   + ";");
-          rValVar = nextTemp();
           if (!rTarget.isFloatingPoint()) {
             useHelper(Helper.DOUBLE_TO_DEC);
             String qAsBd;
@@ -1150,26 +1389,12 @@ public final class JavaCodeGenerator {
                     + ".multiply(_cblDoubleToDec("
                     + divrVar
                     + ")))";
-            line(
-                indent,
-                javaTypeName(rTarget.javaType())
-                    + " "
-                    + rValVar
-                    + " = "
-                    + fitFromBigDecimal(rTarget, remBd)
-                    + ";");
+            rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
           } else {
             String qAsDouble =
                 qTarget.javaType() == JavaTypeKind.FLOAT ? "((double) " + qValVar + ")" : qValVar;
             String remDbl = "(" + divdVar + " - (" + qAsDouble + " * " + divrVar + "))";
-            line(
-                indent,
-                javaTypeName(rTarget.javaType())
-                    + " "
-                    + rValVar
-                    + " = "
-                    + fitFromDouble(rTarget, remDbl)
-                    + ";");
+            rAssignExpr = fitFromDouble(rTarget, remDbl, false, checkOverflow);
           }
         }
       } else {
@@ -1180,18 +1405,47 @@ public final class JavaCodeGenerator {
         line(indent, "BigDecimal " + divrVar + " = " + toBigDecimalExpr(divisor) + ";");
         if (!qTarget.isFloatingPoint()) {
           useImport(IMPORT_ROUNDING_MODE);
-          String qIntVar = nextTemp();
-          line(
-              indent,
-              "BigDecimal "
-                  + qIntVar
-                  + " = "
-                  + divdVar
-                  + ".divide("
-                  + divrVar
-                  + ", "
-                  + qTarget.fractionalDigits()
-                  + ", RoundingMode.DOWN);");
+          String qIntVar;
+          String qFitSource;
+          if (qRounded) {
+            String qRawVar = nextTemp();
+            line(
+                indent,
+                "BigDecimal "
+                    + qRawVar
+                    + " = "
+                    + divdVar
+                    + ".divide("
+                    + divrVar
+                    + ", "
+                    + (qTarget.fractionalDigits() + 1)
+                    + ", RoundingMode.DOWN);");
+            qIntVar = nextTemp();
+            line(
+                indent,
+                "BigDecimal "
+                    + qIntVar
+                    + " = "
+                    + qRawVar
+                    + ".setScale("
+                    + qTarget.fractionalDigits()
+                    + ", RoundingMode.DOWN);");
+            qFitSource = qRawVar;
+          } else {
+            qIntVar = nextTemp();
+            line(
+                indent,
+                "BigDecimal "
+                    + qIntVar
+                    + " = "
+                    + divdVar
+                    + ".divide("
+                    + divrVar
+                    + ", "
+                    + qTarget.fractionalDigits()
+                    + ", RoundingMode.DOWN);");
+            qFitSource = qIntVar;
+          }
           qValVar = nextTemp();
           line(
               indent,
@@ -1199,18 +1453,10 @@ public final class JavaCodeGenerator {
                   + " "
                   + qValVar
                   + " = "
-                  + fitFromBigDecimal(qTarget, qIntVar)
+                  + fitFromBigDecimal(qTarget, qFitSource, qRounded, checkOverflow)
                   + ";");
-          rValVar = nextTemp();
           String remBd = divdVar + ".subtract(" + qIntVar + ".multiply(" + divrVar + "))";
-          line(
-              indent,
-              javaTypeName(rTarget.javaType())
-                  + " "
-                  + rValVar
-                  + " = "
-                  + fitFromBigDecimal(rTarget, remBd)
-                  + ";");
+          rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
         } else {
           useImport(IMPORT_MATH_CONTEXT);
           qValVar = nextTemp();
@@ -1221,9 +1467,11 @@ public final class JavaCodeGenerator {
                   + qValVar
                   + " = "
                   + fitFromBigDecimal(
-                      qTarget, divdVar + ".divide(" + divrVar + ", MathContext.DECIMAL128)")
+                      qTarget,
+                      divdVar + ".divide(" + divrVar + ", MathContext.DECIMAL128)",
+                      qRounded,
+                      checkOverflow)
                   + ";");
-          rValVar = nextTemp();
           if (!rTarget.isFloatingPoint()) {
             String qAsBd;
             if (qTarget.javaType() == JavaTypeKind.FLOAT) {
@@ -1234,14 +1482,7 @@ public final class JavaCodeGenerator {
               qAsBd = "_cblDoubleToDec(" + qValVar + ")";
             }
             String remBd = divdVar + ".subtract(" + qAsBd + ".multiply(" + divrVar + "))";
-            line(
-                indent,
-                javaTypeName(rTarget.javaType())
-                    + " "
-                    + rValVar
-                    + " = "
-                    + fitFromBigDecimal(rTarget, remBd)
-                    + ";");
+            rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
           } else {
             String qAsDouble =
                 qTarget.javaType() == JavaTypeKind.FLOAT ? "((double) " + qValVar + ")" : qValVar;
@@ -1253,36 +1494,45 @@ public final class JavaCodeGenerator {
                     + " * "
                     + divrVar
                     + ".doubleValue()))";
-            line(
-                indent,
-                javaTypeName(rTarget.javaType())
-                    + " "
-                    + rValVar
-                    + " = "
-                    + fitFromDouble(rTarget, remDbl)
-                    + ";");
+            rAssignExpr = fitFromDouble(rTarget, remDbl, false, checkOverflow);
           }
         }
       }
-      line(indent, qTarget.javaFieldName() + " = " + qValVar + ";");
-      line(indent, rTarget.javaFieldName() + " = " + rValVar + ";");
+      if (checkOverflow) {
+        line(indent, qTarget.javaFieldName() + " = " + qValVar + ";");
+        emitTargetAssignment(
+            rTarget.javaFieldName() + " = " + rAssignExpr + ";", seVar, true, indent);
+      } else {
+        String rValVar = nextTemp();
+        line(indent, javaTypeName(rTarget.javaType()) + " " + rValVar + " = " + rAssignExpr + ";");
+        line(indent, qTarget.javaFieldName() + " = " + qValVar + ";");
+        line(indent, rTarget.javaFieldName() + " = " + rValVar + ";");
+      }
     }
 
-    private void emitCompute(ComputeStmt stmt, int indent) {
+    private boolean emitCompute(ComputeStmt stmt, int indent) {
       if (stmt.targets().isEmpty()) {
         throw new IllegalArgumentException("COMPUTE requires at least one target");
       }
-      List<ResolvedDataItem> targets = resolveNumericTargets(stmt.targets());
-      boolean useDouble = exprContainsFloatingPoint(stmt.expression());
-      if (useDouble) {
-        assignDoubleToTargets(emitDoubleExpr(stmt.expression()), targets, indent);
-      } else {
-        assignBigDecimalToTargets(emitBigDecimalExpr(stmt.expression()), targets, indent);
-      }
+      return emitWithSizeError(
+          stmt.hasSizeError(),
+          stmt.onSizeError(),
+          stmt.notOnSizeError(),
+          indent,
+          (seVar, bodyIndent) -> {
+            List<ResolvedTarget> targets = resolveArithmeticTargets(stmt.targets());
+            boolean useDouble = exprContainsFloatingPoint(stmt.expression());
+            if (useDouble) {
+              assignDoubleToTargets(emitDoubleExpr(stmt.expression()), targets, seVar, bodyIndent);
+            } else {
+              assignBigDecimalToTargets(
+                  emitBigDecimalExpr(stmt.expression()), targets, seVar, bodyIndent);
+            }
+          });
     }
 
     private void assignBigDecimalToTargets(
-        String bdExpr, List<ResolvedDataItem> targets, int indent) {
+        String bdExpr, List<ResolvedTarget> targets, String seVar, int indent) {
       String expr = bdExpr;
       if (targets.size() > 1) {
         useImport(IMPORT_BIG_DECIMAL);
@@ -1290,33 +1540,81 @@ public final class JavaCodeGenerator {
         line(indent, "BigDecimal " + tmp + " = " + bdExpr + ";");
         expr = tmp;
       }
-      for (ResolvedDataItem target : targets) {
-        assignFromBigDecimal(target, expr, indent);
+      boolean wrapEach = seVar != null && targets.size() > 1;
+      for (ResolvedTarget target : targets) {
+        assignFromBigDecimal(target.item(), expr, target.rounded(), seVar, wrapEach, indent);
       }
     }
 
-    private void assignDoubleToTargets(String dblExpr, List<ResolvedDataItem> targets, int indent) {
+    private void assignDoubleToTargets(
+        String dblExpr, List<ResolvedTarget> targets, String seVar, int indent) {
       String expr = dblExpr;
       if (targets.size() > 1) {
         String tmp = nextTemp();
         line(indent, "double " + tmp + " = " + dblExpr + ";");
         expr = tmp;
       }
-      for (ResolvedDataItem target : targets) {
-        assignFromDouble(target, expr, indent);
+      boolean wrapEach = seVar != null && targets.size() > 1;
+      for (ResolvedTarget target : targets) {
+        assignFromDouble(target.item(), expr, target.rounded(), seVar, wrapEach, indent);
       }
     }
 
-    private String fitFromBigDecimal(ResolvedDataItem target, String bdExpr) {
+    private String fitFromBigDecimal(
+        ResolvedDataItem target, String bdExpr, boolean rounded, boolean checkOverflow) {
+      if (checkOverflow) {
+        return switch (target.javaType()) {
+          case LONG -> {
+            useHelper(Helper.CHECK_DEC_TO_LONG);
+            yield "_cblCheckDecToLong("
+                + bdExpr
+                + ", "
+                + target.integerDigits()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ")";
+          }
+          case BIG_DECIMAL -> {
+            useHelper(Helper.CHECK_FIX_DEC);
+            yield "_cblCheckFixDec("
+                + bdExpr
+                + ", "
+                + target.integerDigits()
+                + ", "
+                + target.fractionalDigits()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ")";
+          }
+          case FLOAT -> {
+            useHelper(Helper.CHECK_FLOAT);
+            yield "_cblCheckFloat((" + bdExpr + ").floatValue())";
+          }
+          case DOUBLE -> {
+            useHelper(Helper.CHECK_DOUBLE);
+            yield "_cblCheckDouble((" + bdExpr + ").doubleValue())";
+          }
+          case STRING ->
+              throw new IllegalArgumentException(
+                  "Cannot assign numeric result to STRING target: " + target.cobolName());
+        };
+      }
       return switch (target.javaType()) {
         case LONG -> {
-          useHelper(Helper.DEC_TO_LONG);
+          useHelper(rounded ? Helper.DEC_TO_LONG_ROUND : Helper.DEC_TO_LONG);
           long mod = CodegenHelpers.pow10Long(target.integerDigits());
-          yield "_cblDecToLong(" + bdExpr + ", " + mod + "L, " + target.signed() + ")";
+          String fn = rounded ? "_cblDecToLongRound" : "_cblDecToLong";
+          yield fn + "(" + bdExpr + ", " + mod + "L, " + target.signed() + ")";
         }
         case BIG_DECIMAL -> {
-          useHelper(Helper.FIX_DEC);
-          yield "_cblFixDec("
+          useHelper(rounded ? Helper.FIX_DEC_ROUND : Helper.FIX_DEC);
+          String fn = rounded ? "_cblFixDecRound" : "_cblFixDec";
+          yield fn
+              + "("
               + bdExpr
               + ", "
               + target.integerDigits()
@@ -1334,24 +1632,65 @@ public final class JavaCodeGenerator {
       };
     }
 
-    private String fitFromDouble(ResolvedDataItem target, String dblExpr) {
+    private String fitFromDouble(
+        ResolvedDataItem target, String dblExpr, boolean rounded, boolean checkOverflow) {
+      if (checkOverflow) {
+        return switch (target.javaType()) {
+          case LONG -> {
+            useHelper(Helper.CHECK_DEC_TO_LONG);
+            useHelper(Helper.DOUBLE_TO_DEC);
+            yield "_cblCheckDecToLong(_cblDoubleToDec("
+                + dblExpr
+                + "), "
+                + target.integerDigits()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ")";
+          }
+          case BIG_DECIMAL -> {
+            useHelper(Helper.CHECK_FIX_DEC);
+            useHelper(Helper.DOUBLE_TO_DEC);
+            yield "_cblCheckFixDec(_cblDoubleToDec("
+                + dblExpr
+                + "), "
+                + target.integerDigits()
+                + ", "
+                + target.fractionalDigits()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ")";
+          }
+          case FLOAT -> {
+            useHelper(Helper.CHECK_FLOAT);
+            yield "_cblCheckFloat((float) (" + dblExpr + "))";
+          }
+          case DOUBLE -> {
+            useHelper(Helper.CHECK_DOUBLE);
+            yield "_cblCheckDouble(" + dblExpr + ")";
+          }
+          case STRING ->
+              throw new IllegalArgumentException(
+                  "Cannot assign numeric result to STRING target: " + target.cobolName());
+        };
+      }
       return switch (target.javaType()) {
         case LONG -> {
-          useHelper(Helper.DEC_TO_LONG);
+          useHelper(rounded ? Helper.DEC_TO_LONG_ROUND : Helper.DEC_TO_LONG);
           useHelper(Helper.DOUBLE_TO_DEC);
           long mod = CodegenHelpers.pow10Long(target.integerDigits());
-          yield "_cblDecToLong(_cblDoubleToDec("
-              + dblExpr
-              + "), "
-              + mod
-              + "L, "
-              + target.signed()
-              + ")";
+          String fn = rounded ? "_cblDecToLongRound" : "_cblDecToLong";
+          yield fn + "(_cblDoubleToDec(" + dblExpr + "), " + mod + "L, " + target.signed() + ")";
         }
         case BIG_DECIMAL -> {
-          useHelper(Helper.FIX_DEC);
+          useHelper(rounded ? Helper.FIX_DEC_ROUND : Helper.FIX_DEC);
           useHelper(Helper.DOUBLE_TO_DEC);
-          yield "_cblFixDec(_cblDoubleToDec("
+          String fn = rounded ? "_cblFixDecRound" : "_cblFixDec";
+          yield fn
+              + "(_cblDoubleToDec("
               + dblExpr
               + "), "
               + target.integerDigits()
@@ -1369,12 +1708,140 @@ public final class JavaCodeGenerator {
       };
     }
 
-    private void assignFromBigDecimal(ResolvedDataItem target, String bdExpr, int indent) {
-      line(indent, target.javaFieldName() + " = " + fitFromBigDecimal(target, bdExpr) + ";");
+    private void assignFromBigDecimal(
+        ResolvedDataItem target,
+        String bdExpr,
+        boolean rounded,
+        String seVar,
+        boolean wrapPerTarget,
+        int indent) {
+      String fit = fitFromBigDecimal(target, bdExpr, rounded, seVar != null);
+      emitTargetAssignment(
+          target.javaFieldName() + " = " + fit + ";", seVar, wrapPerTarget, indent);
     }
 
-    private void assignFromDouble(ResolvedDataItem target, String dblExpr, int indent) {
-      line(indent, target.javaFieldName() + " = " + fitFromDouble(target, dblExpr) + ";");
+    private void assignFromDouble(
+        ResolvedDataItem target,
+        String dblExpr,
+        boolean rounded,
+        String seVar,
+        boolean wrapPerTarget,
+        int indent) {
+      String fit = fitFromDouble(target, dblExpr, rounded, seVar != null);
+      emitTargetAssignment(
+          target.javaFieldName() + " = " + fit + ";", seVar, wrapPerTarget, indent);
+    }
+
+    // --- ACCEPT ---
+
+    private void emitAccept(AcceptStmt stmt, int indent) {
+      ResolvedDataItem target = resolve(stmt.target());
+      if (stmt.source() == AcceptSource.STDIN) {
+        useHelper(Helper.ACCEPT_STDIN);
+        if (target.isString()) {
+          useHelper(Helper.FIX_ALPHA);
+          line(
+              indent,
+              target.javaFieldName() + " = _cblFixAlpha(_cblReadLine(), " + target.length() + ");");
+        } else {
+          useHelper(Helper.PARSE_DEC);
+          assignFromBigDecimal(target, "_cblParseDec(_cblReadLine())", false, null, false, indent);
+        }
+        return;
+      }
+
+      String callExpr =
+          switch (stmt.source()) {
+            case DATE -> {
+              useHelper(Helper.ACCEPT_DATE);
+              yield "_cblAcceptDate()";
+            }
+            case DATE_YYYYMMDD -> {
+              useHelper(Helper.ACCEPT_DATE_YYYYMMDD);
+              yield "_cblAcceptDateYyyymmdd()";
+            }
+            case DAY -> {
+              useHelper(Helper.ACCEPT_DAY);
+              yield "_cblAcceptDay()";
+            }
+            case DAY_YYYYDDD -> {
+              useHelper(Helper.ACCEPT_DAY_YYYYDDD);
+              yield "_cblAcceptDayYyyyddd()";
+            }
+            case DAY_OF_WEEK -> {
+              useHelper(Helper.ACCEPT_DAY_OF_WEEK);
+              yield "_cblAcceptDayOfWeek()";
+            }
+            case TIME -> {
+              useHelper(Helper.ACCEPT_TIME);
+              yield "_cblAcceptTime()";
+            }
+            case STDIN -> throw new IllegalStateException("Unreachable");
+          };
+      int conceptualWidth =
+          switch (stmt.source()) {
+            case DATE -> 6;
+            case DATE_YYYYMMDD, TIME -> 8;
+            case DAY -> 5;
+            case DAY_YYYYDDD -> 7;
+            case DAY_OF_WEEK -> 1;
+            case STDIN -> throw new IllegalStateException("Unreachable");
+          };
+
+      switch (target.javaType()) {
+        case STRING -> {
+          useHelper(Helper.INT_TO_ALPHA);
+          line(
+              indent,
+              target.javaFieldName()
+                  + " = _cblIntToAlpha("
+                  + callExpr
+                  + ", "
+                  + conceptualWidth
+                  + ", "
+                  + target.length()
+                  + ");");
+        }
+        case LONG -> {
+          if (conceptualWidth <= target.integerDigits()) {
+            line(indent, target.javaFieldName() + " = " + callExpr + ";");
+          } else {
+            useHelper(Helper.FIX_LONG);
+            long mod = CodegenHelpers.pow10Long(target.integerDigits());
+            line(
+                indent,
+                target.javaFieldName()
+                    + " = _cblFixLong("
+                    + callExpr
+                    + ", "
+                    + mod
+                    + "L, "
+                    + target.signed()
+                    + ");");
+          }
+        }
+        case BIG_DECIMAL -> {
+          useImport(IMPORT_BIG_DECIMAL);
+          if (conceptualWidth <= target.integerDigits() && target.fractionalDigits() == 0) {
+            line(indent, target.javaFieldName() + " = BigDecimal.valueOf(" + callExpr + ");");
+          } else {
+            useHelper(Helper.FIX_DEC);
+            line(
+                indent,
+                target.javaFieldName()
+                    + " = _cblFixDec(BigDecimal.valueOf("
+                    + callExpr
+                    + "), "
+                    + target.integerDigits()
+                    + ", "
+                    + target.fractionalDigits()
+                    + ", "
+                    + target.signed()
+                    + ");");
+          }
+        }
+        case FLOAT, DOUBLE -> line(indent, target.javaFieldName() + " = " + callExpr + ";");
+      }
     }
 
     // --- Expressions ---

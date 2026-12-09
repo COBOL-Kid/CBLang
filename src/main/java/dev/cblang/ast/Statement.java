@@ -11,6 +11,8 @@ public sealed interface Statement
         DivideStmt,
         ComputeStmt,
         IfStmt,
-        StopRunStmt {
+        StopRunStmt,
+        ContinueStmt,
+        AcceptStmt {
   SourceSpan span();
 }

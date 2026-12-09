@@ -55,11 +55,13 @@ This installs the executable CLI distribution at `build/install/cblang/bin/cblan
 ```bash
 # Transpile a COBOL file and emit standalone <ClassName>.java
 # Writes into the current directory by default, or <output-dir> (created if needed)
-./build/install/cblang/bin/cblang build <file.cbl> [-o <output-dir>]
+./build/install/cblang/bin/cblang build <file.cbl> [-o <output-dir>] [--free | --fixed | --format <fixed|free>]
 
 # Transpile in memory, compile via javac to a temp directory, execute, and clean up
-./build/install/cblang/bin/cblang run <file.cbl>
+./build/install/cblang/bin/cblang run <file.cbl> [--free | --fixed | --format <fixed|free>]
 ```
+
+Source format defaults to classic 80-column fixed-format COBOL. Pass `--free` / `--format free` (or use `>>SOURCE FORMAT FREE` / `>>SOURCE FORMAT FIXED` directives inside a `.cbl` file) to enable free-format mode with `*>` inline comments and `&` string literal concatenation. See [docs/phase-2-design.md](docs/phase-2-design.md) for the Phase 2 design specification.
 
 Generated `.java` files have no `package` declaration and use standard JDK 21 classes only, so they can be compiled and executed directly with no CBLang runtime jar on the classpath:
 

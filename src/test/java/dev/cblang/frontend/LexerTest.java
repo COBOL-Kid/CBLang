@@ -3,6 +3,7 @@ package dev.cblang.frontend;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourcePosition;
@@ -48,7 +49,7 @@ class LexerTest {
 
   @Test
   void lexesAllKeywordsCaseInsensitivelyAndKeepsNonReservedIdentifiers() {
-    assertEquals(74, TokenType.values().length);
+    assertEquals(83, TokenType.values().length);
 
     Map<String, TokenType> allKeywords =
         Map.ofEntries(
@@ -95,10 +96,19 @@ class LexerTest {
             Map.entry("INTO", TokenType.INTO),
             Map.entry("REMAINDER", TokenType.REMAINDER),
             Map.entry("COMPUTE", TokenType.COMPUTE),
+            Map.entry("ROUNDED", TokenType.ROUNDED),
             Map.entry("IF", TokenType.IF),
             Map.entry("THEN", TokenType.THEN),
             Map.entry("ELSE", TokenType.ELSE),
             Map.entry("END-IF", TokenType.END_IF),
+            Map.entry("END-ADD", TokenType.END_ADD),
+            Map.entry("END-SUBTRACT", TokenType.END_SUBTRACT),
+            Map.entry("END-MULTIPLY", TokenType.END_MULTIPLY),
+            Map.entry("END-DIVIDE", TokenType.END_DIVIDE),
+            Map.entry("END-COMPUTE", TokenType.END_COMPUTE),
+            Map.entry("END-DISPLAY", TokenType.END_DISPLAY),
+            Map.entry("CONTINUE", TokenType.CONTINUE),
+            Map.entry("ACCEPT", TokenType.ACCEPT),
             Map.entry("STOP", TokenType.STOP),
             Map.entry("RUN", TokenType.RUN),
             Map.entry("EQUAL", TokenType.EQUAL),
@@ -108,7 +118,7 @@ class LexerTest {
             Map.entry("OR", TokenType.OR),
             Map.entry("AND", TokenType.AND),
             Map.entry("NOT", TokenType.NOT));
-    assertEquals(56, allKeywords.size());
+    assertEquals(65, allKeywords.size());
 
     // Verify Locale.ROOT case folding even under Turkish default locale ('i' -> 'I').
     Locale originalLocale = Locale.getDefault();
@@ -475,5 +485,50 @@ class LexerTest {
 
     assertThrows(NullPointerException.class, () -> Lexer.tokenize(null, bag));
     assertThrows(NullPointerException.class, () -> Lexer.tokenize(commentOnly, null));
+  }
+
+  @Test
+  void propagatesFreeFormatAndConcatenatesFreeFormatStringLiterals() {
+    String freeSrc =
+        String.join(
+            "\n",
+            "DISPLAY \"Hello, \" & 'World'",
+            "  & \"!\" *> comment",
+            "  \"A\" & \"B\" & \"C\".");
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("concat.cbl", freeSrc, SourceFormat.FREE, bag);
+    List<Token> tokens = Lexer.tokenize(pre, bag);
+
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    assertEquals(TokenType.DISPLAY, tokens.get(0).type());
+    assertTrue(tokens.get(0).freeFormat());
+    assertEquals(TokenType.STRING, tokens.get(1).type());
+    assertEquals("Hello, World!", tokens.get(1).lexeme());
+    assertTrue(tokens.get(1).freeFormat());
+    assertEquals(1, tokens.get(1).span().startLine());
+    assertEquals(2, tokens.get(1).span().endLine());
+    assertEquals(TokenType.STRING, tokens.get(2).type());
+    assertEquals("ABC", tokens.get(2).lexeme());
+
+    // Error cases in free-format: non-string RHS, EOF after &, stray &.
+    DiagnosticBag errBag = new DiagnosticBag();
+    PreprocessedSource errPre =
+        SourcePreprocessor.preprocess(
+            "err.cbl", "DISPLAY \"A\" & 123 & \"B\".\nDISPLAY \"C\" &", SourceFormat.FREE, errBag);
+    Lexer.tokenize(errPre, errBag);
+    assertEquals(3, errBag.errors().size(), () -> "Errors: " + errBag.errors());
+    assertTrue(errBag.errors().get(0).message().contains("must be followed by a string literal"));
+    assertTrue(errBag.errors().get(1).message().contains("must appear between string literals"));
+    assertTrue(errBag.errors().get(2).message().contains("must be followed by a string literal"));
+
+    // Fixed-format '&' remains an unexpected character error.
+    DiagnosticBag fixedBag = new DiagnosticBag();
+    PreprocessedSource fixedPre =
+        SourcePreprocessor.preprocess(
+            "fixed.cbl", "000100     DISPLAY \"A\" & \"B\".", SourceFormat.FIXED, fixedBag);
+    Lexer.tokenize(fixedPre, fixedBag);
+    assertEquals(1, fixedBag.errors().size());
+    assertTrue(fixedBag.errors().get(0).message().contains("Unexpected character '&'"));
   }
 }

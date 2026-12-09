@@ -35,7 +35,7 @@ public enum TokenType {
   ZEROS,
   ZEROES,
 
-  // Statements and clauses (21)
+  // Statements and clauses (30)
   WITH,
   NO,
   ADVANCING,
@@ -51,10 +51,19 @@ public enum TokenType {
   INTO,
   REMAINDER,
   COMPUTE,
+  ROUNDED,
   IF,
   THEN,
   ELSE,
   END_IF,
+  END_ADD,
+  END_SUBTRACT,
+  END_MULTIPLY,
+  END_DIVIDE,
+  END_COMPUTE,
+  END_DISPLAY,
+  CONTINUE,
+  ACCEPT,
   STOP,
   RUN,
 

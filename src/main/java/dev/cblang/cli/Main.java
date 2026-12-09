@@ -9,9 +9,9 @@ import dev.cblang.compiler.ProgramRunner;
 import dev.cblang.compiler.TempDirectories;
 import dev.cblang.diagnostic.Diagnostic;
 import dev.cblang.diagnostic.DiagnosticBag;
-import dev.cblang.frontend.FixedFormatPreprocessor;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
 import dev.cblang.semantic.AnalyzedProgram;
@@ -106,7 +106,7 @@ public final class Main {
     String sourceName = options.sourceFile();
     DiagnosticBag diagnostics = new DiagnosticBag();
     PreprocessedSource preprocessed =
-        FixedFormatPreprocessor.preprocess(sourceName, rawSource, diagnostics);
+        SourcePreprocessor.preprocess(sourceName, rawSource, options.sourceFormat(), diagnostics);
     List<Token> tokens = Lexer.tokenize(preprocessed, diagnostics);
     Program ast = Parser.parse(tokens, diagnostics);
 

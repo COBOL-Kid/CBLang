@@ -81,6 +81,13 @@ class NamingUtilTest {
     assertEquals("BigIntegerProgram", NamingUtil.toPascalCaseClassName("BIG-INTEGER"));
     assertEquals("MathContextProgram", NamingUtil.toPascalCaseClassName("MATH-CONTEXT"));
     assertEquals("RoundingModeProgram", NamingUtil.toPascalCaseClassName("ROUNDING-MODE"));
+    assertEquals("BufferedReaderProgram", NamingUtil.toPascalCaseClassName("BUFFERED-READER"));
+    assertEquals(
+        "InputStreamReaderProgram", NamingUtil.toPascalCaseClassName("INPUT-STREAM-READER"));
+    assertEquals("IOExceptionProgram", NamingUtil.toPascalCaseClassName("I-O-EXCEPTION"));
+    assertEquals("StandardCharsetsProgram", NamingUtil.toPascalCaseClassName("STANDARD-CHARSETS"));
+    assertEquals("LocalDateProgram", NamingUtil.toPascalCaseClassName("LOCAL-DATE"));
+    assertEquals("LocalTimeProgram", NamingUtil.toPascalCaseClassName("LOCAL-TIME"));
 
     // Ordinary non-keyword, non-shadowing COBOL PROGRAM-IDs stay clean PascalCase.
     assertEquals("Process", NamingUtil.toPascalCaseClassName("PROCESS"));

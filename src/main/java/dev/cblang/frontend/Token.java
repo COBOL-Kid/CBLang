@@ -3,7 +3,11 @@ package dev.cblang.frontend;
 import dev.cblang.diagnostic.SourceSpan;
 import java.util.Objects;
 
-public record Token(TokenType type, String lexeme, SourceSpan span) {
+public record Token(TokenType type, String lexeme, SourceSpan span, boolean freeFormat) {
+  public Token(TokenType type, String lexeme, SourceSpan span) {
+    this(type, lexeme, span, false);
+  }
+
   public Token {
     Objects.requireNonNull(type, "type");
     Objects.requireNonNull(lexeme, "lexeme");

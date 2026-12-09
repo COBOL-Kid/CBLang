@@ -21,6 +21,10 @@ import dev.cblang.ast.StopRunStmt;
 import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.Usage;
+import dev.cblang.compiler.CompileResult;
+import dev.cblang.compiler.JavaSourceCompiler;
+import dev.cblang.compiler.ProgramRunner;
+import dev.cblang.compiler.RunResult;
 import dev.cblang.diagnostic.Diagnostic;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourceSpan;
@@ -1275,5 +1279,109 @@ class JavaCodeGeneratorTest {
             () -> "Unused import '" + fqn + "' in " + generated.className() + ":\n" + src);
       }
     }
+  }
+
+  @Test
+  void generatesAndExecutesMilestone22RoundedSizeErrorContinueAndAccept() throws Exception {
+    // 1. ROUNDED HALF_UP ties (including fast-zero boundary 0.5 and 0.005) & DIVIDE REMAINDER
+    String roundedSrc =
+        programWithWs(
+            "M22-ROUND",
+            fixedLines(
+                areaA("01 R1 PIC 9 VALUE 0."),
+                areaA("01 R2 PIC S9 VALUE 0."),
+                areaA("01 R3 PIC 9V99 VALUE 0."),
+                areaA("01 C1 PIC 9V99 VALUE 0."),
+                areaA("01 C2 PIC 9V99 VALUE 0."),
+                areaA("01 Q PIC 9 VALUE 0."),
+                areaA("01 REM PIC 9 VALUE 0.")),
+            fixedLines(
+                areaB("ADD 0.5 TO R1 ROUNDED."),
+                areaB("COMPUTE R2 ROUNDED = -2.5."),
+                areaB("COMPUTE R3 ROUNDED = 0.005."),
+                areaB("DIVIDE 2 BY 3 GIVING C1 ROUNDED C2."),
+                areaB("DIVIDE 11 BY 3 GIVING Q ROUNDED REMAINDER REM."),
+                areaB("DISPLAY R1 \"|\" R2 \"|\" R3 \"|\" C1 \"|\" C2 \"|\" Q \"|\" REM."),
+                areaB("STOP RUN.")));
+    GeneratedJava roundedGen = transpile(roundedSrc);
+    assertStandaloneInvariants(roundedGen);
+    assertNoUnusedImports(roundedGen);
+    assertEquals("1|-3|0.01|0.67|0.66|4|2\n", compileAndRun(roundedGen));
+
+    // 2. ON SIZE ERROR: rounding overflow, unsigned negative (not size error), div-by-zero,
+    //    multi-target partial overflow, COMP-1 overflow, and JLS 14.22 both-branch STOP RUN.
+    String sizeErrSrc =
+        programWithWs(
+            "M22-SERR",
+            fixedLines(
+                areaA("01 T1 PIC 9(2) VALUE 42."),
+                areaA("01 T2 PIC 9(2) VALUE 77."),
+                areaA("01 T3 PIC 9(4) VALUE 0."),
+                areaA("01 F1 COMP-1 VALUE 1."),
+                areaA("01 Z PIC 9 VALUE 0.")),
+            fixedLines(
+                areaB("COMPUTE T1 ROUNDED = 99.6"),
+                areaB("    ON SIZE ERROR DISPLAY \"R-OVF:\" T1"),
+                areaB("    NOT ON SIZE ERROR DISPLAY \"BAD\""),
+                areaB("END-COMPUTE."),
+                areaB("COMPUTE T2 = -50"),
+                areaB("    ON SIZE ERROR DISPLAY \"BAD\""),
+                areaB("    NOT ON SIZE ERROR DISPLAY \"UNSG:\" T2"),
+                areaB("END-COMPUTE."),
+                areaB("ADD 100 50 GIVING T1 T3"),
+                areaB("    ON SIZE ERROR DISPLAY \"MULTI:\" T1 \"/\" T3"),
+                areaB("END-ADD."),
+                areaB("DIVIDE 10 BY Z GIVING T1"),
+                areaB("    ON SIZE ERROR DISPLAY \"DIV0:\" T1"),
+                areaB("END-DIVIDE."),
+                areaB("COMPUTE F1 = 10 ** 50"),
+                areaB("    ON SIZE ERROR DISPLAY \"FLT-OVF\""),
+                areaB("END-COMPUTE."),
+                areaB("CONTINUE."),
+                areaB("ADD 1 TO T3"),
+                areaB("    ON SIZE ERROR STOP RUN"),
+                areaB("    NOT ON SIZE ERROR DISPLAY \"DONE\" STOP RUN"),
+                areaB("END-ADD."),
+                areaB("DISPLAY \"UNREACHABLE\".")));
+    GeneratedJava sizeErrGen = transpile(sizeErrSrc);
+    assertStandaloneInvariants(sizeErrGen);
+    assertNoUnusedImports(sizeErrGen);
+    assertEquals(
+        "R-OVF:42\nUNSG:50\nMULTI:42/0150\nDIV0:42\nFLT-OVF\nDONE\n", compileAndRun(sizeErrGen));
+
+    // 3. ACCEPT stdin + temporal with 01 JAVA PIC X(5). (JLS 6.5.2 shadowing safety!)
+    String acceptSrc =
+        programWithWs(
+            "M22-ACCEPT",
+            fixedLines(
+                areaA("01 JAVA PIC X(5)."),
+                areaA("01 WS-NUM PIC S9(4)V99."),
+                areaA("01 WS-EOF PIC X(3)."),
+                areaA("01 WS-D PIC 9(8)."),
+                areaA("01 WS-T PIC 9(8).")),
+            fixedLines(
+                areaB("ACCEPT JAVA."),
+                areaB("ACCEPT WS-NUM."),
+                areaB("ACCEPT WS-EOF."),
+                areaB("ACCEPT WS-D FROM DATE YYYYMMDD."),
+                areaB("ACCEPT WS-T FROM TIME."),
+                areaB("DISPLAY JAVA \"|\" WS-NUM \"|\" WS-EOF \"|\" WS-D \"|\" WS-T."),
+                areaB("STOP RUN.")));
+    GeneratedJava acceptGen = transpile(acceptSrc);
+    assertStandaloneInvariants(acceptGen);
+    assertNoUnusedImports(acceptGen);
+    Path classesDir = tempDir.resolve("m22-accept-classes");
+    CompileResult cr = JavaSourceCompiler.compile(acceptGen, classesDir);
+    assertTrue(
+        cr.success(), () -> "Compile failed:\n" + cr.diagnostics() + "\n" + acceptGen.sourceCode());
+    RunResult rr = ProgramRunner.runCapturing(classesDir, acceptGen.className(), "Hi\n-12.34\n");
+    assertEquals(0, rr.exitCode(), () -> "stderr: " + rr.stderr());
+    String[] parts = rr.stdout().replace("\r\n", "\n").trim().split("\\|");
+    assertEquals(5, parts.length, () -> "Unexpected output: " + rr.stdout());
+    assertEquals("Hi   ", parts[0]);
+    assertEquals("-0012.34", parts[1]);
+    assertEquals("   ", parts[2]);
+    assertTrue(parts[3].matches("\\d{8}"), () -> "Bad DATE YYYYMMDD: " + parts[3]);
+    assertTrue(parts[4].matches("\\d{8}"), () -> "Bad TIME: " + parts[4]);
   }
 }

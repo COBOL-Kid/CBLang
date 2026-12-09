@@ -71,7 +71,8 @@ public final class NamingUtil {
   // Generated class member/parameter names that instance fields must not shadow.
   private static final Set<String> RESERVED_CLASS_MEMBERS = Set.of("run", "main", "args");
 
-  // Core java.math and java.lang types that standalone generated classes must not shadow.
+  // Core JDK types referenced unqualified in standalone generated classes that PROGRAM-ID must not
+  // shadow.
   private static final Set<String> JDK_SHADOWED_TYPES =
       Set.of(
           "BigDecimal",
@@ -86,7 +87,13 @@ public final class NamingUtil {
           "StrictMath",
           "Object",
           "Integer",
-          "Character");
+          "Character",
+          "BufferedReader",
+          "InputStreamReader",
+          "IOException",
+          "StandardCharsets",
+          "LocalDate",
+          "LocalTime");
 
   private NamingUtil() {}
 

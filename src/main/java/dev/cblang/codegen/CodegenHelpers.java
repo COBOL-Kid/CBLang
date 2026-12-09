@@ -224,6 +224,189 @@ final class CodegenHelpers {
                 }
                 return res;
             }
+        """),
+    DEC_TO_LONG_ROUND(
+        List.of("java.math.BigDecimal", "java.math.RoundingMode"),
+        """
+            private static long _cblDecToLongRound(BigDecimal v, long mod, boolean signed) {
+                if (v.signum() == 0 || v.scale() <= -18 || (long) v.precision() - v.scale() < 0L) {
+                    return 0L;
+                }
+                long r = v.setScale(0, RoundingMode.HALF_UP).remainder(BigDecimal.valueOf(mod)).longValue();
+                return (!signed && r < 0L) ? -r : r;
+            }
+        """),
+    FIX_DEC_ROUND(
+        List.of("java.math.BigDecimal", "java.math.RoundingMode"),
+        """
+            private static BigDecimal _cblFixDecRound(BigDecimal v, int m, int k, boolean signed) {
+                if (v.signum() == 0
+                        || (long) v.precision() - v.scale() < -(long) k
+                        || (v.scale() < 0 && -(long) v.scale() >= m)) {
+                    return BigDecimal.ZERO.setScale(k);
+                }
+                v = v.setScale(k, RoundingMode.HALF_UP);
+                if (v.signum() != 0 && (long) v.precision() - v.scale() > m) {
+                    v = v.remainder(BigDecimal.ONE.scaleByPowerOfTen(m)).setScale(k, RoundingMode.DOWN);
+                }
+                if (!signed && v.signum() < 0) {
+                    v = v.abs();
+                }
+                return v.signum() == 0 ? BigDecimal.ZERO.setScale(k) : v;
+            }
+        """),
+    CHECK_DEC_TO_LONG(
+        List.of("java.math.BigDecimal", "java.math.RoundingMode"),
+        """
+            private static long _cblCheckDecToLong(BigDecimal v, int m, boolean signed, boolean rounded) {
+                if (v.signum() == 0) {
+                    return 0L;
+                }
+                long intDigits = (long) v.precision() - v.scale();
+                if (intDigits > m) {
+                    throw new java.lang.ArithmeticException("Size error");
+                }
+                if (rounded ? intDigits < 0L : intDigits <= 0L) {
+                    return 0L;
+                }
+                v = v.setScale(0, rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN);
+                if (v.signum() != 0 && (long) v.precision() - v.scale() > m) {
+                    throw new java.lang.ArithmeticException("Size error");
+                }
+                long r = v.longValue();
+                return (!signed && r < 0L) ? -r : r;
+            }
+        """),
+    CHECK_FIX_DEC(
+        List.of("java.math.BigDecimal", "java.math.RoundingMode"),
+        """
+            private static BigDecimal _cblCheckFixDec(
+                    BigDecimal v, int m, int k, boolean signed, boolean rounded) {
+                if (v.signum() == 0) {
+                    return BigDecimal.ZERO.setScale(k);
+                }
+                long intDigits = (long) v.precision() - v.scale();
+                if (intDigits > m) {
+                    throw new java.lang.ArithmeticException("Size error");
+                }
+                if (rounded ? intDigits < -(long) k : intDigits <= -(long) k) {
+                    return BigDecimal.ZERO.setScale(k);
+                }
+                v = v.setScale(k, rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN);
+                if (v.signum() != 0 && (long) v.precision() - v.scale() > m) {
+                    throw new java.lang.ArithmeticException("Size error");
+                }
+                if (!signed && v.signum() < 0) {
+                    v = v.abs();
+                }
+                return v.signum() == 0 ? BigDecimal.ZERO.setScale(k) : v;
+            }
+        """),
+    CHECK_FLOAT(
+        List.of(),
+        """
+            private static float _cblCheckFloat(float v) {
+                if (!Float.isFinite(v)) {
+                    throw new java.lang.ArithmeticException("Size error");
+                }
+                return v + 0.0f;
+            }
+        """),
+    CHECK_DOUBLE(
+        List.of(),
+        """
+            private static double _cblCheckDouble(double v) {
+                if (!Double.isFinite(v)) {
+                    throw new java.lang.ArithmeticException("Size error");
+                }
+                return v + 0.0d;
+            }
+        """),
+    ACCEPT_STDIN(
+        List.of(
+            "java.io.BufferedReader",
+            "java.io.IOException",
+            "java.io.InputStreamReader",
+            "java.nio.charset.StandardCharsets"),
+        """
+            private BufferedReader _cblStdin;
+
+            private String _cblReadLine() {
+                try {
+                    if (_cblStdin == null) {
+                        _cblStdin = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+                    }
+                    String line = _cblStdin.readLine();
+                    return line == null ? "" : line;
+                } catch (IOException e) {
+                    return "";
+                }
+            }
+        """),
+    PARSE_DEC(
+        List.of("java.math.BigDecimal"),
+        """
+            private static BigDecimal _cblParseDec(String s) {
+                String t = s.trim();
+                if (t.isEmpty()) {
+                    return BigDecimal.ZERO;
+                }
+                try {
+                    return new BigDecimal(t);
+                } catch (java.lang.NumberFormatException e) {
+                    return BigDecimal.ZERO;
+                }
+            }
+        """),
+    ACCEPT_DATE(
+        List.of("java.time.LocalDate"),
+        """
+            private static long _cblAcceptDate() {
+                LocalDate d = LocalDate.now();
+                return ((long) (d.getYear() % 100)) * 10000L + d.getMonthValue() * 100L + d.getDayOfMonth();
+            }
+        """),
+    ACCEPT_DATE_YYYYMMDD(
+        List.of("java.time.LocalDate"),
+        """
+            private static long _cblAcceptDateYyyymmdd() {
+                LocalDate d = LocalDate.now();
+                return ((long) d.getYear()) * 10000L + d.getMonthValue() * 100L + d.getDayOfMonth();
+            }
+        """),
+    ACCEPT_DAY(
+        List.of("java.time.LocalDate"),
+        """
+            private static long _cblAcceptDay() {
+                LocalDate d = LocalDate.now();
+                return ((long) (d.getYear() % 100)) * 1000L + d.getDayOfYear();
+            }
+        """),
+    ACCEPT_DAY_YYYYDDD(
+        List.of("java.time.LocalDate"),
+        """
+            private static long _cblAcceptDayYyyyddd() {
+                LocalDate d = LocalDate.now();
+                return ((long) d.getYear()) * 1000L + d.getDayOfYear();
+            }
+        """),
+    ACCEPT_DAY_OF_WEEK(
+        List.of("java.time.LocalDate"),
+        """
+            private static long _cblAcceptDayOfWeek() {
+                return LocalDate.now().getDayOfWeek().getValue();
+            }
+        """),
+    ACCEPT_TIME(
+        List.of("java.time.LocalTime"),
+        """
+            private static long _cblAcceptTime() {
+                LocalTime t = LocalTime.now();
+                return ((long) t.getHour()) * 1000000L
+                        + t.getMinute() * 10000L
+                        + t.getSecond() * 100L
+                        + (t.getNano() / 10_000_000L);
+            }
         """);
 
     final List<String> requiredImports;

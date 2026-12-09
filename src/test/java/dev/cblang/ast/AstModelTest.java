@@ -463,6 +463,9 @@ class AstModelTest {
                 List.of(new DisplayStmt(List.of(a), false, SPAN)),
                 List.of(new StopRunStmt(SPAN)),
                 SPAN),
+            new ContinueStmt(SPAN),
+            new AcceptStmt(a, AcceptSource.STDIN, SPAN),
+            new AcceptStmt(b, AcceptSource.DATE_YYYYMMDD, SPAN),
             new StopRunStmt(SPAN));
 
     Program program = new Program("ALL-STMTS", SPAN, items, statements, SPAN);
@@ -482,6 +485,8 @@ class AstModelTest {
                     "DIV_" + d.form() + (d.remainderTarget() != null ? "_REM" : "");
                 case ComputeStmt s -> "COMPUTE";
                 case IfStmt i -> i.elseBranch().isEmpty() ? "IF" : "IF_ELSE";
+                case ContinueStmt cont -> "CONTINUE";
+                case AcceptStmt ac -> "ACCEPT_" + ac.source();
                 case StopRunStmt s -> "STOP_RUN";
               };
             })
@@ -503,7 +508,56 @@ class AstModelTest {
             "COMPUTE",
             "IF",
             "IF_ELSE",
+            "CONTINUE",
+            "ACCEPT_STDIN",
+            "ACCEPT_DATE_YYYYMMDD",
             "STOP_RUN"),
         kinds);
+  }
+
+  @Test
+  void milestone22AstContractsAndImmutability() {
+    IdentifierRef a = new IdentifierRef("A", SPAN);
+    IdentifierRef b = new IdentifierRef("B", SPAN);
+    ArithmeticTarget tRounded = new ArithmeticTarget(a, true);
+    ArithmeticTarget tPlain = new ArithmeticTarget(b);
+    assertTrue(tRounded.rounded());
+    assertFalse(tPlain.rounded());
+    assertEquals("A", tRounded.name());
+    assertEquals(SPAN, tRounded.span());
+    assertThrows(NullPointerException.class, () -> new ArithmeticTarget(null, true));
+
+    assertThrows(NullPointerException.class, () -> new ContinueStmt(null));
+    assertThrows(NullPointerException.class, () -> new AcceptStmt(null, AcceptSource.STDIN, SPAN));
+    assertThrows(NullPointerException.class, () -> new AcceptStmt(a, null, SPAN));
+    assertThrows(NullPointerException.class, () -> new AcceptStmt(a, AcceptSource.TIME, null));
+
+    List<Statement> onErr = new ArrayList<>();
+    onErr.add(new ContinueStmt(SPAN));
+    List<Statement> notOnErr = new ArrayList<>();
+    notOnErr.add(new StopRunStmt(SPAN));
+
+    AddStmt add =
+        new AddStmt(List.of(a), List.of(b), List.of(true), List.of(), onErr, notOnErr, SPAN);
+    onErr.clear();
+    notOnErr.clear();
+    assertTrue(add.isToRounded(0));
+    assertFalse(add.isToRounded(1));
+    assertTrue(add.hasSizeError());
+    assertEquals(1, add.onSizeError().size());
+    assertEquals(1, add.notOnSizeError().size());
+    assertThrows(
+        UnsupportedOperationException.class, () -> add.onSizeError().add(new ContinueStmt(SPAN)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new AddStmt(
+                List.of(a),
+                List.of(b),
+                List.of(true, false),
+                List.of(),
+                List.of(),
+                List.of(),
+                SPAN));
   }
 }

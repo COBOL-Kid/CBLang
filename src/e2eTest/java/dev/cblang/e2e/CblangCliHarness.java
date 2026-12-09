@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -180,6 +181,16 @@ public final class CblangCliHarness {
       Map<String, String> extraEnv,
       boolean stripClasspath,
       Duration timeout) {
+    return exec(command, workingDir, extraEnv, stripClasspath, timeout, null);
+  }
+
+  public static ProcessResult exec(
+      List<String> command,
+      Path workingDir,
+      Map<String, String> extraEnv,
+      boolean stripClasspath,
+      Duration timeout,
+      String stdin) {
     ProcessBuilder pb = new ProcessBuilder(command);
     pb.directory(workingDir.toFile());
     Map<String, String> env = pb.environment();
@@ -198,12 +209,6 @@ public final class CblangCliHarness {
           "Failed to start process " + command + " in " + workingDir + ": " + e.getMessage(), e);
     }
 
-    try {
-      process.getOutputStream().close();
-    } catch (IOException ignored) {
-      // Child process may already have exited before stdin was closed.
-    }
-
     AtomicReference<String> stdoutRef = new AtomicReference<>("");
     AtomicReference<String> stderrRef = new AtomicReference<>("");
 
@@ -212,11 +217,37 @@ public final class CblangCliHarness {
     Thread stderrDrainer =
         Thread.ofVirtual().start(() -> stderrRef.set(readAllUtf8(process.getErrorStream())));
 
+    Thread stdinWriter = null;
+    if (stdin == null) {
+      try {
+        process.getOutputStream().close();
+      } catch (IOException ignored) {
+        // Child process may already have exited before stdin was closed.
+      }
+    } else {
+      byte[] stdinBytes = stdin.getBytes(StandardCharsets.UTF_8);
+      stdinWriter =
+          Thread.ofVirtual()
+              .start(() -> {
+                try (OutputStream childIn = process.getOutputStream()) {
+                  if (stdinBytes.length > 0) {
+                    childIn.write(stdinBytes);
+                    childIn.flush();
+                  }
+                } catch (IOException ignored) {
+                  // Child may exit early without consuming all stdin (broken pipe).
+                }
+              });
+    }
+
     try {
       boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
       if (!finished) {
         process.descendants().forEach(ProcessHandle::destroyForcibly);
         process.destroyForcibly();
+        if (stdinWriter != null) {
+          stdinWriter.join(2000);
+        }
         stdoutDrainer.join(2000);
         stderrDrainer.join(2000);
         fail(
@@ -228,6 +259,9 @@ public final class CblangCliHarness {
                 + stdoutRef.get()
                 + "\nstderr:\n"
                 + stderrRef.get());
+      }
+      if (stdinWriter != null) {
+        stdinWriter.join(5000);
       }
       stdoutDrainer.join(5000);
       stderrDrainer.join(5000);
@@ -241,7 +275,7 @@ public final class CblangCliHarness {
   }
 
   public static ProcessResult exec(List<String> command, Path workingDir) {
-    return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT);
+    return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT, null);
   }
 
   private static String readAllUtf8(InputStream in) {
@@ -263,6 +297,13 @@ public final class CblangCliHarness {
     return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT);
   }
 
+  public static ProcessResult runRawCliWithStdin(Path workingDir, String stdin, String... args) {
+    List<String> command = new ArrayList<>(args.length + 1);
+    command.add(resolveCblangBin().toString());
+    command.addAll(List.of(args));
+    return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT, stdin);
+  }
+
   public static ProcessResult buildInCwd(Path cobolFile, Path workingDir) {
     return runRawCli(workingDir, "build", cobolFile.toString());
   }
@@ -281,6 +322,11 @@ public final class CblangCliHarness {
 
   public static ProcessResult runWithIsolatedTmp(
       Path cobolFile, Path workingDir, Path isolatedTmp) {
+    return runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp, null);
+  }
+
+  public static ProcessResult runWithIsolatedTmp(
+      Path cobolFile, Path workingDir, Path isolatedTmp, String stdin) {
     try {
       Files.createDirectories(isolatedTmp);
     } catch (IOException e) {
@@ -296,7 +342,7 @@ public final class CblangCliHarness {
     env.put("CBLANG_TMPDIR", tmpPath);
 
     List<String> command = List.of(resolveCblangBin().toString(), "run", cobolFile.toString());
-    return exec(command, workingDir, env, false, DEFAULT_TIMEOUT);
+    return exec(command, workingDir, env, false, DEFAULT_TIMEOUT, stdin);
   }
 
   private static String appendJvmOption(String existing, String option) {
@@ -311,6 +357,14 @@ public final class CblangCliHarness {
    * isolated {@code java.io.tmpdir} contains leftover artifacts after exit (success or error).
    */
   public static ProcessResult runClean(Path cobolFile, Path workingDir) {
+    return runCleanInternal(cobolFile, workingDir, null);
+  }
+
+  public static ProcessResult runCleanWithStdin(Path cobolFile, Path workingDir, String stdin) {
+    return runCleanInternal(cobolFile, workingDir, stdin);
+  }
+
+  private static ProcessResult runCleanInternal(Path cobolFile, Path workingDir, String stdin) {
     Set<String> cwdBefore = snapshotTree(workingDir);
     Path isolatedTmp;
     try {
@@ -319,7 +373,7 @@ public final class CblangCliHarness {
       return fail("Failed to create isolated temporary directory", e);
     }
     try {
-      ProcessResult result = runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp);
+      ProcessResult result = runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp, stdin);
       Set<String> cwdAfter = snapshotTree(workingDir);
       assertEquals(
           cwdBefore,
@@ -351,7 +405,17 @@ public final class CblangCliHarness {
 
   public static ProcessResult runAndAssertExactStdout(
       Path cobolFile, Path workingDir, String expectedStdout) {
-    ProcessResult result = runClean(cobolFile, workingDir);
+    return assertExactStdout(cobolFile, runClean(cobolFile, workingDir), expectedStdout);
+  }
+
+  public static ProcessResult runAndAssertExactStdoutWithStdin(
+      Path cobolFile, Path workingDir, String stdin, String expectedStdout) {
+    return assertExactStdout(
+        cobolFile, runCleanWithStdin(cobolFile, workingDir, stdin), expectedStdout);
+  }
+
+  private static ProcessResult assertExactStdout(
+      Path cobolFile, ProcessResult result, String expectedStdout) {
     assertEquals(
         0,
         result.exitCode(),
@@ -396,13 +460,18 @@ public final class CblangCliHarness {
   }
 
   public static ProcessResult javaStandalone(String className, Path classesDir) {
+    return javaStandaloneWithStdin(className, classesDir, null);
+  }
+
+  public static ProcessResult javaStandaloneWithStdin(
+      String className, Path classesDir, String stdin) {
     List<String> command =
         List.of(
             resolveJdkTool("java").toString(),
             "-cp",
             classesDir.toAbsolutePath().normalize().toString(),
             className);
-    return exec(command, classesDir, Map.of(), true, DEFAULT_TIMEOUT);
+    return exec(command, classesDir, Map.of(), true, DEFAULT_TIMEOUT, stdin);
   }
 
   // O(N)-time, O(1)-stack linear scanner avoids regex recursion StackOverflowError on long
@@ -599,6 +668,52 @@ public final class CblangCliHarness {
       Path cobolFile, Path outDir, Path workingDir, String expectedClassName) {
     return buildCompileAndRunStandalone(
         cobolFile, outDir, workingDir, expectedClassName, false, false);
+  }
+
+  public static StandaloneResult buildCompileAndRunStandaloneWithStdin(
+      Path cobolFile, Path outDir, Path workingDir, String expectedClassName, String stdin) {
+    ProcessResult buildResult = build(cobolFile, outDir, workingDir);
+    assertEquals(
+        0,
+        buildResult.exitCode(),
+        () ->
+            "cblang build failed for "
+                + cobolFile
+                + "\nstdout:\n"
+                + buildResult.stdout()
+                + "\nstderr:\n"
+                + buildResult.stderr());
+    assertEquals(
+        "",
+        buildResult.normalizedStderr(),
+        () -> "Expected empty stderr from cblang build, got:\n" + buildResult.stderr());
+
+    Path javaFile = outDir.resolve(expectedClassName + ".java");
+    assertTrue(Files.isRegularFile(javaFile), () -> "Expected generated Java file at " + javaFile);
+
+    String javaSource;
+    try {
+      javaSource = Files.readString(javaFile, StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      return fail("Failed to read generated Java file " + javaFile, e);
+    }
+
+    assertStandaloneJavaContract(javaSource, expectedClassName, false);
+
+    ProcessResult javacResult = javacStandalone(javaFile, outDir);
+    assertEquals(
+        0,
+        javacResult.exitCode(),
+        () ->
+            "Standalone javac failed for "
+                + javaFile
+                + "\nstderr:\n"
+                + javacResult.stderr()
+                + "\nsource:\n"
+                + javaSource);
+
+    ProcessResult javaResult = javaStandaloneWithStdin(expectedClassName, outDir, stdin);
+    return new StandaloneResult(buildResult, javaFile, javaSource, javacResult, javaResult);
   }
 
   // -------------------------------------------------------------------------

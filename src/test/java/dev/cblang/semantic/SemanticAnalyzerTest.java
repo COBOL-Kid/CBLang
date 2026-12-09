@@ -995,4 +995,47 @@ class SemanticAnalyzerTest {
       Locale.setDefault(original);
     }
   }
+
+  @Test
+  void analyzesMilestone22RoundedSizeErrorContinueAndAccept() {
+    DiagnosticBag okBag = new DiagnosticBag();
+    String ws =
+        fixedLines(
+            areaA("01 WS-N PIC 9(8) VALUE 0."),
+            areaA("01 WS-X PIC X(10)."),
+            areaA("01 WS-A PIC A(10)."));
+    String proc =
+        fixedLines(
+            areaB("CONTINUE."),
+            areaB("ACCEPT WS-N."),
+            areaB("ACCEPT WS-X."),
+            areaB("ACCEPT WS-A."),
+            areaB("ACCEPT WS-N FROM DATE YYYYMMDD."),
+            areaB("ACCEPT WS-X FROM TIME."),
+            areaB("ADD 1.6 TO WS-N ROUNDED"),
+            areaB("    ON SIZE ERROR CONTINUE"),
+            areaB("    NOT ON SIZE ERROR DISPLAY WS-N"),
+            areaB("END-ADD."),
+            areaB("STOP RUN."));
+    analyzeWithWs("M22-OK", ws, proc, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+
+    DiagnosticBag errBag = new DiagnosticBag();
+    String badProc =
+        fixedLines(
+            areaB("ACCEPT WS-A FROM DATE."),
+            areaB("ACCEPT WS-A FROM TIME."),
+            areaB("ACCEPT WS-UNDEF."),
+            areaB("ADD 1 TO WS-X ROUNDED"),
+            areaB("    ON SIZE ERROR DISPLAY WS-MISSING-ON"),
+            areaB("    NOT ON SIZE ERROR DISPLAY WS-MISSING-NOT"),
+            areaB("END-ADD."),
+            areaB("STOP RUN."));
+    analyzeWithWs("M22-ERR", ws, badProc, errBag);
+    assertTrue(hasErrorContaining(errBag, "Cannot ACCEPT DATE into alphabetic data item 'WS-A'"));
+    assertTrue(hasErrorContaining(errBag, "Cannot ACCEPT TIME into alphabetic data item 'WS-A'"));
+    assertTrue(hasErrorContaining(errBag, "WS-UNDEF"));
+    assertTrue(hasErrorContaining(errBag, "WS-MISSING-ON"));
+    assertTrue(hasErrorContaining(errBag, "WS-MISSING-NOT"));
+  }
 }

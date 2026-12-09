@@ -1,10 +1,14 @@
 package dev.cblang.semantic;
 
+import dev.cblang.ast.AcceptSource;
+import dev.cblang.ast.AcceptStmt;
 import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComputeStmt;
 import dev.cblang.ast.Condition;
+import dev.cblang.ast.ContinueStmt;
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
 import dev.cblang.ast.DisplayStmt;
@@ -304,6 +308,8 @@ public final class SemanticAnalyzer {
       case ComputeStmt computeStmt -> analyzeCompute(computeStmt);
       case IfStmt ifStmt -> analyzeIf(ifStmt);
       case StopRunStmt stopRunStmt -> {}
+      case ContinueStmt ignored -> {}
+      case AcceptStmt acceptStmt -> analyzeAccept(acceptStmt);
     }
   }
 
@@ -454,16 +460,18 @@ public final class SemanticAnalyzer {
         diagnostics.error(
             stmt.toOperands().get(1).span(), "ADD ... TO ... GIVING allows at most one TO operand");
       }
+      checkNoRoundedWithGiving(stmt.toOperands(), stmt.toRounded());
       for (Operand addend : stmt.addends()) {
         validateNumericOperand(addend, "ADD");
       }
       for (Operand toOperand : stmt.toOperands()) {
         validateNumericOperand(toOperand, "ADD");
       }
-      for (IdentifierRef target : stmt.givingTargets()) {
-        validateNumericTarget(target, "ADD");
+      for (ArithmeticTarget target : stmt.givingTargets()) {
+        validateNumericTarget(target.target(), "ADD");
       }
     }
+    analyzeSizeErrorClauses(stmt.onSizeError(), stmt.notOnSizeError());
   }
 
   private void analyzeSubtract(SubtractStmt stmt) {
@@ -486,13 +494,15 @@ public final class SemanticAnalyzer {
             stmt.fromOperands().get(1).span(),
             "SUBTRACT ... FROM ... GIVING allows only one FROM operand");
       }
+      checkNoRoundedWithGiving(stmt.fromOperands(), stmt.fromRounded());
       for (Operand fromOperand : stmt.fromOperands()) {
         validateNumericOperand(fromOperand, "SUBTRACT");
       }
-      for (IdentifierRef target : stmt.givingTargets()) {
-        validateNumericTarget(target, "SUBTRACT");
+      for (ArithmeticTarget target : stmt.givingTargets()) {
+        validateNumericTarget(target.target(), "SUBTRACT");
       }
     }
+    analyzeSizeErrorClauses(stmt.onSizeError(), stmt.notOnSizeError());
   }
 
   private void analyzeMultiply(MultiplyStmt stmt) {
@@ -510,13 +520,15 @@ public final class SemanticAnalyzer {
             stmt.byOperands().get(1).span(),
             "MULTIPLY ... BY ... GIVING allows only one BY operand");
       }
+      checkNoRoundedWithGiving(stmt.byOperands(), stmt.byRounded());
       for (Operand byOperand : stmt.byOperands()) {
         validateNumericOperand(byOperand, "MULTIPLY");
       }
-      for (IdentifierRef target : stmt.givingTargets()) {
-        validateNumericTarget(target, "MULTIPLY");
+      for (ArithmeticTarget target : stmt.givingTargets()) {
+        validateNumericTarget(target.target(), "MULTIPLY");
       }
     }
+    analyzeSizeErrorClauses(stmt.onSizeError(), stmt.notOnSizeError());
   }
 
   private void analyzeDivide(DivideStmt stmt) {
@@ -549,11 +561,12 @@ public final class SemanticAnalyzer {
             stmt.secondOperands().get(1).span(),
             "DIVIDE ... GIVING allows only one " + stmt.form().name() + " operand");
       }
+      checkNoRoundedWithGiving(stmt.secondOperands(), stmt.secondRounded());
       for (Operand second : stmt.secondOperands()) {
         validateNumericOperand(second, "DIVIDE");
       }
-      for (IdentifierRef target : stmt.givingTargets()) {
-        validateNumericTarget(target, "DIVIDE");
+      for (ArithmeticTarget target : stmt.givingTargets()) {
+        validateNumericTarget(target.target(), "DIVIDE");
       }
       if (stmt.remainderTarget() != null) {
         if (stmt.givingTargets().size() > 1) {
@@ -564,19 +577,65 @@ public final class SemanticAnalyzer {
         validateNumericTarget(stmt.remainderTarget(), "DIVIDE");
       }
     }
+    analyzeSizeErrorClauses(stmt.onSizeError(), stmt.notOnSizeError());
   }
 
   private void analyzeCompute(ComputeStmt stmt) {
     if (stmt.targets().isEmpty()) {
       diagnostics.error(stmt.span(), "COMPUTE requires at least one target");
     }
-    for (IdentifierRef target : stmt.targets()) {
-      validateNumericTarget(target, "COMPUTE");
+    for (ArithmeticTarget target : stmt.targets()) {
+      validateNumericTarget(target.target(), "COMPUTE");
     }
     ExprKind exprKind = analyzeExpr(stmt.expression());
     if (exprKind != ExprKind.UNKNOWN && !isNumericOrZero(exprKind)) {
       diagnostics.error(stmt.expression().span(), "COMPUTE expression must be numeric");
     }
+    analyzeSizeErrorClauses(stmt.onSizeError(), stmt.notOnSizeError());
+  }
+
+  private void checkNoRoundedWithGiving(List<Operand> operands, List<Boolean> roundedFlags) {
+    for (int i = 0; i < roundedFlags.size(); i++) {
+      if (roundedFlags.get(i)) {
+        diagnostics.error(
+            operands.get(i).span(),
+            "ROUNDED is not allowed on non-target operand when GIVING is specified");
+      }
+    }
+  }
+
+  private void analyzeSizeErrorClauses(
+      List<Statement> onSizeError, List<Statement> notOnSizeError) {
+    analyzeStatements(onSizeError);
+    analyzeStatements(notOnSizeError);
+  }
+
+  private void analyzeAccept(AcceptStmt stmt) {
+    ResolvedDataItem target = resolveIdentifier(stmt.target());
+    if (target == null) {
+      return;
+    }
+    if (stmt.source() != AcceptSource.STDIN && target.isAlphabetic()) {
+      diagnostics.error(
+          stmt.target().span(),
+          "Cannot ACCEPT "
+              + formatAcceptSource(stmt.source())
+              + " into alphabetic data item '"
+              + target.cobolName()
+              + "'");
+    }
+  }
+
+  private static String formatAcceptSource(AcceptSource source) {
+    return switch (source) {
+      case STDIN -> "STDIN";
+      case DATE -> "DATE";
+      case DATE_YYYYMMDD -> "DATE YYYYMMDD";
+      case DAY -> "DAY";
+      case DAY_YYYYDDD -> "DAY YYYYDDD";
+      case DAY_OF_WEEK -> "DAY-OF-WEEK";
+      case TIME -> "TIME";
+    };
   }
 
   private void analyzeIf(IfStmt stmt) {
