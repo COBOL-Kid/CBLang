@@ -13,7 +13,7 @@ public enum TokenType {
   CONFIGURATION,
   INPUT_OUTPUT,
 
-  // Data, usage, and value keywords (13)
+  // Data, usage, and value keywords (18)
   PIC,
   PICTURE,
   IS,
@@ -27,6 +27,11 @@ public enum TokenType {
   BINARY,
   PACKED_DECIMAL,
   VALUE,
+  FILLER,
+  REDEFINES,
+  OCCURS,
+  SIGN,
+  TIMES,
 
   // Figurative constants (5)
   SPACE,
@@ -35,7 +40,7 @@ public enum TokenType {
   ZEROS,
   ZEROES,
 
-  // Statements and clauses (30)
+  // Statements and clauses (40)
   WITH,
   NO,
   ADVANCING,
@@ -64,6 +69,16 @@ public enum TokenType {
   END_DISPLAY,
   CONTINUE,
   ACCEPT,
+  SET,
+  UP,
+  DOWN,
+  TRUE,
+  INITIALIZE,
+  REPLACING,
+  OF,
+  IN,
+  THRU,
+  THROUGH,
   STOP,
   RUN,
 

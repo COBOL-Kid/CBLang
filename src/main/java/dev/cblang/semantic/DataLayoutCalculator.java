@@ -1,0 +1,615 @@
+package dev.cblang.semantic;
+
+import dev.cblang.ast.DataCategory;
+import dev.cblang.ast.DataItem;
+import dev.cblang.ast.OccursClause;
+import dev.cblang.ast.PicClause;
+import dev.cblang.ast.Usage;
+import dev.cblang.diagnostic.DiagnosticBag;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+final class DataLayoutCalculator {
+  static final int MAX_RECORD_BUFFER_BYTES = 16_000_000;
+
+  static final class BuildNode {
+    final DataItem ast;
+    final BuildNode parent;
+    final List<BuildNode> children = new ArrayList<>();
+    final List<DataItem> conditionItems = new ArrayList<>();
+    Usage effectiveUsage = Usage.DISPLAY;
+    boolean valid = true;
+    boolean insideRedefines = false;
+    BuildNode redefinesTarget;
+    int elementByteSize;
+    int totalByteSize;
+    int byteOffset;
+    OccursDimension ownDimension;
+
+    BuildNode(DataItem ast, BuildNode parent) {
+      this.ast = ast;
+      this.parent = parent;
+    }
+
+    boolean isGroup() {
+      return !children.isEmpty();
+    }
+  }
+
+  record LayoutResult(
+      List<ResolvedDataItem> allItems,
+      List<ResolvedDataItem> rootItems,
+      List<RecordBuffer> recordBuffers,
+      List<ResolvedConditionName> conditionNames,
+      List<ResolvedIndexName> indexNames,
+      List<OccursDimension> odoDimensions) {}
+
+  private final Set<String> usedJavaFieldNames;
+  private final Set<String> invalidSymbols;
+  private final DiagnosticBag diagnostics;
+
+  private final List<ResolvedDataItem> allItems = new ArrayList<>();
+  private final List<ResolvedDataItem> rootItems = new ArrayList<>();
+  private final List<RecordBuffer> recordBuffers = new ArrayList<>();
+  private final List<ResolvedConditionName> conditionNames = new ArrayList<>();
+  private final List<ResolvedIndexName> indexNames = new ArrayList<>();
+  private final List<OccursDimension> odoDimensions = new ArrayList<>();
+  private final Set<String> seenIndexKeys = new HashSet<>();
+
+  private DataLayoutCalculator(
+      Set<String> usedJavaFieldNames, Set<String> invalidSymbols, DiagnosticBag diagnostics) {
+    this.usedJavaFieldNames = usedJavaFieldNames;
+    this.invalidSymbols = invalidSymbols;
+    this.diagnostics = diagnostics;
+  }
+
+  static LayoutResult compute(
+      List<BuildNode> roots,
+      Set<String> usedJavaFieldNames,
+      Set<String> invalidSymbols,
+      DiagnosticBag diagnostics) {
+    return new DataLayoutCalculator(usedJavaFieldNames, invalidSymbols, diagnostics)
+        .computeAll(roots);
+  }
+
+  private LayoutResult computeAll(List<BuildNode> roots) {
+    // Group top-level roots into clusters: each non-REDEFINES root starts a cluster;
+    // immediately following REDEFINES roots join that cluster.
+    List<List<BuildNode>> clusters = new ArrayList<>();
+    List<BuildNode> currentCluster = null;
+    BuildNode currentBase = null;
+    Set<String> currentRedefKeys = new HashSet<>();
+
+    for (BuildNode root : roots) {
+      if (root.ast.redefinesTarget() != null) {
+        if (validateRedefinesTarget(root, currentBase, currentRedefKeys)) {
+          root.redefinesTarget = currentBase;
+          markInsideRedefines(root);
+          currentCluster.add(root);
+          if (!root.ast.filler() && root.ast.name() != null) {
+            currentRedefKeys.add(NamingUtil.canonicalCobolKey(root.ast.name()));
+          }
+        } else {
+          root.valid = false;
+          markInvalidSubtree(root);
+        }
+      } else {
+        currentCluster = new ArrayList<>();
+        currentCluster.add(root);
+        clusters.add(currentCluster);
+        currentBase = root;
+        currentRedefKeys = new HashSet<>();
+      }
+    }
+
+    for (List<BuildNode> cluster : clusters) {
+      BuildNode base = cluster.getFirst();
+      if (!base.valid) {
+        continue;
+      }
+      boolean isPlain =
+          cluster.size() == 1
+              && !base.isGroup()
+              && base.ast.occurs() == null
+              && base.ast.redefinesTarget() == null;
+      if (isPlain) {
+        ResolvedDataItem plainItem = buildPlainItem(base);
+        if (plainItem != null) {
+          rootItems.add(plainItem);
+          allItems.add(plainItem);
+          attachConditionNames(base, plainItem);
+        }
+      } else {
+        layoutAndBuildCluster(cluster);
+      }
+    }
+
+    return new LayoutResult(
+        allItems, rootItems, recordBuffers, conditionNames, indexNames, odoDimensions);
+  }
+
+  private ResolvedDataItem buildPlainItem(BuildNode node) {
+    DataItem ast = node.ast;
+    Usage usage = node.effectiveUsage;
+    PicClause pic = ast.pic();
+    JavaTypeKind javaType = resolveJavaType(usage, pic, false);
+    String baseName = ast.filler() || ast.name() == null ? "filler" : ast.name();
+    String javaFieldName = NamingUtil.resolveUniqueFieldName(baseName, usedJavaFieldNames);
+    usedJavaFieldNames.add(javaFieldName);
+
+    int intDigits = 0;
+    int fracDigits = 0;
+    boolean signed = false;
+    int length = 0;
+    switch (javaType) {
+      case STRING -> length = pic.length();
+      case LONG, BIG_DECIMAL -> {
+        intDigits = pic.integerDigits();
+        fracDigits = pic.fractionalDigits();
+        signed = pic.signed();
+        length = pic.totalDigits();
+      }
+      case FLOAT, DOUBLE -> signed = true;
+    }
+
+    return new ResolvedDataItem(
+        ast,
+        javaType,
+        javaFieldName,
+        intDigits,
+        fracDigits,
+        signed,
+        length,
+        usage,
+        StorageKind.PLAIN,
+        false,
+        null,
+        0,
+        0,
+        List.of(),
+        null,
+        null);
+  }
+
+  private void layoutAndBuildCluster(List<BuildNode> cluster) {
+    BuildNode base = cluster.getFirst();
+    int clusterMaxEnd = 0;
+    for (BuildNode root : cluster) {
+      if (!root.valid) {
+        continue;
+      }
+      layoutNode(root, 0);
+      if (root.valid) {
+        clusterMaxEnd = Math.max(clusterMaxEnd, root.totalByteSize);
+      }
+    }
+    if (!base.valid) {
+      return;
+    }
+
+    String bufFieldName = allocateBufferFieldName(base.ast.displayName());
+    RecordBuffer buffer = new RecordBuffer(bufFieldName, clusterMaxEnd, base.ast.displayName());
+    recordBuffers.add(buffer);
+
+    Map<BuildNode, ResolvedDataItem> builtMap = new HashMap<>();
+    for (BuildNode root : cluster) {
+      if (!root.valid) {
+        continue;
+      }
+      ResolvedDataItem redefTarget =
+          root.redefinesTarget != null ? builtMap.get(root.redefinesTarget) : null;
+      ResolvedDataItem resolvedRoot =
+          buildBufferTree(root, buffer, null, redefTarget, List.of(), builtMap);
+      if (resolvedRoot != null) {
+        rootItems.add(resolvedRoot);
+      }
+    }
+  }
+
+  private void layoutNode(BuildNode node, int offset) {
+    node.byteOffset = offset;
+    if (node.isGroup()) {
+      node.elementByteSize = layoutSiblings(node.children, offset);
+    } else {
+      node.elementByteSize = computeElementaryByteSize(node);
+    }
+    if (!node.valid) {
+      return;
+    }
+    OccursClause occurs = node.ast.occurs();
+    if (occurs != null) {
+      int min = occurs.minTimes();
+      int max = occurs.maxTimes();
+      boolean validBounds = true;
+      if (occurs.isVariable()) {
+        if (min < 0 || max < 1 || min > max) {
+          diagnostics.error(
+              occurs.span(),
+              "Invalid OCCURS DEPENDING ON range "
+                  + min
+                  + " TO "
+                  + max
+                  + " on '"
+                  + node.ast.displayName()
+                  + "'");
+          validBounds = false;
+        }
+      } else {
+        if (min < 1) {
+          diagnostics.error(
+              occurs.span(), "OCCURS count must be at least 1 on '" + node.ast.displayName() + "'");
+          validBounds = false;
+        }
+      }
+      if (!validBounds) {
+        node.valid = false;
+        markInvalidSubtree(node);
+        return;
+      }
+      long totalLong = (long) node.elementByteSize * (long) max;
+      if (totalLong > MAX_RECORD_BUFFER_BYTES) {
+        diagnostics.error(
+            occurs.span(),
+            "Total record size for OCCURS item '"
+                + node.ast.displayName()
+                + "' ("
+                + totalLong
+                + " bytes) exceeds maximum supported buffer size ("
+                + MAX_RECORD_BUFFER_BYTES
+                + " bytes)");
+        node.valid = false;
+        markInvalidSubtree(node);
+        return;
+      }
+      node.totalByteSize = (int) totalLong;
+      node.ownDimension = new OccursDimension(node.elementByteSize, min, max, occurs.dependingOn());
+    } else {
+      node.totalByteSize = node.elementByteSize;
+    }
+  }
+
+  private int layoutSiblings(List<BuildNode> siblings, int startOffset) {
+    BuildNode lastBase = null;
+    Set<String> clusterRedefKeys = new HashSet<>();
+    int clusterStart = startOffset;
+    int clusterMaxEnd = startOffset;
+
+    for (BuildNode child : siblings) {
+      if (!child.valid) {
+        continue;
+      }
+      if (child.ast.redefinesTarget() != null) {
+        if (validateRedefinesTarget(child, lastBase, clusterRedefKeys)) {
+          child.redefinesTarget = lastBase;
+          markInsideRedefines(child);
+          layoutNode(child, clusterStart);
+          if (child.valid) {
+            long end = (long) clusterStart + child.totalByteSize;
+            if (end > MAX_RECORD_BUFFER_BYTES) {
+              diagnostics.error(
+                  child.ast.span(),
+                  "Record size exceeds maximum supported buffer size ("
+                      + MAX_RECORD_BUFFER_BYTES
+                      + " bytes)");
+              child.valid = false;
+              markInvalidSubtree(child);
+            } else {
+              clusterMaxEnd = Math.max(clusterMaxEnd, (int) end);
+            }
+          }
+          if (!child.ast.filler() && child.ast.name() != null) {
+            clusterRedefKeys.add(NamingUtil.canonicalCobolKey(child.ast.name()));
+          }
+        } else {
+          child.valid = false;
+          markInvalidSubtree(child);
+        }
+      } else {
+        clusterStart = clusterMaxEnd;
+        layoutNode(child, clusterStart);
+        lastBase = child;
+        clusterRedefKeys = new HashSet<>();
+        if (child.valid) {
+          long end = (long) clusterStart + child.totalByteSize;
+          if (end > MAX_RECORD_BUFFER_BYTES) {
+            diagnostics.error(
+                child.ast.span(),
+                "Record size exceeds maximum supported buffer size ("
+                    + MAX_RECORD_BUFFER_BYTES
+                    + " bytes)");
+            child.valid = false;
+            markInvalidSubtree(child);
+          } else {
+            clusterMaxEnd = (int) end;
+          }
+        }
+      }
+    }
+    return clusterMaxEnd - startOffset;
+  }
+
+  private boolean validateRedefinesTarget(
+      BuildNode node, BuildNode lastBase, Set<String> clusterRedefKeys) {
+    String target = node.ast.redefinesTarget();
+    String targetKey = NamingUtil.canonicalCobolKey(target);
+    if (lastBase == null) {
+      diagnostics.error(
+          node.ast.redefinesTargetSpan() != null ? node.ast.redefinesTargetSpan() : node.ast.span(),
+          "REDEFINES target '"
+              + target
+              + "' must immediately precede '"
+              + node.ast.displayName()
+              + "' at level "
+              + String.format("%02d", node.ast.level()));
+      return false;
+    }
+    if (clusterRedefKeys.contains(targetKey)) {
+      diagnostics.error(
+          node.ast.redefinesTargetSpan() != null ? node.ast.redefinesTargetSpan() : node.ast.span(),
+          "REDEFINES must target the original base item '"
+              + lastBase.ast.displayName()
+              + "', not '"
+              + target
+              + "'");
+      return false;
+    }
+    if (lastBase.ast.level() != node.ast.level()
+        || lastBase.ast.filler()
+        || lastBase.ast.name() == null
+        || !NamingUtil.canonicalCobolKey(lastBase.ast.name()).equals(targetKey)) {
+      diagnostics.error(
+          node.ast.redefinesTargetSpan() != null ? node.ast.redefinesTargetSpan() : node.ast.span(),
+          "REDEFINES target '"
+              + target
+              + "' must immediately precede '"
+              + node.ast.displayName()
+              + "' at level "
+              + String.format("%02d", node.ast.level()));
+      return false;
+    }
+    if (lastBase.ast.occurs() != null) {
+      diagnostics.error(
+          node.ast.span(),
+          "Cannot REDEFINES data item '"
+              + lastBase.ast.displayName()
+              + "' which has an OCCURS clause");
+      return false;
+    }
+    if (containsOdo(lastBase) || containsOdo(node)) {
+      diagnostics.error(
+          node.ast.span(),
+          "REDEFINES cannot be used on or contain a variable-length OCCURS DEPENDING ON item");
+      return false;
+    }
+    return true;
+  }
+
+  private static boolean containsOdo(BuildNode node) {
+    if (node.ast.occurs() != null && node.ast.occurs().isVariable()) {
+      return true;
+    }
+    for (BuildNode child : node.children) {
+      if (containsOdo(child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void markInsideRedefines(BuildNode node) {
+    node.insideRedefines = true;
+    for (BuildNode child : node.children) {
+      markInsideRedefines(child);
+    }
+  }
+
+  private void markInvalidSubtree(BuildNode node) {
+    if (!node.ast.filler() && node.ast.name() != null) {
+      invalidSymbols.add(NamingUtil.canonicalCobolKey(node.ast.name()));
+    }
+    for (DataItem cond : node.conditionItems) {
+      if (cond.name() != null) {
+        invalidSymbols.add(NamingUtil.canonicalCobolKey(cond.name()));
+      }
+    }
+    for (BuildNode child : node.children) {
+      child.valid = false;
+      markInvalidSubtree(child);
+    }
+  }
+
+  private int computeElementaryByteSize(BuildNode node) {
+    Usage usage = node.effectiveUsage;
+    PicClause pic = node.ast.pic();
+    return switch (usage) {
+      case DISPLAY -> {
+        if (pic.category() != DataCategory.NUMERIC) {
+          yield pic.length();
+        }
+        boolean separateSign = node.ast.sign() != null && node.ast.sign().separate();
+        yield pic.totalDigits() + (separateSign ? 1 : 0);
+      }
+      case COMP_3, PACKED_DECIMAL -> (pic.totalDigits() / 2) + 1;
+      case COMP, COMP_4, BINARY -> {
+        int digits = pic.totalDigits();
+        if (digits <= 4) {
+          yield 2;
+        }
+        if (digits <= 9) {
+          yield 4;
+        }
+        if (digits <= 18) {
+          yield 8;
+        }
+        diagnostics.error(
+            pic.span(),
+            "Binary (COMP/COMP-4/BINARY) item '"
+                + node.ast.displayName()
+                + "' in record buffer cannot exceed 18 digits");
+        node.valid = false;
+        markInvalidSubtree(node);
+        yield 0;
+      }
+      case COMP_1 -> 4;
+      case COMP_2 -> 8;
+    };
+  }
+
+  private ResolvedDataItem buildBufferTree(
+      BuildNode node,
+      RecordBuffer buffer,
+      ResolvedDataItem parent,
+      ResolvedDataItem redefTarget,
+      List<OccursDimension> parentDimensions,
+      Map<BuildNode, ResolvedDataItem> builtMap) {
+    List<OccursDimension> dims = new ArrayList<>(parentDimensions);
+    if (node.ownDimension != null) {
+      dims.add(node.ownDimension);
+      if (node.ownDimension.isVariable()) {
+        odoDimensions.add(node.ownDimension);
+      }
+    }
+
+    boolean isGroup = node.isGroup();
+    Usage usage = node.effectiveUsage;
+    PicClause pic = node.ast.pic();
+    JavaTypeKind javaType = isGroup ? JavaTypeKind.STRING : resolveJavaType(usage, pic, true);
+    String fieldName =
+        node.ast.filler() || node.ast.name() == null
+            ? "_filler"
+            : NamingUtil.toCamelCaseFieldName(node.ast.name());
+
+    int intDigits = 0;
+    int fracDigits = 0;
+    boolean signed = false;
+    int length = 0;
+    if (isGroup) {
+      length = node.elementByteSize;
+    } else {
+      switch (javaType) {
+        case STRING -> length = pic.length();
+        case LONG, BIG_DECIMAL -> {
+          intDigits = pic.integerDigits();
+          fracDigits = pic.fractionalDigits();
+          signed = pic.signed();
+          length = pic.totalDigits();
+        }
+        case FLOAT, DOUBLE -> signed = true;
+      }
+    }
+
+    ResolvedDataItem item =
+        new ResolvedDataItem(
+            node.ast,
+            javaType,
+            fieldName,
+            intDigits,
+            fracDigits,
+            signed,
+            length,
+            usage,
+            StorageKind.BUFFER,
+            isGroup,
+            buffer,
+            node.byteOffset,
+            node.elementByteSize,
+            dims,
+            parent,
+            redefTarget);
+
+    builtMap.put(node, item);
+    allItems.add(item);
+
+    if (node.ast.occurs() != null && !node.ast.occurs().indexedBy().isEmpty()) {
+      for (String idxName : node.ast.occurs().indexedBy()) {
+        String idxKey = NamingUtil.canonicalCobolKey(idxName);
+        if (!seenIndexKeys.add(idxKey)) {
+          diagnostics.error(
+              node.ast.occurs().span(), "Duplicate INDEXED BY index name '" + idxName + "'");
+          continue;
+        }
+        String idxFieldName = NamingUtil.resolveUniqueFieldName(idxName, usedJavaFieldNames);
+        usedJavaFieldNames.add(idxFieldName);
+        indexNames.add(
+            new ResolvedIndexName(
+                idxName,
+                idxFieldName,
+                item,
+                node.elementByteSize,
+                node.ast.occurs().maxTimes(),
+                node.ast.occurs().span()));
+      }
+    }
+
+    attachConditionNames(node, item);
+
+    if (isGroup) {
+      List<ResolvedDataItem> resolvedChildren = new ArrayList<>();
+      for (BuildNode child : node.children) {
+        if (!child.valid) {
+          continue;
+        }
+        ResolvedDataItem childRedef =
+            child.redefinesTarget != null ? builtMap.get(child.redefinesTarget) : null;
+        ResolvedDataItem builtChild =
+            buildBufferTree(child, buffer, item, childRedef, dims, builtMap);
+        if (builtChild != null) {
+          resolvedChildren.add(builtChild);
+        }
+      }
+      item.setChildren(resolvedChildren);
+    }
+
+    return item;
+  }
+
+  private void attachConditionNames(BuildNode node, ResolvedDataItem item) {
+    if (node.conditionItems.isEmpty()) {
+      return;
+    }
+    List<ResolvedConditionName> attached = new ArrayList<>(node.conditionItems.size());
+    for (DataItem condAst : node.conditionItems) {
+      ResolvedConditionName rcn =
+          new ResolvedConditionName(condAst, item, condAst.conditionValues());
+      attached.add(rcn);
+      conditionNames.add(rcn);
+    }
+    item.setConditionNames(attached);
+  }
+
+  private String allocateBufferFieldName(String cobolName) {
+    String base = "_buf_" + NamingUtil.toCamelCaseFieldName(cobolName);
+    if (usedJavaFieldNames.add(base)) {
+      return base;
+    }
+    int suffix = 2;
+    while (true) {
+      String candidate = base + suffix;
+      if (usedJavaFieldNames.add(candidate)) {
+        return candidate;
+      }
+      suffix++;
+    }
+  }
+
+  static JavaTypeKind resolveJavaType(Usage usage, PicClause pic, boolean inBuffer) {
+    return switch (usage) {
+      case COMP_1 -> JavaTypeKind.FLOAT;
+      case COMP_2 -> JavaTypeKind.DOUBLE;
+      case COMP_3, PACKED_DECIMAL -> JavaTypeKind.BIG_DECIMAL;
+      case DISPLAY, COMP, COMP_4, BINARY -> {
+        if (pic.category() != DataCategory.NUMERIC) {
+          yield JavaTypeKind.STRING;
+        }
+        if (pic.fractionalDigits() > 0 || pic.totalDigits() > 18) {
+          yield JavaTypeKind.BIG_DECIMAL;
+        }
+        yield JavaTypeKind.LONG;
+      }
+    };
+  }
+}

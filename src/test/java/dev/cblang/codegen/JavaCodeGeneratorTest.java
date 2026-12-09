@@ -3,6 +3,7 @@ package dev.cblang.codegen;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -31,6 +32,8 @@ import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.frontend.FixedFormatPreprocessor;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.SourceFormat;
+import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
 import dev.cblang.semantic.AnalyzedProgram;
@@ -1383,5 +1386,183 @@ class JavaCodeGeneratorTest {
     assertEquals("   ", parts[2]);
     assertTrue(parts[3].matches("\\d{8}"), () -> "Bad DATE YYYYMMDD: " + parts[3]);
     assertTrue(parts[4].matches("\\d{8}"), () -> "Bad TIME: " + parts[4]);
+  }
+
+  @Test
+  void generatesAndExecutesMilestone23HybridStorageCodecsRedefinesOccursAndStatements()
+      throws Exception {
+    // 1. Minimal standalone Phase 1 program must emit ZERO _buf_, _cblInitBuffers, or Arrays
+    // import.
+    String minimal =
+        programWithWs(
+            "PHASE1-MIN",
+            areaA("01 WS-X PIC 9(4) VALUE 42."),
+            fixedLines(areaB("DISPLAY WS-X."), areaB("STOP RUN.")));
+    GeneratedJava minGen = transpile(minimal);
+    assertFalse(minGen.sourceCode().contains("_buf_"));
+    assertFalse(minGen.sourceCode().contains("_cblInitBuffers"));
+    assertFalse(minGen.sourceCode().contains("java.util.Arrays"));
+
+    // 2. Byte-level codecs + REDEFINES overlay + PROGRAM-ID. ARRAYS + 01 JAVA shadowing.
+    String codecSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. ARRAYS.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 JAVA PIC 9(2) VALUE 7.",
+            "01 REC.",
+            "   05 Z-POS PIC S9(3) VALUE +125.",
+            "   05 Z-NEG PIC S9(3) VALUE -123.",
+            "   05 Z-Z0  PIC S9(2) VALUE 0.",
+            "   05 Z-LS  PIC S9(2) SIGN LEADING SEPARATE VALUE -42.",
+            "   05 Z-TS  PIC S9(2) SIGN TRAILING SEPARATE VALUE +9.",
+            "   05 P-VAL PIC S9(3)V99 COMP-3 VALUE -12.34.",
+            "   05 B-VAL PIC S9(4) COMP VALUE -2.",
+            "   05 F-VAL USAGE COMP-1 VALUE 1.5.",
+            "   05 D-VAL USAGE COMP-2 VALUE -2.25.",
+            "01 REC-RAW REDEFINES REC.",
+            "   05 RAW-Z-POS PIC X(3).",
+            "   05 RAW-Z-NEG PIC X(3).",
+            "   05 RAW-Z-Z0  PIC X(2).",
+            "   05 RAW-Z-LS  PIC X(3).",
+            "   05 RAW-Z-TS  PIC X(3).",
+            "PROCEDURE DIVISION.",
+            "DISPLAY RAW-Z-POS \"|\" RAW-Z-NEG \"|\" RAW-Z-Z0 \"|\" RAW-Z-LS \"|\" RAW-Z-TS.",
+            "DISPLAY Z-POS \"|\" Z-NEG \"|\" Z-LS \"|\" Z-TS \"|\" P-VAL \"|\" B-VAL \"|\" F-VAL \"|\" D-VAL \"|\" JAVA.",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "arrays_codec.cbl", codecSrc, SourceFormat.FIXED, bag),
+                bag),
+            bag);
+    AnalyzedProgram analyzed = SemanticAnalyzer.analyze(prog, bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava codecGen = JavaCodeGenerator.generate(analyzed);
+    assertEquals("ArraysProgram", codecGen.className());
+    assertStandaloneInvariants(codecGen);
+    assertNoUnusedImports(codecGen);
+    String codecOut = compileAndRun(codecGen);
+    assertEquals(
+        "12E|12L|0{|-42|09+\n125|-123|-42|09|-012.34|-0002|1.5|-2.25|07\n",
+        codecOut.replace("\r\n", "\n"));
+
+    // 3. Runtime subscript out-of-bounds throws IndexOutOfBoundsException (non-zero exit).
+    String oobSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M23-OOB.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 I PIC 9(2) VALUE 5.",
+            "01 TBL.",
+            "   05 ITEM PIC 9(2) OCCURS 3 TIMES.",
+            "PROCEDURE DIVISION.",
+            "DISPLAY ITEM(I).",
+            "STOP RUN.");
+    DiagnosticBag oobBag = new DiagnosticBag();
+    Program oobProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("oob.cbl", oobSrc, SourceFormat.FIXED, oobBag),
+                oobBag),
+            oobBag);
+    GeneratedJava oobGen = JavaCodeGenerator.generate(SemanticAnalyzer.analyze(oobProg, oobBag));
+    Path oobDir = tempDir.resolve("m23-oob-classes");
+    CompileResult cr = JavaSourceCompiler.compile(oobGen, oobDir);
+    assertTrue(cr.success(), () -> "Compile failed: " + cr.diagnostics());
+    RunResult rr = ProgramRunner.runCapturing(oobDir, oobGen.className());
+    assertNotEquals(0, rr.exitCode());
+    assertTrue(rr.stderr().contains("IndexOutOfBoundsException"), () -> rr.stderr());
+  }
+
+  @Test
+  void generatesNonZeroOffsetOdoAndMixedGroupMoves() throws Exception {
+    // 1. Buffer-backed ODO object at non-zero byte offset (subscript access + INITIALIZE).
+    String odoSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. ODO-OFFSET.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-REC.",
+            "   05 WS-HDR PIC X(4) VALUE \"HDR:\".",
+            "   05 WS-CNT PIC 9(2) VALUE 3.",
+            "   05 WS-EL  PIC 9(2) OCCURS 0 TO 5 TIMES DEPENDING ON WS-CNT.",
+            "01 WS-TBL.",
+            "   05 WS-T   PIC 9(2) OCCURS 0 TO 5 TIMES DEPENDING ON WS-CNT.",
+            "PROCEDURE DIVISION.",
+            "MOVE 11 TO WS-EL(1).",
+            "MOVE 22 TO WS-EL(2).",
+            "MOVE 33 TO WS-EL(3).",
+            "INITIALIZE WS-TBL REPLACING NUMERIC BY 77.",
+            "MOVE 5 TO WS-CNT.",
+            "DISPLAY WS-EL(1) \"|\" WS-EL(2) \"|\" WS-EL(3) \"|\" WS-T(1) \"|\" WS-T(3) \"|\" WS-T(4).",
+            "STOP RUN.");
+    DiagnosticBag odoBag = new DiagnosticBag();
+    Program odoProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("odo_off.cbl", odoSrc, SourceFormat.FIXED, odoBag),
+                odoBag),
+            odoBag);
+    AnalyzedProgram odoAnalyzed = SemanticAnalyzer.analyze(odoProg, odoBag);
+    assertFalse(odoBag.hasErrors(), () -> "Errors: " + odoBag.errors());
+    GeneratedJava odoGen = JavaCodeGenerator.generate(odoAnalyzed);
+    assertStandaloneInvariants(odoGen);
+    assertNoUnusedImports(odoGen);
+    assertEquals("11|22|33|77|77|00\n", compileAndRun(odoGen).replace("\r\n", "\n"));
+
+    // 2. Mixed multi-target MOVE (group + buffer COMP-3, group + plain LONG) and MOVE group TO
+    //    plain LONG / BIG_DECIMAL.
+    String moveSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. MIX-MOVE.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-SRC PIC 9(4) VALUE 1234.",
+            "01 WS-GRP.",
+            "   05 WS-G-X PIC X(4) VALUE SPACES.",
+            "01 WS-REC.",
+            "   05 WS-C3  PIC S9(5) COMP-3 VALUE 0.",
+            "01 WS-NUM2 PIC 9(4) VALUE 0.",
+            "01 WS-GRP-INT.",
+            "   05 WS-GI PIC X(4) VALUE \"5678\".",
+            "01 WS-GRP-DEC.",
+            "   05 WS-GD PIC X(6) VALUE \"123.45\".",
+            "01 WS-PLAIN-LONG PIC 9(4) VALUE 0.",
+            "01 WS-PLAIN-DEC  PIC 9(3)V99 VALUE 0.",
+            "PROCEDURE DIVISION.",
+            "MOVE WS-SRC TO WS-GRP WS-C3.",
+            "MOVE WS-SRC TO WS-GRP WS-NUM2.",
+            "MOVE WS-GRP-INT TO WS-PLAIN-LONG.",
+            "MOVE WS-GRP-DEC TO WS-PLAIN-DEC.",
+            "DISPLAY WS-GRP \"|\" WS-C3 \"|\" WS-NUM2 \"|\" WS-PLAIN-LONG \"|\" WS-PLAIN-DEC.",
+            "STOP RUN.");
+    DiagnosticBag moveBag = new DiagnosticBag();
+    Program moveProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("mix_move.cbl", moveSrc, SourceFormat.FIXED, moveBag),
+                moveBag),
+            moveBag);
+    AnalyzedProgram moveAnalyzed = SemanticAnalyzer.analyze(moveProg, moveBag);
+    assertFalse(moveBag.hasErrors(), () -> "Errors: " + moveBag.errors());
+    GeneratedJava moveGen = JavaCodeGenerator.generate(moveAnalyzed);
+    assertStandaloneInvariants(moveGen);
+    assertNoUnusedImports(moveGen);
+    assertEquals("1234|01234|1234|5678|123.45\n", compileAndRun(moveGen).replace("\r\n", "\n"));
   }
 }

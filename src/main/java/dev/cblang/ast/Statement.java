@@ -13,6 +13,8 @@ public sealed interface Statement
         IfStmt,
         StopRunStmt,
         ContinueStmt,
-        AcceptStmt {
+        AcceptStmt,
+        SetStmt,
+        InitializeStmt {
   SourceSpan span();
 }

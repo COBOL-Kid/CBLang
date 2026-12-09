@@ -258,15 +258,12 @@ class Tier4RealWorldScenariosTest {
     assertNoJavaFiles(semOut);
 
     // 7. Deferred Phase 2/3 non-goals rejected cleanly.
-    Path deferredGroup =
+    Path deferredCall =
         writeCobol(
             tmp.resolve("err"),
-            "wf_group.cbl",
-            programWithData(
-                "WF-GROUP",
-                List.of(areaA("01 WS-REC."), areaB("05 WS-SUB PIC X(4).")),
-                List.of(areaB("STOP RUN."))));
-    assertSourceErrorOnBuildAndRun(deferredGroup, tmp.resolve("wf5"));
+            "wf_call.cbl",
+            minimalProgram("WF-CALL", areaB("CALL \"SUB\"."), areaB("STOP RUN.")));
+    assertSourceErrorOnBuildAndRun(deferredCall, tmp.resolve("wf5"));
 
     Path deferredPerform =
         writeCobol(

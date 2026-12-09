@@ -22,7 +22,7 @@ public final class Lexer {
           Map.entry("WORKING-STORAGE", TokenType.WORKING_STORAGE),
           Map.entry("CONFIGURATION", TokenType.CONFIGURATION),
           Map.entry("INPUT-OUTPUT", TokenType.INPUT_OUTPUT),
-          // Data / Usage / Value (13)
+          // Data / Usage / Value (18)
           Map.entry("PIC", TokenType.PIC),
           Map.entry("PICTURE", TokenType.PICTURE),
           Map.entry("IS", TokenType.IS),
@@ -36,13 +36,18 @@ public final class Lexer {
           Map.entry("BINARY", TokenType.BINARY),
           Map.entry("PACKED-DECIMAL", TokenType.PACKED_DECIMAL),
           Map.entry("VALUE", TokenType.VALUE),
+          Map.entry("FILLER", TokenType.FILLER),
+          Map.entry("REDEFINES", TokenType.REDEFINES),
+          Map.entry("OCCURS", TokenType.OCCURS),
+          Map.entry("SIGN", TokenType.SIGN),
+          Map.entry("TIMES", TokenType.TIMES),
           // Figurative (5)
           Map.entry("SPACE", TokenType.SPACE),
           Map.entry("SPACES", TokenType.SPACES),
           Map.entry("ZERO", TokenType.ZERO),
           Map.entry("ZEROS", TokenType.ZEROS),
           Map.entry("ZEROES", TokenType.ZEROES),
-          // Statements / Clauses (30)
+          // Statements / Clauses (40)
           Map.entry("WITH", TokenType.WITH),
           Map.entry("NO", TokenType.NO),
           Map.entry("ADVANCING", TokenType.ADVANCING),
@@ -71,6 +76,16 @@ public final class Lexer {
           Map.entry("END-DISPLAY", TokenType.END_DISPLAY),
           Map.entry("CONTINUE", TokenType.CONTINUE),
           Map.entry("ACCEPT", TokenType.ACCEPT),
+          Map.entry("SET", TokenType.SET),
+          Map.entry("UP", TokenType.UP),
+          Map.entry("DOWN", TokenType.DOWN),
+          Map.entry("TRUE", TokenType.TRUE),
+          Map.entry("INITIALIZE", TokenType.INITIALIZE),
+          Map.entry("REPLACING", TokenType.REPLACING),
+          Map.entry("OF", TokenType.OF),
+          Map.entry("IN", TokenType.IN),
+          Map.entry("THRU", TokenType.THRU),
+          Map.entry("THROUGH", TokenType.THROUGH),
           Map.entry("STOP", TokenType.STOP),
           Map.entry("RUN", TokenType.RUN),
           // Relational / Logical (7)

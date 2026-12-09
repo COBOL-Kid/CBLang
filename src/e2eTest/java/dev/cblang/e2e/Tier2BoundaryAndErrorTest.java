@@ -1775,18 +1775,6 @@ class Tier2BoundaryAndErrorTest {
   static Stream<Arguments> a14DeferredNonGoalCases() {
     return Stream.of(
         Arguments.of(
-            "group_item_05",
-            programWithData(
-                "NG-GROUP",
-                List.of(areaA("01 WS-REC."), areaB("05 WS-FIELD PIC X(4).")),
-                List.of(areaB("STOP RUN.")))),
-        Arguments.of(
-            "level_88_condition",
-            programWithData(
-                "NG-88",
-                List.of(areaA("01 WS-FLAG PIC 9 VALUE 1."), areaB("88 IS-ON VALUE 1.")),
-                List.of(areaB("STOP RUN.")))),
-        Arguments.of(
             "perform_statement",
             minimalProgram(
                 "NG-PERFORM",
@@ -1803,18 +1791,6 @@ class Tier2BoundaryAndErrorTest {
                 areaA("FILE SECTION."),
                 areaA("PROCEDURE DIVISION."),
                 areaB("STOP RUN."))),
-        Arguments.of(
-            "occurs_clause",
-            programWithData(
-                "NG-OCCURS",
-                List.of(areaA("01 WS-ARR PIC 9(2) OCCURS 5 TIMES.")),
-                List.of(areaB("STOP RUN.")))),
-        Arguments.of(
-            "redefines_clause",
-            programWithData(
-                "NG-REDEF",
-                List.of(areaA("01 WS-A PIC 9(4)."), areaA("01 WS-B REDEFINES WS-A PIC X(4).")),
-                List.of(areaB("STOP RUN.")))),
         Arguments.of(
             "go_to_statement",
             minimalProgram("NG-GOTO", areaB("GO TO DONE-PARA."), areaB("STOP RUN."))),

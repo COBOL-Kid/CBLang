@@ -406,6 +406,8 @@ class AstModelTest {
       conditions.add(new LogicalCondition(first, op, conditions.get(1), SPAN));
     }
 
+    conditions.add(new ConditionNameCondition(new IdentifierRef("WS-FLAG", SPAN), SPAN));
+
     for (Condition cond : conditions) {
       assertEquals(SPAN, cond.span());
       String tag =
@@ -413,11 +415,12 @@ class AstModelTest {
             case ComparisonCondition c -> (c.negated() ? "NOT_" : "") + c.op();
             case NotCondition n -> "NOT";
             case LogicalCondition l -> "LOG:" + l.op();
+            case ConditionNameCondition cn -> "COND88:" + cn.conditionName().name();
           };
       assertFalse(tag.isEmpty());
     }
     assertEquals(
-        ComparisonOp.values().length * 2 + 1 + LogicalOp.values().length, conditions.size());
+        ComparisonOp.values().length * 2 + 1 + LogicalOp.values().length + 1, conditions.size());
   }
 
   @Test
@@ -466,6 +469,8 @@ class AstModelTest {
             new ContinueStmt(SPAN),
             new AcceptStmt(a, AcceptSource.STDIN, SPAN),
             new AcceptStmt(b, AcceptSource.DATE_YYYYMMDD, SPAN),
+            new SetStmt.ToTrue(List.of(a), SPAN),
+            new InitializeStmt(List.of(a), List.of(), SPAN),
             new StopRunStmt(SPAN));
 
     Program program = new Program("ALL-STMTS", SPAN, items, statements, SPAN);
@@ -487,6 +492,8 @@ class AstModelTest {
                 case IfStmt i -> i.elseBranch().isEmpty() ? "IF" : "IF_ELSE";
                 case ContinueStmt cont -> "CONTINUE";
                 case AcceptStmt ac -> "ACCEPT_" + ac.source();
+                case SetStmt set -> "SET";
+                case InitializeStmt init -> "INITIALIZE";
                 case StopRunStmt s -> "STOP_RUN";
               };
             })
@@ -511,6 +518,8 @@ class AstModelTest {
             "CONTINUE",
             "ACCEPT_STDIN",
             "ACCEPT_DATE_YYYYMMDD",
+            "SET",
+            "INITIALIZE",
             "STOP_RUN"),
         kinds);
   }

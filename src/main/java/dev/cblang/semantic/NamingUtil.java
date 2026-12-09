@@ -93,7 +93,11 @@ public final class NamingUtil {
           "IOException",
           "StandardCharsets",
           "LocalDate",
-          "LocalTime");
+          "LocalTime",
+          "Arrays",
+          "Float",
+          "Double",
+          "Long");
 
   private NamingUtil() {}
 

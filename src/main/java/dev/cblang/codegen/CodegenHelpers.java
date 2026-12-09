@@ -407,6 +407,354 @@ final class CodegenHelpers {
                         + t.getSecond() * 100L
                         + (t.getNano() / 10_000_000L);
             }
+        """),
+    IDX_CHECK(
+        List.of(),
+        """
+            private static int _cblIdxCheck(long idx, int max) {
+                if (idx < 1L || idx > max) {
+                    throw new java.lang.IndexOutOfBoundsException(
+                            "COBOL subscript out of bounds: " + idx + " (valid: 1.." + max + ")");
+                }
+                return (int) (idx - 1L);
+            }
+        """),
+    GET_ALPHA(
+        List.of(),
+        """
+            private static String _cblGetAlpha(byte[] buf, int off, int len) {
+                char[] cs = new char[len];
+                for (int i = 0; i < len; i++) {
+                    cs[i] = (char) (buf[off + i] & 0xFF);
+                }
+                return new String(cs);
+            }
+        """),
+    PUT_ALPHA(
+        List.of(),
+        """
+            private static void _cblPutAlpha(byte[] buf, int off, int len, String s) {
+                int n = Math.min(s.length(), len);
+                for (int i = 0; i < n; i++) {
+                    buf[off + i] = (byte) s.charAt(i);
+                }
+                for (int i = n; i < len; i++) {
+                    buf[off + i] = (byte) 0x20;
+                }
+            }
+        """),
+    GET_ZONED_LONG(
+        List.of(),
+        """
+            private static long _cblGetZonedLong(byte[] buf, int off, int digits, int signMode) {
+                boolean neg = false;
+                int digitOff = (signMode == 4) ? off + 1 : off;
+                if (signMode == 3) {
+                    neg = (buf[off + digits] == (byte) '-');
+                } else if (signMode == 4) {
+                    neg = (buf[off] == (byte) '-');
+                }
+                long v = 0L;
+                for (int i = 0; i < digits; i++) {
+                    char c = (char) (buf[digitOff + i] & 0xFF);
+                    int d = 0;
+                    boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
+                    if (overpunch) {
+                        if (c == '{') {
+                            d = 0;
+                        } else if (c >= 'A' && c <= 'I') {
+                            d = c - 'A' + 1;
+                        } else if (c == '}') {
+                            d = 0;
+                            neg = true;
+                        } else if (c >= 'J' && c <= 'R') {
+                            d = c - 'J' + 1;
+                            neg = true;
+                        } else if (c >= '0' && c <= '9') {
+                            d = c - '0';
+                        }
+                    } else if (c >= '0' && c <= '9') {
+                        d = c - '0';
+                    }
+                    v = v * 10L + d;
+                }
+                return neg ? -v : v;
+            }
+        """),
+    PUT_ZONED_LONG(
+        List.of(),
+        """
+            private static void _cblPutZonedLong(byte[] buf, int off, int digits, int signMode, long v) {
+                boolean neg = signMode != 0 && v < 0L;
+                long abs = v < 0L ? -v : v;
+                int digitOff = (signMode == 4) ? off + 1 : off;
+                for (int i = digits - 1; i >= 0; i--) {
+                    int d = (int) (abs % 10L);
+                    abs /= 10L;
+                    buf[digitOff + i] = (byte) ('0' + d);
+                }
+                if (signMode == 1 || signMode == 2) {
+                    int pos = (signMode == 1) ? digitOff + digits - 1 : digitOff;
+                    int d = buf[pos] - '0';
+                    buf[pos] = (byte) (neg
+                            ? (d == 0 ? '}' : ('J' + d - 1))
+                            : (d == 0 ? '{' : ('A' + d - 1)));
+                } else if (signMode == 3) {
+                    buf[off + digits] = (byte) (neg ? '-' : '+');
+                } else if (signMode == 4) {
+                    buf[off] = (byte) (neg ? '-' : '+');
+                }
+            }
+        """),
+    GET_ZONED_DEC(
+        List.of("java.math.BigDecimal"),
+        """
+            private static BigDecimal _cblGetZonedDec(byte[] buf, int off, int intD, int fracD, int signMode) {
+                int digits = intD + fracD;
+                boolean neg = false;
+                int digitOff = (signMode == 4) ? off + 1 : off;
+                if (signMode == 3) {
+                    neg = (buf[off + digits] == (byte) '-');
+                } else if (signMode == 4) {
+                    neg = (buf[off] == (byte) '-');
+                }
+                char[] cs = new char[digits + 1];
+                for (int i = 0; i < digits; i++) {
+                    char c = (char) (buf[digitOff + i] & 0xFF);
+                    int d = 0;
+                    boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
+                    if (overpunch) {
+                        if (c == '{') {
+                            d = 0;
+                        } else if (c >= 'A' && c <= 'I') {
+                            d = c - 'A' + 1;
+                        } else if (c == '}') {
+                            d = 0;
+                            neg = true;
+                        } else if (c >= 'J' && c <= 'R') {
+                            d = c - 'J' + 1;
+                            neg = true;
+                        } else if (c >= '0' && c <= '9') {
+                            d = c - '0';
+                        }
+                    } else if (c >= '0' && c <= '9') {
+                        d = c - '0';
+                    }
+                    cs[i + 1] = (char) ('0' + d);
+                }
+                cs[0] = neg ? '-' : '+';
+                return new BigDecimal(cs).movePointLeft(fracD);
+            }
+        """),
+    PUT_ZONED_DEC(
+        List.of("java.math.BigDecimal", "java.math.RoundingMode"),
+        """
+            private static void _cblPutZonedDec(
+                    byte[] buf, int off, int intD, int fracD, int signMode, BigDecimal v) {
+                int digits = intD + fracD;
+                BigDecimal scaled = v.setScale(fracD, RoundingMode.DOWN);
+                boolean neg = signMode != 0 && scaled.signum() < 0;
+                String s = scaled.abs().unscaledValue().toString();
+                int digitOff = (signMode == 4) ? off + 1 : off;
+                int pad = digits - s.length();
+                for (int i = 0; i < digits; i++) {
+                    char ch = (i < pad) ? '0' : s.charAt(i - pad);
+                    buf[digitOff + i] = (byte) ch;
+                }
+                if (signMode == 1 || signMode == 2) {
+                    int pos = (signMode == 1) ? digitOff + digits - 1 : digitOff;
+                    int d = buf[pos] - '0';
+                    buf[pos] = (byte) (neg
+                            ? (d == 0 ? '}' : ('J' + d - 1))
+                            : (d == 0 ? '{' : ('A' + d - 1)));
+                } else if (signMode == 3) {
+                    buf[off + digits] = (byte) (neg ? '-' : '+');
+                } else if (signMode == 4) {
+                    buf[off] = (byte) (neg ? '-' : '+');
+                }
+            }
+        """),
+    GET_COMP3_LONG(
+        List.of(),
+        """
+            private static long _cblGetComp3Long(byte[] buf, int off, int digits, boolean signed) {
+                int byteLen = (digits / 2) + 1;
+                int signNibble = buf[off + byteLen - 1] & 0x0F;
+                boolean neg = signed && (signNibble == 0x0B || signNibble == 0x0D);
+                long v = 0L;
+                int totalNibbles = byteLen * 2 - 1;
+                int startNibble = totalNibbles - digits;
+                for (int n = startNibble; n < totalNibbles; n++) {
+                    int b = buf[off + (n / 2)] & 0xFF;
+                    int d = (n % 2 == 0) ? (b >>> 4) : (b & 0x0F);
+                    v = v * 10L + d;
+                }
+                return neg ? -v : v;
+            }
+        """),
+    PUT_COMP3_LONG(
+        List.of(),
+        """
+            private static void _cblPutComp3Long(byte[] buf, int off, int digits, boolean signed, long v) {
+                int byteLen = (digits / 2) + 1;
+                for (int i = 0; i < byteLen; i++) {
+                    buf[off + i] = 0;
+                }
+                boolean neg = signed && v < 0L;
+                long abs = v < 0L ? -v : v;
+                int signNibble = !signed ? 0x0F : (neg ? 0x0D : 0x0C);
+                buf[off + byteLen - 1] = (byte) signNibble;
+                int nibbleIdx = byteLen * 2 - 2;
+                for (int i = 0; i < digits; i++) {
+                    int d = (int) (abs % 10L);
+                    abs /= 10L;
+                    int bytePos = off + (nibbleIdx / 2);
+                    if (nibbleIdx % 2 == 0) {
+                        buf[bytePos] = (byte) ((buf[bytePos] & 0x0F) | (d << 4));
+                    } else {
+                        buf[bytePos] = (byte) ((buf[bytePos] & 0xF0) | d);
+                    }
+                    nibbleIdx--;
+                }
+            }
+        """),
+    GET_COMP3_DEC(
+        List.of("java.math.BigDecimal"),
+        """
+            private static BigDecimal _cblGetComp3Dec(
+                    byte[] buf, int off, int intD, int fracD, boolean signed) {
+                int digits = intD + fracD;
+                int byteLen = (digits / 2) + 1;
+                int signNibble = buf[off + byteLen - 1] & 0x0F;
+                boolean neg = signed && (signNibble == 0x0B || signNibble == 0x0D);
+                char[] cs = new char[digits + 1];
+                cs[0] = neg ? '-' : '+';
+                int totalNibbles = byteLen * 2 - 1;
+                int startNibble = totalNibbles - digits;
+                for (int i = 0; i < digits; i++) {
+                    int n = startNibble + i;
+                    int b = buf[off + (n / 2)] & 0xFF;
+                    int d = (n % 2 == 0) ? (b >>> 4) : (b & 0x0F);
+                    cs[i + 1] = (char) ('0' + d);
+                }
+                return new BigDecimal(cs).movePointLeft(fracD);
+            }
+        """),
+    PUT_COMP3_DEC(
+        List.of("java.math.BigDecimal", "java.math.RoundingMode"),
+        """
+            private static void _cblPutComp3Dec(
+                    byte[] buf, int off, int intD, int fracD, boolean signed, BigDecimal v) {
+                int digits = intD + fracD;
+                int byteLen = (digits / 2) + 1;
+                for (int i = 0; i < byteLen; i++) {
+                    buf[off + i] = 0;
+                }
+                BigDecimal scaled = v.setScale(fracD, RoundingMode.DOWN);
+                boolean neg = signed && scaled.signum() < 0;
+                String s = scaled.abs().unscaledValue().toString();
+                int signNibble = !signed ? 0x0F : (neg ? 0x0D : 0x0C);
+                buf[off + byteLen - 1] = (byte) signNibble;
+                int nibbleIdx = byteLen * 2 - 2;
+                int sIdx = s.length() - 1;
+                for (int i = 0; i < digits; i++) {
+                    int d = (sIdx >= 0) ? (s.charAt(sIdx--) - '0') : 0;
+                    int bytePos = off + (nibbleIdx / 2);
+                    if (nibbleIdx % 2 == 0) {
+                        buf[bytePos] = (byte) ((buf[bytePos] & 0x0F) | (d << 4));
+                    } else {
+                        buf[bytePos] = (byte) ((buf[bytePos] & 0xF0) | d);
+                    }
+                    nibbleIdx--;
+                }
+            }
+        """),
+    GET_BIN_LONG(
+        List.of(),
+        """
+            private static long _cblGetBinLong(byte[] buf, int off, int bytes, boolean signed) {
+                if (bytes == 2) {
+                    int v = ((buf[off] & 0xFF) << 8) | (buf[off + 1] & 0xFF);
+                    return signed ? (short) v : (v & 0xFFFFL);
+                }
+                if (bytes == 4) {
+                    int v = ((buf[off] & 0xFF) << 24)
+                            | ((buf[off + 1] & 0xFF) << 16)
+                            | ((buf[off + 2] & 0xFF) << 8)
+                            | (buf[off + 3] & 0xFF);
+                    return signed ? v : (v & 0xFFFFFFFFL);
+                }
+                long v = 0L;
+                for (int i = 0; i < 8; i++) {
+                    v = (v << 8) | (buf[off + i] & 0xFFL);
+                }
+                return v;
+            }
+        """),
+    PUT_BIN_LONG(
+        List.of(),
+        """
+            private static void _cblPutBinLong(byte[] buf, int off, int bytes, long v) {
+                for (int i = bytes - 1; i >= 0; i--) {
+                    buf[off + i] = (byte) (v & 0xFFL);
+                    v >>>= 8;
+                }
+            }
+        """),
+    PUT_BIN_DEC(
+        List.of("java.math.BigDecimal", "java.math.RoundingMode"),
+        """
+            private static void _cblPutBinDec(byte[] buf, int off, int bytes, int fracD, BigDecimal v) {
+                long unscaled = v.setScale(fracD, RoundingMode.DOWN).unscaledValue().longValue();
+                for (int i = bytes - 1; i >= 0; i--) {
+                    buf[off + i] = (byte) (unscaled & 0xFFL);
+                    unscaled >>>= 8;
+                }
+            }
+        """),
+    GET_COMP1(
+        List.of(),
+        """
+            private static float _cblGetComp1(byte[] buf, int off) {
+                int bits = ((buf[off] & 0xFF) << 24)
+                        | ((buf[off + 1] & 0xFF) << 16)
+                        | ((buf[off + 2] & 0xFF) << 8)
+                        | (buf[off + 3] & 0xFF);
+                return Float.intBitsToFloat(bits);
+            }
+        """),
+    PUT_COMP1(
+        List.of(),
+        """
+            private static void _cblPutComp1(byte[] buf, int off, float v) {
+                int bits = Float.floatToRawIntBits(v);
+                buf[off] = (byte) (bits >>> 24);
+                buf[off + 1] = (byte) (bits >>> 16);
+                buf[off + 2] = (byte) (bits >>> 8);
+                buf[off + 3] = (byte) bits;
+            }
+        """),
+    GET_COMP2(
+        List.of(),
+        """
+            private static double _cblGetComp2(byte[] buf, int off) {
+                long bits = 0L;
+                for (int i = 0; i < 8; i++) {
+                    bits = (bits << 8) | (buf[off + i] & 0xFFL);
+                }
+                return Double.longBitsToDouble(bits);
+            }
+        """),
+    PUT_COMP2(
+        List.of(),
+        """
+            private static void _cblPutComp2(byte[] buf, int off, double v) {
+                long bits = Double.doubleToRawLongBits(v);
+                for (int i = 7; i >= 0; i--) {
+                    buf[off + i] = (byte) (bits & 0xFFL);
+                    bits >>>= 8;
+                }
+            }
         """);
 
     final List<String> requiredImports;

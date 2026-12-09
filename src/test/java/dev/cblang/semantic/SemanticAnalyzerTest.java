@@ -29,6 +29,8 @@ import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.frontend.FixedFormatPreprocessor;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.SourceFormat;
+import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
 import java.math.BigDecimal;
@@ -347,8 +349,8 @@ class SemanticAnalyzerTest {
             "   ",
             SPAN,
             List.of(
-                new DataItem(5, "WS-L05", pic9, Usage.DISPLAY, null, SPAN),
-                new DataItem(88, "WS-L88", pic9, Usage.DISPLAY, null, SPAN),
+                new DataItem(66, "WS-L66", pic9, Usage.DISPLAY, null, SPAN),
+                new DataItem(99, "WS-L99", pic9, Usage.DISPLAY, null, SPAN),
                 new DataItem(0, "WS-L00", pic9, Usage.DISPLAY, null, SPAN)),
             List.of(),
             SPAN);
@@ -356,7 +358,7 @@ class SemanticAnalyzerTest {
     assertEquals("CobolProgram", blankAnalyzed.javaClassName());
     assertEquals(4, astBag.errors().size(), "Errors: " + astBag.errors());
     assertTrue(hasErrorContaining(astBag, "PROGRAM-ID"));
-    assertTrue(hasErrorContaining(astBag, "Unsupported level number 5"));
+    assertTrue(hasErrorContaining(astBag, "Unsupported level number 66"));
 
     // 3. Valid VALUE matrix (including -0/-0.00 on unsigned, overflow/fractional truncation, empty
     // string on PIC A).
@@ -705,11 +707,11 @@ class SemanticAnalyzerTest {
             "LVL-PROG",
             SPAN,
             List.of(
-                new DataItem(5, "WS-ONLY05", pic9, Usage.DISPLAY, null, SPAN),
-                new DataItem(5, "WS-SHADOW", pic9, Usage.DISPLAY, null, SPAN),
+                new DataItem(66, "WS-ONLY66", pic9, Usage.DISPLAY, null, SPAN),
+                new DataItem(66, "WS-SHADOW", pic9, Usage.DISPLAY, null, SPAN),
                 new DataItem(1, "WS-SHADOW", pic9, Usage.DISPLAY, null, SPAN)),
             List.of(
-                new DisplayStmt(List.of(new IdentifierRef("WS-ONLY05", SPAN)), false, SPAN),
+                new DisplayStmt(List.of(new IdentifierRef("WS-ONLY66", SPAN)), false, SPAN),
                 new AddStmt(
                     List.of(NumericLiteral.of("1", SPAN)),
                     List.of(new IdentifierRef("WS-SHADOW", SPAN)),
@@ -1037,5 +1039,125 @@ class SemanticAnalyzerTest {
     assertTrue(hasErrorContaining(errBag, "WS-UNDEF"));
     assertTrue(hasErrorContaining(errBag, "WS-MISSING-ON"));
     assertTrue(hasErrorContaining(errBag, "WS-MISSING-NOT"));
+  }
+
+  @Test
+  void validatesMilestone23HierarchyLayoutQualificationLevel88SetAndInitialize() {
+    // 1. Valid hierarchy, USAGE inheritance + DISPLAY override, all codec byte sizes, REDEFINES,
+    //    multi-dim OCCURS, ODO, INDEXED BY, OF/IN qualification, level-88, SET, INITIALIZE.
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M23-SEM.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-PLAIN PIC 9(4) VALUE 1.",
+            "01 WS-BIG-COMP PIC S9(19) COMP.",
+            "01 WS-COUNT PIC 9(2) VALUE 2.",
+            "01 WS-REC.",
+            "   05 WS-A PIC X(3).",
+            "   05 WS-Z-OV PIC S9(4).",
+            "   05 WS-Z-LS PIC S9(4) SIGN LEADING SEPARATE.",
+            "   05 WS-P3 PIC S9(5)V99 COMP-3.",
+            "   05 WS-B2 PIC S9(4) COMP.",
+            "   05 WS-B4 PIC S9(9) COMP.",
+            "   05 WS-B8 PIC S9(18) COMP.",
+            "   05 WS-F1 USAGE COMP-1.",
+            "   05 WS-F2 USAGE COMP-2.",
+            "   05 WS-COMP-GRP USAGE COMP-3.",
+            "      10 WS-INHERITED PIC S9(3).",
+            "      10 WS-OVERRIDDEN PIC X(2) USAGE DISPLAY.",
+            "01 WS-REC-ALT REDEFINES WS-REC PIC X(50).",
+            "01 WS-ODO-REC.",
+            "   05 WS-TBL OCCURS 1 TO 3 TIMES DEPENDING ON WS-COUNT INDEXED BY IDX.",
+            "      10 WS-CELL PIC 9(2) OCCURS 2 TIMES.",
+            "01 GRP-1.",
+            "   05 SHARED-F PIC 9(2) VALUE 1.",
+            "      88 IS-ONE VALUE 1.",
+            "01 GRP-2.",
+            "   05 SHARED-F PIC 9(2) VALUE 2.",
+            "PROCEDURE DIVISION.",
+            "MOVE SHARED-F OF GRP-1 TO SHARED-F IN GRP-2.",
+            "SET IDX TO 1.",
+            "SET IDX UP BY 1.",
+            "SET WS-COUNT TO IDX.",
+            "IF IS-ONE OF GRP-1 THEN",
+            "   SET IS-ONE OF GRP-1 TO TRUE",
+            "   MOVE WS-CELL(IDX, 1) TO WS-PLAIN",
+            "END-IF.",
+            "INITIALIZE WS-REC REPLACING NUMERIC BY 0 ALPHANUMERIC BY SPACE.",
+            "STOP RUN.");
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m23_sem.cbl", src, SourceFormat.FIXED, okBag),
+                okBag),
+            okBag);
+    AnalyzedProgram analyzed = SemanticAnalyzer.analyze(prog, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+
+    SymbolTable syms = analyzed.symbols();
+    assertEquals(StorageKind.PLAIN, syms.lookup("WS-PLAIN").orElseThrow().storageKind());
+    assertEquals(StorageKind.PLAIN, syms.lookup("WS-BIG-COMP").orElseThrow().storageKind());
+    assertEquals(JavaTypeKind.BIG_DECIMAL, syms.lookup("WS-BIG-COMP").orElseThrow().javaType());
+
+    ResolvedDataItem rec = syms.lookup("WS-REC").orElseThrow();
+    assertEquals(StorageKind.BUFFER, rec.storageKind());
+    assertTrue(rec.isGroup());
+    // 3 + 4 + 5 + 4 + 2 + 4 + 8 + 4 + 8 + (2 + 2) = 46; REDEFINES is 50 -> buffer 50.
+    assertEquals(46, rec.byteLength());
+    assertEquals(50, rec.recordBuffer().byteLength());
+    assertEquals(4, syms.lookup("WS-Z-OV").orElseThrow().byteLength());
+    assertEquals(5, syms.lookup("WS-Z-LS").orElseThrow().byteLength());
+    assertEquals(4, syms.lookup("WS-P3").orElseThrow().byteLength());
+    assertEquals(2, syms.lookup("WS-B2").orElseThrow().byteLength());
+    assertEquals(4, syms.lookup("WS-B4").orElseThrow().byteLength());
+    assertEquals(8, syms.lookup("WS-B8").orElseThrow().byteLength());
+    assertEquals(4, syms.lookup("WS-F1").orElseThrow().byteLength());
+    assertEquals(8, syms.lookup("WS-F2").orElseThrow().byteLength());
+    assertEquals(Usage.COMP_3, syms.lookup("WS-INHERITED").orElseThrow().effectiveUsage());
+    assertEquals(Usage.DISPLAY, syms.lookup("WS-OVERRIDDEN").orElseThrow().effectiveUsage());
+    assertEquals(2, syms.lookup("WS-CELL").orElseThrow().dimensions().size());
+
+    // 2. Semantic error checks: ambiguity, >18 binary in buffer, 77 with child, invalid SET/INIT.
+    String errSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M23-ERR.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "77 WS-SEVEN PIC 9(2).",
+            "   05 WS-BAD-CHILD PIC 9(2).",
+            "01 G1.",
+            "   05 DUP PIC 9(2).",
+            "   05 BIG-BIN PIC S9(19) COMP.",
+            "01 G2.",
+            "   05 DUP PIC 9(2).",
+            "   05 ARR PIC 9(2) OCCURS 3 TIMES INDEXED BY IX.",
+            "PROCEDURE DIVISION.",
+            "DISPLAY DUP.",
+            "MOVE 1 TO IX.",
+            "DISPLAY ARR(1, 2).",
+            "INITIALIZE G1 REPLACING NUMERIC BY 1 NUMERIC BY 2.",
+            "STOP RUN.");
+    DiagnosticBag errBag = new DiagnosticBag();
+    Program errProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m23_err.cbl", errSrc, SourceFormat.FIXED, errBag),
+                errBag),
+            errBag);
+    SemanticAnalyzer.analyze(errProg, errBag);
+    assertTrue(hasErrorContaining(errBag, "cannot have subordinate item"));
+    assertTrue(hasErrorContaining(errBag, "in record buffer cannot exceed 18 digits"));
+    assertTrue(hasErrorContaining(errBag, "Ambiguous reference 'DUP'"));
+    assertTrue(hasErrorContaining(errBag, "cannot be modified by MOVE; use SET instead"));
+    assertTrue(hasErrorContaining(errBag, "Expected 1 subscript(s) for 'ARR', found 2"));
+    assertTrue(hasErrorContaining(errBag, "Duplicate INITIALIZE REPLACING category 'NUMERIC'"));
   }
 }

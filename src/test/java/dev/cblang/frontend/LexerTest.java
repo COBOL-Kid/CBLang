@@ -49,7 +49,7 @@ class LexerTest {
 
   @Test
   void lexesAllKeywordsCaseInsensitivelyAndKeepsNonReservedIdentifiers() {
-    assertEquals(83, TokenType.values().length);
+    assertEquals(98, TokenType.values().length);
 
     Map<String, TokenType> allKeywords =
         Map.ofEntries(
@@ -76,6 +76,11 @@ class LexerTest {
             Map.entry("BINARY", TokenType.BINARY),
             Map.entry("PACKED-DECIMAL", TokenType.PACKED_DECIMAL),
             Map.entry("VALUE", TokenType.VALUE),
+            Map.entry("FILLER", TokenType.FILLER),
+            Map.entry("REDEFINES", TokenType.REDEFINES),
+            Map.entry("OCCURS", TokenType.OCCURS),
+            Map.entry("SIGN", TokenType.SIGN),
+            Map.entry("TIMES", TokenType.TIMES),
             Map.entry("SPACE", TokenType.SPACE),
             Map.entry("SPACES", TokenType.SPACES),
             Map.entry("ZERO", TokenType.ZERO),
@@ -109,6 +114,16 @@ class LexerTest {
             Map.entry("END-DISPLAY", TokenType.END_DISPLAY),
             Map.entry("CONTINUE", TokenType.CONTINUE),
             Map.entry("ACCEPT", TokenType.ACCEPT),
+            Map.entry("SET", TokenType.SET),
+            Map.entry("UP", TokenType.UP),
+            Map.entry("DOWN", TokenType.DOWN),
+            Map.entry("TRUE", TokenType.TRUE),
+            Map.entry("INITIALIZE", TokenType.INITIALIZE),
+            Map.entry("REPLACING", TokenType.REPLACING),
+            Map.entry("OF", TokenType.OF),
+            Map.entry("IN", TokenType.IN),
+            Map.entry("THRU", TokenType.THRU),
+            Map.entry("THROUGH", TokenType.THROUGH),
             Map.entry("STOP", TokenType.STOP),
             Map.entry("RUN", TokenType.RUN),
             Map.entry("EQUAL", TokenType.EQUAL),
@@ -118,7 +133,7 @@ class LexerTest {
             Map.entry("OR", TokenType.OR),
             Map.entry("AND", TokenType.AND),
             Map.entry("NOT", TokenType.NOT));
-    assertEquals(65, allKeywords.size());
+    assertEquals(80, allKeywords.size());
 
     // Verify Locale.ROOT case folding even under Turkish default locale ('i' -> 'I').
     Locale originalLocale = Locale.getDefault();
@@ -137,14 +152,14 @@ class LexerTest {
       Locale.setDefault(originalLocale);
     }
 
-    // Prefix-sharing identifiers and out-of-scope words must lex as IDENT.
+    // Prefix-sharing identifiers and contextual words must lex as IDENT.
     String ids =
-        "IF-FLAG COMP-5 END-IF-X PROGRAM-ID-2 WS-PIC ID EQUALS ARE VALUES COMPUTATIONAL SIZE ERROR FILLER";
+        "IF-FLAG COMP-5 END-IF-X PROGRAM-ID-2 WS-PIC ID EQUALS ARE VALUES COMPUTATIONAL SIZE ERROR";
     DiagnosticBag idBag = new DiagnosticBag();
     List<Token> idTokens = lex(ids, idBag);
     assertFalse(idBag.hasErrors());
-    assertEquals(14, idTokens.size()); // 13 IDENTs + EOF
-    for (int i = 0; i < 13; i++) {
+    assertEquals(13, idTokens.size()); // 12 IDENTs + EOF
+    for (int i = 0; i < 12; i++) {
       assertEquals(
           TokenType.IDENT,
           idTokens.get(i).type(),

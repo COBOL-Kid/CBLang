@@ -52,6 +52,8 @@ import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.frontend.FixedFormatPreprocessor;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.SourceFormat;
+import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.frontend.TokenType;
 import java.math.BigDecimal;
@@ -499,9 +501,7 @@ class ParserTest {
     Program p =
         parseWorkingStorage(
             fixedLines(
-                // Unsupported COBOL levels: Phase 1 ERROR, ZERO Area A warnings
-                areaB("05 WS-SUB PIC 9(4)."),
-                areaB("88 WS-FLAG VALUE 1."),
+                // Unsupported COBOL level 66 (RENAMES): ERROR, ZERO Area A warnings
                 areaB("66 WS-REN PIC 9."),
                 // Invalid level numbers (including decimal, >2 digits, huge int, 00, 99)
                 areaA("01.5 WS-DEC PIC 9."),
@@ -509,16 +509,16 @@ class ParserTest {
                 areaA("99999999999999999999 WS-HUGE PIC 9."),
                 areaA("00 WS-ZERO PIC 9."),
                 areaA("99 WS-NINETY-NINE PIC 9."),
-                // FILLER & keyword names
-                areaA("01 FILLER PIC X(5)."),
+                // Reserved keyword as data item name
                 areaA("01 MOVE PIC 9."),
                 // Duplicate clauses & missing/invalid PIC
                 areaA("01 WS-DUP PIC 9 PIC X USAGE COMP BINARY VALUE 1 VALUE 2."),
                 areaA("01 WS-EMPTY-PIC PIC ."),
                 areaA("01 WS-BAD-PIC PIC ZZZ9."),
-                // Phase 2 deferred clauses
+                // Still-deferred data clause
+                areaA("01 WS-JUST PIC X(4) JUSTIFIED."),
+                // REDEFINES not immediately after name
                 areaA("01 WS-RED PIC X(4) REDEFINES WS-DUP."),
-                areaA("01 WS-OCC PIC 9(4) OCCURS 10 TIMES."),
                 // Same-line extra numeric token reported as unexpected token (not bogus level)
                 areaA("01 WS-EXTRA PIC 9(4) VALUE 10 20."),
                 // Missing trailing '.' before next-line level and truncated VALUE -
@@ -526,25 +526,22 @@ class ParserTest {
                 areaA("01 WS-RECOVERED PIC 9(4) VALUE 7.")),
             bag);
 
-    // Zero Area A warnings on unsupported levels 05/88/66!
+    // Zero Area A warnings on unsupported level 66!
     assertFalse(bag.hasWarnings(), () -> "Unexpected warnings: " + bag.warnings());
-    assertTrue(hasErrorContaining(bag, "Unsupported level number '05'"));
-    assertTrue(hasErrorContaining(bag, "Unsupported level number '88'"));
     assertTrue(hasErrorContaining(bag, "Unsupported level number '66'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '01.5'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '001'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '99999999999999999999'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '00'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '99'"));
-    assertTrue(hasErrorContaining(bag, "FILLER is not supported in Phase 1"));
     assertTrue(hasErrorContaining(bag, "found reserved keyword 'MOVE'"));
     assertTrue(hasErrorContaining(bag, "Duplicate PIC/PICTURE clause"));
     assertTrue(hasErrorContaining(bag, "Duplicate USAGE clause"));
     assertTrue(hasErrorContaining(bag, "Duplicate VALUE clause"));
     assertTrue(hasErrorContaining(bag, "Expected PICTURE character-string"));
     assertTrue(hasErrorContaining(bag, "unsupported symbol 'Z'"));
-    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'REDEFINES'"));
-    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'OCCURS'"));
+    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'JUSTIFIED'"));
+    assertTrue(hasErrorContaining(bag, "REDEFINES clause must immediately follow"));
     assertTrue(hasErrorContaining(bag, "Unexpected '20' in data item 'WS-EXTRA'"));
     assertTrue(hasErrorContaining(bag, "Expected numeric literal after '-' in VALUE clause"));
     assertTrue(hasErrorContaining(bag, "Expected '.' at end of data item 'WS-MISSING-DOT'"));
@@ -2013,6 +2010,106 @@ class ParserTest {
       assertTrue(
           hasErrorContaining(bag, entry.get(1)),
           "Expected '" + entry.get(1) + "' for: " + entry.get(0) + ", got: " + bag.errors());
+    }
+  }
+
+  @Test
+  void parsesMilestone23DataClausesQualifiedSubscriptsLevel88SetAndInitialize() {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M23-PARSE.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-CNT PIC 9(2) VALUE 3.",
+            "01 WS-REC.",
+            "   05 FILLER PIC X(2) VALUE \"AB\".",
+            "   05 PIC X(2) VALUE \"CD\".",
+            "   05 WS-SIGN-LS PIC S9(3) SIGN IS LEADING SEPARATE CHARACTER.",
+            "   05 WS-SIGN-T PIC S9(3) SIGN TRAILING.",
+            "   05 WS-CODE PIC 9(2) VALUE 1.",
+            "      88 CODE-LOW VALUES ARE 1 2 3 THRU 5.",
+            "      88 CODE-HI VALUE 9.",
+            "   05 WS-ROW OCCURS 1 TO 5 TIMES DEPENDING ON WS-CNT INDEXED BY IX.",
+            "      10 WS-CELL PIC 9(2) OCCURS 2 TIMES.",
+            "01 WS-REC-RAW REDEFINES WS-REC PIC X(32).",
+            "PROCEDURE DIVISION.",
+            "IF CODE-LOW AND NOT CODE-HI THEN",
+            "   SET CODE-HI TO TRUE",
+            "   SET IX TO 1",
+            "   SET IX UP BY 2",
+            "   SET IX DOWN BY 1",
+            "   MOVE WS-CELL OF WS-ROW(IX, 2) TO WS-CELL(1, 1) IN WS-REC",
+            "   INITIALIZE WS-REC REPLACING NUMERIC DATA BY 0 ALPHANUMERIC BY \"*\"",
+            "END-IF.",
+            "IF (CODE-LOW OR CODE-HI) AND (WS-CNT) = 3 THEN",
+            "   CONTINUE",
+            "END-IF.",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program p =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m23_parse.cbl", src, SourceFormat.FIXED, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    assertFalse(bag.hasWarnings(), () -> "Unexpected warnings: " + bag.warnings());
+    assertEquals(12, p.workingStorage().size());
+
+    DataItem filler1 = p.workingStorage().get(2);
+    assertTrue(filler1.filler());
+    assertNull(filler1.name());
+    DataItem omitted = p.workingStorage().get(3);
+    assertTrue(omitted.filler());
+    assertNull(omitted.name());
+
+    DataItem signLs = p.workingStorage().get(4);
+    assertNotNull(signLs.sign());
+    assertEquals(dev.cblang.ast.SignPosition.LEADING, signLs.sign().position());
+    assertTrue(signLs.sign().separate());
+
+    DataItem cond88 = p.workingStorage().get(7);
+    assertEquals(88, cond88.level());
+    assertEquals(3, cond88.conditionValues().size());
+    assertTrue(cond88.conditionValues().get(2).isRange());
+
+    DataItem odoRow = p.workingStorage().get(9);
+    assertNotNull(odoRow.occurs());
+    assertTrue(odoRow.occurs().isVariable());
+    assertEquals(1, odoRow.occurs().minTimes());
+    assertEquals(5, odoRow.occurs().maxTimes());
+    assertEquals("WS-CNT", odoRow.occurs().dependingOn().name());
+    assertEquals(List.of("IX"), odoRow.occurs().indexedBy());
+
+    DataItem redef = p.workingStorage().get(11);
+    assertEquals("WS-REC", redef.redefinesTarget());
+
+    IfStmt firstIf = assertInstanceOf(IfStmt.class, p.statements().get(0));
+    assertInstanceOf(dev.cblang.ast.LogicalCondition.class, firstIf.condition());
+    assertInstanceOf(dev.cblang.ast.SetStmt.ToTrue.class, firstIf.thenBranch().get(0));
+    assertInstanceOf(dev.cblang.ast.SetStmt.ToValue.class, firstIf.thenBranch().get(1));
+    assertInstanceOf(dev.cblang.ast.SetStmt.UpDownBy.class, firstIf.thenBranch().get(2));
+    assertInstanceOf(dev.cblang.ast.SetStmt.UpDownBy.class, firstIf.thenBranch().get(3));
+    MoveStmt mv = assertInstanceOf(MoveStmt.class, firstIf.thenBranch().get(4));
+    IdentifierRef mvSrc = assertInstanceOf(IdentifierRef.class, mv.source());
+    assertEquals(List.of("WS-ROW"), mvSrc.qualifiers());
+    assertEquals(2, mvSrc.subscripts().size());
+    IdentifierRef mvDst = mv.targets().get(0);
+    assertEquals(List.of("WS-REC"), mvDst.qualifiers());
+    assertEquals(2, mvDst.subscripts().size());
+    dev.cblang.ast.InitializeStmt init =
+        assertInstanceOf(dev.cblang.ast.InitializeStmt.class, firstIf.thenBranch().get(5));
+    assertEquals(2, init.replacing().size());
+
+    // Multiple subscript lists on a single identifier reference must be rejected cleanly.
+    for (String badSub : List.of("DISPLAY ITEM(3) OF GRP(2).", "DISPLAY ITEM(1)(2).")) {
+      DiagnosticBag subBag = new DiagnosticBag();
+      parseProcedure(fixedLines(areaB(badSub), areaB("STOP RUN.")), subBag);
+      assertTrue(
+          hasErrorContaining(subBag, "multiple subscript lists"),
+          "Expected multiple subscript lists error for: " + badSub + ", got: " + subBag.errors());
     }
   }
 }
