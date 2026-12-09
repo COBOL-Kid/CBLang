@@ -1,3 +1,3 @@
 {
-  "install": "mkdir -p \"$HOME/.gradle/init.d\" && cp .agents/gradle-mirror.init.gradle \"$HOME/.gradle/init.d/maven-central-mirror.gradle\" && ./gradlew --no-daemon check installDist e2eTestClasses"
+  "install": "mkdir -p \"$HOME/.gradle/init.d\" && cp .agents/gradle-mirror.init.gradle \"$HOME/.gradle/init.d/maven-central-mirror.gradle\" && for prop in 'org.gradle.configuration-cache=true' 'org.gradle.caching=true'; do grep -qxF \"$prop\" \"$HOME/.gradle/gradle.properties\" 2>/dev/null || echo \"$prop\" >> \"$HOME/.gradle/gradle.properties\"; done"
 }
