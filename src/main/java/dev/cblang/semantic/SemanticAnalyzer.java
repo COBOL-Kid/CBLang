@@ -16,9 +16,12 @@ import dev.cblang.ast.DataItem;
 import dev.cblang.ast.DisplayStmt;
 import dev.cblang.ast.DivideForm;
 import dev.cblang.ast.DivideStmt;
+import dev.cblang.ast.EvaluateStmt;
+import dev.cblang.ast.ExitStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.GoToStmt;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
 import dev.cblang.ast.InitializeStmt;
@@ -30,7 +33,11 @@ import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.OperandExpr;
+import dev.cblang.ast.Paragraph;
+import dev.cblang.ast.PerformStmt;
 import dev.cblang.ast.PicClause;
+import dev.cblang.ast.ProcedureRef;
+import dev.cblang.ast.ProcedureSection;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.SetStmt;
 import dev.cblang.ast.Statement;
@@ -46,6 +53,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -71,6 +79,20 @@ public final class SemanticAnalyzer {
   private final Set<String> invalidSymbols;
   private final DiagnosticBag diagnostics;
   private final Map<IdentifierRef, ResolvedRef> resolvedRefs = new IdentityHashMap<>();
+  private final Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures =
+      new IdentityHashMap<>();
+  private final Map<String, ProcedureTable.ResolvedSection> sectionsByKey = new HashMap<>();
+  private final Map<Integer, Map<String, ProcedureTable.ResolvedProcedure>> paragraphsBySection =
+      new HashMap<>();
+  private final Map<String, List<ProcedureTable.ResolvedProcedure>> allParagraphsByKey =
+      new HashMap<>();
+
+  private int inlinePerformDepth;
+  private boolean inParagraph;
+  private int currentSectionIndex = -1;
+  private boolean hasGoTo;
+  private boolean hasStopRun;
+  private boolean hasExitSection;
 
   private SemanticAnalyzer(
       SymbolTable symbols, Set<String> invalidSymbols, DiagnosticBag diagnostics) {
@@ -120,9 +142,26 @@ public final class SemanticAnalyzer {
     SemanticAnalyzer analyzer = new SemanticAnalyzer(symbols, invalidSymbols, diagnostics);
     analyzer.resolveOdoDimensions(layout.allItems());
 
-    // Stage 4: Analyze PROCEDURE DIVISION statements and record resolvedRefs.
-    analyzer.analyzeStatements(program.statements());
-    return new AnalyzedProgram(program, javaClassName, symbols, analyzer.resolvedRefs);
+    // Stage 4: Build procedure table (if paragraphs/sections exist) and analyze statements.
+    if (!program.hasProcedures()) {
+      analyzer.analyzeStatements(program.statements());
+      return new AnalyzedProgram(
+          program,
+          javaClassName,
+          symbols,
+          analyzer.resolvedRefs,
+          ProcedureTable.empty(),
+          analyzer.resolvedProcedures);
+    }
+
+    ProcedureTable procedures = analyzer.buildAndAnalyzeProcedures(program, usedJavaFieldNames);
+    return new AnalyzedProgram(
+        program,
+        javaClassName,
+        symbols,
+        analyzer.resolvedRefs,
+        procedures,
+        analyzer.resolvedProcedures);
   }
 
   // -------------------------------------------------------------------------
@@ -666,6 +705,142 @@ public final class SemanticAnalyzer {
   // Stage 4: Statement, condition, and expression analysis
   // -------------------------------------------------------------------------
 
+  private ProcedureTable buildAndAnalyzeProcedures(
+      Program program, Set<String> usedJavaFieldNames) {
+    Set<String> usedMethodNames = new HashSet<>(usedJavaFieldNames);
+    List<ProcedureTable.ProcedureUnit> units = new ArrayList<>();
+    List<ProcedureTable.ResolvedSection> resolvedSections = new ArrayList<>();
+
+    // Pre-collect all section names so top-level paragraphs colliding with later sections are
+    // caught.
+    Set<String> allSectionKeys = new HashSet<>();
+    for (ProcedureSection sec : program.sections()) {
+      allSectionKeys.add(NamingUtil.canonicalCobolKey(sec.name()));
+    }
+
+    if (!program.statements().isEmpty()) {
+      String methodName = NamingUtil.resolveUniqueMethodName("entry", usedMethodNames);
+      usedMethodNames.add(methodName);
+      units.add(
+          new ProcedureTable.ProcedureUnit(
+              units.size(),
+              ProcedureTable.UnitKind.PROGRAM_LEADING,
+              null,
+              methodName,
+              -1,
+              program.statements(),
+              program.statements().get(0).span()));
+    }
+
+    Map<String, ProcedureTable.ResolvedProcedure> topLevelMap =
+        paragraphsBySection.computeIfAbsent(-1, k -> new HashMap<>());
+    for (Paragraph p : program.paragraphs()) {
+      String key = NamingUtil.canonicalCobolKey(p.name());
+      boolean conflictsSection = allSectionKeys.contains(key);
+      if (conflictsSection) {
+        diagnostics.error(
+            p.span(), "Procedure name '" + p.name() + "' conflicts with a section name");
+      }
+      boolean dupPara = topLevelMap.containsKey(key);
+      if (dupPara) {
+        diagnostics.error(p.span(), "Duplicate paragraph name '" + p.name() + "'");
+      }
+      int pc = units.size();
+      String methodName = NamingUtil.resolveUniqueMethodName(p.name(), usedMethodNames);
+      usedMethodNames.add(methodName);
+      units.add(
+          new ProcedureTable.ProcedureUnit(
+              pc,
+              ProcedureTable.UnitKind.PARAGRAPH,
+              p.name(),
+              methodName,
+              -1,
+              p.statements(),
+              p.span()));
+      if (!dupPara && !conflictsSection) {
+        ProcedureTable.ResolvedProcedure rp =
+            new ProcedureTable.ResolvedProcedure(
+                ProcedureTable.TargetKind.PARAGRAPH, p.name(), null, -1, pc, pc);
+        topLevelMap.put(key, rp);
+        allParagraphsByKey.computeIfAbsent(key, k -> new ArrayList<>()).add(rp);
+      }
+    }
+
+    for (ProcedureSection sec : program.sections()) {
+      String secKey = NamingUtil.canonicalCobolKey(sec.name());
+      boolean dupSec = sectionsByKey.containsKey(secKey);
+      if (dupSec) {
+        diagnostics.error(sec.span(), "Duplicate section name '" + sec.name() + "'");
+      }
+      int secIdx = resolvedSections.size();
+      int startPc = units.size();
+      if (!sec.leadingStatements().isEmpty() || sec.paragraphs().isEmpty()) {
+        String methodName = NamingUtil.resolveUniqueMethodName(sec.name(), usedMethodNames);
+        usedMethodNames.add(methodName);
+        units.add(
+            new ProcedureTable.ProcedureUnit(
+                units.size(),
+                ProcedureTable.UnitKind.SECTION_LEADING,
+                sec.name(),
+                methodName,
+                secIdx,
+                sec.leadingStatements(),
+                sec.span()));
+      }
+      Map<String, ProcedureTable.ResolvedProcedure> secParaMap =
+          paragraphsBySection.computeIfAbsent(secIdx, k -> new HashMap<>());
+      for (Paragraph p : sec.paragraphs()) {
+        String pKey = NamingUtil.canonicalCobolKey(p.name());
+        boolean conflictsSection = allSectionKeys.contains(pKey);
+        if (conflictsSection) {
+          diagnostics.error(
+              p.span(), "Procedure name '" + p.name() + "' conflicts with a section name");
+        }
+        boolean dupPara = secParaMap.containsKey(pKey);
+        if (dupPara) {
+          diagnostics.error(
+              p.span(),
+              "Duplicate paragraph name '" + p.name() + "' in section '" + sec.name() + "'");
+        }
+        int pc = units.size();
+        String methodName = NamingUtil.resolveUniqueMethodName(p.name(), usedMethodNames);
+        usedMethodNames.add(methodName);
+        units.add(
+            new ProcedureTable.ProcedureUnit(
+                pc,
+                ProcedureTable.UnitKind.PARAGRAPH,
+                p.name(),
+                methodName,
+                secIdx,
+                p.statements(),
+                p.span()));
+        if (!dupPara && !conflictsSection && !dupSec) {
+          ProcedureTable.ResolvedProcedure rp =
+              new ProcedureTable.ResolvedProcedure(
+                  ProcedureTable.TargetKind.PARAGRAPH, p.name(), sec.name(), secIdx, pc, pc);
+          secParaMap.put(pKey, rp);
+          allParagraphsByKey.computeIfAbsent(pKey, k -> new ArrayList<>()).add(rp);
+        }
+      }
+      int endPc = units.size() - 1;
+      ProcedureTable.ResolvedSection resolvedSec =
+          new ProcedureTable.ResolvedSection(secIdx, sec.name(), startPc, endPc, sec.span());
+      resolvedSections.add(resolvedSec);
+      if (!dupSec) {
+        sectionsByKey.put(secKey, resolvedSec);
+      }
+    }
+
+    for (ProcedureTable.ProcedureUnit unit : units) {
+      this.inParagraph = unit.kind() == ProcedureTable.UnitKind.PARAGRAPH;
+      this.currentSectionIndex = unit.sectionIndex();
+      analyzeStatements(unit.statements());
+    }
+
+    ControlFlowMode mode = hasGoTo ? ControlFlowMode.DISPATCHER : ControlFlowMode.STRUCTURED;
+    return new ProcedureTable(units, resolvedSections, mode, hasStopRun, hasExitSection);
+  }
+
   private void analyzeStatements(List<Statement> statements) {
     for (Statement stmt : statements) {
       analyzeStatement(stmt);
@@ -682,12 +857,396 @@ public final class SemanticAnalyzer {
       case DivideStmt divideStmt -> analyzeDivide(divideStmt);
       case ComputeStmt computeStmt -> analyzeCompute(computeStmt);
       case IfStmt ifStmt -> analyzeIf(ifStmt);
-      case StopRunStmt stopRunStmt -> {}
+      case StopRunStmt ignored -> hasStopRun = true;
       case ContinueStmt ignored -> {}
       case AcceptStmt acceptStmt -> analyzeAccept(acceptStmt);
       case SetStmt setStmt -> analyzeSet(setStmt);
       case InitializeStmt initStmt -> analyzeInitialize(initStmt);
+      case PerformStmt performStmt -> analyzePerform(performStmt);
+      case GoToStmt goToStmt -> analyzeGoTo(goToStmt);
+      case ExitStmt exitStmt -> analyzeExit(exitStmt);
+      case EvaluateStmt evaluateStmt -> analyzeEvaluate(evaluateStmt);
     }
+  }
+
+  private ProcedureTable.ResolvedProcedure resolveProcedureRef(ProcedureRef ref) {
+    if (ref.isQualified()) {
+      String secKey = NamingUtil.canonicalCobolKey(ref.sectionQualifier());
+      ProcedureTable.ResolvedSection sec = sectionsByKey.get(secKey);
+      if (sec == null) {
+        diagnostics.error(ref.span(), "Undefined section '" + ref.sectionQualifier() + "'");
+        return null;
+      }
+      String paraKey = NamingUtil.canonicalCobolKey(ref.name());
+      ProcedureTable.ResolvedProcedure para =
+          paragraphsBySection.getOrDefault(sec.sectionIndex(), Map.of()).get(paraKey);
+      if (para == null) {
+        diagnostics.error(
+            ref.span(),
+            "Undefined paragraph '" + ref.name() + "' in section '" + ref.sectionQualifier() + "'");
+        return null;
+      }
+      resolvedProcedures.put(ref, para);
+      return para;
+    }
+
+    String key = NamingUtil.canonicalCobolKey(ref.name());
+    ProcedureTable.ResolvedSection sec = sectionsByKey.get(key);
+    if (sec != null) {
+      ProcedureTable.ResolvedProcedure rp =
+          new ProcedureTable.ResolvedProcedure(
+              ProcedureTable.TargetKind.SECTION,
+              sec.cobolName(),
+              sec.cobolName(),
+              sec.sectionIndex(),
+              sec.startPc(),
+              sec.endPc());
+      resolvedProcedures.put(ref, rp);
+      return rp;
+    }
+
+    List<ProcedureTable.ResolvedProcedure> matches =
+        allParagraphsByKey.getOrDefault(key, List.of());
+    if (matches.isEmpty()) {
+      diagnostics.error(ref.span(), "Undefined procedure '" + ref.name() + "'");
+      return null;
+    }
+    if (matches.size() == 1) {
+      resolvedProcedures.put(ref, matches.get(0));
+      return matches.get(0);
+    }
+    // ANSI COBOL-85 same-section disambiguation.
+    if (currentSectionIndex >= 0) {
+      ProcedureTable.ResolvedProcedure sameSec = null;
+      int sameSecCount = 0;
+      for (ProcedureTable.ResolvedProcedure m : matches) {
+        if (m.sectionIndex() == currentSectionIndex) {
+          sameSec = m;
+          sameSecCount++;
+        }
+      }
+      if (sameSecCount == 1) {
+        resolvedProcedures.put(ref, sameSec);
+        return sameSec;
+      }
+    }
+    diagnostics.error(
+        ref.span(),
+        "Ambiguous procedure reference '"
+            + ref.name()
+            + "' matches "
+            + matches.size()
+            + " paragraphs; qualify with OF/IN <section>");
+    return null;
+  }
+
+  private void analyzePerform(PerformStmt stmt) {
+    if (!stmt.isInline()) {
+      ProcedureTable.ResolvedProcedure startProc = resolveProcedureRef(stmt.target());
+      if (stmt.thruTarget() != null) {
+        ProcedureTable.ResolvedProcedure endProc = resolveProcedureRef(stmt.thruTarget());
+        if (startProc != null && endProc != null && endProc.endPc() < startProc.startPc()) {
+          diagnostics.error(
+              stmt.thruTarget().span(),
+              "PERFORM THRU target '"
+                  + stmt.thruTarget().name()
+                  + "' precedes start target '"
+                  + stmt.target().name()
+                  + "'");
+        }
+      }
+    }
+
+    switch (stmt.loop()) {
+      case PerformStmt.PerformLoop.Once ignored -> {}
+      case PerformStmt.PerformLoop.Times(Operand count) -> validateIntegerTimesOperand(count);
+      case PerformStmt.PerformLoop.Until(boolean ignored, Condition cond) -> analyzeCondition(cond);
+      case PerformStmt.PerformLoop.Varying(
+              boolean ignored,
+              List<PerformStmt.VaryingClause> clauses) -> {
+        for (PerformStmt.VaryingClause clause : clauses) {
+          ResolvedRef targetRef = resolveRef(clause.target());
+          if (targetRef instanceof ResolvedRef.IndexNameRef) {
+            validateIntegerOrIndexOperand(clause.from(), "PERFORM VARYING FROM", true);
+            validateIntegerOrIndexOperand(clause.by(), "PERFORM VARYING BY", false);
+          } else if (targetRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+            if (!item.isNumeric()) {
+              diagnostics.error(
+                  clause.target().span(),
+                  "PERFORM VARYING target '" + item.cobolName() + "' must be numeric");
+            }
+            validateNumericOperand(clause.from(), "PERFORM VARYING FROM");
+            validateNonIndexNumericOperand(clause.by(), "PERFORM VARYING BY");
+          } else if (targetRef
+              instanceof ResolvedRef.ConditionNameRef(ResolvedConditionName cond)) {
+            diagnostics.error(
+                clause.target().span(),
+                "Condition name '"
+                    + cond.cobolName()
+                    + "' cannot be used as PERFORM VARYING target");
+          }
+          analyzeCondition(clause.until());
+        }
+      }
+    }
+
+    if (stmt.isInline()) {
+      inlinePerformDepth++;
+      try {
+        analyzeStatements(stmt.inlineBody());
+      } finally {
+        inlinePerformDepth--;
+      }
+    }
+  }
+
+  private void validateIntegerTimesOperand(Operand count) {
+    validateIntegerOrIndexOperand(count, "PERFORM TIMES", false);
+  }
+
+  private void validateIntegerOrIndexOperand(Operand op, String context, boolean allowIndex) {
+    switch (op) {
+      case IdentifierRef ref -> {
+        ResolvedRef resolved = resolveRef(ref);
+        if (resolved instanceof ResolvedRef.IndexNameRef) {
+          if (!allowIndex) {
+            diagnostics.error(ref.span(), "Index name cannot be used in " + context);
+          }
+        } else if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+          if (!isIntegerNumeric(item)) {
+            diagnostics.error(
+                ref.span(),
+                context + " operand '" + item.cobolName() + "' must be an integer numeric item");
+          }
+        } else if (resolved instanceof ResolvedRef.ConditionNameRef(ResolvedConditionName cond)) {
+          diagnostics.error(
+              ref.span(), "Condition name '" + cond.cobolName() + "' cannot be used in " + context);
+        }
+      }
+      case NumericLiteral num -> {
+        if (num.raw().indexOf('.') >= 0) {
+          diagnostics.error(num.span(), context + " operand must be an integer");
+        }
+      }
+      case FigurativeLiteral fig -> {
+        if (fig.kind() != FigurativeKind.ZERO) {
+          diagnostics.error(fig.span(), "SPACE figurative constant cannot be used in " + context);
+        }
+      }
+      case StringLiteral str ->
+          diagnostics.error(str.span(), "String literal cannot be used in " + context);
+    }
+  }
+
+  private void validateNonIndexNumericOperand(Operand op, String context) {
+    if (op instanceof IdentifierRef ref) {
+      ResolvedRef resolved = resolveRef(ref);
+      if (resolved instanceof ResolvedRef.IndexNameRef) {
+        diagnostics.error(ref.span(), "Index name cannot be used in " + context);
+        return;
+      }
+      if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+        if (!item.isNumeric()) {
+          diagnostics.error(
+              ref.span(), context + " operand '" + item.cobolName() + "' must be numeric");
+        }
+        return;
+      }
+      if (resolved instanceof ResolvedRef.ConditionNameRef(ResolvedConditionName cond)) {
+        diagnostics.error(
+            ref.span(), "Condition name '" + cond.cobolName() + "' cannot be used in " + context);
+      }
+      return;
+    }
+    validateNumericOperand(op, context);
+  }
+
+  private void analyzeGoTo(GoToStmt stmt) {
+    hasGoTo = true;
+    for (ProcedureRef target : stmt.targets()) {
+      resolveProcedureRef(target);
+    }
+    if (stmt.dependingOn() != null) {
+      ResolvedDataItem item = resolveDataItemRead(stmt.dependingOn(), "GO TO DEPENDING ON");
+      if (item != null && !isIntegerNumeric(item)) {
+        diagnostics.error(
+            stmt.dependingOn().span(),
+            "GO TO DEPENDING ON operand '"
+                + item.cobolName()
+                + "' must be an integer numeric data item");
+      }
+    }
+  }
+
+  private void analyzeExit(ExitStmt stmt) {
+    switch (stmt.kind()) {
+      case PARAGRAPH_NOP -> {}
+      case PERFORM -> {
+        if (inlinePerformDepth <= 0) {
+          diagnostics.error(
+              stmt.span(), "EXIT PERFORM can only appear inside an inline PERFORM statement");
+        }
+      }
+      case PERFORM_CYCLE -> {
+        if (inlinePerformDepth <= 0) {
+          diagnostics.error(
+              stmt.span(), "EXIT PERFORM CYCLE can only appear inside an inline PERFORM statement");
+        }
+      }
+      case PARAGRAPH -> {
+        if (!inParagraph) {
+          diagnostics.error(stmt.span(), "EXIT PARAGRAPH can only appear inside a paragraph");
+        }
+      }
+      case SECTION -> {
+        if (currentSectionIndex < 0) {
+          diagnostics.error(stmt.span(), "EXIT SECTION can only appear inside a section");
+        } else {
+          hasExitSection = true;
+        }
+      }
+    }
+  }
+
+  private sealed interface EvalSubjectKind
+      permits EvalSubjectKind.BooleanSubject, EvalSubjectKind.ValueSubject {
+    record BooleanSubject() implements EvalSubjectKind {}
+
+    record ValueSubject(ExprKind exprKind) implements EvalSubjectKind {}
+  }
+
+  private void analyzeEvaluate(EvaluateStmt stmt) {
+    List<EvalSubjectKind> subjectKinds = new ArrayList<>(stmt.subjects().size());
+    for (EvaluateStmt.EvaluateSubject subj : stmt.subjects()) {
+      switch (subj) {
+        case EvaluateStmt.EvaluateSubject.True ignored ->
+            subjectKinds.add(new EvalSubjectKind.BooleanSubject());
+        case EvaluateStmt.EvaluateSubject.False ignored ->
+            subjectKinds.add(new EvalSubjectKind.BooleanSubject());
+        case EvaluateStmt.EvaluateSubject.ConditionSubject(Condition cond, SourceSpan ignored) -> {
+          analyzeCondition(cond);
+          subjectKinds.add(new EvalSubjectKind.BooleanSubject());
+        }
+        case EvaluateStmt.EvaluateSubject.ExprSubject(Expr expr, SourceSpan ignored) -> {
+          if (expr instanceof OperandExpr(IdentifierRef ref, SourceSpan ignored2)) {
+            ResolvedRef resolved = resolveRef(ref);
+            if (resolved instanceof ResolvedRef.ConditionNameRef) {
+              subjectKinds.add(new EvalSubjectKind.BooleanSubject());
+            } else {
+              subjectKinds.add(new EvalSubjectKind.ValueSubject(exprKindOfResolvedRef(resolved)));
+            }
+          } else {
+            subjectKinds.add(new EvalSubjectKind.ValueSubject(analyzeExpr(expr)));
+          }
+        }
+      }
+    }
+
+    for (EvaluateStmt.WhenBranch branch : stmt.whenBranches()) {
+      for (List<EvaluateStmt.EvaluateObject> tuple : branch.tuples()) {
+        if (tuple.size() != subjectKinds.size()) {
+          diagnostics.error(
+              branch.span(),
+              "EVALUATE WHEN clause has "
+                  + tuple.size()
+                  + " object(s), expected "
+                  + subjectKinds.size());
+          continue;
+        }
+        for (int i = 0; i < tuple.size(); i++) {
+          validateEvaluateObject(tuple.get(i), subjectKinds.get(i));
+        }
+      }
+      analyzeStatements(branch.body());
+    }
+    analyzeStatements(stmt.whenOther());
+  }
+
+  private void validateEvaluateObject(EvaluateStmt.EvaluateObject obj, EvalSubjectKind subjKind) {
+    if (obj instanceof EvaluateStmt.EvaluateObject.Any) {
+      return;
+    }
+    if (subjKind instanceof EvalSubjectKind.BooleanSubject) {
+      switch (obj) {
+        case EvaluateStmt.EvaluateObject.Any ignored -> {}
+        case EvaluateStmt.EvaluateObject.True ignored -> {}
+        case EvaluateStmt.EvaluateObject.False ignored -> {}
+        case EvaluateStmt.EvaluateObject.ConditionObj(Condition cond, SourceSpan ignored) ->
+            analyzeCondition(cond);
+        case EvaluateStmt.EvaluateObject.ExprObj(
+                boolean ignored,
+                Expr low,
+                Expr high,
+                SourceSpan span) -> {
+          if (high == null && low instanceof OperandExpr(IdentifierRef ref, SourceSpan ignored2)) {
+            ResolvedRef resolved = resolveRef(ref);
+            if (resolved instanceof ResolvedRef.ConditionNameRef) {
+              return;
+            }
+            if (resolved != null) {
+              diagnostics.error(
+                  span, "EVALUATE boolean subject requires a condition, TRUE, FALSE, or ANY");
+            }
+            return;
+          }
+          analyzeExpr(low);
+          if (high != null) {
+            analyzeExpr(high);
+          }
+          diagnostics.error(
+              span, "EVALUATE boolean subject requires a condition, TRUE, FALSE, or ANY");
+        }
+      }
+      return;
+    }
+
+    ExprKind expectedKind = ((EvalSubjectKind.ValueSubject) subjKind).exprKind();
+    switch (obj) {
+      case EvaluateStmt.EvaluateObject.Any ignored -> {}
+      case EvaluateStmt.EvaluateObject.True(SourceSpan span) ->
+          diagnostics.error(span, "EVALUATE value subject cannot be matched against TRUE/FALSE");
+      case EvaluateStmt.EvaluateObject.False(SourceSpan span) ->
+          diagnostics.error(span, "EVALUATE value subject cannot be matched against TRUE/FALSE");
+      case EvaluateStmt.EvaluateObject.ConditionObj(Condition cond, SourceSpan span) -> {
+        analyzeCondition(cond);
+        diagnostics.error(
+            span,
+            "EVALUATE value subject cannot be matched against a condition; use EVALUATE TRUE");
+      }
+      case EvaluateStmt.EvaluateObject.ExprObj(
+              boolean ignored,
+              Expr low,
+              Expr high,
+              SourceSpan span) -> {
+        ExprKind lowKind = analyzeExpr(low);
+        if (!areComparable(expectedKind, lowKind)) {
+          diagnostics.error(span, "Incompatible types in EVALUATE WHEN comparison");
+        }
+        if (high != null) {
+          ExprKind highKind = analyzeExpr(high);
+          if (!areComparable(expectedKind, highKind) || !areComparable(lowKind, highKind)) {
+            diagnostics.error(span, "Incompatible types in EVALUATE WHEN THRU range");
+          }
+        }
+      }
+    }
+  }
+
+  private ExprKind exprKindOfResolvedRef(ResolvedRef resolved) {
+    if (resolved instanceof ResolvedRef.IndexNameRef) {
+      return ExprKind.NUMERIC;
+    }
+    if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+      if (item.isGroup()) {
+        return ExprKind.ALPHANUMERIC;
+      }
+      return switch (item.category()) {
+        case NUMERIC -> ExprKind.NUMERIC;
+        case ALPHANUMERIC -> ExprKind.ALPHANUMERIC;
+        case ALPHABETIC -> ExprKind.ALPHABETIC;
+      };
+    }
+    return ExprKind.UNKNOWN;
   }
 
   private void analyzeDisplay(DisplayStmt stmt) {

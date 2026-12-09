@@ -1160,4 +1160,162 @@ class SemanticAnalyzerTest {
     assertTrue(hasErrorContaining(errBag, "Expected 1 subscript(s) for 'ARR', found 2"));
     assertTrue(hasErrorContaining(errBag, "Duplicate INITIALIZE REPLACING category 'NUMERIC'"));
   }
+
+  @Test
+  void analyzesMilestone24ControlFlowModesProceduresAndDiagnostics() {
+    // 1. Mode 0 FLAT even with inline PERFORM + EVALUATE + EXIT PERFORM
+    String flatSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-FLAT.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-X PIC 9(2) VALUE 1.",
+            "   88 IS-ONE VALUE 1.",
+            "PROCEDURE DIVISION.",
+            "PERFORM 2 TIMES",
+            "   EVALUATE TRUE",
+            "      WHEN IS-ONE EXIT PERFORM",
+            "   END-EVALUATE",
+            "END-PERFORM.",
+            "STOP RUN.");
+    DiagnosticBag flatBag = new DiagnosticBag();
+    AnalyzedProgram flatProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "m24_flat.cbl", flatSrc, SourceFormat.FIXED, flatBag),
+                    flatBag),
+                flatBag),
+            flatBag);
+    assertFalse(flatBag.hasErrors(), () -> "Unexpected errors: " + flatBag.errors());
+    assertEquals(ControlFlowMode.FLAT, flatProg.controlFlowMode());
+
+    // 2. Mode 1 STRUCTURED with empty section, same-section disambiguation, and OF qualification
+    String structSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-STRUCT.",
+            "PROCEDURE DIVISION.",
+            "MAIN-PARA.",
+            "PERFORM EMPTY-SEC.",
+            "PERFORM DUP-P OF SEC-B.",
+            "STOP RUN.",
+            "EMPTY-SEC SECTION.",
+            "SEC-A SECTION.",
+            "DUP-P.",
+            "PERFORM DUP-P.",
+            "EXIT SECTION.",
+            "SEC-B SECTION.",
+            "DUP-P.",
+            "EXIT PARAGRAPH.");
+    DiagnosticBag structBag = new DiagnosticBag();
+    AnalyzedProgram structProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "m24_struct.cbl", structSrc, SourceFormat.FIXED, structBag),
+                    structBag),
+                structBag),
+            structBag);
+    assertFalse(structBag.hasErrors(), () -> "Unexpected errors: " + structBag.errors());
+    assertEquals(ControlFlowMode.STRUCTURED, structProg.controlFlowMode());
+    assertTrue(structProg.procedures().hasStopRun());
+    assertTrue(structProg.procedures().hasExitSection());
+    assertEquals(3, structProg.procedures().sections().size());
+    assertEquals(
+        structProg.procedures().sections().get(0).startPc(),
+        structProg.procedures().sections().get(0).endPc());
+
+    // 3. Mode 2 DISPATCHER with GO TO
+    String dispSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-DISP.",
+            "PROCEDURE DIVISION.",
+            "P1.",
+            "GO TO P2.",
+            "P2.",
+            "STOP RUN.");
+    DiagnosticBag dispBag = new DiagnosticBag();
+    AnalyzedProgram dispProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "m24_disp.cbl", dispSrc, SourceFormat.FIXED, dispBag),
+                    dispBag),
+                dispBag),
+            dispBag);
+    assertFalse(dispBag.hasErrors(), () -> "Unexpected errors: " + dispBag.errors());
+    assertEquals(ControlFlowMode.DISPATCHER, dispProg.controlFlowMode());
+
+    // 4. Negative diagnostics: ambiguity, reversed THRU, invalid EXITs, invalid
+    // TIMES/DEPENDING/EVALUATE
+    String errSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-ERR.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-DEC PIC 9(2)V99 VALUE 1.50.",
+            "01 WS-STR PIC X(4) VALUE \"ABCD\".",
+            "PROCEDURE DIVISION.",
+            "EXIT PARAGRAPH.",
+            "EXIT SECTION.",
+            "EXIT PERFORM.",
+            "PERFORM DUP-P.",
+            "PERFORM P2 THRU P1.",
+            "PERFORM WS-DEC TIMES CONTINUE END-PERFORM.",
+            "GO TO P1 P2 DEPENDING ON WS-DEC.",
+            "EVALUATE WS-DEC",
+            "   WHEN 1 ALSO 2 CONTINUE",
+            "   WHEN TRUE CONTINUE",
+            "   WHEN WS-STR CONTINUE",
+            "END-EVALUATE.",
+            "EVALUATE TRUE",
+            "   WHEN 123 CONTINUE",
+            "END-EVALUATE.",
+            "P1.",
+            "CONTINUE.",
+            "P2.",
+            "STOP RUN.",
+            "SEC-1 SECTION.",
+            "DUP-P.",
+            "CONTINUE.",
+            "SEC-2 SECTION.",
+            "DUP-P.",
+            "CONTINUE.");
+    DiagnosticBag errBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m24_err.cbl", errSrc, SourceFormat.FIXED, errBag),
+                errBag),
+            errBag),
+        errBag);
+    assertTrue(hasErrorContaining(errBag, "EXIT PARAGRAPH can only appear inside a paragraph"));
+    assertTrue(hasErrorContaining(errBag, "EXIT SECTION can only appear inside a section"));
+    assertTrue(hasErrorContaining(errBag, "EXIT PERFORM can only appear inside an inline PERFORM"));
+    assertTrue(hasErrorContaining(errBag, "Ambiguous procedure reference 'DUP-P'"));
+    assertTrue(hasErrorContaining(errBag, "PERFORM THRU target 'P1' precedes start target 'P2'"));
+    assertTrue(hasErrorContaining(errBag, "PERFORM TIMES operand 'WS-DEC' must be an integer"));
+    assertTrue(
+        hasErrorContaining(errBag, "GO TO DEPENDING ON operand 'WS-DEC' must be an integer"));
+    assertTrue(hasErrorContaining(errBag, "EVALUATE WHEN clause has 2 object(s), expected 1"));
+    assertTrue(
+        hasErrorContaining(errBag, "EVALUATE value subject cannot be matched against TRUE/FALSE"));
+    assertTrue(hasErrorContaining(errBag, "Incompatible types in EVALUATE WHEN comparison"));
+    assertTrue(hasErrorContaining(errBag, "EVALUATE boolean subject requires a condition"));
+  }
 }

@@ -15,6 +15,10 @@ public sealed interface Statement
         ContinueStmt,
         AcceptStmt,
         SetStmt,
-        InitializeStmt {
+        InitializeStmt,
+        PerformStmt,
+        GoToStmt,
+        ExitStmt,
+        EvaluateStmt {
   SourceSpan span();
 }

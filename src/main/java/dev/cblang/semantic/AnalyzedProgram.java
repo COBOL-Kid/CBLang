@@ -1,6 +1,7 @@
 package dev.cblang.semantic;
 
 import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.Program;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -11,7 +12,9 @@ public record AnalyzedProgram(
     Program ast,
     String javaClassName,
     SymbolTable symbols,
-    Map<IdentifierRef, ResolvedRef> resolvedRefs) {
+    Map<IdentifierRef, ResolvedRef> resolvedRefs,
+    ProcedureTable procedures,
+    Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures) {
   public AnalyzedProgram {
     Objects.requireNonNull(ast, "ast");
     Objects.requireNonNull(javaClassName, "javaClassName");
@@ -20,12 +23,32 @@ public record AnalyzedProgram(
     }
     Objects.requireNonNull(symbols, "symbols");
     Objects.requireNonNull(resolvedRefs, "resolvedRefs");
+    Objects.requireNonNull(procedures, "procedures");
+    Objects.requireNonNull(resolvedProcedures, "resolvedProcedures");
     IdentityHashMap<IdentifierRef, ResolvedRef> copy = new IdentityHashMap<>(resolvedRefs);
     resolvedRefs = Collections.unmodifiableMap(copy);
+    IdentityHashMap<ProcedureRef, ProcedureTable.ResolvedProcedure> procCopy =
+        new IdentityHashMap<>(resolvedProcedures);
+    resolvedProcedures = Collections.unmodifiableMap(procCopy);
   }
 
   public AnalyzedProgram(Program ast, String javaClassName, SymbolTable symbols) {
-    this(ast, javaClassName, symbols, new IdentityHashMap<>());
+    this(
+        ast,
+        javaClassName,
+        symbols,
+        new IdentityHashMap<>(),
+        ProcedureTable.empty(),
+        new IdentityHashMap<>());
+  }
+
+  public AnalyzedProgram(
+      Program ast,
+      String javaClassName,
+      SymbolTable symbols,
+      Map<IdentifierRef, ResolvedRef> resolvedRefs) {
+    this(
+        ast, javaClassName, symbols, resolvedRefs, ProcedureTable.empty(), new IdentityHashMap<>());
   }
 
   public ResolvedRef resolve(IdentifierRef ref) {
@@ -39,5 +62,13 @@ public record AnalyzedProgram(
       return found;
     }
     return null;
+  }
+
+  public ProcedureTable.ResolvedProcedure resolveProcedure(ProcedureRef ref) {
+    return resolvedProcedures.get(ref);
+  }
+
+  public ControlFlowMode controlFlowMode() {
+    return procedures.controlFlowMode();
   }
 }

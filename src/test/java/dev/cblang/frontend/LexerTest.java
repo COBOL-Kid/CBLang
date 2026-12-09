@@ -49,7 +49,7 @@ class LexerTest {
 
   @Test
   void lexesAllKeywordsCaseInsensitivelyAndKeepsNonReservedIdentifiers() {
-    assertEquals(98, TokenType.values().length);
+    assertEquals(113, TokenType.values().length);
 
     Map<String, TokenType> allKeywords =
         Map.ofEntries(
@@ -118,12 +118,27 @@ class LexerTest {
             Map.entry("UP", TokenType.UP),
             Map.entry("DOWN", TokenType.DOWN),
             Map.entry("TRUE", TokenType.TRUE),
+            Map.entry("FALSE", TokenType.FALSE),
             Map.entry("INITIALIZE", TokenType.INITIALIZE),
             Map.entry("REPLACING", TokenType.REPLACING),
             Map.entry("OF", TokenType.OF),
             Map.entry("IN", TokenType.IN),
             Map.entry("THRU", TokenType.THRU),
             Map.entry("THROUGH", TokenType.THROUGH),
+            Map.entry("PERFORM", TokenType.PERFORM),
+            Map.entry("END-PERFORM", TokenType.END_PERFORM),
+            Map.entry("VARYING", TokenType.VARYING),
+            Map.entry("AFTER", TokenType.AFTER),
+            Map.entry("UNTIL", TokenType.UNTIL),
+            Map.entry("TEST", TokenType.TEST),
+            Map.entry("BEFORE", TokenType.BEFORE),
+            Map.entry("EVALUATE", TokenType.EVALUATE),
+            Map.entry("END-EVALUATE", TokenType.END_EVALUATE),
+            Map.entry("WHEN", TokenType.WHEN),
+            Map.entry("OTHER", TokenType.OTHER),
+            Map.entry("ALSO", TokenType.ALSO),
+            Map.entry("ANY", TokenType.ANY),
+            Map.entry("EXIT", TokenType.EXIT),
             Map.entry("STOP", TokenType.STOP),
             Map.entry("RUN", TokenType.RUN),
             Map.entry("EQUAL", TokenType.EQUAL),
@@ -133,7 +148,7 @@ class LexerTest {
             Map.entry("OR", TokenType.OR),
             Map.entry("AND", TokenType.AND),
             Map.entry("NOT", TokenType.NOT));
-    assertEquals(80, allKeywords.size());
+    assertEquals(95, allKeywords.size());
 
     // Verify Locale.ROOT case folding even under Turkish default locale ('i' -> 'I').
     Locale originalLocale = Locale.getDefault();

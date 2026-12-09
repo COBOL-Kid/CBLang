@@ -230,4 +230,28 @@ class NamingUtilTest {
         NullPointerException.class, () -> NamingUtil.resolveUniqueFieldName(null, Set.of()));
     assertThrows(NullPointerException.class, () -> NamingUtil.resolveUniqueFieldName("A", null));
   }
+
+  @Test
+  void resolvesProcedureMethodNamesSafelyWithoutMutatingUsedSet() {
+    assertEquals("mainPara", NamingUtil.resolveUniqueMethodName("MAIN-PARA", Set.of()));
+    assertEquals("mainPara_2", NamingUtil.resolveUniqueMethodName("MAIN-PARA", Set.of("mainPara")));
+    assertEquals("_100Init", NamingUtil.resolveUniqueMethodName("100-INIT", Set.of()));
+    assertEquals("toString_", NamingUtil.resolveUniqueMethodName("TO-STRING", Set.of()));
+    assertEquals("hashCode_", NamingUtil.resolveUniqueMethodName("HASH-CODE", Set.of()));
+    assertEquals("equals_", NamingUtil.resolveUniqueMethodName("EQUALS", Set.of()));
+    assertEquals("getClass_", NamingUtil.resolveUniqueMethodName("GET-CLASS", Set.of()));
+    assertEquals("notify_", NamingUtil.resolveUniqueMethodName("NOTIFY", Set.of()));
+    assertEquals("notifyAll_", NamingUtil.resolveUniqueMethodName("NOTIFY-ALL", Set.of()));
+    assertEquals("wait_", NamingUtil.resolveUniqueMethodName("WAIT", Set.of()));
+    assertEquals("clone_", NamingUtil.resolveUniqueMethodName("CLONE", Set.of()));
+    assertEquals("finalize_", NamingUtil.resolveUniqueMethodName("FINALIZE", Set.of()));
+    assertEquals("run_", NamingUtil.resolveUniqueMethodName("RUN", Set.of()));
+    assertEquals("main_", NamingUtil.resolveUniqueMethodName("MAIN", Set.of()));
+    assertEquals("class_", NamingUtil.resolveUniqueMethodName("CLASS", Set.of()));
+    assertEquals(
+        "toString_2", NamingUtil.resolveUniqueMethodName("TO-STRING", Set.of("toString_")));
+    assertThrows(
+        NullPointerException.class, () -> NamingUtil.resolveUniqueMethodName(null, Set.of()));
+    assertThrows(NullPointerException.class, () -> NamingUtil.resolveUniqueMethodName("A", null));
+  }
 }

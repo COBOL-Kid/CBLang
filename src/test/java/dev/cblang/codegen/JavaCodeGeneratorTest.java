@@ -1565,4 +1565,566 @@ class JavaCodeGeneratorTest {
     assertNoUnusedImports(moveGen);
     assertEquals("1234|01234|1234|5678|123.45\n", compileAndRun(moveGen).replace("\r\n", "\n"));
   }
+
+  @Test
+  void generatesAndRunsAdaptiveThreeModeControlFlowUnderStrictLint() throws Exception {
+    // 1. Mode 0 FLAT: inline PERFORM + EVALUATE + EXIT PERFORM [CYCLE] -> zero _cblExec
+    String flatSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-MODE0.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-I PIC 9(2) VALUE 0.",
+            "01 WS-SUM PIC 9(3) VALUE 0.",
+            "PROCEDURE DIVISION.",
+            "PERFORM WITH TEST AFTER VARYING WS-I FROM 1 BY 1 UNTIL WS-I = 5",
+            "   IF WS-I = 3 EXIT PERFORM CYCLE END-IF",
+            "   ADD WS-I TO WS-SUM",
+            "END-PERFORM.",
+            "DISPLAY WS-I \"|\" WS-SUM.",
+            "STOP RUN.");
+    DiagnosticBag flatBag = new DiagnosticBag();
+    AnalyzedProgram flatAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "m24_m0.cbl", flatSrc, SourceFormat.FIXED, flatBag),
+                    flatBag),
+                flatBag),
+            flatBag);
+    assertFalse(flatBag.hasErrors(), () -> "Errors: " + flatBag.errors());
+    GeneratedJava flatGen = JavaCodeGenerator.generate(flatAnalyzed);
+    assertStandaloneInvariants(flatGen);
+    assertNoUnusedImports(flatGen);
+    assertFalse(flatGen.sourceCode().contains("_cblExec"));
+    assertFalse(flatGen.sourceCode().contains("_CblStopRun"));
+    assertEquals("05|012\n", compileAndRun(flatGen).replace("\r\n", "\n"));
+
+    // 2. Mode 1 STRUCTURED with PROGRAM-ID. RUNTIME-EXCEPTION + STOP RUN + EXIT SECTION + JLS 14.22
+    String structSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. RUNTIME-EXCEPTION.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-X PIC 9(2) VALUE 1.",
+            "PROCEDURE DIVISION.",
+            "MAIN-SEC SECTION.",
+            "MAIN-P.",
+            "PERFORM WORK-SEC.",
+            "DISPLAY \"AFTER-WORK\".",
+            "PERFORM STOP-P.",
+            "DISPLAY \"UNREACHABLE\".",
+            "WORK-SEC SECTION.",
+            "W1.",
+            "DISPLAY \"W1\".",
+            "EXIT SECTION.",
+            "W2.",
+            "DISPLAY \"SKIPPED\".",
+            "STOP-SEC SECTION.",
+            "STOP-P.",
+            "PERFORM WITH TEST AFTER UNTIL WS-X = 9",
+            "   DISPLAY \"STOPPING\"",
+            "   STOP RUN",
+            "END-PERFORM.",
+            "DISPLAY \"DEAD\".");
+    DiagnosticBag structBag = new DiagnosticBag();
+    AnalyzedProgram structAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "m24_m1.cbl", structSrc, SourceFormat.FIXED, structBag),
+                    structBag),
+                structBag),
+            structBag);
+    assertFalse(structBag.hasErrors(), () -> "Errors: " + structBag.errors());
+    GeneratedJava structGen = JavaCodeGenerator.generate(structAnalyzed);
+    assertStandaloneInvariants(structGen);
+    assertNoUnusedImports(structGen);
+    assertFalse(structGen.sourceCode().contains("_cblExec"));
+    assertTrue(structGen.sourceCode().contains("_CblStopRun"));
+    assertTrue(structGen.sourceCode().contains("serialVersionUID = 1L"));
+    assertTrue(structGen.sourceCode().contains("_CblExitSection"));
+    assertEquals("W1\nAFTER-WORK\nSTOPPING\n", compileAndRun(structGen).replace("\r\n", "\n"));
+
+    // 3. Mode 2 DISPATCHER with GO TO DEPENDING ON (including PIC 9(12) > Integer.MAX_VALUE)
+    String dispSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-MODE2.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-BIG PIC 9(12) VALUE 4294967297.",
+            "PROCEDURE DIVISION.",
+            "P1.",
+            "GO TO P2 P3 DEPENDING ON WS-BIG.",
+            "DISPLAY \"FALLTHROUGH\".",
+            "MOVE 2 TO WS-BIG.",
+            "GO TO P2 P3 DEPENDING ON WS-BIG.",
+            "P2.",
+            "DISPLAY \"P2\".",
+            "P3.",
+            "DISPLAY \"P3\".",
+            "STOP RUN.");
+    DiagnosticBag dispBag = new DiagnosticBag();
+    AnalyzedProgram dispAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "m24_m2.cbl", dispSrc, SourceFormat.FIXED, dispBag),
+                    dispBag),
+                dispBag),
+            dispBag);
+    assertFalse(dispBag.hasErrors(), () -> "Errors: " + dispBag.errors());
+    GeneratedJava dispGen = JavaCodeGenerator.generate(dispAnalyzed);
+    assertStandaloneInvariants(dispGen);
+    assertNoUnusedImports(dispGen);
+    assertTrue(dispGen.sourceCode().contains("_cblExec"));
+    assertEquals("FALLTHROUGH\nP3\n", compileAndRun(dispGen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void mode1CrossSectionPerformThruCatchesExitSection() throws Exception {
+    // 1. PROGRAM_LEADING -> PERFORM P-LEAD THRU S1-P1 (S1-P1 executes EXIT SECTION)
+    String leadToSecSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. THRU-PL-S1.",
+            "PROCEDURE DIVISION.",
+            "PERFORM P-LEAD THRU S1-P1.",
+            "DISPLAY \"BACK-TO-LEAD\".",
+            "STOP RUN.",
+            "P-LEAD.",
+            "DISPLAY \"P-LEAD\".",
+            "S1 SECTION.",
+            "S1-P1.",
+            "DISPLAY \"S1-P1\".",
+            "EXIT SECTION.");
+    DiagnosticBag bag1 = new DiagnosticBag();
+    AnalyzedProgram analyzed1 =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "thru_pl_s1.cbl", leadToSecSrc, SourceFormat.FIXED, bag1),
+                    bag1),
+                bag1),
+            bag1);
+    assertFalse(bag1.hasErrors(), () -> "Errors: " + bag1.errors());
+    GeneratedJava gen1 = JavaCodeGenerator.generate(analyzed1);
+    assertStandaloneInvariants(gen1);
+    assertNoUnusedImports(gen1);
+    assertFalse(gen1.sourceCode().contains("_cblExec"));
+    assertEquals("P-LEAD\nS1-P1\nBACK-TO-LEAD\n", compileAndRun(gen1).replace("\r\n", "\n"));
+
+    // 2. S1 -> PERFORM S1-WORK THRU S2-WORK (S2-WORK executes EXIT SECTION)
+    String s1ToS2Src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. THRU-S1-S2.",
+            "PROCEDURE DIVISION.",
+            "S1 SECTION.",
+            "MAIN-P.",
+            "DISPLAY \"START\".",
+            "PERFORM S1-WORK THRU S2-WORK.",
+            "DISPLAY \"BACK-IN-MAIN\".",
+            "STOP RUN.",
+            "S1-WORK.",
+            "DISPLAY \"S1-WORK\".",
+            "S2 SECTION.",
+            "S2-WORK.",
+            "DISPLAY \"S2-WORK\".",
+            "EXIT SECTION.");
+    DiagnosticBag bag2 = new DiagnosticBag();
+    AnalyzedProgram analyzed2 =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "thru_s1_s2.cbl", s1ToS2Src, SourceFormat.FIXED, bag2),
+                    bag2),
+                bag2),
+            bag2);
+    assertFalse(bag2.hasErrors(), () -> "Errors: " + bag2.errors());
+    GeneratedJava gen2 = JavaCodeGenerator.generate(analyzed2);
+    assertStandaloneInvariants(gen2);
+    assertNoUnusedImports(gen2);
+    assertFalse(gen2.sourceCode().contains("_cblExec"));
+    assertEquals(
+        "START\nS1-WORK\nS2-WORK\nBACK-IN-MAIN\n", compileAndRun(gen2).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void evaluateZeroMatchesAlphanumericAndNumericWhenObjects() throws Exception {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. EVAL-ZERO-ALL.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-S PIC X(3) VALUE \"000\".",
+            "01 WS-N PIC 9(3) VALUE 0.",
+            "PROCEDURE DIVISION.",
+            "EVALUATE ZERO",
+            "   WHEN \"0\"",
+            "      DISPLAY \"LIT-OK\"",
+            "   WHEN OTHER",
+            "      DISPLAY \"LIT-BAD\"",
+            "END-EVALUATE.",
+            "EVALUATE ZERO",
+            "   WHEN WS-S",
+            "      DISPLAY \"VAR-OK\"",
+            "   WHEN OTHER",
+            "      DISPLAY \"VAR-BAD\"",
+            "END-EVALUATE.",
+            "EVALUATE ZERO",
+            "   WHEN \"000\" THRU \"999\"",
+            "      DISPLAY \"THRU-OK\"",
+            "   WHEN OTHER",
+            "      DISPLAY \"THRU-BAD\"",
+            "END-EVALUATE.",
+            "EVALUATE ZERO",
+            "   WHEN 0",
+            "      DISPLAY \"NUM-OK\"",
+            "   WHEN OTHER",
+            "      DISPLAY \"NUM-BAD\"",
+            "END-EVALUATE.",
+            "EVALUATE ZERO",
+            "   WHEN WS-N",
+            "      DISPLAY \"NUMVAR-OK\"",
+            "END-EVALUATE.",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("eval_zero.cbl", src, SourceFormat.FIXED, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    assertEquals(
+        "LIT-OK\nVAR-OK\nTHRU-OK\nNUM-OK\nNUMVAR-OK\n", compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void multiLevelTestBeforePerformVaryingMatchesAnsiCobol85() throws Exception {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. VAR-TB-ANSI.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 I PIC 9(2) VALUE 99.",
+            "01 J PIC 9(2) VALUE 99.",
+            "01 K PIC 9(2) VALUE 99.",
+            "01 CNT PIC 9(3) VALUE 0.",
+            "PROCEDURE DIVISION.",
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 2",
+            "          AFTER J FROM 1 BY 1 UNTIL J > 3",
+            "   ADD 1 TO CNT",
+            "END-PERFORM.",
+            "DISPLAY \"FINAL: I=\" I \" J=\" J \" CNT=\" CNT.",
+            "MOVE 77 TO J.",
+            "PERFORM VARYING I FROM 5 BY 1 UNTIL I > 2",
+            "          AFTER J FROM 1 BY 1 UNTIL J > 3",
+            "   CONTINUE",
+            "END-PERFORM.",
+            "DISPLAY \"INIT-TRUE: I=\" I \" J=\" J.",
+            "MOVE 0 TO CNT.",
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 2",
+            "          AFTER J FROM 1 BY 1 UNTIL J > 2",
+            "          AFTER K FROM 1 BY 1 UNTIL K > 2",
+            "   ADD 1 TO CNT",
+            "END-PERFORM.",
+            "DISPLAY \"TB3: I=\" I \" J=\" J \" K=\" K \" CNT=\" CNT.",
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 3",
+            "          AFTER J FROM I BY 1 UNTIL J > 3",
+            "   DISPLAY \"DEP2:\" I \",\" J",
+            "END-PERFORM.",
+            "DISPLAY \"DEP2-FINAL: I=\" I \" J=\" J.",
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 2",
+            "          AFTER J FROM I BY 1 UNTIL J > 2",
+            "          AFTER K FROM J BY 1 UNTIL K > 2",
+            "   DISPLAY \"DEP3:\" I \",\" J \",\" K",
+            "END-PERFORM.",
+            "DISPLAY \"DEP3-FINAL: I=\" I \" J=\" J \" K=\" K.",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("var_tb_ansi.cbl", src, SourceFormat.FIXED, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    assertEquals(
+        String.join(
+                "\n",
+                "FINAL: I=03 J=01 CNT=006",
+                "INIT-TRUE: I=05 J=01",
+                "TB3: I=03 J=01 K=01 CNT=008",
+                "DEP2:01,01",
+                "DEP2:01,02",
+                "DEP2:01,03",
+                "DEP2:02,02",
+                "DEP2:02,03",
+                "DEP2:03,03",
+                "DEP2-FINAL: I=04 J=04",
+                "DEP3:01,01,01",
+                "DEP3:01,01,02",
+                "DEP3:01,02,02",
+                "DEP3:02,02,02",
+                "DEP3-FINAL: I=03 J=03 K=03")
+            + "\n",
+        compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void testBeforeConstantFalseUntilWithStopRunCompilesUnderStrictJavac() throws Exception {
+    String untilSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. UNTIL-CONST-FALSE.",
+            "PROCEDURE DIVISION.",
+            "PERFORM UNTIL 1 = 2",
+            "   DISPLAY \"IN-UNTIL\"",
+            "   STOP RUN",
+            "END-PERFORM.",
+            "DISPLAY \"AFTER\".",
+            "STOP RUN.");
+    DiagnosticBag bag1 = new DiagnosticBag();
+    AnalyzedProgram analyzed1 =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "until_const_false.cbl", untilSrc, SourceFormat.FIXED, bag1),
+                    bag1),
+                bag1),
+            bag1);
+    assertFalse(bag1.hasErrors(), () -> "Errors: " + bag1.errors());
+    GeneratedJava gen1 = JavaCodeGenerator.generate(analyzed1);
+    assertStandaloneInvariants(gen1);
+    assertNoUnusedImports(gen1);
+    assertEquals("IN-UNTIL\n", compileAndRun(gen1).replace("\r\n", "\n"));
+
+    String varyingSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. VAR-CONST-FALSE.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 I PIC 9(2) VALUE 0.",
+            "01 J PIC 9(2) VALUE 0.",
+            "PROCEDURE DIVISION.",
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 2",
+            "          AFTER J FROM 1 BY 1 UNTIL 1 = 2",
+            "   DISPLAY I \",\" J",
+            "   STOP RUN",
+            "END-PERFORM.",
+            "STOP RUN.");
+    DiagnosticBag bag2 = new DiagnosticBag();
+    AnalyzedProgram analyzed2 =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "var_const_false.cbl", varyingSrc, SourceFormat.FIXED, bag2),
+                    bag2),
+                bag2),
+            bag2);
+    assertFalse(bag2.hasErrors(), () -> "Errors: " + bag2.errors());
+    GeneratedJava gen2 = JavaCodeGenerator.generate(analyzed2);
+    assertStandaloneInvariants(gen2);
+    assertNoUnusedImports(gen2);
+    assertEquals("01,01\n", compileAndRun(gen2).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void deadExitPerformAfterStopRunCompilesUnderStrictJavac() throws Exception {
+    List<String[]> cases =
+        List.of(
+            new String[] {
+              "dead_exit_varying_before.cbl",
+              String.join(
+                  "\n",
+                  ">>SOURCE FORMAT FREE",
+                  "IDENTIFICATION DIVISION.",
+                  "PROGRAM-ID. DEAD-EXIT-VAR-BEFORE.",
+                  "DATA DIVISION.",
+                  "WORKING-STORAGE SECTION.",
+                  "01 I PIC 9(2) VALUE 0.",
+                  "01 J PIC 9(2) VALUE 0.",
+                  "PROCEDURE DIVISION.",
+                  "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 2",
+                  "          AFTER J FROM 1 BY 1 UNTIL 1 = 2",
+                  "   DISPLAY I \",\" J",
+                  "   STOP RUN",
+                  "   EXIT PERFORM CYCLE",
+                  "   EXIT PERFORM",
+                  "END-PERFORM.",
+                  "STOP RUN."),
+              "01,01\n"
+            },
+            new String[] {
+              "dead_exit_test_after_until.cbl",
+              String.join(
+                  "\n",
+                  ">>SOURCE FORMAT FREE",
+                  "IDENTIFICATION DIVISION.",
+                  "PROGRAM-ID. DEAD-EXIT-AFTER-UNTIL.",
+                  "PROCEDURE DIVISION.",
+                  "PERFORM WITH TEST AFTER UNTIL 1 = 2",
+                  "   DISPLAY \"BODY\"",
+                  "   STOP RUN",
+                  "   EXIT PERFORM",
+                  "END-PERFORM.",
+                  "DISPLAY \"AFTER\".",
+                  "STOP RUN."),
+              "BODY\n"
+            },
+            new String[] {
+              "dead_cycle_test_after_until.cbl",
+              String.join(
+                  "\n",
+                  ">>SOURCE FORMAT FREE",
+                  "IDENTIFICATION DIVISION.",
+                  "PROGRAM-ID. DEAD-CYC-AFTER-UNTIL.",
+                  "PROCEDURE DIVISION.",
+                  "PERFORM WITH TEST AFTER UNTIL 1 = 2",
+                  "   DISPLAY \"BODY\"",
+                  "   STOP RUN",
+                  "   EXIT PERFORM CYCLE",
+                  "END-PERFORM.",
+                  "DISPLAY \"AFTER\".",
+                  "STOP RUN."),
+              "BODY\n"
+            },
+            new String[] {
+              "dead_exit_inline_once.cbl",
+              String.join(
+                  "\n",
+                  ">>SOURCE FORMAT FREE",
+                  "IDENTIFICATION DIVISION.",
+                  "PROGRAM-ID. DEAD-EXIT-ONCE.",
+                  "PROCEDURE DIVISION.",
+                  "PERFORM",
+                  "   DISPLAY \"BODY\"",
+                  "   STOP RUN",
+                  "   EXIT PERFORM",
+                  "END-PERFORM.",
+                  "DISPLAY \"AFTER\".",
+                  "STOP RUN."),
+              "BODY\n"
+            },
+            new String[] {
+              "dead_cycle_varying_after.cbl",
+              String.join(
+                  "\n",
+                  ">>SOURCE FORMAT FREE",
+                  "IDENTIFICATION DIVISION.",
+                  "PROGRAM-ID. DEAD-CYC-VAR-AFTER.",
+                  "DATA DIVISION.",
+                  "WORKING-STORAGE SECTION.",
+                  "01 I PIC 9(2) VALUE 0.",
+                  "01 J PIC 9(2) VALUE 0.",
+                  "PROCEDURE DIVISION.",
+                  "PERFORM WITH TEST AFTER",
+                  "          VARYING I FROM 1 BY 1 UNTIL I > 2",
+                  "          AFTER J FROM 1 BY 1 UNTIL 1 = 2",
+                  "   DISPLAY I \",\" J",
+                  "   STOP RUN",
+                  "   EXIT PERFORM CYCLE",
+                  "END-PERFORM.",
+                  "DISPLAY \"AFTER\".",
+                  "STOP RUN."),
+              "01,01\n"
+            });
+
+    for (String[] tc : cases) {
+      DiagnosticBag bag = new DiagnosticBag();
+      AnalyzedProgram analyzed =
+          SemanticAnalyzer.analyze(
+              Parser.parse(
+                  Lexer.tokenize(
+                      SourcePreprocessor.preprocess(tc[0], tc[1], SourceFormat.FIXED, bag), bag),
+                  bag),
+              bag);
+      assertFalse(bag.hasErrors(), () -> tc[0] + " errors: " + bag.errors());
+      GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+      assertStandaloneInvariants(gen);
+      assertNoUnusedImports(gen);
+      assertEquals(tc[2], compileAndRun(gen).replace("\r\n", "\n"), tc[0]);
+    }
+  }
+
+  @Test
+  void goToDependingOnBigDecimalDoesNotWrapModulo2To64() throws Exception {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. GOTO-DEP-BD.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-HUGE PIC 9(20) VALUE 18446744073709551617.",
+            "PROCEDURE DIVISION.",
+            "P1.",
+            "GO TO P2 P3 DEPENDING ON WS-HUGE.",
+            "DISPLAY \"FALLTHROUGH\".",
+            "MOVE 2 TO WS-HUGE.",
+            "GO TO P2 P3 DEPENDING ON WS-HUGE.",
+            "P2.",
+            "DISPLAY \"P2\".",
+            "P3.",
+            "DISPLAY \"P3\".",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("goto_dep_bd.cbl", src, SourceFormat.FIXED, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    assertEquals("FALLTHROUGH\nP3\n", compileAndRun(gen).replace("\r\n", "\n"));
+  }
 }

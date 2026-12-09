@@ -16,9 +16,13 @@ import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DisplayStmt;
 import dev.cblang.ast.DivideForm;
 import dev.cblang.ast.DivideStmt;
+import dev.cblang.ast.EvaluateStmt;
+import dev.cblang.ast.ExitKind;
+import dev.cblang.ast.ExitStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.GoToStmt;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
 import dev.cblang.ast.InitializeStmt;
@@ -31,6 +35,7 @@ import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.OperandExpr;
+import dev.cblang.ast.PerformStmt;
 import dev.cblang.ast.SetStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
@@ -39,8 +44,10 @@ import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.codegen.CodegenHelpers.Helper;
 import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.ControlFlowMode;
 import dev.cblang.semantic.JavaTypeKind;
 import dev.cblang.semantic.OccursDimension;
+import dev.cblang.semantic.ProcedureTable;
 import dev.cblang.semantic.RecordBuffer;
 import dev.cblang.semantic.ResolvedConditionName;
 import dev.cblang.semantic.ResolvedDataItem;
@@ -48,7 +55,9 @@ import dev.cblang.semantic.ResolvedIndexName;
 import dev.cblang.semantic.ResolvedRef;
 import dev.cblang.semantic.SymbolTable;
 import java.math.BigDecimal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
@@ -75,26 +84,59 @@ public final class JavaCodeGenerator {
   private static final class Emitter {
     private final AnalyzedProgram program;
     private final SymbolTable symbols;
+    private final ProcedureTable procedures;
+    private final ControlFlowMode mode;
     private final Set<String> imports = new TreeSet<>();
     private final EnumSet<Helper> helpers = EnumSet.noneOf(Helper.class);
     private final StringBuilder fieldsBuf = new StringBuilder();
     private final StringBuilder bodyBuf = new StringBuilder();
+    private final StringBuilder methodsBuf = new StringBuilder();
     private final StringBuilder initBuffersBuf = new StringBuilder();
+    private StringBuilder currentBuf = bodyBuf;
     private int tempCounter = 0;
+    private int perfLabelCounter = 0;
+    private final Deque<PerfFrame> perfFrames = new ArrayDeque<>();
+
+    private static final class PerfFrame {
+      final String exitStmt;
+      final String cycleStmt;
+      boolean emittedExit;
+      boolean emittedCycle;
+
+      PerfFrame(String exitStmt, String cycleStmt) {
+        this.exitStmt = exitStmt;
+        this.cycleStmt = cycleStmt;
+      }
+    }
 
     Emitter(AnalyzedProgram program) {
       this.program = program;
       this.symbols = program.symbols();
+      this.procedures = program.procedures();
+      this.mode = program.controlFlowMode();
     }
 
     GeneratedJava emit() {
       emitFields();
+      if (mode == ControlFlowMode.DISPATCHER) {
+        fieldsBuf.append("    private static final int _NEXT = -1;\n");
+        fieldsBuf.append("    private static final int _STOP = -2;\n");
+        if (procedures.hasExitSection()) {
+          fieldsBuf.append("    private static final int _EXIT_SEC = -3;\n");
+        }
+      }
+
       boolean hasBuffers = !symbols.recordBuffers().isEmpty();
       if (hasBuffers) {
         line(2, "_cblInitBuffers();");
         emitInitBuffersMethod();
       }
-      emitStatements(program.ast().statements(), 2);
+
+      switch (mode) {
+        case FLAT -> emitStatements(program.ast().statements(), 2);
+        case STRUCTURED -> emitStructuredProcedures();
+        case DISPATCHER -> emitDispatcherProcedures();
+      }
 
       for (Helper helper : helpers) {
         imports.addAll(helper.requiredImports);
@@ -102,7 +144,12 @@ public final class JavaCodeGenerator {
 
       String className = program.javaClassName();
       StringBuilder out =
-          new StringBuilder(fieldsBuf.length() + bodyBuf.length() + initBuffersBuf.length() + 512);
+          new StringBuilder(
+              fieldsBuf.length()
+                  + bodyBuf.length()
+                  + methodsBuf.length()
+                  + initBuffersBuf.length()
+                  + 512);
       for (String imp : imports) {
         out.append("import ").append(imp).append(";\n");
       }
@@ -120,6 +167,9 @@ public final class JavaCodeGenerator {
         out.append('\n');
         out.append(initBuffersBuf);
       }
+      if (!methodsBuf.isEmpty()) {
+        out.append(methodsBuf);
+      }
       out.append('\n');
       out.append("    public static void main(String[] args) {\n");
       out.append("        new ").append(className).append("().run();\n");
@@ -129,6 +179,129 @@ public final class JavaCodeGenerator {
       }
       out.append("}\n");
       return new GeneratedJava(className, out.toString());
+    }
+
+    private void emitStructuredProcedures() {
+      // Emit all procedure unit methods first so we know whether STOP_RUN_EXC / EXIT_SECTION_EXC
+      // are actually reachable before emitting run().
+      currentBuf = methodsBuf;
+      for (ProcedureTable.ProcedureUnit unit : procedures.units()) {
+        methodsBuf.append('\n');
+        line(1, "private void " + unit.javaMethodName() + "() {");
+        emitStatements(unit.statements(), 2);
+        line(1, "}");
+      }
+      currentBuf = bodyBuf;
+
+      boolean catchStop = helpers.contains(Helper.STOP_RUN_EXC);
+      int baseIndent = catchStop ? 3 : 2;
+      if (catchStop) {
+        line(2, "try {");
+      }
+      emitStructuredCallRange(0, procedures.units().size() - 1, baseIndent);
+      if (catchStop) {
+        line(2, "} catch (_CblStopRun _stop) {");
+        line(3, "return;");
+        line(2, "}");
+      }
+    }
+
+    private void emitStructuredCallRange(int startPc, int endPc, int indent) {
+      List<ProcedureTable.ProcedureUnit> units = procedures.units();
+      boolean wrapSections =
+          procedures.hasExitSection()
+              && (currentBuf != bodyBuf || helpers.contains(Helper.EXIT_SECTION_EXC));
+      int pc = startPc;
+      while (pc <= endPc) {
+        ProcedureTable.ProcedureUnit unit = units.get(pc);
+        int secIdx = unit.sectionIndex();
+        if (wrapSections && secIdx >= 0) {
+          useHelper(Helper.EXIT_SECTION_EXC);
+          line(indent, "try {");
+          while (pc <= endPc && units.get(pc).sectionIndex() == secIdx) {
+            line(indent + 1, units.get(pc).javaMethodName() + "();");
+            pc++;
+          }
+          line(indent, "} catch (_CblExitSection _ex) {}");
+        } else {
+          line(indent, unit.javaMethodName() + "();");
+          pc++;
+        }
+      }
+    }
+
+    private void emitDispatcherProcedures() {
+      List<ProcedureTable.ProcedureUnit> units = procedures.units();
+      currentBuf = methodsBuf;
+      for (ProcedureTable.ProcedureUnit unit : units) {
+        methodsBuf.append('\n');
+        line(1, "private int " + unit.javaMethodName() + "() {");
+        boolean terminated = emitStatements(unit.statements(), 2);
+        if (!terminated) {
+          line(2, "return _NEXT;");
+        }
+        line(1, "}");
+      }
+
+      methodsBuf.append('\n');
+      line(1, "private int _cblExec(int startPc, int endPc) {");
+      line(2, "int pc = startPc;");
+      line(2, "while (pc >= 0 && pc < " + units.size() + ") {");
+      line(3, "int cur = pc;");
+      line(3, "int res = switch (pc) {");
+      for (ProcedureTable.ProcedureUnit unit : units) {
+        line(4, "case " + unit.pc() + " -> " + unit.javaMethodName() + "();");
+      }
+      line(4, "default -> _NEXT;");
+      line(3, "};");
+      line(3, "if (res == _STOP) {");
+      line(4, "return _STOP;");
+      line(3, "}");
+      if (procedures.hasExitSection()) {
+        line(3, "if (res == _EXIT_SEC) {");
+        line(4, "int secEnd = _cblSecEnd(cur);");
+        line(4, "if (secEnd < 0 || secEnd >= endPc) {");
+        line(5, "return _NEXT;");
+        line(4, "}");
+        line(4, "pc = secEnd + 1;");
+        line(3, "} else if (res == _NEXT) {");
+      } else {
+        line(3, "if (res == _NEXT) {");
+      }
+      line(4, "if (cur == endPc) {");
+      line(5, "return _NEXT;");
+      line(4, "}");
+      line(4, "pc = cur + 1;");
+      line(3, "} else {");
+      line(4, "pc = res;");
+      line(3, "}");
+      line(2, "}");
+      line(2, "return _NEXT;");
+      line(1, "}");
+
+      if (procedures.hasExitSection()) {
+        methodsBuf.append('\n');
+        line(1, "private static int _cblSecEnd(int pc) {");
+        line(2, "return switch (pc) {");
+        for (ProcedureTable.ResolvedSection sec : procedures.sections()) {
+          StringBuilder cases = new StringBuilder();
+          for (int p = sec.startPc(); p <= sec.endPc(); p++) {
+            if (!cases.isEmpty()) {
+              cases.append(", ");
+            }
+            cases.append(p);
+          }
+          line(3, "case " + cases + " -> " + sec.endPc() + ";");
+        }
+        line(3, "default -> -1;");
+        line(2, "};");
+        line(1, "}");
+      }
+
+      currentBuf = bodyBuf;
+      if (!units.isEmpty()) {
+        line(2, "_cblExec(0, " + (units.size() - 1) + ");");
+      }
     }
 
     private void useImport(String fqn) {
@@ -145,8 +318,12 @@ public final class JavaCodeGenerator {
       return "_tmp" + (tempCounter++);
     }
 
+    private String nextPerfLabel(String prefix) {
+      return prefix + (perfLabelCounter++);
+    }
+
     private void line(int indent, String text) {
-      bodyBuf.append("    ".repeat(indent)).append(text).append('\n');
+      currentBuf.append("    ".repeat(indent)).append(text).append('\n');
     }
 
     private void initLine(int indent, String text) {
@@ -710,10 +887,7 @@ public final class JavaCodeGenerator {
         case DivideStmt div -> emitDivide(div, indent);
         case ComputeStmt compute -> emitCompute(compute, indent);
         case IfStmt ifStmt -> emitIf(ifStmt, indent);
-        case StopRunStmt ignored -> {
-          line(indent, "return;");
-          yield true;
-        }
+        case StopRunStmt ignored -> emitStopRun(indent);
         case ContinueStmt ignored -> false;
         case AcceptStmt accept -> {
           emitAccept(accept, indent);
@@ -727,6 +901,774 @@ public final class JavaCodeGenerator {
           emitInitialize(initStmt, indent);
           yield false;
         }
+        case PerformStmt performStmt -> emitPerform(performStmt, indent);
+        case GoToStmt goToStmt -> emitGoTo(goToStmt, indent);
+        case ExitStmt exitStmt -> emitExit(exitStmt, indent);
+        case EvaluateStmt evaluateStmt -> emitEvaluate(evaluateStmt, indent);
+      };
+    }
+
+    private boolean emitStopRun(int indent) {
+      switch (mode) {
+        case FLAT -> line(indent, "return;");
+        case STRUCTURED -> {
+          useHelper(Helper.STOP_RUN_EXC);
+          line(indent, "throw _CblStopRun.INSTANCE;");
+        }
+        case DISPATCHER -> line(indent, "return _STOP;");
+      }
+      return true;
+    }
+
+    // --- EXIT ---
+
+    private boolean emitExit(ExitStmt stmt, int indent) {
+      return switch (stmt.kind()) {
+        case PARAGRAPH_NOP -> false;
+        case PERFORM -> {
+          PerfFrame frame = perfFrames.peek();
+          frame.emittedExit = true;
+          line(indent, frame.exitStmt);
+          yield true;
+        }
+        case PERFORM_CYCLE -> {
+          PerfFrame frame = perfFrames.peek();
+          frame.emittedCycle = true;
+          line(indent, frame.cycleStmt);
+          yield true;
+        }
+        case PARAGRAPH -> {
+          line(indent, mode == ControlFlowMode.DISPATCHER ? "return _NEXT;" : "return;");
+          yield true;
+        }
+        case SECTION -> {
+          if (mode == ControlFlowMode.DISPATCHER) {
+            line(indent, "return _EXIT_SEC;");
+          } else {
+            useHelper(Helper.EXIT_SECTION_EXC);
+            line(indent, "throw _CblExitSection.INSTANCE;");
+          }
+          yield true;
+        }
+      };
+    }
+
+    // --- GO TO ---
+
+    private boolean emitGoTo(GoToStmt stmt, int indent) {
+      if (!stmt.isComputed()) {
+        ProcedureTable.ResolvedProcedure target = program.resolveProcedure(stmt.targets().get(0));
+        line(indent, "return " + target.startPc() + ";");
+        return true;
+      }
+      String tmp = nextTemp();
+      ResolvedRef depResolved = resolveRef(stmt.dependingOn());
+      if (depResolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem depItem)
+          && depItem.javaType() == JavaTypeKind.BIG_DECIMAL) {
+        useImport(IMPORT_BIG_DECIMAL);
+        line(indent, "BigDecimal " + tmp + " = " + emitRead(stmt.dependingOn()) + ";");
+        line(
+            indent,
+            "if ("
+                + tmp
+                + ".compareTo(BigDecimal.ONE) >= 0 && "
+                + tmp
+                + ".compareTo(BigDecimal.valueOf("
+                + stmt.targets().size()
+                + "L)) <= 0) {");
+        line(indent + 1, "switch (" + tmp + ".intValue()) {");
+      } else {
+        line(indent, "long " + tmp + " = " + emitIntegerOperandAsLong(stmt.dependingOn()) + ";");
+        line(indent, "if (" + tmp + " >= 1L && " + tmp + " <= " + stmt.targets().size() + "L) {");
+        line(indent + 1, "switch ((int) " + tmp + ") {");
+      }
+      for (int i = 0; i < stmt.targets().size(); i++) {
+        ProcedureTable.ResolvedProcedure target = program.resolveProcedure(stmt.targets().get(i));
+        line(indent + 2, "case " + (i + 1) + " -> { return " + target.startPc() + "; }");
+      }
+      line(indent + 2, "default -> {}");
+      line(indent + 1, "}");
+      line(indent, "}");
+      return false;
+    }
+
+    // --- PERFORM ---
+
+    private record ExitPerformScan(boolean hasExit, boolean hasCycle) {}
+
+    private static ExitPerformScan scanInlinePerformExits(List<Statement> stmts) {
+      boolean[] flags = new boolean[2]; // [0] = hasExit, [1] = hasCycle
+      scanStatementsForExitPerform(stmts, flags);
+      return new ExitPerformScan(flags[0], flags[1]);
+    }
+
+    private static void scanStatementsForExitPerform(List<Statement> stmts, boolean[] flags) {
+      for (Statement s : stmts) {
+        switch (s) {
+          case ExitStmt exit -> {
+            if (exit.kind() == ExitKind.PERFORM) {
+              flags[0] = true;
+            } else if (exit.kind() == ExitKind.PERFORM_CYCLE) {
+              flags[1] = true;
+            }
+          }
+          case IfStmt ifStmt -> {
+            scanStatementsForExitPerform(ifStmt.thenBranch(), flags);
+            scanStatementsForExitPerform(ifStmt.elseBranch(), flags);
+          }
+          case EvaluateStmt evalStmt -> {
+            for (EvaluateStmt.WhenBranch branch : evalStmt.whenBranches()) {
+              scanStatementsForExitPerform(branch.body(), flags);
+            }
+            scanStatementsForExitPerform(evalStmt.whenOther(), flags);
+          }
+          case AddStmt add -> {
+            scanStatementsForExitPerform(add.onSizeError(), flags);
+            scanStatementsForExitPerform(add.notOnSizeError(), flags);
+          }
+          case SubtractStmt sub -> {
+            scanStatementsForExitPerform(sub.onSizeError(), flags);
+            scanStatementsForExitPerform(sub.notOnSizeError(), flags);
+          }
+          case MultiplyStmt mul -> {
+            scanStatementsForExitPerform(mul.onSizeError(), flags);
+            scanStatementsForExitPerform(mul.notOnSizeError(), flags);
+          }
+          case DivideStmt div -> {
+            scanStatementsForExitPerform(div.onSizeError(), flags);
+            scanStatementsForExitPerform(div.notOnSizeError(), flags);
+          }
+          case ComputeStmt comp -> {
+            scanStatementsForExitPerform(comp.onSizeError(), flags);
+            scanStatementsForExitPerform(comp.notOnSizeError(), flags);
+          }
+          // Do NOT descend into nested inline PERFORMs: their EXIT PERFORM targets themselves.
+          default -> {}
+        }
+      }
+    }
+
+    private boolean emitPerform(PerformStmt stmt, int indent) {
+      ExitPerformScan scan =
+          stmt.isInline()
+              ? scanInlinePerformExits(stmt.inlineBody())
+              : new ExitPerformScan(false, false);
+
+      return switch (stmt.loop()) {
+        case PerformStmt.PerformLoop.Once ignored -> {
+          if (!stmt.isInline()) {
+            emitOutOfLinePerformCall(stmt, indent);
+            yield false;
+          }
+          if (scan.hasExit() || scan.hasCycle()) {
+            String lbl = nextPerfLabel("_perf");
+            PerfFrame frame = new PerfFrame("break " + lbl + ";", "break " + lbl + ";");
+            perfFrames.push(frame);
+            boolean bodyTerm;
+            try {
+              line(indent, lbl + ": {");
+              bodyTerm = emitStatements(stmt.inlineBody(), indent + 1);
+              line(indent, "}");
+            } finally {
+              perfFrames.pop();
+            }
+            yield bodyTerm && !frame.emittedExit && !frame.emittedCycle;
+          }
+          yield emitStatements(stmt.inlineBody(), indent);
+        }
+        case PerformStmt.PerformLoop.Times(Operand count) -> {
+          String countVar = nextTemp();
+          String idxVar = nextTemp();
+          line(indent, "long " + countVar + " = " + emitIntegerOperandAsLong(count) + ";");
+          boolean labeled = scan.hasExit() || scan.hasCycle();
+          String lbl = labeled ? nextPerfLabel("_perf") : null;
+          String prefix = labeled ? lbl + ": " : "";
+          line(
+              indent,
+              prefix
+                  + "for (long "
+                  + idxVar
+                  + " = 0L; "
+                  + idxVar
+                  + " < "
+                  + countVar
+                  + "; "
+                  + idxVar
+                  + "++) {");
+          if (labeled) {
+            perfFrames.push(new PerfFrame("break " + lbl + ";", "continue " + lbl + ";"));
+          }
+          try {
+            emitPerformBody(stmt, indent + 1);
+          } finally {
+            if (labeled) {
+              perfFrames.pop();
+            }
+          }
+          line(indent, "}");
+          yield false;
+        }
+        case PerformStmt.PerformLoop.Until(boolean testAfter, Condition cond) -> {
+          if (!testAfter) {
+            boolean labeled = scan.hasExit() || scan.hasCycle();
+            String lbl = labeled ? nextPerfLabel("_perf") : null;
+            String prefix = labeled ? lbl + ": " : "";
+            line(indent, prefix + "while (true) {");
+            line(indent + 1, "if (" + emitCondition(cond) + ") {");
+            line(indent + 2, "break;");
+            line(indent + 1, "}");
+            if (labeled) {
+              perfFrames.push(new PerfFrame("break " + lbl + ";", "continue " + lbl + ";"));
+            }
+            try {
+              emitPerformBody(stmt, indent + 1);
+            } finally {
+              if (labeled) {
+                perfFrames.pop();
+              }
+            }
+            line(indent, "}");
+            yield false;
+          }
+          // TEST AFTER UNTIL: use while (true) with trailing condition check so unconditionally
+          // terminating bodies remain JLS 14.22 compliant.
+          String exitLbl = scan.hasExit() ? nextPerfLabel("_perf") : null;
+          String cycLbl = scan.hasCycle() ? nextPerfLabel("_perfCyc") : null;
+          String prefix = exitLbl != null ? exitLbl + ": " : "";
+          line(indent, prefix + "while (true) {");
+          PerfFrame frame =
+              (exitLbl != null || cycLbl != null)
+                  ? new PerfFrame(
+                      exitLbl != null ? "break " + exitLbl + ";" : null,
+                      cycLbl != null ? "break " + cycLbl + ";" : null)
+                  : null;
+          if (frame != null) {
+            perfFrames.push(frame);
+          }
+          boolean bodyTerm;
+          try {
+            if (cycLbl != null) {
+              line(indent + 1, cycLbl + ": {");
+              bodyTerm = emitPerformBody(stmt, indent + 2);
+              line(indent + 1, "}");
+            } else {
+              bodyTerm = emitPerformBody(stmt, indent + 1);
+            }
+          } finally {
+            if (frame != null) {
+              perfFrames.pop();
+            }
+          }
+          boolean emittedExit = frame != null && frame.emittedExit;
+          boolean emittedCycle = frame != null && frame.emittedCycle;
+          boolean loopTerminates;
+          if (!bodyTerm || emittedCycle) {
+            line(indent + 1, "if (" + emitCondition(cond) + ") {");
+            line(indent + 2, "break;");
+            line(indent + 1, "}");
+            loopTerminates = false;
+          } else {
+            loopTerminates = !emittedExit;
+          }
+          line(indent, "}");
+          yield loopTerminates;
+        }
+        case PerformStmt.PerformLoop.Varying(
+                boolean testAfter,
+                List<PerformStmt.VaryingClause> clauses) -> {
+          String exitLbl = scan.hasExit() ? nextPerfLabel("_perf") : null;
+          String cycLbl = scan.hasCycle() ? nextPerfLabel("_perfCyc") : null;
+          PerfFrame frame =
+              (exitLbl != null || cycLbl != null)
+                  ? new PerfFrame(
+                      exitLbl != null ? "break " + exitLbl + ";" : null,
+                      cycLbl != null ? "break " + cycLbl + ";" : null)
+                  : null;
+          if (frame != null) {
+            perfFrames.push(frame);
+          }
+          boolean term;
+          try {
+            term = emitVaryingLevel(stmt, clauses, 0, testAfter, exitLbl, cycLbl, frame, indent);
+          } finally {
+            if (frame != null) {
+              perfFrames.pop();
+            }
+          }
+          yield term && !(frame != null && frame.emittedExit);
+        }
+      };
+    }
+
+    private boolean emitVaryingLevel(
+        PerformStmt stmt,
+        List<PerformStmt.VaryingClause> clauses,
+        int index,
+        boolean testAfter,
+        String exitLbl,
+        String cycLbl,
+        PerfFrame frame,
+        int indent) {
+      PerformStmt.VaryingClause clause = clauses.get(index);
+      if (testAfter) {
+        emitVaryingSet(clause.target(), clause.from(), indent);
+      } else if (index == 0) {
+        // ANSI COBOL-85 Figure 12 (TEST BEFORE): initialize all VARYING/AFTER counters up front.
+        for (PerformStmt.VaryingClause c : clauses) {
+          emitVaryingSet(c.target(), c.from(), indent);
+        }
+      }
+      String prefix = (index == 0 && exitLbl != null) ? exitLbl + ": " : "";
+      if (!testAfter) {
+        line(indent, prefix + "while (true) {");
+        line(indent + 1, "if (" + emitCondition(clause.until()) + ") {");
+        line(indent + 2, "break;");
+        line(indent + 1, "}");
+        if (index + 1 < clauses.size()) {
+          emitVaryingLevel(stmt, clauses, index + 1, false, exitLbl, cycLbl, frame, indent + 1);
+          emitVaryingAugment(clause.target(), clause.by(), indent + 1);
+          for (int r = index + 1; r < clauses.size(); r++) {
+            PerformStmt.VaryingClause inner = clauses.get(r);
+            emitVaryingSet(inner.target(), inner.from(), indent + 1);
+          }
+        } else {
+          boolean bodyTerm;
+          if (cycLbl != null) {
+            line(indent + 1, cycLbl + ": {");
+            bodyTerm = emitPerformBody(stmt, indent + 2);
+            line(indent + 1, "}");
+          } else {
+            bodyTerm = emitPerformBody(stmt, indent + 1);
+          }
+          if (!bodyTerm || (frame != null && frame.emittedCycle)) {
+            emitVaryingAugment(clause.target(), clause.by(), indent + 1);
+          }
+        }
+        line(indent, "}");
+        return false;
+      }
+
+      // ANSI COBOL-85 TEST AFTER: check UNTIL before augmenting so final value is not over-stepped.
+      line(indent, prefix + "while (true) {");
+      boolean innerTerm;
+      if (index + 1 < clauses.size()) {
+        innerTerm =
+            emitVaryingLevel(stmt, clauses, index + 1, true, exitLbl, cycLbl, frame, indent + 1);
+      } else {
+        boolean bodyTerm;
+        if (cycLbl != null) {
+          line(indent + 1, cycLbl + ": {");
+          bodyTerm = emitPerformBody(stmt, indent + 2);
+          line(indent + 1, "}");
+        } else {
+          bodyTerm = emitPerformBody(stmt, indent + 1);
+        }
+        innerTerm = bodyTerm && !(frame != null && frame.emittedCycle);
+      }
+      if (!innerTerm) {
+        line(indent + 1, "if (" + emitCondition(clause.until()) + ") {");
+        line(indent + 2, "break;");
+        line(indent + 1, "}");
+        emitVaryingAugment(clause.target(), clause.by(), indent + 1);
+        line(indent, "}");
+        return false;
+      }
+      line(indent, "}");
+      return true;
+    }
+
+    private void emitVaryingSet(IdentifierRef targetRef, Operand from, int indent) {
+      ResolvedRef targetResolved = resolveRef(targetRef);
+      if (targetResolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+        line(indent, idx.javaFieldName() + " = (int) (" + emitIntegerOperandAsLong(from) + ");");
+        return;
+      }
+      ResolvedDataItem target = ((ResolvedRef.DataItemRef) targetResolved).item();
+      if (target.isFloatingPoint()) {
+        assignFromDouble(targetRef, target, toDoubleExpr(from), false, null, false, indent);
+      } else {
+        assignFromBigDecimal(targetRef, target, toBigDecimalExpr(from), false, null, false, indent);
+      }
+    }
+
+    private void emitVaryingAugment(IdentifierRef targetRef, Operand by, int indent) {
+      ResolvedRef targetResolved = resolveRef(targetRef);
+      if (targetResolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+        line(indent, idx.javaFieldName() + " += (int) (" + emitIntegerOperandAsLong(by) + ");");
+        return;
+      }
+      ResolvedDataItem target = ((ResolvedRef.DataItemRef) targetResolved).item();
+      if (target.isFloatingPoint()) {
+        String cur = toDoubleExpr(targetRef);
+        String step = toDoubleExpr(by);
+        assignFromDouble(
+            targetRef, target, "(" + cur + " + " + step + ")", false, null, false, indent);
+      } else {
+        String cur = toBigDecimalExpr(targetRef);
+        String step = toBigDecimalExpr(by);
+        assignFromBigDecimal(
+            targetRef, target, cur + ".add(" + step + ")", false, null, false, indent);
+      }
+    }
+
+    private boolean emitPerformBody(PerformStmt stmt, int indent) {
+      if (stmt.isInline()) {
+        return emitStatements(stmt.inlineBody(), indent);
+      }
+      emitOutOfLinePerformCall(stmt, indent);
+      return false;
+    }
+
+    private void emitOutOfLinePerformCall(PerformStmt stmt, int indent) {
+      ProcedureTable.ResolvedProcedure startProc = program.resolveProcedure(stmt.target());
+      int startPc = startProc.startPc();
+      int endPc =
+          stmt.thruTarget() != null
+              ? program.resolveProcedure(stmt.thruTarget()).endPc()
+              : startProc.endPc();
+      if (mode == ControlFlowMode.DISPATCHER) {
+        line(indent, "if (_cblExec(" + startPc + ", " + endPc + ") == _STOP) {");
+        line(indent + 1, "return _STOP;");
+        line(indent, "}");
+        return;
+      }
+      emitStructuredCallRange(startPc, endPc, indent);
+    }
+
+    // --- EVALUATE ---
+
+    private sealed interface EvalSnap
+        permits EvalSnap.ConstBool,
+            EvalSnap.BoolVar,
+            EvalSnap.ZeroConst,
+            EvalSnap.LongVar,
+            EvalSnap.DoubleVar,
+            EvalSnap.BigDecimalVar,
+            EvalSnap.StringVar {
+      record ConstBool(boolean value) implements EvalSnap {}
+
+      record BoolVar(String varName) implements EvalSnap {}
+
+      record ZeroConst() implements EvalSnap {}
+
+      record LongVar(String varName) implements EvalSnap {}
+
+      record DoubleVar(String varName) implements EvalSnap {}
+
+      record BigDecimalVar(String varName) implements EvalSnap {}
+
+      record StringVar(String varName, int width) implements EvalSnap {}
+    }
+
+    private boolean emitEvaluate(EvaluateStmt stmt, int indent) {
+      if (stmt.whenBranches().isEmpty()) {
+        return emitStatements(stmt.whenOther(), indent);
+      }
+
+      List<EvaluateStmt.EvaluateSubject> subjects = stmt.subjects();
+      List<EvalSnap> snaps = new ArrayList<>(subjects.size());
+      for (int i = 0; i < subjects.size(); i++) {
+        EvaluateStmt.EvaluateSubject subj = subjects.get(i);
+        boolean allAny = isEvaluateColumnAllAny(stmt.whenBranches(), i);
+        snaps.add(emitEvaluateSubjectSnapshot(subj, allAny, indent));
+      }
+
+      boolean allWhenTerminated = true;
+      for (int b = 0; b < stmt.whenBranches().size(); b++) {
+        EvaluateStmt.WhenBranch branch = stmt.whenBranches().get(b);
+        String cond = emitWhenBranchCondition(branch, snaps);
+        String header = (b == 0 ? "if (" : "} else if (") + cond + ") {";
+        line(indent, header);
+        boolean branchTerm = emitStatements(branch.body(), indent + 1);
+        allWhenTerminated &= branchTerm;
+      }
+
+      boolean whenOtherTerminated = false;
+      if (!stmt.whenOther().isEmpty()) {
+        line(indent, "} else {");
+        whenOtherTerminated = emitStatements(stmt.whenOther(), indent + 1);
+      }
+      line(indent, "}");
+      return allWhenTerminated && whenOtherTerminated;
+    }
+
+    private static boolean isEvaluateColumnAllAny(
+        List<EvaluateStmt.WhenBranch> branches, int colIndex) {
+      for (EvaluateStmt.WhenBranch branch : branches) {
+        for (List<EvaluateStmt.EvaluateObject> tuple : branch.tuples()) {
+          if (colIndex < tuple.size()
+              && !(tuple.get(colIndex) instanceof EvaluateStmt.EvaluateObject.Any)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    private EvalSnap emitEvaluateSubjectSnapshot(
+        EvaluateStmt.EvaluateSubject subj, boolean allAny, int indent) {
+      return switch (subj) {
+        case EvaluateStmt.EvaluateSubject.True ignored -> new EvalSnap.ConstBool(true);
+        case EvaluateStmt.EvaluateSubject.False ignored -> new EvalSnap.ConstBool(false);
+        case EvaluateStmt.EvaluateSubject.ConditionSubject(Condition cond, var ignored) -> {
+          if (allAny) {
+            yield new EvalSnap.ConstBool(true);
+          }
+          String tmp = nextTemp();
+          line(indent, "boolean " + tmp + " = " + emitCondition(cond) + ";");
+          yield new EvalSnap.BoolVar(tmp);
+        }
+        case EvaluateStmt.EvaluateSubject.ExprSubject(Expr expr, var ignored) -> {
+          if (allAny) {
+            yield new EvalSnap.ConstBool(true);
+          }
+          if (expr instanceof OperandExpr(IdentifierRef ref, var ignored2)
+              && resolveRef(ref) instanceof ResolvedRef.ConditionNameRef) {
+            String tmp = nextTemp();
+            line(
+                indent,
+                "boolean "
+                    + tmp
+                    + " = "
+                    + emitCondition(new ConditionNameCondition(ref, ref.span()))
+                    + ";");
+            yield new EvalSnap.BoolVar(tmp);
+          }
+          if (expr
+                  instanceof
+                  OperandExpr(FigurativeLiteral(FigurativeKind kind, var ignored3), var ignored2)
+              && kind == FigurativeKind.ZERO) {
+            yield new EvalSnap.ZeroConst();
+          }
+          if (isNumericOrZero(expr)) {
+            if (exprContainsFloatingPoint(expr)) {
+              String tmp = nextTemp();
+              line(indent, "double " + tmp + " = " + emitDoubleExpr(expr) + ";");
+              yield new EvalSnap.DoubleVar(tmp);
+            }
+            String exactLong = tryEmitExactLong(expr);
+            if (exactLong != null) {
+              String tmp = nextTemp();
+              line(indent, "long " + tmp + " = " + exactLong + ";");
+              yield new EvalSnap.LongVar(tmp);
+            }
+            useImport(IMPORT_BIG_DECIMAL);
+            String tmp = nextTemp();
+            line(indent, "BigDecimal " + tmp + " = " + emitBigDecimalExpr(expr) + ";");
+            yield new EvalSnap.BigDecimalVar(tmp);
+          }
+          int width = inferAlphaSubjectWidth(expr);
+          String tmp = nextTemp();
+          line(indent, "String " + tmp + " = " + emitAlphaEvalOperand(expr, width) + ";");
+          yield new EvalSnap.StringVar(tmp, width);
+        }
+      };
+    }
+
+    private int inferAlphaSubjectWidth(Expr expr) {
+      if (expr instanceof OperandExpr opExpr) {
+        if (opExpr.operand() instanceof IdentifierRef ref) {
+          return resolve(ref).length();
+        }
+        if (opExpr.operand() instanceof StringLiteral str) {
+          return Math.max(1, str.value().length());
+        }
+      }
+      return 1;
+    }
+
+    private String emitWhenBranchCondition(EvaluateStmt.WhenBranch branch, List<EvalSnap> snaps) {
+      List<String> tupleExprs = new ArrayList<>(branch.tuples().size());
+      for (List<EvaluateStmt.EvaluateObject> tuple : branch.tuples()) {
+        List<String> preds = new ArrayList<>(tuple.size());
+        for (int i = 0; i < tuple.size(); i++) {
+          EvaluateStmt.EvaluateObject obj = tuple.get(i);
+          if (obj instanceof EvaluateStmt.EvaluateObject.Any) {
+            continue;
+          }
+          preds.add(emitEvaluateObjectMatch(obj, snaps.get(i)));
+        }
+        if (preds.isEmpty()) {
+          tupleExprs.add("true");
+        } else if (preds.size() == 1) {
+          tupleExprs.add(preds.get(0));
+        } else {
+          tupleExprs.add("(" + String.join(" && ", preds) + ")");
+        }
+      }
+      if (tupleExprs.size() == 1) {
+        return tupleExprs.get(0);
+      }
+      return String.join(" || ", tupleExprs);
+    }
+
+    private String emitEvaluateObjectMatch(EvaluateStmt.EvaluateObject obj, EvalSnap snap) {
+      return switch (obj) {
+        case EvaluateStmt.EvaluateObject.Any ignored -> "true";
+        case EvaluateStmt.EvaluateObject.True ignored -> emitBoolMatch(snap, true);
+        case EvaluateStmt.EvaluateObject.False ignored -> emitBoolMatch(snap, false);
+        case EvaluateStmt.EvaluateObject.ConditionObj(Condition cond, var ignored) ->
+            emitBoolExprMatch(snap, emitCondition(cond));
+        case EvaluateStmt.EvaluateObject.ExprObj(
+                boolean negated,
+                Expr low,
+                Expr high,
+                var ignored) -> {
+          if (snap instanceof EvalSnap.ConstBool || snap instanceof EvalSnap.BoolVar) {
+            IdentifierRef ref = (IdentifierRef) ((OperandExpr) low).operand();
+            String condExpr = emitCondition(new ConditionNameCondition(ref, ref.span()));
+            if (negated) {
+              condExpr = "(!" + condExpr + ")";
+            }
+            yield emitBoolExprMatch(snap, condExpr);
+          }
+          if (snap instanceof EvalSnap.StringVar(String varName, int width)) {
+            useHelper(Helper.CMP_ALPHA);
+            String lowStr = emitAlphaEvalOperand(low, width);
+            if (high == null) {
+              yield "(_cblCmpAlpha("
+                  + varName
+                  + ", "
+                  + lowStr
+                  + ") "
+                  + (negated ? "!= 0)" : "== 0)");
+            }
+            String highStr = emitAlphaEvalOperand(high, width);
+            String inRange =
+                "(_cblCmpAlpha("
+                    + varName
+                    + ", "
+                    + lowStr
+                    + ") >= 0 && _cblCmpAlpha("
+                    + varName
+                    + ", "
+                    + highStr
+                    + ") <= 0)";
+            yield negated ? "(!" + inRange + ")" : inRange;
+          }
+          if (snap instanceof EvalSnap.ZeroConst) {
+            boolean numericObj = isNumericOrZero(low) && (high == null || isNumericOrZero(high));
+            if (numericObj) {
+              if (high == null) {
+                String eq = emitNumericSnapCompare(snap, ComparisonOp.EQ, low);
+                yield negated ? "(!" + eq + ")" : eq;
+              }
+              String ge = emitNumericSnapCompare(snap, ComparisonOp.GE, low);
+              String le = emitNumericSnapCompare(snap, ComparisonOp.LE, high);
+              String inRange = "(" + ge + " && " + le + ")";
+              yield negated ? "(!" + inRange + ")" : inRange;
+            }
+            useHelper(Helper.CMP_ALPHA);
+            int lowWidth = inferAlphaSubjectWidth(low);
+            String zeroLow = CodegenHelpers.repeatedCharExpr('0', lowWidth);
+            String lowStr = emitAlphaEvalOperand(low, lowWidth);
+            if (high == null) {
+              yield "(_cblCmpAlpha("
+                  + zeroLow
+                  + ", "
+                  + lowStr
+                  + ") "
+                  + (negated ? "!= 0)" : "== 0)");
+            }
+            int highWidth = inferAlphaSubjectWidth(high);
+            String zeroHigh = CodegenHelpers.repeatedCharExpr('0', highWidth);
+            String highStr = emitAlphaEvalOperand(high, highWidth);
+            String inRange =
+                "(_cblCmpAlpha("
+                    + zeroLow
+                    + ", "
+                    + lowStr
+                    + ") >= 0 && _cblCmpAlpha("
+                    + zeroHigh
+                    + ", "
+                    + highStr
+                    + ") <= 0)";
+            yield negated ? "(!" + inRange + ")" : inRange;
+          }
+          // Numeric snapshot comparison
+          if (high == null) {
+            String eq = emitNumericSnapCompare(snap, ComparisonOp.EQ, low);
+            yield negated ? "(!" + eq + ")" : eq;
+          }
+          String ge = emitNumericSnapCompare(snap, ComparisonOp.GE, low);
+          String le = emitNumericSnapCompare(snap, ComparisonOp.LE, high);
+          String inRange = "(" + ge + " && " + le + ")";
+          yield negated ? "(!" + inRange + ")" : inRange;
+        }
+      };
+    }
+
+    private static String emitBoolMatch(EvalSnap snap, boolean expected) {
+      if (snap instanceof EvalSnap.ConstBool(boolean val)) {
+        return val == expected ? "true" : "false";
+      }
+      String varName = ((EvalSnap.BoolVar) snap).varName();
+      return expected ? varName : "(!" + varName + ")";
+    }
+
+    private static String emitBoolExprMatch(EvalSnap snap, String condExpr) {
+      if (snap instanceof EvalSnap.ConstBool(boolean val)) {
+        return val ? "(" + condExpr + ")" : "(!(" + condExpr + "))";
+      }
+      String varName = ((EvalSnap.BoolVar) snap).varName();
+      return "(" + varName + " == (" + condExpr + "))";
+    }
+
+    private String emitNumericSnapCompare(EvalSnap snap, ComparisonOp op, Expr rhs) {
+      String opSym = opSymbol(op);
+      return switch (snap) {
+        case EvalSnap.ZeroConst ignored -> {
+          if (exprContainsFloatingPoint(rhs)) {
+            yield "(0.0d " + opSym + " " + emitDoubleExpr(rhs) + ")";
+          }
+          String rhsLong = tryEmitExactLong(rhs);
+          if (rhsLong != null) {
+            yield "(0L " + opSym + " " + rhsLong + ")";
+          }
+          useImport(IMPORT_BIG_DECIMAL);
+          yield "(BigDecimal.ZERO.compareTo(" + emitBigDecimalExpr(rhs) + ") " + opSym + " 0)";
+        }
+        case EvalSnap.DoubleVar(String v) ->
+            "(" + v + " " + opSym + " " + emitDoubleExpr(rhs) + ")";
+        case EvalSnap.LongVar(String v) -> {
+          if (exprContainsFloatingPoint(rhs)) {
+            yield "(((double) " + v + ") " + opSym + " " + emitDoubleExpr(rhs) + ")";
+          }
+          String rhsLong = tryEmitExactLong(rhs);
+          if (rhsLong != null) {
+            yield "(" + v + " " + opSym + " " + rhsLong + ")";
+          }
+          useImport(IMPORT_BIG_DECIMAL);
+          yield "(BigDecimal.valueOf("
+              + v
+              + ").compareTo("
+              + emitBigDecimalExpr(rhs)
+              + ") "
+              + opSym
+              + " 0)";
+        }
+        case EvalSnap.BigDecimalVar(String v) -> {
+          if (exprContainsFloatingPoint(rhs)) {
+            yield "(" + v + ".doubleValue() " + opSym + " " + emitDoubleExpr(rhs) + ")";
+          }
+          yield "(" + v + ".compareTo(" + emitBigDecimalExpr(rhs) + ") " + opSym + " 0)";
+        }
+        default -> throw new IllegalStateException("Expected numeric snapshot: " + snap);
+      };
+    }
+
+    private String emitAlphaEvalOperand(Expr expr, int subjectWidth) {
+      Operand op = ((OperandExpr) expr).operand();
+      return switch (op) {
+        case IdentifierRef ref -> emitRead(ref);
+        case StringLiteral str -> CodegenHelpers.escapeJavaString(str.value());
+        case FigurativeLiteral fig ->
+            fig.kind() == FigurativeKind.SPACE
+                ? "\"\""
+                : CodegenHelpers.repeatedCharExpr('0', Math.max(1, subjectWidth));
+        case NumericLiteral ignored ->
+            throw new IllegalArgumentException(
+                "Numeric literal cannot be compared alphanumerically in EVALUATE");
       };
     }
 

@@ -265,14 +265,14 @@ class Tier4RealWorldScenariosTest {
             minimalProgram("WF-CALL", areaB("CALL \"SUB\"."), areaB("STOP RUN.")));
     assertSourceErrorOnBuildAndRun(deferredCall, tmp.resolve("wf5"));
 
-    Path deferredPerform =
+    Path deferredInspect =
         writeCobol(
             tmp.resolve("err"),
-            "wf_perform.cbl",
+            "wf_inspect.cbl",
             minimalProgram(
-                "WF-PERFORM",
-                areaB("PERFORM 2 TIMES DISPLAY \"X\" END-PERFORM."),
+                "WF-INSPECT",
+                areaB("INSPECT WS-X TALLYING WS-N FOR ALL \"A\"."),
                 areaB("STOP RUN.")));
-    assertSourceErrorOnBuildAndRun(deferredPerform, tmp.resolve("wf6"));
+    assertSourceErrorOnBuildAndRun(deferredInspect, tmp.resolve("wf6"));
   }
 }

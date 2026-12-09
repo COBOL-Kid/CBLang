@@ -1775,14 +1775,6 @@ class Tier2BoundaryAndErrorTest {
   static Stream<Arguments> a14DeferredNonGoalCases() {
     return Stream.of(
         Arguments.of(
-            "perform_statement",
-            minimalProgram(
-                "NG-PERFORM",
-                areaB("PERFORM 3 TIMES"),
-                areaB("    DISPLAY \"X\""),
-                areaB("END-PERFORM."),
-                areaB("STOP RUN."))),
-        Arguments.of(
             "file_section",
             lines(
                 areaA("IDENTIFICATION DIVISION."),
@@ -1790,17 +1782,6 @@ class Tier2BoundaryAndErrorTest {
                 areaA("DATA DIVISION."),
                 areaA("FILE SECTION."),
                 areaA("PROCEDURE DIVISION."),
-                areaB("STOP RUN."))),
-        Arguments.of(
-            "go_to_statement",
-            minimalProgram("NG-GOTO", areaB("GO TO DONE-PARA."), areaB("STOP RUN."))),
-        Arguments.of(
-            "evaluate_statement",
-            programWithData(
-                "NG-EVAL",
-                List.of(areaA("01 WS-N PIC 9 VALUE 1.")),
-                List.of(
-                    areaB("EVALUATE WS-N WHEN 1 DISPLAY \"ONE\" END-EVALUATE."),
-                    areaB("STOP RUN.")))));
+                areaB("STOP RUN."))));
   }
 }

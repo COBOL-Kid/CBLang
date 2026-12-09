@@ -1316,33 +1316,27 @@ class ParserTest {
                 areaB("STOP RUN.")),
             bag);
 
-    assertTrue(hasErrorContaining(bag, "Sections in PROCEDURE DIVISION are not supported"));
-    assertTrue(hasErrorContaining(bag, "Paragraphs in PROCEDURE DIVISION are not supported"));
-    assertTrue(hasErrorContaining(bag, "'PERFORM' is not supported"));
-    assertTrue(hasErrorContaining(bag, "'GO TO' is not supported"));
-    assertTrue(hasErrorContaining(bag, "'EVALUATE' is not supported"));
     assertTrue(hasErrorContaining(bag, "'NEXT SENTENCE' is not supported"));
+    assertEquals(1, p.sections().size());
+    assertEquals("MAIN-SEC", p.sections().get(0).name());
+    assertEquals(1, p.sections().get(0).paragraphs().size());
+    List<Statement> paraStmts = p.sections().get(0).paragraphs().get(0).statements();
+    assertInstanceOf(DisplayStmt.class, paraStmts.get(paraStmts.size() - 2));
+    assertInstanceOf(StopRunStmt.class, paraStmts.get(paraStmts.size() - 1));
 
-    // Valid trailing statements recovered cleanly
-    Statement last = p.statements().get(p.statements().size() - 1);
-    Statement secondLast = p.statements().get(p.statements().size() - 2);
-    assertInstanceOf(DisplayStmt.class, secondLast);
-    assertInstanceOf(StopRunStmt.class, last);
-
-    // Trailing GO TO still reports exact Phase 2 diagnostics
-    List<List<String>> trailingPhase2 =
+    // Trailing GO TO after operand/target lists parses cleanly without swallowing GO as operand
+    List<String> trailingGoTo =
         List.of(
-            List.of("DISPLAY A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
-            List.of("MOVE 1 TO A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
-            List.of("MOVE 1 TO GO GO TO DONE.", "'GO TO' is not supported in Phase 1"),
-            List.of("ADD 1 TO A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
-            List.of("IF A = 1 GO TO DONE END-IF.", "'GO TO' is not supported in Phase 1"));
-    for (List<String> entry : trailingPhase2) {
-      DiagnosticBag p2Bag = new DiagnosticBag();
-      parseProcedure(areaB(entry.get(0)), p2Bag);
-      assertTrue(
-          hasErrorContaining(p2Bag, entry.get(1)),
-          "Expected '" + entry.get(1) + "' for: " + entry.get(0) + ", got: " + p2Bag.errors());
+            "DISPLAY A GO TO DONE.",
+            "MOVE 1 TO A GO TO DONE.",
+            "MOVE 1 TO GO GO TO DONE.",
+            "ADD 1 TO A GO TO DONE.",
+            "IF A = 1 GO TO DONE END-IF.");
+    for (String sentence : trailingGoTo) {
+      DiagnosticBag goBag = new DiagnosticBag();
+      parseProcedure(areaB(sentence), goBag);
+      assertFalse(
+          goBag.hasErrors(), "Expected no errors for: " + sentence + ", got: " + goBag.errors());
     }
 
     // Valid Phase 1 variables named ON, SIZE, ERROR, GO, NEXT must not trigger false Phase 2 errors
@@ -2111,5 +2105,167 @@ class ParserTest {
           hasErrorContaining(subBag, "multiple subscript lists"),
           "Expected multiple subscript lists error for: " + badSub + ", got: " + subBag.errors());
     }
+  }
+
+  @Test
+  void parsesMilestone24ParagraphsSectionsPerformEvaluateGoToAndExit() {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-PARSE.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-N PIC 9(2) VALUE 3.",
+            "01 WS-G.",
+            "   05 WS-C PIC 9(2) VALUE 2.",
+            "   05 WS-ARR PIC 9(2) OCCURS 3 TIMES.",
+            "PROCEDURE DIVISION.",
+            "DISPLAY \"LEAD\".",
+            "100.",
+            "PERFORM 5 TIMES DISPLAY \"A\" END-PERFORM.",
+            "PERFORM WS-N TIMES DISPLAY \"B\" END-PERFORM.",
+            "PERFORM WS-C OF WS-G TIMES DISPLAY \"C\" END-PERFORM.",
+            "PERFORM WS-ARR(1) TIMES DISPLAY \"D\" END-PERFORM.",
+            "PERFORM 200 2 TIMES.",
+            "PERFORM 200-PARA OF SEC-1 THRU 300-PARA OF SEC-1.",
+            "PERFORM WITH TEST AFTER VARYING WS-N FROM 1 BY 1 UNTIL WS-N > 2",
+            "   AFTER WS-C FROM 1 BY 1 UNTIL WS-C > 2",
+            "   EXIT PERFORM CYCLE",
+            "   EXIT PERFORM",
+            "END-PERFORM.",
+            "EVALUATE WS-N ALSO TRUE",
+            "   WHEN 1 THRU 2 ALSO WS-C = 2",
+            "   WHEN NOT 5 ALSO ANY",
+            "      IF WS-N = 1 DISPLAY \"UNCLOSED-IF\"",
+            "   WHEN OTHER",
+            "      CONTINUE",
+            "END-EVALUATE.",
+            "GO TO 200.",
+            "GO TO 100 200 DEPENDING ON WS-N.",
+            "EXIT PARAGRAPH.",
+            "200.",
+            "EXIT.",
+            "SEC-1 SECTION.",
+            "DISPLAY \"SEC-LEAD\".",
+            "200-PARA.",
+            "EXIT SECTION.",
+            "300-PARA.",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program p =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m24_parse.cbl", src, SourceFormat.FIXED, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    assertFalse(bag.hasWarnings(), () -> "Unexpected warnings in free format: " + bag.warnings());
+    assertEquals(1, p.statements().size());
+    assertEquals(2, p.paragraphs().size());
+    assertEquals("100", p.paragraphs().get(0).name());
+    assertEquals("200", p.paragraphs().get(1).name());
+    assertEquals(1, p.sections().size());
+    assertEquals("SEC-1", p.sections().get(0).name());
+    assertEquals(1, p.sections().get(0).leadingStatements().size());
+    assertEquals(2, p.sections().get(0).paragraphs().size());
+
+    List<Statement> stmts100 = p.paragraphs().get(0).statements();
+    assertEquals(11, stmts100.size());
+    assertTrue(assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(0)).isInline());
+    assertTrue(assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(1)).isInline());
+    assertTrue(assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(2)).isInline());
+    assertTrue(assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(3)).isInline());
+    dev.cblang.ast.PerformStmt oolTimes =
+        assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(4));
+    assertFalse(oolTimes.isInline());
+    assertEquals("200", oolTimes.target().name());
+    assertInstanceOf(dev.cblang.ast.PerformStmt.PerformLoop.Times.class, oolTimes.loop());
+    dev.cblang.ast.PerformStmt oolThru =
+        assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(5));
+    assertEquals("SEC-1", oolThru.target().sectionQualifier());
+    assertEquals("300-PARA", oolThru.thruTarget().name());
+    dev.cblang.ast.EvaluateStmt eval =
+        assertInstanceOf(dev.cblang.ast.EvaluateStmt.class, stmts100.get(7));
+    assertEquals(2, eval.subjects().size());
+    assertEquals(1, eval.whenBranches().size());
+    assertEquals(2, eval.whenBranches().get(0).tuples().size());
+    assertEquals(1, eval.whenBranches().get(0).body().size());
+    assertInstanceOf(IfStmt.class, eval.whenBranches().get(0).body().get(0));
+    assertEquals(1, eval.whenOther().size());
+
+    // Fixed-format Area A warning for paragraph in Area B, and stray WHEN/END-PERFORM recovery
+    DiagnosticBag warnBag = new DiagnosticBag();
+    parseProcedure(
+        fixedLines(
+            areaB("BAD-AREA-PARA."), areaB("END-PERFORM."), areaB("WHEN 1."), areaB("STOP RUN.")),
+        warnBag);
+    assertTrue(warnBag.hasWarnings());
+    assertTrue(hasErrorContaining(warnBag, "Unexpected 'END-PERFORM' without matching 'PERFORM'"));
+    assertTrue(hasErrorContaining(warnBag, "Unexpected 'WHEN' without matching 'EVALUATE'"));
+  }
+
+  @Test
+  void parsesSubscriptedQualifiedInlinePerformTimesAndRejectsWhenAfterWhenOther() {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-REG-PARSE.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-REC.",
+            "   05 WS-N PIC 9 OCCURS 2 TIMES.",
+            "PROCEDURE DIVISION.",
+            "PERFORM WS-N(1) OF WS-REC TIMES",
+            "   DISPLAY \"OK\"",
+            "END-PERFORM.",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program p =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m24_reg.cbl", src, SourceFormat.FIXED, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    dev.cblang.ast.PerformStmt perf =
+        assertInstanceOf(dev.cblang.ast.PerformStmt.class, p.statements().get(0));
+    assertTrue(perf.isInline());
+    dev.cblang.ast.PerformStmt.PerformLoop.Times times =
+        assertInstanceOf(dev.cblang.ast.PerformStmt.PerformLoop.Times.class, perf.loop());
+    IdentifierRef ref = assertInstanceOf(IdentifierRef.class, times.count());
+    assertEquals("WS-N", ref.name());
+    assertEquals(List.of("WS-REC"), ref.qualifiers());
+    assertEquals(1, ref.subscripts().size());
+
+    // WHEN after WHEN OTHER must report a clear parse error
+    String badEval =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-WHEN-OTHER-ORDER.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-A PIC 9 VALUE 1.",
+            "PROCEDURE DIVISION.",
+            "EVALUATE WS-A",
+            "   WHEN OTHER",
+            "      DISPLAY \"OTHER\"",
+            "   WHEN 1",
+            "      DISPLAY \"ONE\"",
+            "END-EVALUATE.",
+            "STOP RUN.");
+    DiagnosticBag errBag = new DiagnosticBag();
+    Parser.parse(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "m24_when_order.cbl", badEval, SourceFormat.FIXED, errBag),
+            errBag),
+        errBag);
+    assertTrue(
+        hasErrorContaining(errBag, "'WHEN OTHER' must be the last WHEN clause in EVALUATE"),
+        () -> "Expected WHEN OTHER ordering error, got: " + errBag.errors());
   }
 }

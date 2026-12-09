@@ -755,6 +755,28 @@ final class CodegenHelpers {
                     bits >>>= 8;
                 }
             }
+        """),
+    STOP_RUN_EXC(
+        List.of(),
+        """
+            private static final class _CblStopRun extends java.lang.RuntimeException {
+                private static final long serialVersionUID = 1L;
+                static final _CblStopRun INSTANCE = new _CblStopRun();
+                private _CblStopRun() {
+                    super(null, null, false, false);
+                }
+            }
+        """),
+    EXIT_SECTION_EXC(
+        List.of(),
+        """
+            private static final class _CblExitSection extends java.lang.RuntimeException {
+                private static final long serialVersionUID = 1L;
+                static final _CblExitSection INSTANCE = new _CblExitSection();
+                private _CblExitSection() {
+                    super(null, null, false, false);
+                }
+            }
         """);
 
     final List<String> requiredImports;

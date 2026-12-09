@@ -471,6 +471,23 @@ class AstModelTest {
             new AcceptStmt(b, AcceptSource.DATE_YYYYMMDD, SPAN),
             new SetStmt.ToTrue(List.of(a), SPAN),
             new InitializeStmt(List.of(a), List.of(), SPAN),
+            new PerformStmt(
+                new ProcedureRef("P1", SPAN),
+                null,
+                new PerformStmt.PerformLoop.Once(),
+                List.of(),
+                SPAN),
+            new GoToStmt(List.of(new ProcedureRef("P1", SPAN)), null, SPAN),
+            new ExitStmt(ExitKind.PARAGRAPH_NOP, SPAN),
+            new EvaluateStmt(
+                List.of(new EvaluateStmt.EvaluateSubject.True(SPAN)),
+                List.of(
+                    new EvaluateStmt.WhenBranch(
+                        List.of(List.of(new EvaluateStmt.EvaluateObject.Any(SPAN))),
+                        List.of(new ContinueStmt(SPAN)),
+                        SPAN)),
+                List.of(),
+                SPAN),
             new StopRunStmt(SPAN));
 
     Program program = new Program("ALL-STMTS", SPAN, items, statements, SPAN);
@@ -494,6 +511,10 @@ class AstModelTest {
                 case AcceptStmt ac -> "ACCEPT_" + ac.source();
                 case SetStmt set -> "SET";
                 case InitializeStmt init -> "INITIALIZE";
+                case PerformStmt perf -> "PERFORM";
+                case GoToStmt gt -> "GO_TO";
+                case ExitStmt ex -> "EXIT";
+                case EvaluateStmt ev -> "EVALUATE";
                 case StopRunStmt s -> "STOP_RUN";
               };
             })
@@ -520,6 +541,10 @@ class AstModelTest {
             "ACCEPT_DATE_YYYYMMDD",
             "SET",
             "INITIALIZE",
+            "PERFORM",
+            "GO_TO",
+            "EXIT",
+            "EVALUATE",
             "STOP_RUN"),
         kinds);
   }
