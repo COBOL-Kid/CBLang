@@ -41,13 +41,34 @@ public final class ProgramRunner {
       throws IOException {
     Objects.requireNonNull(out, "out");
     Objects.requireNonNull(err, "err");
-    return runStreaming(classesDir, className, out, err);
+    return runStreaming(classesDir, className, null, out, err);
+  }
+
+  public static int run(
+      Path classesDir, String className, String stdin, OutputStream out, OutputStream err)
+      throws IOException {
+    Objects.requireNonNull(stdin, "stdin");
+    Objects.requireNonNull(out, "out");
+    Objects.requireNonNull(err, "err");
+    return runStreaming(classesDir, className, stdin, out, err);
   }
 
   public static RunResult runCapturing(Path classesDir, String className) throws IOException {
     ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
     ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
-    int exitCode = runStreaming(classesDir, className, stdoutBuf, stderrBuf);
+    int exitCode = runStreaming(classesDir, className, null, stdoutBuf, stderrBuf);
+    return new RunResult(
+        exitCode,
+        stdoutBuf.toString(StandardCharsets.UTF_8),
+        stderrBuf.toString(StandardCharsets.UTF_8));
+  }
+
+  public static RunResult runCapturing(Path classesDir, String className, String stdin)
+      throws IOException {
+    Objects.requireNonNull(stdin, "stdin");
+    ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
+    ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
+    int exitCode = runStreaming(classesDir, className, stdin, stdoutBuf, stderrBuf);
     return new RunResult(
         exitCode,
         stdoutBuf.toString(StandardCharsets.UTF_8),
@@ -111,20 +132,18 @@ public final class ProgramRunner {
   }
 
   private static int runStreaming(
-      Path classesDir, String className, OutputStream stdoutTarget, OutputStream stderrTarget)
+      Path classesDir,
+      String className,
+      String stdin,
+      OutputStream stdoutTarget,
+      OutputStream stderrTarget)
       throws IOException {
     ProcessBuilder pb = createProcessBuilder(classesDir, className);
     Process process = pb.start();
     Thread stdoutThread = null;
     Thread stderrThread = null;
+    Thread stdinThread = null;
     try {
-      // Close child stdin immediately so a child reading System.in sees EOF instead of hanging.
-      try {
-        process.getOutputStream().close();
-      } catch (IOException ignored) {
-        // Child may have already exited.
-      }
-
       AtomicReference<Throwable> streamFailure = new AtomicReference<>();
       stdoutThread =
           startPumpThread(
@@ -133,7 +152,35 @@ public final class ProgramRunner {
           startPumpThread(
               "cblang-stderr-reader", process.getErrorStream(), stderrTarget, streamFailure);
 
+      if (stdin == null) {
+        // Close child stdin immediately so a child reading System.in sees EOF instead of hanging.
+        try {
+          process.getOutputStream().close();
+        } catch (IOException ignored) {
+          // Child may have already exited.
+        }
+      } else {
+        byte[] stdinBytes = stdin.getBytes(StandardCharsets.UTF_8);
+        stdinThread =
+            Thread.ofPlatform()
+                .daemon(true)
+                .name("cblang-stdin-writer")
+                .start(() -> {
+                  try (OutputStream childIn = process.getOutputStream()) {
+                    if (stdinBytes.length > 0) {
+                      childIn.write(stdinBytes);
+                      childIn.flush();
+                    }
+                  } catch (IOException ignored) {
+                    // Child may exit early without consuming all stdin (broken pipe).
+                  }
+                });
+      }
+
       int exitCode = process.waitFor();
+      if (stdinThread != null) {
+        stdinThread.join();
+      }
       stdoutThread.join();
       stderrThread.join();
 
@@ -155,13 +202,14 @@ public final class ProgramRunner {
       stderrTarget.flush();
       return exitCode;
     } catch (InterruptedException e) {
-      cleanupChildAndReaders(process, stdoutThread, stderrThread);
+      cleanupChildAndReaders(process, stdinThread, stdoutThread, stderrThread);
       Thread.currentThread().interrupt();
       throw interruptedIo(className, e);
     } catch (Throwable t) {
       if (process.isAlive()) {
-        cleanupChildAndReaders(process, stdoutThread, stderrThread);
+        cleanupChildAndReaders(process, stdinThread, stdoutThread, stderrThread);
       } else {
+        stopReader(stdinThread);
         stopReader(stdoutThread);
         stopReader(stderrThread);
       }
@@ -188,8 +236,9 @@ public final class ProgramRunner {
   }
 
   private static void cleanupChildAndReaders(
-      Process process, Thread stdoutThread, Thread stderrThread) {
+      Process process, Thread stdinThread, Thread stdoutThread, Thread stderrThread) {
     terminateProcess(process);
+    stopReader(stdinThread);
     stopReader(stdoutThread);
     stopReader(stderrThread);
   }

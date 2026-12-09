@@ -81,6 +81,13 @@ class NamingUtilTest {
     assertEquals("BigIntegerProgram", NamingUtil.toPascalCaseClassName("BIG-INTEGER"));
     assertEquals("MathContextProgram", NamingUtil.toPascalCaseClassName("MATH-CONTEXT"));
     assertEquals("RoundingModeProgram", NamingUtil.toPascalCaseClassName("ROUNDING-MODE"));
+    assertEquals("BufferedReaderProgram", NamingUtil.toPascalCaseClassName("BUFFERED-READER"));
+    assertEquals(
+        "InputStreamReaderProgram", NamingUtil.toPascalCaseClassName("INPUT-STREAM-READER"));
+    assertEquals("IOExceptionProgram", NamingUtil.toPascalCaseClassName("I-O-EXCEPTION"));
+    assertEquals("StandardCharsetsProgram", NamingUtil.toPascalCaseClassName("STANDARD-CHARSETS"));
+    assertEquals("LocalDateProgram", NamingUtil.toPascalCaseClassName("LOCAL-DATE"));
+    assertEquals("LocalTimeProgram", NamingUtil.toPascalCaseClassName("LOCAL-TIME"));
 
     // Ordinary non-keyword, non-shadowing COBOL PROGRAM-IDs stay clean PascalCase.
     assertEquals("Process", NamingUtil.toPascalCaseClassName("PROCESS"));
@@ -222,5 +229,39 @@ class NamingUtilTest {
     assertThrows(
         NullPointerException.class, () -> NamingUtil.resolveUniqueFieldName(null, Set.of()));
     assertThrows(NullPointerException.class, () -> NamingUtil.resolveUniqueFieldName("A", null));
+  }
+
+  @Test
+  void resolvesProcedureMethodNamesSafelyWithoutMutatingUsedSet() {
+    assertEquals("mainPara", NamingUtil.resolveUniqueMethodName("MAIN-PARA", Set.of()));
+    assertEquals("mainPara_2", NamingUtil.resolveUniqueMethodName("MAIN-PARA", Set.of("mainPara")));
+    assertEquals("_100Init", NamingUtil.resolveUniqueMethodName("100-INIT", Set.of()));
+    assertEquals("toString_", NamingUtil.resolveUniqueMethodName("TO-STRING", Set.of()));
+    assertEquals("hashCode_", NamingUtil.resolveUniqueMethodName("HASH-CODE", Set.of()));
+    assertEquals("equals_", NamingUtil.resolveUniqueMethodName("EQUALS", Set.of()));
+    assertEquals("getClass_", NamingUtil.resolveUniqueMethodName("GET-CLASS", Set.of()));
+    assertEquals("notify_", NamingUtil.resolveUniqueMethodName("NOTIFY", Set.of()));
+    assertEquals("notifyAll_", NamingUtil.resolveUniqueMethodName("NOTIFY-ALL", Set.of()));
+    assertEquals("wait_", NamingUtil.resolveUniqueMethodName("WAIT", Set.of()));
+    assertEquals("clone_", NamingUtil.resolveUniqueMethodName("CLONE", Set.of()));
+    assertEquals("finalize_", NamingUtil.resolveUniqueMethodName("FINALIZE", Set.of()));
+    assertEquals("run_", NamingUtil.resolveUniqueMethodName("RUN", Set.of()));
+    assertEquals("main_", NamingUtil.resolveUniqueMethodName("MAIN", Set.of()));
+    assertEquals("class_", NamingUtil.resolveUniqueMethodName("CLASS", Set.of()));
+    assertEquals(
+        "toString_2", NamingUtil.resolveUniqueMethodName("TO-STRING", Set.of("toString_")));
+    assertThrows(
+        NullPointerException.class, () -> NamingUtil.resolveUniqueMethodName(null, Set.of()));
+    assertThrows(NullPointerException.class, () -> NamingUtil.resolveUniqueMethodName("A", null));
+  }
+
+  @Test
+  void protectsFileIoJdkTypesFromProgramIdShadowing() {
+    assertEquals("FilesProgram", NamingUtil.toPascalCaseClassName("FILES"));
+    assertEquals("PathProgram", NamingUtil.toPascalCaseClassName("PATH"));
+    assertEquals("BufferedWriterProgram", NamingUtil.toPascalCaseClassName("BUFFERED-WRITER"));
+    assertEquals("RandomAccessFileProgram", NamingUtil.toPascalCaseClassName("RANDOM-ACCESS-FILE"));
+    assertEquals(
+        "StandardOpenOptionProgram", NamingUtil.toPascalCaseClassName("STANDARD-OPEN-OPTION"));
   }
 }

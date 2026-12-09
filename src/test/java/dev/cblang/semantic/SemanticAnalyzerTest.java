@@ -2,7 +2,9 @@ package dev.cblang.semantic;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -29,6 +31,8 @@ import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.frontend.FixedFormatPreprocessor;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.SourceFormat;
+import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
 import java.math.BigDecimal;
@@ -347,8 +351,8 @@ class SemanticAnalyzerTest {
             "   ",
             SPAN,
             List.of(
-                new DataItem(5, "WS-L05", pic9, Usage.DISPLAY, null, SPAN),
-                new DataItem(88, "WS-L88", pic9, Usage.DISPLAY, null, SPAN),
+                new DataItem(66, "WS-L66", pic9, Usage.DISPLAY, null, SPAN),
+                new DataItem(99, "WS-L99", pic9, Usage.DISPLAY, null, SPAN),
                 new DataItem(0, "WS-L00", pic9, Usage.DISPLAY, null, SPAN)),
             List.of(),
             SPAN);
@@ -356,7 +360,7 @@ class SemanticAnalyzerTest {
     assertEquals("CobolProgram", blankAnalyzed.javaClassName());
     assertEquals(4, astBag.errors().size(), "Errors: " + astBag.errors());
     assertTrue(hasErrorContaining(astBag, "PROGRAM-ID"));
-    assertTrue(hasErrorContaining(astBag, "Unsupported level number 5"));
+    assertTrue(hasErrorContaining(astBag, "Unsupported level number 66"));
 
     // 3. Valid VALUE matrix (including -0/-0.00 on unsigned, overflow/fractional truncation, empty
     // string on PIC A).
@@ -705,11 +709,11 @@ class SemanticAnalyzerTest {
             "LVL-PROG",
             SPAN,
             List.of(
-                new DataItem(5, "WS-ONLY05", pic9, Usage.DISPLAY, null, SPAN),
-                new DataItem(5, "WS-SHADOW", pic9, Usage.DISPLAY, null, SPAN),
+                new DataItem(66, "WS-ONLY66", pic9, Usage.DISPLAY, null, SPAN),
+                new DataItem(66, "WS-SHADOW", pic9, Usage.DISPLAY, null, SPAN),
                 new DataItem(1, "WS-SHADOW", pic9, Usage.DISPLAY, null, SPAN)),
             List.of(
-                new DisplayStmt(List.of(new IdentifierRef("WS-ONLY05", SPAN)), false, SPAN),
+                new DisplayStmt(List.of(new IdentifierRef("WS-ONLY66", SPAN)), false, SPAN),
                 new AddStmt(
                     List.of(NumericLiteral.of("1", SPAN)),
                     List.of(new IdentifierRef("WS-SHADOW", SPAN)),
@@ -994,5 +998,444 @@ class SemanticAnalyzerTest {
     } finally {
       Locale.setDefault(original);
     }
+  }
+
+  @Test
+  void analyzesMilestone22RoundedSizeErrorContinueAndAccept() {
+    DiagnosticBag okBag = new DiagnosticBag();
+    String ws =
+        fixedLines(
+            areaA("01 WS-N PIC 9(8) VALUE 0."),
+            areaA("01 WS-X PIC X(10)."),
+            areaA("01 WS-A PIC A(10)."));
+    String proc =
+        fixedLines(
+            areaB("CONTINUE."),
+            areaB("ACCEPT WS-N."),
+            areaB("ACCEPT WS-X."),
+            areaB("ACCEPT WS-A."),
+            areaB("ACCEPT WS-N FROM DATE YYYYMMDD."),
+            areaB("ACCEPT WS-X FROM TIME."),
+            areaB("ADD 1.6 TO WS-N ROUNDED"),
+            areaB("    ON SIZE ERROR CONTINUE"),
+            areaB("    NOT ON SIZE ERROR DISPLAY WS-N"),
+            areaB("END-ADD."),
+            areaB("STOP RUN."));
+    analyzeWithWs("M22-OK", ws, proc, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+
+    DiagnosticBag errBag = new DiagnosticBag();
+    String badProc =
+        fixedLines(
+            areaB("ACCEPT WS-A FROM DATE."),
+            areaB("ACCEPT WS-A FROM TIME."),
+            areaB("ACCEPT WS-UNDEF."),
+            areaB("ADD 1 TO WS-X ROUNDED"),
+            areaB("    ON SIZE ERROR DISPLAY WS-MISSING-ON"),
+            areaB("    NOT ON SIZE ERROR DISPLAY WS-MISSING-NOT"),
+            areaB("END-ADD."),
+            areaB("STOP RUN."));
+    analyzeWithWs("M22-ERR", ws, badProc, errBag);
+    assertTrue(hasErrorContaining(errBag, "Cannot ACCEPT DATE into alphabetic data item 'WS-A'"));
+    assertTrue(hasErrorContaining(errBag, "Cannot ACCEPT TIME into alphabetic data item 'WS-A'"));
+    assertTrue(hasErrorContaining(errBag, "WS-UNDEF"));
+    assertTrue(hasErrorContaining(errBag, "WS-MISSING-ON"));
+    assertTrue(hasErrorContaining(errBag, "WS-MISSING-NOT"));
+  }
+
+  @Test
+  void validatesMilestone23HierarchyLayoutQualificationLevel88SetAndInitialize() {
+    // 1. Valid hierarchy, USAGE inheritance + DISPLAY override, all codec byte sizes, REDEFINES,
+    //    multi-dim OCCURS, ODO, INDEXED BY, OF/IN qualification, level-88, SET, INITIALIZE.
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M23-SEM.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-PLAIN PIC 9(4) VALUE 1.",
+            "01 WS-BIG-COMP PIC S9(19) COMP.",
+            "01 WS-COUNT PIC 9(2) VALUE 2.",
+            "01 WS-REC.",
+            "   05 WS-A PIC X(3).",
+            "   05 WS-Z-OV PIC S9(4).",
+            "   05 WS-Z-LS PIC S9(4) SIGN LEADING SEPARATE.",
+            "   05 WS-P3 PIC S9(5)V99 COMP-3.",
+            "   05 WS-B2 PIC S9(4) COMP.",
+            "   05 WS-B4 PIC S9(9) COMP.",
+            "   05 WS-B8 PIC S9(18) COMP.",
+            "   05 WS-F1 USAGE COMP-1.",
+            "   05 WS-F2 USAGE COMP-2.",
+            "   05 WS-COMP-GRP USAGE COMP-3.",
+            "      10 WS-INHERITED PIC S9(3).",
+            "      10 WS-OVERRIDDEN PIC X(2) USAGE DISPLAY.",
+            "01 WS-REC-ALT REDEFINES WS-REC PIC X(50).",
+            "01 WS-ODO-REC.",
+            "   05 WS-TBL OCCURS 1 TO 3 TIMES DEPENDING ON WS-COUNT INDEXED BY IDX.",
+            "      10 WS-CELL PIC 9(2) OCCURS 2 TIMES.",
+            "01 GRP-1.",
+            "   05 SHARED-F PIC 9(2) VALUE 1.",
+            "      88 IS-ONE VALUE 1.",
+            "01 GRP-2.",
+            "   05 SHARED-F PIC 9(2) VALUE 2.",
+            "PROCEDURE DIVISION.",
+            "MOVE SHARED-F OF GRP-1 TO SHARED-F IN GRP-2.",
+            "SET IDX TO 1.",
+            "SET IDX UP BY 1.",
+            "SET WS-COUNT TO IDX.",
+            "IF IS-ONE OF GRP-1 THEN",
+            "   SET IS-ONE OF GRP-1 TO TRUE",
+            "   MOVE WS-CELL(IDX, 1) TO WS-PLAIN",
+            "END-IF.",
+            "INITIALIZE WS-REC REPLACING NUMERIC BY 0 ALPHANUMERIC BY SPACE.",
+            "STOP RUN.");
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m23_sem.cbl", src, SourceFormat.FIXED, okBag),
+                okBag),
+            okBag);
+    AnalyzedProgram analyzed = SemanticAnalyzer.analyze(prog, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+
+    SymbolTable syms = analyzed.symbols();
+    assertEquals(StorageKind.PLAIN, syms.lookup("WS-PLAIN").orElseThrow().storageKind());
+    assertEquals(StorageKind.PLAIN, syms.lookup("WS-BIG-COMP").orElseThrow().storageKind());
+    assertEquals(JavaTypeKind.BIG_DECIMAL, syms.lookup("WS-BIG-COMP").orElseThrow().javaType());
+
+    ResolvedDataItem rec = syms.lookup("WS-REC").orElseThrow();
+    assertEquals(StorageKind.BUFFER, rec.storageKind());
+    assertTrue(rec.isGroup());
+    // 3 + 4 + 5 + 4 + 2 + 4 + 8 + 4 + 8 + (2 + 2) = 46; REDEFINES is 50 -> buffer 50.
+    assertEquals(46, rec.byteLength());
+    assertEquals(50, rec.recordBuffer().byteLength());
+    assertEquals(4, syms.lookup("WS-Z-OV").orElseThrow().byteLength());
+    assertEquals(5, syms.lookup("WS-Z-LS").orElseThrow().byteLength());
+    assertEquals(4, syms.lookup("WS-P3").orElseThrow().byteLength());
+    assertEquals(2, syms.lookup("WS-B2").orElseThrow().byteLength());
+    assertEquals(4, syms.lookup("WS-B4").orElseThrow().byteLength());
+    assertEquals(8, syms.lookup("WS-B8").orElseThrow().byteLength());
+    assertEquals(4, syms.lookup("WS-F1").orElseThrow().byteLength());
+    assertEquals(8, syms.lookup("WS-F2").orElseThrow().byteLength());
+    assertEquals(Usage.COMP_3, syms.lookup("WS-INHERITED").orElseThrow().effectiveUsage());
+    assertEquals(Usage.DISPLAY, syms.lookup("WS-OVERRIDDEN").orElseThrow().effectiveUsage());
+    assertEquals(2, syms.lookup("WS-CELL").orElseThrow().dimensions().size());
+
+    // 2. Semantic error checks: ambiguity, >18 binary in buffer, 77 with child, invalid SET/INIT.
+    String errSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M23-ERR.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "77 WS-SEVEN PIC 9(2).",
+            "   05 WS-BAD-CHILD PIC 9(2).",
+            "01 G1.",
+            "   05 DUP PIC 9(2).",
+            "   05 BIG-BIN PIC S9(19) COMP.",
+            "01 G2.",
+            "   05 DUP PIC 9(2).",
+            "   05 ARR PIC 9(2) OCCURS 3 TIMES INDEXED BY IX.",
+            "PROCEDURE DIVISION.",
+            "DISPLAY DUP.",
+            "MOVE 1 TO IX.",
+            "DISPLAY ARR(1, 2).",
+            "INITIALIZE G1 REPLACING NUMERIC BY 1 NUMERIC BY 2.",
+            "STOP RUN.");
+    DiagnosticBag errBag = new DiagnosticBag();
+    Program errProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m23_err.cbl", errSrc, SourceFormat.FIXED, errBag),
+                errBag),
+            errBag);
+    SemanticAnalyzer.analyze(errProg, errBag);
+    assertTrue(hasErrorContaining(errBag, "cannot have subordinate item"));
+    assertTrue(hasErrorContaining(errBag, "in record buffer cannot exceed 18 digits"));
+    assertTrue(hasErrorContaining(errBag, "Ambiguous reference 'DUP'"));
+    assertTrue(hasErrorContaining(errBag, "cannot be modified by MOVE; use SET instead"));
+    assertTrue(hasErrorContaining(errBag, "Expected 1 subscript(s) for 'ARR', found 2"));
+    assertTrue(hasErrorContaining(errBag, "Duplicate INITIALIZE REPLACING category 'NUMERIC'"));
+  }
+
+  @Test
+  void analyzesMilestone24ControlFlowModesProceduresAndDiagnostics() {
+    // 1. Mode 0 FLAT even with inline PERFORM + EVALUATE + EXIT PERFORM
+    String flatSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-FLAT.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-X PIC 9(2) VALUE 1.",
+            "   88 IS-ONE VALUE 1.",
+            "PROCEDURE DIVISION.",
+            "PERFORM 2 TIMES",
+            "   EVALUATE TRUE",
+            "      WHEN IS-ONE EXIT PERFORM",
+            "   END-EVALUATE",
+            "END-PERFORM.",
+            "STOP RUN.");
+    DiagnosticBag flatBag = new DiagnosticBag();
+    AnalyzedProgram flatProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "m24_flat.cbl", flatSrc, SourceFormat.FIXED, flatBag),
+                    flatBag),
+                flatBag),
+            flatBag);
+    assertFalse(flatBag.hasErrors(), () -> "Unexpected errors: " + flatBag.errors());
+    assertEquals(ControlFlowMode.FLAT, flatProg.controlFlowMode());
+
+    // 2. Mode 1 STRUCTURED with empty section, same-section disambiguation, and OF qualification
+    String structSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-STRUCT.",
+            "PROCEDURE DIVISION.",
+            "MAIN-PARA.",
+            "PERFORM EMPTY-SEC.",
+            "PERFORM DUP-P OF SEC-B.",
+            "STOP RUN.",
+            "EMPTY-SEC SECTION.",
+            "SEC-A SECTION.",
+            "DUP-P.",
+            "PERFORM DUP-P.",
+            "EXIT SECTION.",
+            "SEC-B SECTION.",
+            "DUP-P.",
+            "EXIT PARAGRAPH.");
+    DiagnosticBag structBag = new DiagnosticBag();
+    AnalyzedProgram structProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "m24_struct.cbl", structSrc, SourceFormat.FIXED, structBag),
+                    structBag),
+                structBag),
+            structBag);
+    assertFalse(structBag.hasErrors(), () -> "Unexpected errors: " + structBag.errors());
+    assertEquals(ControlFlowMode.STRUCTURED, structProg.controlFlowMode());
+    assertTrue(structProg.procedures().hasStopRun());
+    assertTrue(structProg.procedures().hasExitSection());
+    assertEquals(3, structProg.procedures().sections().size());
+    assertEquals(
+        structProg.procedures().sections().get(0).startPc(),
+        structProg.procedures().sections().get(0).endPc());
+
+    // 3. Mode 2 DISPATCHER with GO TO
+    String dispSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-DISP.",
+            "PROCEDURE DIVISION.",
+            "P1.",
+            "GO TO P2.",
+            "P2.",
+            "STOP RUN.");
+    DiagnosticBag dispBag = new DiagnosticBag();
+    AnalyzedProgram dispProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "m24_disp.cbl", dispSrc, SourceFormat.FIXED, dispBag),
+                    dispBag),
+                dispBag),
+            dispBag);
+    assertFalse(dispBag.hasErrors(), () -> "Unexpected errors: " + dispBag.errors());
+    assertEquals(ControlFlowMode.DISPATCHER, dispProg.controlFlowMode());
+
+    // 4. Negative diagnostics: ambiguity, reversed THRU, invalid EXITs, invalid
+    // TIMES/DEPENDING/EVALUATE
+    String errSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-ERR.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-DEC PIC 9(2)V99 VALUE 1.50.",
+            "01 WS-STR PIC X(4) VALUE \"ABCD\".",
+            "PROCEDURE DIVISION.",
+            "EXIT PARAGRAPH.",
+            "EXIT SECTION.",
+            "EXIT PERFORM.",
+            "PERFORM DUP-P.",
+            "PERFORM P2 THRU P1.",
+            "PERFORM WS-DEC TIMES CONTINUE END-PERFORM.",
+            "GO TO P1 P2 DEPENDING ON WS-DEC.",
+            "EVALUATE WS-DEC",
+            "   WHEN 1 ALSO 2 CONTINUE",
+            "   WHEN TRUE CONTINUE",
+            "   WHEN WS-STR CONTINUE",
+            "END-EVALUATE.",
+            "EVALUATE TRUE",
+            "   WHEN 123 CONTINUE",
+            "END-EVALUATE.",
+            "P1.",
+            "CONTINUE.",
+            "P2.",
+            "STOP RUN.",
+            "SEC-1 SECTION.",
+            "DUP-P.",
+            "CONTINUE.",
+            "SEC-2 SECTION.",
+            "DUP-P.",
+            "CONTINUE.");
+    DiagnosticBag errBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m24_err.cbl", errSrc, SourceFormat.FIXED, errBag),
+                errBag),
+            errBag),
+        errBag);
+    assertTrue(hasErrorContaining(errBag, "EXIT PARAGRAPH can only appear inside a paragraph"));
+    assertTrue(hasErrorContaining(errBag, "EXIT SECTION can only appear inside a section"));
+    assertTrue(hasErrorContaining(errBag, "EXIT PERFORM can only appear inside an inline PERFORM"));
+    assertTrue(hasErrorContaining(errBag, "Ambiguous procedure reference 'DUP-P'"));
+    assertTrue(hasErrorContaining(errBag, "PERFORM THRU target 'P1' precedes start target 'P2'"));
+    assertTrue(hasErrorContaining(errBag, "PERFORM TIMES operand 'WS-DEC' must be an integer"));
+    assertTrue(
+        hasErrorContaining(errBag, "GO TO DEPENDING ON operand 'WS-DEC' must be an integer"));
+    assertTrue(hasErrorContaining(errBag, "EVALUATE WHEN clause has 2 object(s), expected 1"));
+    assertTrue(
+        hasErrorContaining(errBag, "EVALUATE value subject cannot be matched against TRUE/FALSE"));
+    assertTrue(hasErrorContaining(errBag, "Incompatible types in EVALUATE WHEN comparison"));
+    assertTrue(hasErrorContaining(errBag, "EVALUATE boolean subject requires a condition"));
+  }
+
+  @Test
+  void analyzesFileIoDeclarationsLayoutAndStatements() {
+    String okSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SEM-FILE-OK.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT F-LIT ASSIGN TO \"a.txt\" ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS WS-S1.",
+            "    SELECT F-DYN ASSIGN TO WS-PATH FILE STATUS IS WS-S2.",
+            "    SELECT F-DD ASSIGN TO MYDD FILE STATUS IS WS-S3.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD F-LIT.",
+            "01 REC-SINGLE PIC X(10).",
+            "   88 IS-END-MARK VALUE \"END       \".",
+            "FD F-DYN.",
+            "01 REC-SHORT PIC X(6).",
+            "01 REC-LONG PIC X(12).",
+            "FD F-DD.",
+            "01 REC-DD PIC X(8).",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-S1 PIC X(2).",
+            "01 WS-S2 PIC 9(2).",
+            "01 WS-S3.",
+            "   05 S3-A PIC X.",
+            "   05 S3-B PIC X.",
+            "01 WS-PATH PIC X(30) VALUE \"b.dat\".",
+            "PROCEDURE DIVISION.",
+            "    OPEN INPUT F-LIT I-O F-DYN OUTPUT F-DD.",
+            "    PERFORM UNTIL 1 = 2",
+            "        READ F-LIT AT END EXIT PERFORM END-READ",
+            "    END-PERFORM.",
+            "    REWRITE REC-LONG.",
+            "    WRITE REC-DD.",
+            "    CLOSE F-LIT F-DYN F-DD.",
+            "    STOP RUN.");
+    DiagnosticBag okBag = new DiagnosticBag();
+    AnalyzedProgram ok =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("sem_ok.cbl", okSrc, SourceFormat.FIXED, okBag),
+                    okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+    assertTrue(ok.hasFiles());
+    assertEquals(3, ok.files().files().size());
+    ResolvedFile fLit = ok.files().lookupFile("F-LIT");
+    assertInstanceOf(ResolvedAssign.LiteralPath.class, fLit.assign());
+    assertEquals(StorageKind.BUFFER, fLit.records().getFirst().storageKind());
+    ResolvedFile fDyn = ok.files().lookupFile("F-DYN");
+    assertInstanceOf(ResolvedAssign.DynamicItem.class, fDyn.assign());
+    assertEquals(12, fDyn.recordLength());
+    assertSame(
+        fDyn.records().get(0).recordBuffer(),
+        fDyn.records().get(1).recordBuffer(),
+        "Multiple 01 records under one FD share a single RecordBuffer");
+    ResolvedFile fDd = ok.files().lookupFile("F-DD");
+    assertInstanceOf(ResolvedAssign.DdName.class, fDd.assign());
+
+    // Error cases
+    String errSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SEM-FILE-ERR.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT ONLY-SEL ASSIGN TO \"a.dat\".",
+            "    SELECT F-BAD ASSIGN TO \"b.txt\" ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS WS-BAD-ST.",
+            "    SELECT F-EMPTY ASSIGN TO \"c.dat\".",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD ONLY-FD.",
+            "01 ORPHAN-REC PIC X(5).",
+            "FD F-BAD.",
+            "77 BAD-77 PIC X(2).",
+            "01 R-BAD PIC X(5) VALUE \"NOPE\".",
+            "01 R-REDEF REDEFINES R-BAD PIC X(5).",
+            "FD F-EMPTY.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-BAD-ST PIC X(3).",
+            "01 WS-PLAIN PIC X(5).",
+            "PROCEDURE DIVISION.",
+            "    OPEN I-O F-BAD.",
+            "    REWRITE R-BAD.",
+            "    WRITE WS-PLAIN.",
+            "    READ F-BAD AT END EXIT PERFORM END-READ.",
+            "    STOP RUN.");
+    DiagnosticBag errBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("sem_err.cbl", errSrc, SourceFormat.FIXED, errBag),
+                errBag),
+            errBag),
+        errBag);
+    assertTrue(hasErrorContaining(errBag, "has no matching FD"));
+    assertTrue(hasErrorContaining(errBag, "has no matching SELECT"));
+    assertTrue(
+        hasErrorContaining(errBag, "Level 77 data item 'BAD-77' is not allowed in FILE SECTION"));
+    assertTrue(hasErrorContaining(errBag, "VALUE clause is not allowed on FILE SECTION data item"));
+    assertTrue(hasErrorContaining(errBag, "REDEFINES clause is not allowed on level 01 record"));
+    assertTrue(hasErrorContaining(errBag, "must contain at least one level 01 record"));
+    assertTrue(hasErrorContaining(errBag, "FILE STATUS item 'WS-BAD-ST' must be a 2-character"));
+    assertTrue(hasErrorContaining(errBag, "OPEN I-O is not supported for LINE SEQUENTIAL"));
+    assertTrue(hasErrorContaining(errBag, "REWRITE is not supported for LINE SEQUENTIAL"));
+    assertTrue(hasErrorContaining(errBag, "WRITE target 'WS-PLAIN' must be a level 01 record"));
+    assertTrue(hasErrorContaining(errBag, "EXIT PERFORM can only appear inside an inline PERFORM"));
   }
 }

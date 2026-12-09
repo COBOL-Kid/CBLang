@@ -1,18 +1,59 @@
 package dev.cblang.ast;
 
 import dev.cblang.diagnostic.SourceSpan;
+import java.util.List;
 import java.util.Objects;
 
 public record DataItem(
-    int level, String name, PicClause pic, Usage usage, Literal initialValue, SourceSpan span) {
+    int level,
+    String name,
+    boolean filler,
+    PicClause pic,
+    Usage usage,
+    boolean usageExplicit,
+    Literal initialValue,
+    SignClause sign,
+    String redefinesTarget,
+    SourceSpan redefinesTargetSpan,
+    OccursClause occurs,
+    List<ConditionValue> conditionValues,
+    SourceSpan span) {
   public DataItem {
-    Objects.requireNonNull(name, "name");
-    if (name.isBlank()) {
+    if (!filler) {
+      Objects.requireNonNull(name, "name");
+      if (name.isBlank()) {
+        throw new IllegalArgumentException("name must not be blank");
+      }
+    } else if (name != null && name.isBlank()) {
       throw new IllegalArgumentException("name must not be blank");
     }
-    // pic may be null (COMP-1/COMP-2, or omitted/invalid PIC reported by parser/semantic stages)
+    // pic may be null (group items, COMP-1/COMP-2, level 88, or omitted/invalid PIC)
     Objects.requireNonNull(usage, "usage");
-    // initialValue may be null when no VALUE clause is specified
+    // initialValue, sign, redefinesTarget, redefinesTargetSpan, occurs may be null
+    Objects.requireNonNull(conditionValues, "conditionValues");
+    conditionValues = List.copyOf(conditionValues);
     Objects.requireNonNull(span, "span");
+  }
+
+  public DataItem(
+      int level, String name, PicClause pic, Usage usage, Literal initialValue, SourceSpan span) {
+    this(
+        level,
+        name,
+        false,
+        pic,
+        usage,
+        usage != null && usage != Usage.DISPLAY,
+        initialValue,
+        null,
+        null,
+        null,
+        null,
+        List.of(),
+        span);
+  }
+
+  public String displayName() {
+    return filler || name == null ? "FILLER" : name;
   }
 }

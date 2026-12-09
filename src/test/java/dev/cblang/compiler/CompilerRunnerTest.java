@@ -844,4 +844,95 @@ class CompilerRunnerTest {
       }
     };
   }
+
+  @Test
+  void feedsUtf8StdinWithoutDeadlockOrBrokenPipeErrors() throws Exception {
+    // 1. Multi-line UTF-8 stdin via runCapturing and run(..., stdin, out, err)
+    Path echoDir =
+        compileClass(
+            "StdinLineEcho",
+            """
+            import java.io.BufferedReader;
+            import java.io.InputStreamReader;
+            import java.nio.charset.StandardCharsets;
+            public class StdinLineEcho {
+                public static void main(String[] args) throws Exception {
+                    BufferedReader r = new BufferedReader(
+                            new InputStreamReader(System.in, StandardCharsets.UTF_8));
+                    String line;
+                    int count = 0;
+                    while ((line = r.readLine()) != null) {
+                        count++;
+                        System.out.println(count + ":" + line);
+                    }
+                    System.out.println("EOF:" + count);
+                }
+            }
+            """);
+    RunResult utf8Res = ProgramRunner.runCapturing(echoDir, "StdinLineEcho", "Café\nSecond\n");
+    assertEquals(0, utf8Res.exitCode());
+    assertEquals("1:Café\n2:Second\nEOF:2\n", utf8Res.stdout().replace("\r\n", "\n"));
+
+    RunResult emptyRes = ProgramRunner.runCapturing(echoDir, "StdinLineEcho", "");
+    assertEquals(0, emptyRes.exitCode());
+    assertEquals("EOF:0\n", emptyRes.stdout().replace("\r\n", "\n"));
+
+    ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+    int rc = ProgramRunner.run(echoDir, "StdinLineEcho", "Streamed\n", outBuf, errBuf);
+    assertEquals(0, rc);
+    assertEquals(
+        "1:Streamed\nEOF:1\n", outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
+    assertEquals("", errBuf.toString(StandardCharsets.UTF_8));
+
+    // 2. Broken-pipe safety: 256 KB stdin fed to a child that exits immediately without reading
+    Path fastExitDir =
+        compileClass(
+            "ImmediateExit",
+            """
+            public class ImmediateExit {
+                public static void main(String[] args) {
+                    System.out.print("BYE");
+                }
+            }
+            """);
+    String largeStdin = "A".repeat(256 * 1024);
+    RunResult brokenPipeRes = ProgramRunner.runCapturing(fastExitDir, "ImmediateExit", largeStdin);
+    assertEquals(0, brokenPipeRes.exitCode());
+    assertEquals("BYE", brokenPipeRes.stdout());
+
+    // 3. Deadlock-free concurrent 256 KB stdin -> stdout + stderr echo
+    Path bigEchoDir =
+        compileClass(
+            "BigConcurrentEcho",
+            """
+            import java.io.InputStream;
+            public class BigConcurrentEcho {
+                public static void main(String[] args) throws Exception {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    int total = 0;
+                    InputStream in = System.in;
+                    while ((n = in.read(buf)) != -1) {
+                        System.out.write(buf, 0, n);
+                        total += n;
+                    }
+                    System.out.flush();
+                    System.err.print("LEN=" + total);
+                }
+            }
+            """);
+    RunResult bigRes = ProgramRunner.runCapturing(bigEchoDir, "BigConcurrentEcho", largeStdin);
+    assertEquals(0, bigRes.exitCode());
+    assertEquals(largeStdin.length(), bigRes.stdout().length());
+    assertEquals("LEN=" + largeStdin.length(), bigRes.stderr());
+
+    // 4. Null stdin rejected cleanly
+    assertThrows(
+        NullPointerException.class,
+        () -> ProgramRunner.runCapturing(echoDir, "StdinLineEcho", null));
+    assertThrows(
+        NullPointerException.class,
+        () -> ProgramRunner.run(echoDir, "StdinLineEcho", null, outBuf, errBuf));
+  }
 }

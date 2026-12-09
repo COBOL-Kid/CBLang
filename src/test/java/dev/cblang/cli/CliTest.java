@@ -59,6 +59,29 @@ class CliTest {
     assertEquals(CliOptions.Command.RUN, run.command());
     assertEquals("hello.cbl", run.sourceFile());
     assertNull(run.outputDir());
+    assertEquals(dev.cblang.frontend.SourceFormat.FIXED, run.sourceFormat());
+
+    CliOptions buildFree =
+        CliOptions.parse(new String[] {"build", "--free", "hello.cbl", "-o", "out"});
+    assertEquals(dev.cblang.frontend.SourceFormat.FREE, buildFree.sourceFormat());
+    assertEquals(Path.of("out"), buildFree.outputDir());
+
+    CliOptions buildFormatFree =
+        CliOptions.parse(new String[] {"build", "hello.cbl", "--format", "FREE"});
+    assertEquals(dev.cblang.frontend.SourceFormat.FREE, buildFormatFree.sourceFormat());
+
+    CliOptions buildFormatEqFixed =
+        CliOptions.parse(new String[] {"build", "--format=Fixed", "hello.cbl"});
+    assertEquals(dev.cblang.frontend.SourceFormat.FIXED, buildFormatEqFixed.sourceFormat());
+
+    CliOptions runFree = CliOptions.parse(new String[] {"run", "hello.cbl", "--free"});
+    assertEquals(dev.cblang.frontend.SourceFormat.FREE, runFree.sourceFormat());
+
+    CliOptions runFixed = CliOptions.parse(new String[] {"run", "--fixed", "hello.cbl"});
+    assertEquals(dev.cblang.frontend.SourceFormat.FIXED, runFixed.sourceFormat());
+
+    CliOptions runFormatFree = CliOptions.parse(new String[] {"run", "--format=free", "hello.cbl"});
+    assertEquals(dev.cblang.frontend.SourceFormat.FREE, runFormatFree.sourceFormat());
 
     // Record invariants.
     assertThrows(NullPointerException.class, () -> new CliOptions(null, "a.cbl", Path.of(".")));
@@ -73,6 +96,9 @@ class CliTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> new CliOptions(CliOptions.Command.RUN, "a.cbl", Path.of(".")));
+    assertThrows(
+        NullPointerException.class,
+        () -> new CliOptions(CliOptions.Command.BUILD, "a.cbl", Path.of("."), null));
   }
 
   @Test
@@ -100,6 +126,15 @@ class CliTest {
             new String[] {"build", "--unknown", "a.cbl"},
             new String[] {"build", "-x", "a.cbl"},
             new String[] {"run", "-x", "a.cbl"},
+            new String[] {"build", "--free", "--fixed", "a.cbl"},
+            new String[] {"build", "--free", "--free", "a.cbl"},
+            new String[] {"run", "--free", "--format", "fixed", "a.cbl"},
+            new String[] {"build", "--format", "a.cbl"},
+            new String[] {"build", "a.cbl", "--format"},
+            new String[] {"run", "--format"},
+            new String[] {"build", "--format=", "a.cbl"},
+            new String[] {"run", "--format=bogus", "a.cbl"},
+            new String[] {"--free", "run", "a.cbl"},
             new String[] {""},
             new String[] {"build", ""},
             new String[] {"build", "-o", "", "a.cbl"},

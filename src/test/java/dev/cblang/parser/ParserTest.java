@@ -8,13 +8,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.cblang.ast.AcceptSource;
+import dev.cblang.ast.AcceptStmt;
 import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.BinaryOp;
+import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
 import dev.cblang.ast.ComputeStmt;
 import dev.cblang.ast.Condition;
+import dev.cblang.ast.ContinueStmt;
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
 import dev.cblang.ast.DisplayStmt;
@@ -23,6 +28,7 @@ import dev.cblang.ast.DivideStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
 import dev.cblang.ast.LogicalCondition;
@@ -31,8 +37,11 @@ import dev.cblang.ast.MoveStmt;
 import dev.cblang.ast.MultiplyStmt;
 import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OpenStmt;
 import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.Program;
+import dev.cblang.ast.ReadStmt;
+import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
 import dev.cblang.ast.StringLiteral;
@@ -40,6 +49,7 @@ import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.UnaryOp;
 import dev.cblang.ast.Usage;
+import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.Diagnostic;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.Severity;
@@ -48,6 +58,8 @@ import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.frontend.FixedFormatPreprocessor;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.SourceFormat;
+import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.frontend.TokenType;
 import java.math.BigDecimal;
@@ -291,7 +303,7 @@ class ParserTest {
     assertTrue(hasErrorContaining(badProgIdBag, "Expected program name identifier"));
     assertEquals(1, badProgId.statements().size());
 
-    // Unsupported FILE/LINKAGE/LOCAL-STORAGE sections & unexpected ENVIRONMENT content recover
+    // Unsupported LINKAGE/LOCAL-STORAGE sections & unexpected ENVIRONMENT content recover
     // cleanly
     DiagnosticBag secBag = new DiagnosticBag();
     Program secProg =
@@ -300,12 +312,8 @@ class ParserTest {
                 areaA("IDENTIFICATION DIVISION."),
                 areaA("PROGRAM-ID. SEC-REC."),
                 areaA("ENVIRONMENT DIVISION."),
-                areaA("INPUT-OUTPUT SECTION."),
-                areaB("FILE-CONTROL."),
+                areaA("CUSTOM SECTION."),
                 areaA("DATA DIVISION."),
-                areaA("FILE SECTION."),
-                areaA("FD MY-FILE."),
-                areaA("01 MY-REC PIC X(80)."),
                 areaA("LINKAGE SECTION."),
                 areaA("01 LK-ARG PIC 9(4)."),
                 areaA("LOCAL-STORAGE SECTION."),
@@ -316,7 +324,6 @@ class ParserTest {
                 areaB("DISPLAY WS-OK.")),
             secBag);
     assertTrue(hasErrorContaining(secBag, "ENVIRONMENT DIVISION"));
-    assertTrue(hasErrorContaining(secBag, "FILE SECTION"));
     assertTrue(hasErrorContaining(secBag, "LINKAGE SECTION"));
     assertTrue(hasErrorContaining(secBag, "LOCAL-STORAGE SECTION"));
     assertEquals(1, secProg.workingStorage().size());
@@ -495,9 +502,7 @@ class ParserTest {
     Program p =
         parseWorkingStorage(
             fixedLines(
-                // Unsupported COBOL levels: Phase 1 ERROR, ZERO Area A warnings
-                areaB("05 WS-SUB PIC 9(4)."),
-                areaB("88 WS-FLAG VALUE 1."),
+                // Unsupported COBOL level 66 (RENAMES): ERROR, ZERO Area A warnings
                 areaB("66 WS-REN PIC 9."),
                 // Invalid level numbers (including decimal, >2 digits, huge int, 00, 99)
                 areaA("01.5 WS-DEC PIC 9."),
@@ -505,16 +510,16 @@ class ParserTest {
                 areaA("99999999999999999999 WS-HUGE PIC 9."),
                 areaA("00 WS-ZERO PIC 9."),
                 areaA("99 WS-NINETY-NINE PIC 9."),
-                // FILLER & keyword names
-                areaA("01 FILLER PIC X(5)."),
+                // Reserved keyword as data item name
                 areaA("01 MOVE PIC 9."),
                 // Duplicate clauses & missing/invalid PIC
                 areaA("01 WS-DUP PIC 9 PIC X USAGE COMP BINARY VALUE 1 VALUE 2."),
                 areaA("01 WS-EMPTY-PIC PIC ."),
                 areaA("01 WS-BAD-PIC PIC ZZZ9."),
-                // Phase 2 deferred clauses
+                // Still-deferred data clause
+                areaA("01 WS-JUST PIC X(4) JUSTIFIED."),
+                // REDEFINES not immediately after name
                 areaA("01 WS-RED PIC X(4) REDEFINES WS-DUP."),
-                areaA("01 WS-OCC PIC 9(4) OCCURS 10 TIMES."),
                 // Same-line extra numeric token reported as unexpected token (not bogus level)
                 areaA("01 WS-EXTRA PIC 9(4) VALUE 10 20."),
                 // Missing trailing '.' before next-line level and truncated VALUE -
@@ -522,25 +527,22 @@ class ParserTest {
                 areaA("01 WS-RECOVERED PIC 9(4) VALUE 7.")),
             bag);
 
-    // Zero Area A warnings on unsupported levels 05/88/66!
+    // Zero Area A warnings on unsupported level 66!
     assertFalse(bag.hasWarnings(), () -> "Unexpected warnings: " + bag.warnings());
-    assertTrue(hasErrorContaining(bag, "Unsupported level number '05'"));
-    assertTrue(hasErrorContaining(bag, "Unsupported level number '88'"));
     assertTrue(hasErrorContaining(bag, "Unsupported level number '66'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '01.5'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '001'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '99999999999999999999'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '00'"));
     assertTrue(hasErrorContaining(bag, "Invalid level number '99'"));
-    assertTrue(hasErrorContaining(bag, "FILLER is not supported in Phase 1"));
     assertTrue(hasErrorContaining(bag, "found reserved keyword 'MOVE'"));
     assertTrue(hasErrorContaining(bag, "Duplicate PIC/PICTURE clause"));
     assertTrue(hasErrorContaining(bag, "Duplicate USAGE clause"));
     assertTrue(hasErrorContaining(bag, "Duplicate VALUE clause"));
     assertTrue(hasErrorContaining(bag, "Expected PICTURE character-string"));
     assertTrue(hasErrorContaining(bag, "unsupported symbol 'Z'"));
-    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'REDEFINES'"));
-    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'OCCURS'"));
+    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'JUSTIFIED'"));
+    assertTrue(hasErrorContaining(bag, "REDEFINES clause must immediately follow"));
     assertTrue(hasErrorContaining(bag, "Unexpected '20' in data item 'WS-EXTRA'"));
     assertTrue(hasErrorContaining(bag, "Expected numeric literal after '-' in VALUE clause"));
     assertTrue(hasErrorContaining(bag, "Expected '.' at end of data item 'WS-MISSING-DOT'"));
@@ -718,6 +720,44 @@ class ParserTest {
             new SourcePosition("test.cbl", 11, 10),
             new SourcePosition("test.cbl", 13, 10)),
         wrappedAreaABag.warnings().stream().map(Diagnostic::position).toList());
+  }
+
+  @Test
+  void suppressesAreaWarningsInFreeFormatAndPreservesThemInFixedSections() {
+    String mixed =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. FREE-CLEAN.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-NEG PIC S9(2) VALUE -",
+            "05.",
+            "01 WS-STR PIC X(10) VALUE \"HI \" & 'THERE'.",
+            "PROCEDURE DIVISION.",
+            "DISPLAY WS-STR WS-NEG.",
+            ">>SOURCE FORMAT FIXED",
+            "001200     DISPLAY \"FIXED-OK\".",
+            "001300 STOP RUN.");
+
+    DiagnosticBag bag = new DiagnosticBag();
+    var pre =
+        dev.cblang.frontend.SourcePreprocessor.preprocess(
+            "mixed.cbl", mixed, dev.cblang.frontend.SourceFormat.FIXED, bag);
+    var tokens = Lexer.tokenize(pre, bag);
+    Program p = Parser.parse(tokens, bag);
+
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    assertEquals("FREE-CLEAN", p.programId());
+    assertEquals(2, p.workingStorage().size());
+    assertEquals(
+        new BigDecimal("-5"), ((NumericLiteral) p.workingStorage().get(0).initialValue()).value());
+    assertEquals("HI THERE", ((StringLiteral) p.workingStorage().get(1).initialValue()).value());
+    // Only line 13 ("STOP RUN." at col 8 in FIXED mode) should emit an Area B warning.
+    assertEquals(
+        List.of(new SourcePosition("mixed.cbl", 13, 8)),
+        bag.warnings().stream().map(Diagnostic::position).toList());
   }
 
   @Test
@@ -907,9 +947,9 @@ class ParserTest {
             fixedLines(areaB("COMPUTE A B = 1 + 2."), areaB("COMPUTE C EQUAL A * 3.")), bag);
     assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
     ComputeStmt c1 = assertInstanceOf(ComputeStmt.class, p.statements().get(0));
-    assertEquals(List.of("A", "B"), c1.targets().stream().map(IdentifierRef::name).toList());
+    assertEquals(List.of("A", "B"), c1.targets().stream().map(ArithmeticTarget::name).toList());
     ComputeStmt c2 = assertInstanceOf(ComputeStmt.class, p.statements().get(1));
-    assertEquals(List.of("C"), c2.targets().stream().map(IdentifierRef::name).toList());
+    assertEquals(List.of("C"), c2.targets().stream().map(ArithmeticTarget::name).toList());
 
     // A + B * C == A + (B * C)
     BinaryExpr addMul = assertInstanceOf(BinaryExpr.class, parseSingleComputeExpr("A + B * C"));
@@ -1269,72 +1309,35 @@ class ParserTest {
             fixedLines(
                 areaA("MAIN-SEC SECTION."),
                 areaA("MAIN-PARA."),
-                areaB("ADD A TO B ROUNDED."),
-                areaB("COMPUTE X ROUNDED = A + 1 ON SIZE ERROR DISPLAY \"ERR\"."),
-                areaB("SUBTRACT 1 FROM X NOT ON SIZE ERROR DISPLAY \"OK\"."),
                 areaB("PERFORM OTHER-PARA."),
                 areaB("GO TO OTHER-PARA."),
-                areaB("ACCEPT WS-IN."),
                 areaB("EVALUATE WS-X END-EVALUATE."),
-                areaB("CONTINUE."),
                 areaB("IF A = 1 NEXT SENTENCE END-IF."),
-                areaB("ADD 1 TO A END-ADD."),
-                areaB("DIVIDE A BY B GIVING Q END-DIVIDE."),
-                areaB("COMPUTE A = 1 END-COMPUTE."),
                 areaB("DISPLAY \"RECOVERED\"."),
                 areaB("STOP RUN.")),
             bag);
 
-    assertTrue(hasErrorContaining(bag, "Sections in PROCEDURE DIVISION are not supported"));
-    assertTrue(hasErrorContaining(bag, "Paragraphs in PROCEDURE DIVISION are not supported"));
-    assertTrue(hasErrorContaining(bag, "ROUNDED clause is not supported"));
-    assertTrue(hasErrorContaining(bag, "'ON SIZE ERROR' clause is not supported"));
-    assertTrue(hasErrorContaining(bag, "'PERFORM' is not supported"));
-    assertTrue(hasErrorContaining(bag, "'GO TO' is not supported"));
-    assertTrue(hasErrorContaining(bag, "'ACCEPT' is not supported"));
-    assertTrue(hasErrorContaining(bag, "'EVALUATE' is not supported"));
-    assertTrue(hasErrorContaining(bag, "'CONTINUE' is not supported"));
-    // CONTINUE. must NOT be misclassified as a paragraph!
-    assertFalse(hasErrorContaining(bag, "found 'CONTINUE.'"));
     assertTrue(hasErrorContaining(bag, "'NEXT SENTENCE' is not supported"));
-    assertTrue(hasErrorContaining(bag, "Scope terminator 'END-ADD'"));
-    assertTrue(hasErrorContaining(bag, "Scope terminator 'END-DIVIDE'"));
-    assertTrue(hasErrorContaining(bag, "Scope terminator 'END-COMPUTE'"));
+    assertEquals(1, p.sections().size());
+    assertEquals("MAIN-SEC", p.sections().get(0).name());
+    assertEquals(1, p.sections().get(0).paragraphs().size());
+    List<Statement> paraStmts = p.sections().get(0).paragraphs().get(0).statements();
+    assertInstanceOf(DisplayStmt.class, paraStmts.get(paraStmts.size() - 2));
+    assertInstanceOf(StopRunStmt.class, paraStmts.get(paraStmts.size() - 1));
 
-    // Valid trailing statements recovered cleanly
-    Statement last = p.statements().get(p.statements().size() - 1);
-    Statement secondLast = p.statements().get(p.statements().size() - 2);
-    assertInstanceOf(DisplayStmt.class, secondLast);
-    assertInstanceOf(StopRunStmt.class, last);
-
-    // Trailing GO TO and [NOT] [ON] SIZE ERROR still report exact Phase 2 diagnostics
-    List<List<String>> trailingPhase2 =
+    // Trailing GO TO after operand/target lists parses cleanly without swallowing GO as operand
+    List<String> trailingGoTo =
         List.of(
-            List.of("DISPLAY A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
-            List.of("MOVE 1 TO A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
-            List.of("MOVE 1 TO GO GO TO DONE.", "'GO TO' is not supported in Phase 1"),
-            List.of("ADD 1 TO A GO TO DONE.", "'GO TO' is not supported in Phase 1"),
-            List.of("IF A = 1 GO TO DONE END-IF.", "'GO TO' is not supported in Phase 1"),
-            List.of(
-                "ADD 1 TO A ON SIZE ERROR DISPLAY \"E\".",
-                "'ON SIZE ERROR' clause is not supported"),
-            List.of(
-                "ADD 1 TO A SIZE ERROR DISPLAY \"E\".", "'ON SIZE ERROR' clause is not supported"),
-            List.of(
-                "ADD 1 TO A NOT ON SIZE ERROR DISPLAY \"E\".",
-                "'ON SIZE ERROR' clause is not supported"),
-            List.of(
-                "COMPUTE A = B / C ON SIZE ERROR DISPLAY \"E\".",
-                "'ON SIZE ERROR' clause is not supported"),
-            List.of(
-                "DIVIDE A BY B GIVING Q REMAINDER R ON SIZE ERROR DISPLAY \"E\".",
-                "'ON SIZE ERROR' clause is not supported"));
-    for (List<String> entry : trailingPhase2) {
-      DiagnosticBag p2Bag = new DiagnosticBag();
-      parseProcedure(areaB(entry.get(0)), p2Bag);
-      assertTrue(
-          hasErrorContaining(p2Bag, entry.get(1)),
-          "Expected '" + entry.get(1) + "' for: " + entry.get(0) + ", got: " + p2Bag.errors());
+            "DISPLAY A GO TO DONE.",
+            "MOVE 1 TO A GO TO DONE.",
+            "MOVE 1 TO GO GO TO DONE.",
+            "ADD 1 TO A GO TO DONE.",
+            "IF A = 1 GO TO DONE END-IF.");
+    for (String sentence : trailingGoTo) {
+      DiagnosticBag goBag = new DiagnosticBag();
+      parseProcedure(areaB(sentence), goBag);
+      assertFalse(
+          goBag.hasErrors(), "Expected no errors for: " + sentence + ", got: " + goBag.errors());
     }
 
     // Valid Phase 1 variables named ON, SIZE, ERROR, GO, NEXT must not trigger false Phase 2 errors
@@ -1402,7 +1405,7 @@ class ParserTest {
     assertEquals(
         "5", assertInstanceOf(NumericLiteral.class, addGo5Giving.toOperands().get(0)).raw());
     assertEquals(
-        List.of("ON"), addGo5Giving.givingTargets().stream().map(IdentifierRef::name).toList());
+        List.of("ON"), addGo5Giving.givingTargets().stream().map(ArithmeticTarget::name).toList());
 
     AddStmt addOnSizeErr = assertInstanceOf(AddStmt.class, validVars.statements().get(6));
     assertEquals(3, addOnSizeErr.addends().size());
@@ -1418,16 +1421,16 @@ class ParserTest {
     ComputeStmt compOnSizeErr = assertInstanceOf(ComputeStmt.class, validVars.statements().get(14));
     assertEquals(
         List.of("ON", "SIZE", "ERROR"),
-        compOnSizeErr.targets().stream().map(IdentifierRef::name).toList());
+        compOnSizeErr.targets().stream().map(ArithmeticTarget::name).toList());
 
     AddStmt addGivingSizeErr = assertInstanceOf(AddStmt.class, validVars.statements().get(15));
     assertEquals(
         List.of("SIZE", "ERROR"),
-        addGivingSizeErr.givingTargets().stream().map(IdentifierRef::name).toList());
+        addGivingSizeErr.givingTargets().stream().map(ArithmeticTarget::name).toList());
 
     DivideStmt divRemSize = assertInstanceOf(DivideStmt.class, validVars.statements().get(19));
     assertEquals(
-        List.of("ON"), divRemSize.givingTargets().stream().map(IdentifierRef::name).toList());
+        List.of("ON"), divRemSize.givingTargets().stream().map(ArithmeticTarget::name).toList());
     assertEquals("SIZE", divRemSize.remainderTarget().name());
 
     IfStmt ifGoOn = assertInstanceOf(IfStmt.class, validVars.statements().get(20));
@@ -1878,5 +1881,478 @@ class ParserTest {
       list.add(new Token(TokenType.PERIOD, ".", pt));
     }
     return list;
+  }
+
+  @Test
+  void parsesMilestone22RoundedSizeErrorTerminatorsContinueAndAccept() {
+    DiagnosticBag bag = new DiagnosticBag();
+    Program p =
+        parseProcedure(
+            fixedLines(
+                areaB("ADD 1.6 TO A ROUNDED B END-ADD."),
+                areaB("ADD 1 2 GIVING C ROUNDED D END-ADD."),
+                areaB("SUBTRACT 0.4 FROM A ROUNDED END-SUBTRACT."),
+                areaB("MULTIPLY 2 BY A ROUNDED B END-MULTIPLY."),
+                areaB("DIVIDE 3 INTO A ROUNDED END-DIVIDE."),
+                areaB("DIVIDE 11 BY 3 GIVING Q ROUNDED REMAINDER R END-DIVIDE."),
+                areaB("COMPUTE X ROUNDED Y = A + 1 END-COMPUTE."),
+                areaB("DISPLAY \"HI\" WITH NO ADVANCING END-DISPLAY."),
+                areaB("CONTINUE."),
+                areaB("ACCEPT WS-IN."),
+                areaB("ACCEPT WS-D1 FROM DATE."),
+                areaB("ACCEPT WS-D2 FROM DATE YYYYMMDD."),
+                areaB("ACCEPT WS-D3 FROM DAY."),
+                areaB("ACCEPT WS-D4 FROM DAY YYYYDDD."),
+                areaB("ACCEPT WS-D5 FROM DAY-OF-WEEK."),
+                areaB("ACCEPT WS-T FROM TIME."),
+                areaB("ADD 1 TO A"),
+                areaB("    ON SIZE ERROR"),
+                areaB("        IF B = 1"),
+                areaB("            CONTINUE"),
+                areaB("    NOT ON SIZE ERROR"),
+                areaB("        DISPLAY \"OK\""),
+                areaB("END-ADD."),
+                areaB("IF A = 1"),
+                areaB("    SUBTRACT 1 FROM B"),
+                areaB("        SIZE ERROR DISPLAY \"E\""),
+                areaB("        NOT SIZE ERROR DISPLAY \"N\""),
+                areaB("ELSE"),
+                areaB("    CONTINUE"),
+                areaB("END-IF."),
+                areaB("STOP RUN.")),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    assertFalse(bag.hasWarnings(), () -> "Warnings: " + bag.warnings());
+
+    AddStmt addInPlace = assertInstanceOf(AddStmt.class, p.statements().get(0));
+    assertTrue(addInPlace.isToRounded(0));
+    assertFalse(addInPlace.isToRounded(1));
+
+    AddStmt addGiving = assertInstanceOf(AddStmt.class, p.statements().get(1));
+    assertTrue(addGiving.givingTargets().get(0).rounded());
+    assertFalse(addGiving.givingTargets().get(1).rounded());
+
+    DivideStmt divRem = assertInstanceOf(DivideStmt.class, p.statements().get(5));
+    assertTrue(divRem.givingTargets().get(0).rounded());
+    assertEquals("R", divRem.remainderTarget().name());
+
+    ComputeStmt comp = assertInstanceOf(ComputeStmt.class, p.statements().get(6));
+    assertTrue(comp.targets().get(0).rounded());
+    assertFalse(comp.targets().get(1).rounded());
+
+    assertInstanceOf(DisplayStmt.class, p.statements().get(7));
+    assertInstanceOf(ContinueStmt.class, p.statements().get(8));
+
+    assertEquals(
+        AcceptSource.STDIN, assertInstanceOf(AcceptStmt.class, p.statements().get(9)).source());
+    assertEquals(
+        AcceptSource.DATE, assertInstanceOf(AcceptStmt.class, p.statements().get(10)).source());
+    assertEquals(
+        AcceptSource.DATE_YYYYMMDD,
+        assertInstanceOf(AcceptStmt.class, p.statements().get(11)).source());
+    assertEquals(
+        AcceptSource.DAY, assertInstanceOf(AcceptStmt.class, p.statements().get(12)).source());
+    assertEquals(
+        AcceptSource.DAY_YYYYDDD,
+        assertInstanceOf(AcceptStmt.class, p.statements().get(13)).source());
+    assertEquals(
+        AcceptSource.DAY_OF_WEEK,
+        assertInstanceOf(AcceptStmt.class, p.statements().get(14)).source());
+    assertEquals(
+        AcceptSource.TIME, assertInstanceOf(AcceptStmt.class, p.statements().get(15)).source());
+
+    AddStmt addSe = assertInstanceOf(AddStmt.class, p.statements().get(16));
+    assertEquals(1, addSe.onSizeError().size());
+    assertInstanceOf(IfStmt.class, addSe.onSizeError().get(0));
+    assertEquals(1, addSe.notOnSizeError().size());
+
+    IfStmt outerIf = assertInstanceOf(IfStmt.class, p.statements().get(17));
+    SubtractStmt innerSub = assertInstanceOf(SubtractStmt.class, outerIf.thenBranch().get(0));
+    assertEquals(1, innerSub.onSizeError().size());
+    assertEquals(1, innerSub.notOnSizeError().size());
+    assertInstanceOf(ContinueStmt.class, outerIf.elseBranch().get(0));
+  }
+
+  @Test
+  void rejectsInvalidMilestone22ConstructsWithCleanRecovery() {
+    List<List<String>> badCases =
+        List.of(
+            List.of("ADD 1 TO 2 ROUNDED.", "ROUNDED cannot be applied to a literal"),
+            List.of(
+                "ADD 1 TO A ROUNDED GIVING B.",
+                "ROUNDED is not allowed on TO operand when GIVING is specified"),
+            List.of(
+                "DIVIDE 10 BY 3 GIVING Q REMAINDER R ROUNDED.",
+                "ROUNDED is not allowed on REMAINDER target"),
+            List.of("COMPUTE A ROUNDED ROUNDED = 1.", "Duplicate ROUNDED clause"),
+            List.of(
+                "ADD 1 TO A ON SIZE ERROR END-ADD.",
+                "'ON SIZE ERROR' clause requires at least one statement"),
+            List.of(
+                "ADD 1 TO A NOT ON SIZE ERROR DISPLAY \"A\" ON SIZE ERROR DISPLAY \"B\" END-ADD.",
+                "'ON SIZE ERROR' must precede 'NOT ON SIZE ERROR'"),
+            List.of(
+                "ADD 1 TO A NOT ON SIZE ERROR DISPLAY \"A\" NOT ON SIZE ERROR DISPLAY \"B\".",
+                "Duplicate 'NOT ON SIZE ERROR'"),
+            List.of("END-ADD.", "Unexpected 'END-ADD' without matching 'ADD'"),
+            List.of("END-DISPLAY.", "Unexpected 'END-DISPLAY' without matching 'DISPLAY'"),
+            List.of("ACCEPT 123.", "Target of ACCEPT must be an identifier"),
+            List.of("ACCEPT WS-X FROM BOGUS.", "Expected 'DATE', 'DAY', 'DAY-OF-WEEK', or 'TIME'"));
+
+    for (List<String> entry : badCases) {
+      DiagnosticBag bag = new DiagnosticBag();
+      parseProcedure(fixedLines(areaB(entry.get(0)), areaB("STOP RUN.")), bag);
+      assertTrue(
+          hasErrorContaining(bag, entry.get(1)),
+          "Expected '" + entry.get(1) + "' for: " + entry.get(0) + ", got: " + bag.errors());
+    }
+  }
+
+  @Test
+  void parsesMilestone23DataClausesQualifiedSubscriptsLevel88SetAndInitialize() {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M23-PARSE.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-CNT PIC 9(2) VALUE 3.",
+            "01 WS-REC.",
+            "   05 FILLER PIC X(2) VALUE \"AB\".",
+            "   05 PIC X(2) VALUE \"CD\".",
+            "   05 WS-SIGN-LS PIC S9(3) SIGN IS LEADING SEPARATE CHARACTER.",
+            "   05 WS-SIGN-T PIC S9(3) SIGN TRAILING.",
+            "   05 WS-CODE PIC 9(2) VALUE 1.",
+            "      88 CODE-LOW VALUES ARE 1 2 3 THRU 5.",
+            "      88 CODE-HI VALUE 9.",
+            "   05 WS-ROW OCCURS 1 TO 5 TIMES DEPENDING ON WS-CNT INDEXED BY IX.",
+            "      10 WS-CELL PIC 9(2) OCCURS 2 TIMES.",
+            "01 WS-REC-RAW REDEFINES WS-REC PIC X(32).",
+            "PROCEDURE DIVISION.",
+            "IF CODE-LOW AND NOT CODE-HI THEN",
+            "   SET CODE-HI TO TRUE",
+            "   SET IX TO 1",
+            "   SET IX UP BY 2",
+            "   SET IX DOWN BY 1",
+            "   MOVE WS-CELL OF WS-ROW(IX, 2) TO WS-CELL(1, 1) IN WS-REC",
+            "   INITIALIZE WS-REC REPLACING NUMERIC DATA BY 0 ALPHANUMERIC BY \"*\"",
+            "END-IF.",
+            "IF (CODE-LOW OR CODE-HI) AND (WS-CNT) = 3 THEN",
+            "   CONTINUE",
+            "END-IF.",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program p =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m23_parse.cbl", src, SourceFormat.FIXED, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    assertFalse(bag.hasWarnings(), () -> "Unexpected warnings: " + bag.warnings());
+    assertEquals(12, p.workingStorage().size());
+
+    DataItem filler1 = p.workingStorage().get(2);
+    assertTrue(filler1.filler());
+    assertNull(filler1.name());
+    DataItem omitted = p.workingStorage().get(3);
+    assertTrue(omitted.filler());
+    assertNull(omitted.name());
+
+    DataItem signLs = p.workingStorage().get(4);
+    assertNotNull(signLs.sign());
+    assertEquals(dev.cblang.ast.SignPosition.LEADING, signLs.sign().position());
+    assertTrue(signLs.sign().separate());
+
+    DataItem cond88 = p.workingStorage().get(7);
+    assertEquals(88, cond88.level());
+    assertEquals(3, cond88.conditionValues().size());
+    assertTrue(cond88.conditionValues().get(2).isRange());
+
+    DataItem odoRow = p.workingStorage().get(9);
+    assertNotNull(odoRow.occurs());
+    assertTrue(odoRow.occurs().isVariable());
+    assertEquals(1, odoRow.occurs().minTimes());
+    assertEquals(5, odoRow.occurs().maxTimes());
+    assertEquals("WS-CNT", odoRow.occurs().dependingOn().name());
+    assertEquals(List.of("IX"), odoRow.occurs().indexedBy());
+
+    DataItem redef = p.workingStorage().get(11);
+    assertEquals("WS-REC", redef.redefinesTarget());
+
+    IfStmt firstIf = assertInstanceOf(IfStmt.class, p.statements().get(0));
+    assertInstanceOf(dev.cblang.ast.LogicalCondition.class, firstIf.condition());
+    assertInstanceOf(dev.cblang.ast.SetStmt.ToTrue.class, firstIf.thenBranch().get(0));
+    assertInstanceOf(dev.cblang.ast.SetStmt.ToValue.class, firstIf.thenBranch().get(1));
+    assertInstanceOf(dev.cblang.ast.SetStmt.UpDownBy.class, firstIf.thenBranch().get(2));
+    assertInstanceOf(dev.cblang.ast.SetStmt.UpDownBy.class, firstIf.thenBranch().get(3));
+    MoveStmt mv = assertInstanceOf(MoveStmt.class, firstIf.thenBranch().get(4));
+    IdentifierRef mvSrc = assertInstanceOf(IdentifierRef.class, mv.source());
+    assertEquals(List.of("WS-ROW"), mvSrc.qualifiers());
+    assertEquals(2, mvSrc.subscripts().size());
+    IdentifierRef mvDst = mv.targets().get(0);
+    assertEquals(List.of("WS-REC"), mvDst.qualifiers());
+    assertEquals(2, mvDst.subscripts().size());
+    dev.cblang.ast.InitializeStmt init =
+        assertInstanceOf(dev.cblang.ast.InitializeStmt.class, firstIf.thenBranch().get(5));
+    assertEquals(2, init.replacing().size());
+
+    // Multiple subscript lists on a single identifier reference must be rejected cleanly.
+    for (String badSub : List.of("DISPLAY ITEM(3) OF GRP(2).", "DISPLAY ITEM(1)(2).")) {
+      DiagnosticBag subBag = new DiagnosticBag();
+      parseProcedure(fixedLines(areaB(badSub), areaB("STOP RUN.")), subBag);
+      assertTrue(
+          hasErrorContaining(subBag, "multiple subscript lists"),
+          "Expected multiple subscript lists error for: " + badSub + ", got: " + subBag.errors());
+    }
+  }
+
+  @Test
+  void parsesMilestone24ParagraphsSectionsPerformEvaluateGoToAndExit() {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-PARSE.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-N PIC 9(2) VALUE 3.",
+            "01 WS-G.",
+            "   05 WS-C PIC 9(2) VALUE 2.",
+            "   05 WS-ARR PIC 9(2) OCCURS 3 TIMES.",
+            "PROCEDURE DIVISION.",
+            "DISPLAY \"LEAD\".",
+            "100.",
+            "PERFORM 5 TIMES DISPLAY \"A\" END-PERFORM.",
+            "PERFORM WS-N TIMES DISPLAY \"B\" END-PERFORM.",
+            "PERFORM WS-C OF WS-G TIMES DISPLAY \"C\" END-PERFORM.",
+            "PERFORM WS-ARR(1) TIMES DISPLAY \"D\" END-PERFORM.",
+            "PERFORM 200 2 TIMES.",
+            "PERFORM 200-PARA OF SEC-1 THRU 300-PARA OF SEC-1.",
+            "PERFORM WITH TEST AFTER VARYING WS-N FROM 1 BY 1 UNTIL WS-N > 2",
+            "   AFTER WS-C FROM 1 BY 1 UNTIL WS-C > 2",
+            "   EXIT PERFORM CYCLE",
+            "   EXIT PERFORM",
+            "END-PERFORM.",
+            "EVALUATE WS-N ALSO TRUE",
+            "   WHEN 1 THRU 2 ALSO WS-C = 2",
+            "   WHEN NOT 5 ALSO ANY",
+            "      IF WS-N = 1 DISPLAY \"UNCLOSED-IF\"",
+            "   WHEN OTHER",
+            "      CONTINUE",
+            "END-EVALUATE.",
+            "GO TO 200.",
+            "GO TO 100 200 DEPENDING ON WS-N.",
+            "EXIT PARAGRAPH.",
+            "200.",
+            "EXIT.",
+            "SEC-1 SECTION.",
+            "DISPLAY \"SEC-LEAD\".",
+            "200-PARA.",
+            "EXIT SECTION.",
+            "300-PARA.",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program p =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m24_parse.cbl", src, SourceFormat.FIXED, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    assertFalse(bag.hasWarnings(), () -> "Unexpected warnings in free format: " + bag.warnings());
+    assertEquals(1, p.statements().size());
+    assertEquals(2, p.paragraphs().size());
+    assertEquals("100", p.paragraphs().get(0).name());
+    assertEquals("200", p.paragraphs().get(1).name());
+    assertEquals(1, p.sections().size());
+    assertEquals("SEC-1", p.sections().get(0).name());
+    assertEquals(1, p.sections().get(0).leadingStatements().size());
+    assertEquals(2, p.sections().get(0).paragraphs().size());
+
+    List<Statement> stmts100 = p.paragraphs().get(0).statements();
+    assertEquals(11, stmts100.size());
+    assertTrue(assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(0)).isInline());
+    assertTrue(assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(1)).isInline());
+    assertTrue(assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(2)).isInline());
+    assertTrue(assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(3)).isInline());
+    dev.cblang.ast.PerformStmt oolTimes =
+        assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(4));
+    assertFalse(oolTimes.isInline());
+    assertEquals("200", oolTimes.target().name());
+    assertInstanceOf(dev.cblang.ast.PerformStmt.PerformLoop.Times.class, oolTimes.loop());
+    dev.cblang.ast.PerformStmt oolThru =
+        assertInstanceOf(dev.cblang.ast.PerformStmt.class, stmts100.get(5));
+    assertEquals("SEC-1", oolThru.target().sectionQualifier());
+    assertEquals("300-PARA", oolThru.thruTarget().name());
+    dev.cblang.ast.EvaluateStmt eval =
+        assertInstanceOf(dev.cblang.ast.EvaluateStmt.class, stmts100.get(7));
+    assertEquals(2, eval.subjects().size());
+    assertEquals(1, eval.whenBranches().size());
+    assertEquals(2, eval.whenBranches().get(0).tuples().size());
+    assertEquals(1, eval.whenBranches().get(0).body().size());
+    assertInstanceOf(IfStmt.class, eval.whenBranches().get(0).body().get(0));
+    assertEquals(1, eval.whenOther().size());
+
+    // Fixed-format Area A warning for paragraph in Area B, and stray WHEN/END-PERFORM recovery
+    DiagnosticBag warnBag = new DiagnosticBag();
+    parseProcedure(
+        fixedLines(
+            areaB("BAD-AREA-PARA."), areaB("END-PERFORM."), areaB("WHEN 1."), areaB("STOP RUN.")),
+        warnBag);
+    assertTrue(warnBag.hasWarnings());
+    assertTrue(hasErrorContaining(warnBag, "Unexpected 'END-PERFORM' without matching 'PERFORM'"));
+    assertTrue(hasErrorContaining(warnBag, "Unexpected 'WHEN' without matching 'EVALUATE'"));
+  }
+
+  @Test
+  void parsesSubscriptedQualifiedInlinePerformTimesAndRejectsWhenAfterWhenOther() {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-REG-PARSE.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-REC.",
+            "   05 WS-N PIC 9 OCCURS 2 TIMES.",
+            "PROCEDURE DIVISION.",
+            "PERFORM WS-N(1) OF WS-REC TIMES",
+            "   DISPLAY \"OK\"",
+            "END-PERFORM.",
+            "STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program p =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("m24_reg.cbl", src, SourceFormat.FIXED, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    dev.cblang.ast.PerformStmt perf =
+        assertInstanceOf(dev.cblang.ast.PerformStmt.class, p.statements().get(0));
+    assertTrue(perf.isInline());
+    dev.cblang.ast.PerformStmt.PerformLoop.Times times =
+        assertInstanceOf(dev.cblang.ast.PerformStmt.PerformLoop.Times.class, perf.loop());
+    IdentifierRef ref = assertInstanceOf(IdentifierRef.class, times.count());
+    assertEquals("WS-N", ref.name());
+    assertEquals(List.of("WS-REC"), ref.qualifiers());
+    assertEquals(1, ref.subscripts().size());
+
+    // WHEN after WHEN OTHER must report a clear parse error
+    String badEval =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. M24-WHEN-OTHER-ORDER.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-A PIC 9 VALUE 1.",
+            "PROCEDURE DIVISION.",
+            "EVALUATE WS-A",
+            "   WHEN OTHER",
+            "      DISPLAY \"OTHER\"",
+            "   WHEN 1",
+            "      DISPLAY \"ONE\"",
+            "END-EVALUATE.",
+            "STOP RUN.");
+    DiagnosticBag errBag = new DiagnosticBag();
+    Parser.parse(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "m24_when_order.cbl", badEval, SourceFormat.FIXED, errBag),
+            errBag),
+        errBag);
+    assertTrue(
+        hasErrorContaining(errBag, "'WHEN OTHER' must be the last WHEN clause in EVALUATE"),
+        () -> "Expected WHEN OTHER ordering error, got: " + errBag.errors());
+  }
+
+  @Test
+  void parsesSequentialFileIoDeclarationsAndStatements() {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. FILE-PARSE.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT IN-FILE ASSIGN TO \"in.txt\"",
+            "        ORGANIZATION IS LINE SEQUENTIAL",
+            "        ACCESS MODE IS SEQUENTIAL",
+            "        FILE STATUS IS WS-ST.",
+            "    SELECT OUT-FILE ASSIGN TO OUTDD.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD IN-FILE LABEL RECORDS ARE STANDARD.",
+            "01 IN-REC PIC X(40).",
+            "FD OUT-FILE.",
+            "01 OUT-REC PIC X(40).",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-ST PIC X(2).",
+            "01 WS-BUF PIC X(40).",
+            "01 WS-FLAG PIC 9 VALUE 0.",
+            "PROCEDURE DIVISION.",
+            "    OPEN INPUT IN-FILE OUTPUT OUT-FILE.",
+            "    READ IN-FILE INTO WS-BUF",
+            "        AT END",
+            "            IF WS-FLAG = 0",
+            "                MOVE 1 TO WS-FLAG",
+            "        NOT AT END",
+            "            WRITE OUT-REC FROM WS-BUF AFTER ADVANCING 2 LINES END-WRITE",
+            "            REWRITE OUT-REC FROM WS-BUF END-REWRITE",
+            "    END-READ.",
+            "    CLOSE IN-FILE OUT-FILE.",
+            "    STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("file_parse.cbl", src, SourceFormat.FIXED, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    assertTrue(prog.hasFiles());
+    assertEquals(2, prog.fileControls().size());
+    assertEquals(FileOrganization.LINE_SEQUENTIAL, prog.fileControls().get(0).organization());
+    assertEquals(FileOrganization.SEQUENTIAL, prog.fileControls().get(1).organization());
+    assertEquals(2, prog.fileDescriptions().size());
+    assertEquals(4, prog.statements().size());
+    assertInstanceOf(OpenStmt.class, prog.statements().get(0));
+    ReadStmt read = assertInstanceOf(ReadStmt.class, prog.statements().get(1));
+    assertEquals(1, read.atEnd().size());
+    assertInstanceOf(IfStmt.class, read.atEnd().get(0));
+    assertEquals(2, read.notAtEnd().size());
+    WriteStmt write = assertInstanceOf(WriteStmt.class, read.notAtEnd().get(0));
+    assertNotNull(write.advancing());
+    assertEquals(WriteStmt.AdvancingPosition.AFTER, write.advancing().position());
+    assertInstanceOf(RewriteStmt.class, read.notAtEnd().get(1));
+    assertInstanceOf(CloseStmt.class, prog.statements().get(2));
+
+    // Reject unsupported INDEXED organization & stray AT END
+    String badSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. FILE-BAD.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT BAD-F ASSIGN TO \"x.dat\" ORGANIZATION IS INDEXED.",
+            "PROCEDURE DIVISION.",
+            "    AT END DISPLAY \"STRAY\".",
+            "    STOP RUN.");
+    DiagnosticBag badBag = new DiagnosticBag();
+    Parser.parse(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("file_bad.cbl", badSrc, SourceFormat.FIXED, badBag),
+            badBag),
+        badBag);
+    assertTrue(hasErrorContaining(badBag, "Unsupported ORGANIZATION 'INDEXED'"));
+    assertTrue(hasErrorContaining(badBag, "Unexpected 'AT END' without matching 'READ'"));
   }
 }

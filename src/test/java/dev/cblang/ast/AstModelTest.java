@@ -406,6 +406,8 @@ class AstModelTest {
       conditions.add(new LogicalCondition(first, op, conditions.get(1), SPAN));
     }
 
+    conditions.add(new ConditionNameCondition(new IdentifierRef("WS-FLAG", SPAN), SPAN));
+
     for (Condition cond : conditions) {
       assertEquals(SPAN, cond.span());
       String tag =
@@ -413,11 +415,12 @@ class AstModelTest {
             case ComparisonCondition c -> (c.negated() ? "NOT_" : "") + c.op();
             case NotCondition n -> "NOT";
             case LogicalCondition l -> "LOG:" + l.op();
+            case ConditionNameCondition cn -> "COND88:" + cn.conditionName().name();
           };
       assertFalse(tag.isEmpty());
     }
     assertEquals(
-        ComparisonOp.values().length * 2 + 1 + LogicalOp.values().length, conditions.size());
+        ComparisonOp.values().length * 2 + 1 + LogicalOp.values().length + 1, conditions.size());
   }
 
   @Test
@@ -463,6 +466,28 @@ class AstModelTest {
                 List.of(new DisplayStmt(List.of(a), false, SPAN)),
                 List.of(new StopRunStmt(SPAN)),
                 SPAN),
+            new ContinueStmt(SPAN),
+            new AcceptStmt(a, AcceptSource.STDIN, SPAN),
+            new AcceptStmt(b, AcceptSource.DATE_YYYYMMDD, SPAN),
+            new SetStmt.ToTrue(List.of(a), SPAN),
+            new InitializeStmt(List.of(a), List.of(), SPAN),
+            new PerformStmt(
+                new ProcedureRef("P1", SPAN),
+                null,
+                new PerformStmt.PerformLoop.Once(),
+                List.of(),
+                SPAN),
+            new GoToStmt(List.of(new ProcedureRef("P1", SPAN)), null, SPAN),
+            new ExitStmt(ExitKind.PARAGRAPH_NOP, SPAN),
+            new EvaluateStmt(
+                List.of(new EvaluateStmt.EvaluateSubject.True(SPAN)),
+                List.of(
+                    new EvaluateStmt.WhenBranch(
+                        List.of(List.of(new EvaluateStmt.EvaluateObject.Any(SPAN))),
+                        List.of(new ContinueStmt(SPAN)),
+                        SPAN)),
+                List.of(),
+                SPAN),
             new StopRunStmt(SPAN));
 
     Program program = new Program("ALL-STMTS", SPAN, items, statements, SPAN);
@@ -482,6 +507,19 @@ class AstModelTest {
                     "DIV_" + d.form() + (d.remainderTarget() != null ? "_REM" : "");
                 case ComputeStmt s -> "COMPUTE";
                 case IfStmt i -> i.elseBranch().isEmpty() ? "IF" : "IF_ELSE";
+                case ContinueStmt cont -> "CONTINUE";
+                case AcceptStmt ac -> "ACCEPT_" + ac.source();
+                case SetStmt set -> "SET";
+                case InitializeStmt init -> "INITIALIZE";
+                case PerformStmt perf -> "PERFORM";
+                case GoToStmt gt -> "GO_TO";
+                case ExitStmt ex -> "EXIT";
+                case EvaluateStmt ev -> "EVALUATE";
+                case OpenStmt op -> "OPEN";
+                case CloseStmt cl -> "CLOSE";
+                case ReadStmt rd -> "READ";
+                case WriteStmt wr -> "WRITE";
+                case RewriteStmt rw -> "REWRITE";
                 case StopRunStmt s -> "STOP_RUN";
               };
             })
@@ -503,7 +541,115 @@ class AstModelTest {
             "COMPUTE",
             "IF",
             "IF_ELSE",
+            "CONTINUE",
+            "ACCEPT_STDIN",
+            "ACCEPT_DATE_YYYYMMDD",
+            "SET",
+            "INITIALIZE",
+            "PERFORM",
+            "GO_TO",
+            "EXIT",
+            "EVALUATE",
             "STOP_RUN"),
         kinds);
+  }
+
+  @Test
+  void milestone22AstContractsAndImmutability() {
+    IdentifierRef a = new IdentifierRef("A", SPAN);
+    IdentifierRef b = new IdentifierRef("B", SPAN);
+    ArithmeticTarget tRounded = new ArithmeticTarget(a, true);
+    ArithmeticTarget tPlain = new ArithmeticTarget(b);
+    assertTrue(tRounded.rounded());
+    assertFalse(tPlain.rounded());
+    assertEquals("A", tRounded.name());
+    assertEquals(SPAN, tRounded.span());
+    assertThrows(NullPointerException.class, () -> new ArithmeticTarget(null, true));
+
+    assertThrows(NullPointerException.class, () -> new ContinueStmt(null));
+    assertThrows(NullPointerException.class, () -> new AcceptStmt(null, AcceptSource.STDIN, SPAN));
+    assertThrows(NullPointerException.class, () -> new AcceptStmt(a, null, SPAN));
+    assertThrows(NullPointerException.class, () -> new AcceptStmt(a, AcceptSource.TIME, null));
+
+    List<Statement> onErr = new ArrayList<>();
+    onErr.add(new ContinueStmt(SPAN));
+    List<Statement> notOnErr = new ArrayList<>();
+    notOnErr.add(new StopRunStmt(SPAN));
+
+    AddStmt add =
+        new AddStmt(List.of(a), List.of(b), List.of(true), List.of(), onErr, notOnErr, SPAN);
+    onErr.clear();
+    notOnErr.clear();
+    assertTrue(add.isToRounded(0));
+    assertFalse(add.isToRounded(1));
+    assertTrue(add.hasSizeError());
+    assertEquals(1, add.onSizeError().size());
+    assertEquals(1, add.notOnSizeError().size());
+    assertThrows(
+        UnsupportedOperationException.class, () -> add.onSizeError().add(new ContinueStmt(SPAN)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new AddStmt(
+                List.of(a),
+                List.of(b),
+                List.of(true, false),
+                List.of(),
+                List.of(),
+                List.of(),
+                SPAN));
+  }
+
+  @Test
+  void fileIoAstNodesAndProgramCompatConstructors() {
+    FileControlEntry fc =
+        new FileControlEntry(
+            "IN-FILE",
+            "in.txt",
+            true,
+            FileOrganization.LINE_SEQUENTIAL,
+            new IdentifierRef("WS-ST", SPAN),
+            SPAN);
+    FileDescription fd = new FileDescription("IN-FILE", List.of(), SPAN);
+    Program p5 = new Program("P5", SPAN, List.of(), List.of(), SPAN);
+    Program p7 = new Program("P7", SPAN, List.of(), List.of(), List.of(), List.of(), SPAN);
+    Program p9 =
+        new Program(
+            "P9", SPAN, List.of(fc), List.of(fd), List.of(), List.of(), List.of(), List.of(), SPAN);
+    assertFalse(p5.hasFiles());
+    assertFalse(p7.hasFiles());
+    assertTrue(p9.hasFiles());
+    assertEquals(1, p9.fileControls().size());
+    assertEquals(1, p9.fileDescriptions().size());
+
+    OpenStmt open =
+        new OpenStmt(List.of(new OpenStmt.OpenEntry(OpenMode.INPUT, "IN-FILE", SPAN)), SPAN);
+    CloseStmt close = new CloseStmt(List.of(new CloseStmt.CloseEntry("IN-FILE", SPAN)), SPAN);
+    ReadStmt read =
+        new ReadStmt(
+            "IN-FILE",
+            SPAN,
+            new IdentifierRef("WS-REC", SPAN),
+            List.of(new ContinueStmt(SPAN)),
+            List.of(),
+            SPAN);
+    WriteStmt writeCompat = new WriteStmt(new IdentifierRef("OUT-REC", SPAN), null, SPAN);
+    WriteStmt.AdvancingClause advPage =
+        new WriteStmt.AdvancingClause(WriteStmt.AdvancingPosition.AFTER, null, true, SPAN);
+    WriteStmt writeAdv = new WriteStmt(new IdentifierRef("OUT-REC", SPAN), null, advPage, SPAN);
+    RewriteStmt rewrite = new RewriteStmt(new IdentifierRef("OUT-REC", SPAN), null, SPAN);
+
+    assertEquals(1, open.entries().size());
+    assertEquals(1, close.entries().size());
+    assertTrue(read.hasAtEnd());
+    assertNull(writeCompat.advancing());
+    assertTrue(writeAdv.advancing().page());
+    assertEquals("OUT-REC", rewrite.recordName().name());
+
+    assertThrows(IllegalArgumentException.class, () -> new OpenStmt(List.of(), SPAN));
+    assertThrows(IllegalArgumentException.class, () -> new CloseStmt(List.of(), SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new WriteStmt.AdvancingClause(WriteStmt.AdvancingPosition.BEFORE, null, false, SPAN));
   }
 }

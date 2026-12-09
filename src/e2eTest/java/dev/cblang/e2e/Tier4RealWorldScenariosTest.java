@@ -258,24 +258,72 @@ class Tier4RealWorldScenariosTest {
     assertNoJavaFiles(semOut);
 
     // 7. Deferred Phase 2/3 non-goals rejected cleanly.
-    Path deferredGroup =
+    Path deferredCall =
         writeCobol(
             tmp.resolve("err"),
-            "wf_group.cbl",
-            programWithData(
-                "WF-GROUP",
-                List.of(areaA("01 WS-REC."), areaB("05 WS-SUB PIC X(4).")),
-                List.of(areaB("STOP RUN."))));
-    assertSourceErrorOnBuildAndRun(deferredGroup, tmp.resolve("wf5"));
+            "wf_call.cbl",
+            minimalProgram("WF-CALL", areaB("CALL \"SUB\"."), areaB("STOP RUN.")));
+    assertSourceErrorOnBuildAndRun(deferredCall, tmp.resolve("wf5"));
 
-    Path deferredPerform =
+    Path deferredInspect =
         writeCobol(
             tmp.resolve("err"),
-            "wf_perform.cbl",
+            "wf_inspect.cbl",
             minimalProgram(
-                "WF-PERFORM",
-                areaB("PERFORM 2 TIMES DISPLAY \"X\" END-PERFORM."),
+                "WF-INSPECT",
+                areaB("INSPECT WS-X TALLYING WS-N FOR ALL \"A\"."),
                 areaB("STOP RUN.")));
-    assertSourceErrorOnBuildAndRun(deferredPerform, tmp.resolve("wf6"));
+    assertSourceErrorOnBuildAndRun(deferredInspect, tmp.resolve("wf6"));
+  }
+
+  @Test
+  @Tag("phase2")
+  void s8_phase2PayrollLedgerBatchProcessor(@TempDir Path tmp) throws Exception {
+    Path cbl = copyResource("/e2e/tier4/payroll_batch.cbl", tmp.resolve("src"));
+    Path dataDir = Files.createDirectories(tmp.resolve("data"));
+    Path runDir = Files.createDirectories(tmp.resolve("run"));
+    Path txnFile = dataDir.resolve("txns.txt");
+    Path rptFile = dataDir.resolve("report.txt");
+
+    Files.writeString(
+        txnFile,
+        lines(
+            "D1-101E04005000ALICE          ",
+            "D2-201S04504050BOB            ",
+            "D1-102E05006000CAROL          ",
+            "D3-301C03303033DAVE           ",
+            "D2-202S00002500EVE            "),
+        java.nio.charset.StandardCharsets.UTF_8);
+
+    java.util.Map<String, String> env =
+        java.util.Map.of(
+            "DD_TXNFILE", txnFile.toAbsolutePath().toString(),
+            "DD_RPTFILE", rptFile.toAbsolutePath().toString());
+
+    String expectedStdout = lines("PROCESSED=0004 SKIPPED=0001 GRAND=0008424.68", "STATUS=00/00");
+    String expectedReport =
+        lines(
+            "=== PAYROLL BATCH LEDGER REPORT ===",
+            "EMP: 101 D1 E $00200000",
+            "EMP: 201 D2 S $00192375",
+            "EMP: 102 D1 E $00345000",
+            "EMP: 301 D3 C $00105093",
+            "DEPT: D1 COUNT=002 TOTAL=$000545000",
+            "DEPT: D2 COUNT=001 TOTAL=$000192375",
+            "DEPT: D3 COUNT=001 TOTAL=$000105093");
+
+    StandaloneResult standalone =
+        buildCompileAndRunStandaloneWithEnv(cbl, tmp.resolve("out"), runDir, "PayrollBatch", env);
+    assertEquals(0, standalone.javaResult().exitCode(), standalone.javaResult().stderr());
+    assertEquals(expectedStdout, standalone.javaResult().normalizedStdout());
+    assertEquals(
+        expectedReport, Files.readString(rptFile, java.nio.charset.StandardCharsets.UTF_8));
+
+    Files.delete(rptFile);
+    ProcessResult runRes = runCleanWithEnv(cbl, runDir, env);
+    assertEquals(0, runRes.exitCode(), runRes.stderr());
+    assertEquals(expectedStdout, runRes.normalizedStdout());
+    assertEquals(
+        expectedReport, Files.readString(rptFile, java.nio.charset.StandardCharsets.UTF_8));
   }
 }

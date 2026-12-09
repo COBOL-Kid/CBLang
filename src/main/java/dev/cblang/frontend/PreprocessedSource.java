@@ -9,36 +9,59 @@ public final class PreprocessedSource {
   private final String text;
   private final int[] lines;
   private final int[] columns;
+  private final boolean[] freeFormat;
   private final SourcePosition eofPosition;
 
   public PreprocessedSource(
       String sourceName, String text, int[] lines, int[] columns, SourcePosition eofPosition) {
-    this(sourceName, text, lines, columns, eofPosition, true);
+    this(
+        sourceName,
+        text,
+        lines,
+        columns,
+        text != null ? new boolean[text.length()] : null,
+        eofPosition,
+        true);
   }
 
-  // Allows FixedFormatPreprocessor to hand off freshly copied arrays without a second clone.
+  public PreprocessedSource(
+      String sourceName,
+      String text,
+      int[] lines,
+      int[] columns,
+      boolean[] freeFormat,
+      SourcePosition eofPosition) {
+    this(sourceName, text, lines, columns, freeFormat, eofPosition, true);
+  }
+
+  // Allows SourcePreprocessor to hand off freshly copied arrays without a second clone.
   PreprocessedSource(
       String sourceName,
       String text,
       int[] lines,
       int[] columns,
+      boolean[] freeFormat,
       SourcePosition eofPosition,
       boolean cloneArrays) {
     Objects.requireNonNull(sourceName, "sourceName");
     Objects.requireNonNull(text, "text");
     Objects.requireNonNull(lines, "lines");
     Objects.requireNonNull(columns, "columns");
+    Objects.requireNonNull(freeFormat, "freeFormat");
     Objects.requireNonNull(eofPosition, "eofPosition");
 
     int[] lineData = cloneArrays ? lines.clone() : lines;
     int[] columnData = cloneArrays ? columns.clone() : columns;
+    boolean[] freeFormatData = cloneArrays ? freeFormat.clone() : freeFormat;
     int len = text.length();
-    if (lineData.length != len || columnData.length != len) {
+    if (lineData.length != len || columnData.length != len || freeFormatData.length != len) {
       throw new IllegalArgumentException(
           "Coordinate array lengths ("
               + lineData.length
               + ", "
               + columnData.length
+              + ", "
+              + freeFormatData.length
               + ") must match text length ("
               + len
               + ")");
@@ -82,6 +105,7 @@ public final class PreprocessedSource {
     this.text = text;
     this.lines = lineData;
     this.columns = columnData;
+    this.freeFormat = freeFormatData;
     this.eofPosition = eofPosition;
   }
 
@@ -111,6 +135,10 @@ public final class PreprocessedSource {
 
   public int columnAt(int index) {
     return columns[index];
+  }
+
+  public boolean isFreeFormatAt(int index) {
+    return freeFormat[index];
   }
 
   public SourcePosition positionAt(int index) {

@@ -3,6 +3,7 @@ package dev.cblang.frontend;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourcePosition;
@@ -48,7 +49,7 @@ class LexerTest {
 
   @Test
   void lexesAllKeywordsCaseInsensitivelyAndKeepsNonReservedIdentifiers() {
-    assertEquals(74, TokenType.values().length);
+    assertEquals(121, TokenType.values().length);
 
     Map<String, TokenType> allKeywords =
         Map.ofEntries(
@@ -75,6 +76,11 @@ class LexerTest {
             Map.entry("BINARY", TokenType.BINARY),
             Map.entry("PACKED-DECIMAL", TokenType.PACKED_DECIMAL),
             Map.entry("VALUE", TokenType.VALUE),
+            Map.entry("FILLER", TokenType.FILLER),
+            Map.entry("REDEFINES", TokenType.REDEFINES),
+            Map.entry("OCCURS", TokenType.OCCURS),
+            Map.entry("SIGN", TokenType.SIGN),
+            Map.entry("TIMES", TokenType.TIMES),
             Map.entry("SPACE", TokenType.SPACE),
             Map.entry("SPACES", TokenType.SPACES),
             Map.entry("ZERO", TokenType.ZERO),
@@ -95,12 +101,54 @@ class LexerTest {
             Map.entry("INTO", TokenType.INTO),
             Map.entry("REMAINDER", TokenType.REMAINDER),
             Map.entry("COMPUTE", TokenType.COMPUTE),
+            Map.entry("ROUNDED", TokenType.ROUNDED),
             Map.entry("IF", TokenType.IF),
             Map.entry("THEN", TokenType.THEN),
             Map.entry("ELSE", TokenType.ELSE),
             Map.entry("END-IF", TokenType.END_IF),
+            Map.entry("END-ADD", TokenType.END_ADD),
+            Map.entry("END-SUBTRACT", TokenType.END_SUBTRACT),
+            Map.entry("END-MULTIPLY", TokenType.END_MULTIPLY),
+            Map.entry("END-DIVIDE", TokenType.END_DIVIDE),
+            Map.entry("END-COMPUTE", TokenType.END_COMPUTE),
+            Map.entry("END-DISPLAY", TokenType.END_DISPLAY),
+            Map.entry("CONTINUE", TokenType.CONTINUE),
+            Map.entry("ACCEPT", TokenType.ACCEPT),
+            Map.entry("SET", TokenType.SET),
+            Map.entry("UP", TokenType.UP),
+            Map.entry("DOWN", TokenType.DOWN),
+            Map.entry("TRUE", TokenType.TRUE),
+            Map.entry("FALSE", TokenType.FALSE),
+            Map.entry("INITIALIZE", TokenType.INITIALIZE),
+            Map.entry("REPLACING", TokenType.REPLACING),
+            Map.entry("OF", TokenType.OF),
+            Map.entry("IN", TokenType.IN),
+            Map.entry("THRU", TokenType.THRU),
+            Map.entry("THROUGH", TokenType.THROUGH),
+            Map.entry("PERFORM", TokenType.PERFORM),
+            Map.entry("END-PERFORM", TokenType.END_PERFORM),
+            Map.entry("VARYING", TokenType.VARYING),
+            Map.entry("AFTER", TokenType.AFTER),
+            Map.entry("UNTIL", TokenType.UNTIL),
+            Map.entry("TEST", TokenType.TEST),
+            Map.entry("BEFORE", TokenType.BEFORE),
+            Map.entry("EVALUATE", TokenType.EVALUATE),
+            Map.entry("END-EVALUATE", TokenType.END_EVALUATE),
+            Map.entry("WHEN", TokenType.WHEN),
+            Map.entry("OTHER", TokenType.OTHER),
+            Map.entry("ALSO", TokenType.ALSO),
+            Map.entry("ANY", TokenType.ANY),
+            Map.entry("EXIT", TokenType.EXIT),
             Map.entry("STOP", TokenType.STOP),
             Map.entry("RUN", TokenType.RUN),
+            Map.entry("OPEN", TokenType.OPEN),
+            Map.entry("CLOSE", TokenType.CLOSE),
+            Map.entry("READ", TokenType.READ),
+            Map.entry("WRITE", TokenType.WRITE),
+            Map.entry("REWRITE", TokenType.REWRITE),
+            Map.entry("END-READ", TokenType.END_READ),
+            Map.entry("END-WRITE", TokenType.END_WRITE),
+            Map.entry("END-REWRITE", TokenType.END_REWRITE),
             Map.entry("EQUAL", TokenType.EQUAL),
             Map.entry("GREATER", TokenType.GREATER),
             Map.entry("THAN", TokenType.THAN),
@@ -108,7 +156,7 @@ class LexerTest {
             Map.entry("OR", TokenType.OR),
             Map.entry("AND", TokenType.AND),
             Map.entry("NOT", TokenType.NOT));
-    assertEquals(56, allKeywords.size());
+    assertEquals(103, allKeywords.size());
 
     // Verify Locale.ROOT case folding even under Turkish default locale ('i' -> 'I').
     Locale originalLocale = Locale.getDefault();
@@ -127,14 +175,14 @@ class LexerTest {
       Locale.setDefault(originalLocale);
     }
 
-    // Prefix-sharing identifiers and out-of-scope words must lex as IDENT.
+    // Prefix-sharing identifiers and contextual words must lex as IDENT.
     String ids =
-        "IF-FLAG COMP-5 END-IF-X PROGRAM-ID-2 WS-PIC ID EQUALS ARE VALUES COMPUTATIONAL SIZE ERROR FILLER";
+        "IF-FLAG COMP-5 END-IF-X PROGRAM-ID-2 WS-PIC ID EQUALS ARE VALUES COMPUTATIONAL SIZE ERROR";
     DiagnosticBag idBag = new DiagnosticBag();
     List<Token> idTokens = lex(ids, idBag);
     assertFalse(idBag.hasErrors());
-    assertEquals(14, idTokens.size()); // 13 IDENTs + EOF
-    for (int i = 0; i < 13; i++) {
+    assertEquals(13, idTokens.size()); // 12 IDENTs + EOF
+    for (int i = 0; i < 12; i++) {
       assertEquals(
           TokenType.IDENT,
           idTokens.get(i).type(),
@@ -475,5 +523,81 @@ class LexerTest {
 
     assertThrows(NullPointerException.class, () -> Lexer.tokenize(null, bag));
     assertThrows(NullPointerException.class, () -> Lexer.tokenize(commentOnly, null));
+  }
+
+  @Test
+  void propagatesFreeFormatAndConcatenatesFreeFormatStringLiterals() {
+    String freeSrc =
+        String.join(
+            "\n",
+            "DISPLAY \"Hello, \" & 'World'",
+            "  & \"!\" *> comment",
+            "  \"A\" & \"B\" & \"C\".");
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("concat.cbl", freeSrc, SourceFormat.FREE, bag);
+    List<Token> tokens = Lexer.tokenize(pre, bag);
+
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    assertEquals(TokenType.DISPLAY, tokens.get(0).type());
+    assertTrue(tokens.get(0).freeFormat());
+    assertEquals(TokenType.STRING, tokens.get(1).type());
+    assertEquals("Hello, World!", tokens.get(1).lexeme());
+    assertTrue(tokens.get(1).freeFormat());
+    assertEquals(1, tokens.get(1).span().startLine());
+    assertEquals(2, tokens.get(1).span().endLine());
+    assertEquals(TokenType.STRING, tokens.get(2).type());
+    assertEquals("ABC", tokens.get(2).lexeme());
+
+    // Error cases in free-format: non-string RHS, EOF after &, stray &.
+    DiagnosticBag errBag = new DiagnosticBag();
+    PreprocessedSource errPre =
+        SourcePreprocessor.preprocess(
+            "err.cbl", "DISPLAY \"A\" & 123 & \"B\".\nDISPLAY \"C\" &", SourceFormat.FREE, errBag);
+    Lexer.tokenize(errPre, errBag);
+    assertEquals(3, errBag.errors().size(), () -> "Errors: " + errBag.errors());
+    assertTrue(errBag.errors().get(0).message().contains("must be followed by a string literal"));
+    assertTrue(errBag.errors().get(1).message().contains("must appear between string literals"));
+    assertTrue(errBag.errors().get(2).message().contains("must be followed by a string literal"));
+
+    // Fixed-format '&' remains an unexpected character error.
+    DiagnosticBag fixedBag = new DiagnosticBag();
+    PreprocessedSource fixedPre =
+        SourcePreprocessor.preprocess(
+            "fixed.cbl", "000100     DISPLAY \"A\" & \"B\".", SourceFormat.FIXED, fixedBag);
+    Lexer.tokenize(fixedPre, fixedBag);
+    assertEquals(1, fixedBag.errors().size());
+    assertTrue(fixedBag.errors().get(0).message().contains("Unexpected character '&'"));
+  }
+
+  @Test
+  void keepsContextualFileIoWordsAsIdentifiers() {
+    List<String> contextualWords =
+        List.of(
+            "RECORD",
+            "NEXT",
+            "FILE",
+            "STATUS",
+            "INPUT",
+            "OUTPUT",
+            "EXTEND",
+            "I-O",
+            "SELECT",
+            "ASSIGN",
+            "FD",
+            "AT",
+            "END",
+            "LINE",
+            "LINES",
+            "PAGE",
+            "ORGANIZATION",
+            "SEQUENTIAL");
+    for (String word : contextualWords) {
+      DiagnosticBag bag = new DiagnosticBag();
+      List<Token> tokens = lex(word, bag);
+      assertFalse(bag.hasErrors(), "Unexpected error for contextual word " + word);
+      assertEquals(2, tokens.size());
+      assertEquals(TokenType.IDENT, tokens.get(0).type(), "Expected IDENT for " + word);
+    }
   }
 }

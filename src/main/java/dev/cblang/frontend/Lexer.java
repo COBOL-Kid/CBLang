@@ -22,7 +22,7 @@ public final class Lexer {
           Map.entry("WORKING-STORAGE", TokenType.WORKING_STORAGE),
           Map.entry("CONFIGURATION", TokenType.CONFIGURATION),
           Map.entry("INPUT-OUTPUT", TokenType.INPUT_OUTPUT),
-          // Data / Usage / Value (13)
+          // Data / Usage / Value (18)
           Map.entry("PIC", TokenType.PIC),
           Map.entry("PICTURE", TokenType.PICTURE),
           Map.entry("IS", TokenType.IS),
@@ -36,13 +36,18 @@ public final class Lexer {
           Map.entry("BINARY", TokenType.BINARY),
           Map.entry("PACKED-DECIMAL", TokenType.PACKED_DECIMAL),
           Map.entry("VALUE", TokenType.VALUE),
+          Map.entry("FILLER", TokenType.FILLER),
+          Map.entry("REDEFINES", TokenType.REDEFINES),
+          Map.entry("OCCURS", TokenType.OCCURS),
+          Map.entry("SIGN", TokenType.SIGN),
+          Map.entry("TIMES", TokenType.TIMES),
           // Figurative (5)
           Map.entry("SPACE", TokenType.SPACE),
           Map.entry("SPACES", TokenType.SPACES),
           Map.entry("ZERO", TokenType.ZERO),
           Map.entry("ZEROS", TokenType.ZEROS),
           Map.entry("ZEROES", TokenType.ZEROES),
-          // Statements / Clauses (21)
+          // Statements / Clauses (63)
           Map.entry("WITH", TokenType.WITH),
           Map.entry("NO", TokenType.NO),
           Map.entry("ADVANCING", TokenType.ADVANCING),
@@ -58,12 +63,54 @@ public final class Lexer {
           Map.entry("INTO", TokenType.INTO),
           Map.entry("REMAINDER", TokenType.REMAINDER),
           Map.entry("COMPUTE", TokenType.COMPUTE),
+          Map.entry("ROUNDED", TokenType.ROUNDED),
           Map.entry("IF", TokenType.IF),
           Map.entry("THEN", TokenType.THEN),
           Map.entry("ELSE", TokenType.ELSE),
           Map.entry("END-IF", TokenType.END_IF),
+          Map.entry("END-ADD", TokenType.END_ADD),
+          Map.entry("END-SUBTRACT", TokenType.END_SUBTRACT),
+          Map.entry("END-MULTIPLY", TokenType.END_MULTIPLY),
+          Map.entry("END-DIVIDE", TokenType.END_DIVIDE),
+          Map.entry("END-COMPUTE", TokenType.END_COMPUTE),
+          Map.entry("END-DISPLAY", TokenType.END_DISPLAY),
+          Map.entry("CONTINUE", TokenType.CONTINUE),
+          Map.entry("ACCEPT", TokenType.ACCEPT),
+          Map.entry("SET", TokenType.SET),
+          Map.entry("UP", TokenType.UP),
+          Map.entry("DOWN", TokenType.DOWN),
+          Map.entry("TRUE", TokenType.TRUE),
+          Map.entry("FALSE", TokenType.FALSE),
+          Map.entry("INITIALIZE", TokenType.INITIALIZE),
+          Map.entry("REPLACING", TokenType.REPLACING),
+          Map.entry("OF", TokenType.OF),
+          Map.entry("IN", TokenType.IN),
+          Map.entry("THRU", TokenType.THRU),
+          Map.entry("THROUGH", TokenType.THROUGH),
+          Map.entry("PERFORM", TokenType.PERFORM),
+          Map.entry("END-PERFORM", TokenType.END_PERFORM),
+          Map.entry("VARYING", TokenType.VARYING),
+          Map.entry("AFTER", TokenType.AFTER),
+          Map.entry("UNTIL", TokenType.UNTIL),
+          Map.entry("TEST", TokenType.TEST),
+          Map.entry("BEFORE", TokenType.BEFORE),
+          Map.entry("EVALUATE", TokenType.EVALUATE),
+          Map.entry("END-EVALUATE", TokenType.END_EVALUATE),
+          Map.entry("WHEN", TokenType.WHEN),
+          Map.entry("OTHER", TokenType.OTHER),
+          Map.entry("ALSO", TokenType.ALSO),
+          Map.entry("ANY", TokenType.ANY),
+          Map.entry("EXIT", TokenType.EXIT),
           Map.entry("STOP", TokenType.STOP),
           Map.entry("RUN", TokenType.RUN),
+          Map.entry("OPEN", TokenType.OPEN),
+          Map.entry("CLOSE", TokenType.CLOSE),
+          Map.entry("READ", TokenType.READ),
+          Map.entry("WRITE", TokenType.WRITE),
+          Map.entry("REWRITE", TokenType.REWRITE),
+          Map.entry("END-READ", TokenType.END_READ),
+          Map.entry("END-WRITE", TokenType.END_WRITE),
+          Map.entry("END-REWRITE", TokenType.END_REWRITE),
           // Relational / Logical (7)
           Map.entry("EQUAL", TokenType.EQUAL),
           Map.entry("GREATER", TokenType.GREATER),
@@ -151,7 +198,7 @@ public final class Lexer {
       return;
     }
     TokenType type = KEYWORDS.getOrDefault(raw.toUpperCase(Locale.ROOT), TokenType.IDENT);
-    tokens.add(new Token(type, raw, source.span(start, pos)));
+    emit(type, raw, start, pos);
     if (type == TokenType.PIC || type == TokenType.PICTURE) {
       picState = PicState.AFTER_PIC;
     }
@@ -181,7 +228,7 @@ public final class Lexer {
                 + "': hyphenated COBOL identifiers must contain at least one letter");
         return;
       }
-      tokens.add(new Token(TokenType.IDENT, raw, source.span(start, pos)));
+      emit(TokenType.IDENT, raw, start, pos);
       return;
     }
     if (!eof() && peek() == '.' && hasDigitAt(pos + 1)) {
@@ -192,7 +239,7 @@ public final class Lexer {
       finishDecimalNumber(start);
       return;
     }
-    tokens.add(new Token(TokenType.NUMBER, source.substring(start, pos), source.span(start, pos)));
+    emit(TokenType.NUMBER, source.substring(start, pos), start, pos);
   }
 
   private void scanDotOrDecimal() {
@@ -206,7 +253,7 @@ public final class Lexer {
       return;
     }
     pos++;
-    tokens.add(new Token(TokenType.PERIOD, ".", source.span(start, pos)));
+    emit(TokenType.PERIOD, ".", start, pos);
   }
 
   private void finishDecimalNumber(int start) {
@@ -219,14 +266,47 @@ public final class Lexer {
       diagnostics.error(source.positionAt(start), "Invalid numeric literal '" + raw + "'");
       return;
     }
-    tokens.add(new Token(TokenType.NUMBER, source.substring(start, pos), source.span(start, pos)));
+    emit(TokenType.NUMBER, source.substring(start, pos), start, pos);
   }
 
   private void scanString() {
+    int firstStart = pos;
+    boolean isFree = source.isFreeFormatAt(firstStart);
+    StringBuilder value = new StringBuilder();
+    if (!scanQuotedSegment(value)) {
+      return;
+    }
+    int lastEnd = pos;
+    while (true) {
+      int savedPos = pos;
+      skipWhitespace();
+      if (!eof() && peek() == '&' && source.isFreeFormatAt(pos)) {
+        int ampPos = pos++;
+        skipWhitespace();
+        if (!eof() && (peek() == '"' || peek() == '\'')) {
+          if (!scanQuotedSegment(value)) {
+            return;
+          }
+          lastEnd = pos;
+        } else {
+          diagnostics.error(
+              source.positionAt(ampPos),
+              "String concatenation operator '&' must be followed by a string literal");
+          break;
+        }
+      } else {
+        pos = savedPos;
+        break;
+      }
+    }
+    tokens.add(
+        new Token(TokenType.STRING, value.toString(), source.span(firstStart, lastEnd), isFree));
+  }
+
+  private boolean scanQuotedSegment(StringBuilder value) {
     int start = pos;
     char quote = peek();
     pos++;
-    StringBuilder value = new StringBuilder();
     while (!eof()) {
       char ch = peek();
       if (ch == '\n' || ch == '\r') {
@@ -238,8 +318,7 @@ public final class Lexer {
           pos += 2;
         } else {
           pos++;
-          tokens.add(new Token(TokenType.STRING, value.toString(), source.span(start, pos)));
-          return;
+          return true;
         }
       } else {
         value.append(ch);
@@ -247,6 +326,7 @@ public final class Lexer {
       }
     }
     diagnostics.error(source.positionAt(start), "Unterminated string literal");
+    return false;
   }
 
   private void scanOperatorOrError() {
@@ -264,7 +344,7 @@ public final class Lexer {
       case '*' -> {
         if (pos + 1 < length && source.charAt(pos + 1) == '*') {
           pos += 2;
-          tokens.add(new Token(TokenType.STAR_STAR, "**", source.span(start, pos)));
+          emit(TokenType.STAR_STAR, "**", start, pos);
         } else {
           emitSingle(TokenType.STAR, "*");
         }
@@ -272,7 +352,7 @@ public final class Lexer {
       case '>' -> {
         if (pos + 1 < length && source.charAt(pos + 1) == '=') {
           pos += 2;
-          tokens.add(new Token(TokenType.GE, ">=", source.span(start, pos)));
+          emit(TokenType.GE, ">=", start, pos);
         } else {
           emitSingle(TokenType.GT, ">");
         }
@@ -280,15 +360,27 @@ public final class Lexer {
       case '<' -> {
         if (pos + 1 < length && source.charAt(pos + 1) == '=') {
           pos += 2;
-          tokens.add(new Token(TokenType.LE, "<=", source.span(start, pos)));
+          emit(TokenType.LE, "<=", start, pos);
         } else {
           emitSingle(TokenType.LT, "<");
         }
       }
+      case '&' -> {
+        if (source.isFreeFormatAt(start)) {
+          diagnostics.error(
+              source.positionAt(start),
+              "String concatenation operator '&' must appear between string literals");
+        } else {
+          diagnostics.error(
+              source.positionAt(start),
+              "Unexpected character '" + SourcePreprocessor.formatChar(ch) + "'");
+        }
+        pos++;
+      }
       default -> {
         diagnostics.error(
             source.positionAt(start),
-            "Unexpected character '" + FixedFormatPreprocessor.formatChar(ch) + "'");
+            "Unexpected character '" + SourcePreprocessor.formatChar(ch) + "'");
         pos++;
       }
     }
@@ -303,7 +395,7 @@ public final class Lexer {
     if (picState == PicState.AFTER_PIC && matchesOptionalPicIs()) {
       int start = pos;
       pos += 2;
-      tokens.add(new Token(TokenType.IS, source.substring(start, pos), source.span(start, pos)));
+      emit(TokenType.IS, source.substring(start, pos), start, pos);
       picState = PicState.AFTER_PIC_IS;
       return;
     }
@@ -317,8 +409,7 @@ public final class Lexer {
     }
     picState = PicState.NONE;
     if (pos > start) {
-      tokens.add(
-          new Token(TokenType.PIC_STRING, source.substring(start, pos), source.span(start, pos)));
+      emit(TokenType.PIC_STRING, source.substring(start, pos), start, pos);
     }
   }
 
@@ -344,10 +435,14 @@ public final class Lexer {
     return false;
   }
 
+  private void emit(TokenType type, String lexeme, int start, int end) {
+    tokens.add(new Token(type, lexeme, source.span(start, end), source.isFreeFormatAt(start)));
+  }
+
   private void emitSingle(TokenType type, String lexeme) {
     int start = pos;
     pos++;
-    tokens.add(new Token(type, lexeme, source.span(start, pos)));
+    emit(type, lexeme, start, pos);
   }
 
   private void skipWhitespace() {

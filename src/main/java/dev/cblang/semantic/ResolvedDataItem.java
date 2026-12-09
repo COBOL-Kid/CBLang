@@ -2,21 +2,82 @@ package dev.cblang.semantic;
 
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
+import dev.cblang.ast.SignClause;
+import dev.cblang.ast.SignPosition;
 import dev.cblang.ast.Usage;
+import java.util.List;
 import java.util.Objects;
 
-public record ResolvedDataItem(
-    DataItem ast,
-    JavaTypeKind javaType,
-    String javaFieldName,
-    int integerDigits,
-    int fractionalDigits,
-    boolean signed,
-    int length) {
-  public ResolvedDataItem {
+public final class ResolvedDataItem {
+  private final DataItem ast;
+  private final JavaTypeKind javaType;
+  private final String javaFieldName;
+  private final int integerDigits;
+  private final int fractionalDigits;
+  private final boolean signed;
+  private final int length;
+  private final Usage effectiveUsage;
+  private final StorageKind storageKind;
+  private final boolean group;
+  private final RecordBuffer recordBuffer;
+  private final int byteOffset;
+  private final int byteLength;
+  private final List<OccursDimension> dimensions;
+  private final ResolvedDataItem parent;
+  private final ResolvedDataItem redefinesTarget;
+  private List<ResolvedDataItem> children = List.of();
+  private List<ResolvedConditionName> conditionNames = List.of();
+
+  public ResolvedDataItem(
+      DataItem ast,
+      JavaTypeKind javaType,
+      String javaFieldName,
+      int integerDigits,
+      int fractionalDigits,
+      boolean signed,
+      int length) {
+    this(
+        ast,
+        javaType,
+        javaFieldName,
+        integerDigits,
+        fractionalDigits,
+        signed,
+        length,
+        Objects.requireNonNull(ast, "ast").usage(),
+        StorageKind.PLAIN,
+        false,
+        null,
+        0,
+        0,
+        List.of(),
+        null,
+        null);
+  }
+
+  public ResolvedDataItem(
+      DataItem ast,
+      JavaTypeKind javaType,
+      String javaFieldName,
+      int integerDigits,
+      int fractionalDigits,
+      boolean signed,
+      int length,
+      Usage effectiveUsage,
+      StorageKind storageKind,
+      boolean group,
+      RecordBuffer recordBuffer,
+      int byteOffset,
+      int byteLength,
+      List<OccursDimension> dimensions,
+      ResolvedDataItem parent,
+      ResolvedDataItem redefinesTarget) {
     Objects.requireNonNull(ast, "ast");
     Objects.requireNonNull(javaType, "javaType");
     Objects.requireNonNull(javaFieldName, "javaFieldName");
+    Objects.requireNonNull(effectiveUsage, "effectiveUsage");
+    Objects.requireNonNull(storageKind, "storageKind");
+    Objects.requireNonNull(dimensions, "dimensions");
     if (javaFieldName.isBlank()) {
       throw new IllegalArgumentException("javaFieldName must not be blank");
     }
@@ -29,9 +90,56 @@ public record ResolvedDataItem(
               + ", length="
               + length);
     }
+    if (byteOffset < 0 || byteLength < 0) {
+      throw new IllegalArgumentException(
+          "Byte offset and length must be >= 0: byteOffset="
+              + byteOffset
+              + ", byteLength="
+              + byteLength);
+    }
+    validateTypeInvariants(
+        ast, javaType, effectiveUsage, group, integerDigits, fractionalDigits, signed, length);
+
+    this.ast = ast;
+    this.javaType = javaType;
+    this.javaFieldName = javaFieldName;
+    this.integerDigits = integerDigits;
+    this.fractionalDigits = fractionalDigits;
+    this.signed = signed;
+    this.length = length;
+    this.effectiveUsage = effectiveUsage;
+    this.storageKind = storageKind;
+    this.group = group;
+    this.recordBuffer = recordBuffer;
+    this.byteOffset = byteOffset;
+    this.byteLength = byteLength;
+    this.dimensions = List.copyOf(dimensions);
+    this.parent = parent;
+    this.redefinesTarget = redefinesTarget;
+  }
+
+  private static void validateTypeInvariants(
+      DataItem ast,
+      JavaTypeKind javaType,
+      Usage usage,
+      boolean group,
+      int integerDigits,
+      int fractionalDigits,
+      boolean signed,
+      int length) {
+    if (group) {
+      if (javaType != JavaTypeKind.STRING) {
+        throw new IllegalArgumentException("Group item must have JavaTypeKind.STRING");
+      }
+      if (integerDigits != 0 || fractionalDigits != 0 || signed) {
+        throw new IllegalArgumentException(
+            "Group item must have integerDigits=0, fractionalDigits=0, signed=false");
+      }
+      return;
+    }
     switch (javaType) {
       case STRING -> {
-        if (ast.usage() != Usage.DISPLAY
+        if (usage != Usage.DISPLAY
             || ast.pic() == null
             || ast.pic().category() == DataCategory.NUMERIC) {
           throw new IllegalArgumentException(
@@ -48,10 +156,10 @@ public record ResolvedDataItem(
         }
       }
       case LONG -> {
-        if (ast.usage() != Usage.DISPLAY
-            && ast.usage() != Usage.COMP
-            && ast.usage() != Usage.COMP_4
-            && ast.usage() != Usage.BINARY) {
+        if (usage != Usage.DISPLAY
+            && usage != Usage.COMP
+            && usage != Usage.COMP_4
+            && usage != Usage.BINARY) {
           throw new IllegalArgumentException(
               "LONG item requires USAGE DISPLAY, COMP, COMP-4, or BINARY");
         }
@@ -73,7 +181,7 @@ public record ResolvedDataItem(
         }
       }
       case BIG_DECIMAL -> {
-        if (ast.usage() == Usage.COMP_1 || ast.usage() == Usage.COMP_2) {
+        if (usage == Usage.COMP_1 || usage == Usage.COMP_2) {
           throw new IllegalArgumentException("BIG_DECIMAL item cannot have USAGE COMP-1 or COMP-2");
         }
         if (ast.pic() == null || ast.pic().category() != DataCategory.NUMERIC) {
@@ -89,8 +197,8 @@ public record ResolvedDataItem(
           throw new IllegalArgumentException(
               "BIG_DECIMAL item metadata must match ast.pic() digits and signedness");
         }
-        if (ast.usage() != Usage.COMP_3
-            && ast.usage() != Usage.PACKED_DECIMAL
+        if (usage != Usage.COMP_3
+            && usage != Usage.PACKED_DECIMAL
             && fractionalDigits == 0
             && length <= 18) {
           throw new IllegalArgumentException(
@@ -98,7 +206,7 @@ public record ResolvedDataItem(
         }
       }
       case FLOAT -> {
-        if (ast.usage() != Usage.COMP_1 || ast.pic() != null) {
+        if (usage != Usage.COMP_1 || ast.pic() != null) {
           throw new IllegalArgumentException("FLOAT item requires USAGE COMP-1 and no PIC clause");
         }
         if (integerDigits != 0 || fractionalDigits != 0 || !signed || length != 0) {
@@ -107,7 +215,7 @@ public record ResolvedDataItem(
         }
       }
       case DOUBLE -> {
-        if (ast.usage() != Usage.COMP_2 || ast.pic() != null) {
+        if (usage != Usage.COMP_2 || ast.pic() != null) {
           throw new IllegalArgumentException("DOUBLE item requires USAGE COMP-2 and no PIC clause");
         }
         if (integerDigits != 0 || fractionalDigits != 0 || !signed || length != 0) {
@@ -118,31 +226,203 @@ public record ResolvedDataItem(
     }
   }
 
+  public DataItem ast() {
+    return ast;
+  }
+
+  public JavaTypeKind javaType() {
+    return javaType;
+  }
+
+  public String javaFieldName() {
+    return javaFieldName;
+  }
+
+  public int integerDigits() {
+    return integerDigits;
+  }
+
+  public int fractionalDigits() {
+    return fractionalDigits;
+  }
+
+  public boolean signed() {
+    return signed;
+  }
+
+  public int length() {
+    return length;
+  }
+
+  public Usage effectiveUsage() {
+    return effectiveUsage;
+  }
+
+  public StorageKind storageKind() {
+    return storageKind;
+  }
+
+  public boolean isBufferBacked() {
+    return storageKind == StorageKind.BUFFER;
+  }
+
+  public boolean isBufferRoot() {
+    return storageKind == StorageKind.BUFFER && parent == null && redefinesTarget == null;
+  }
+
+  public boolean isGroup() {
+    return group;
+  }
+
+  public boolean isFiller() {
+    return ast.filler() || ast.name() == null;
+  }
+
+  public RecordBuffer recordBuffer() {
+    return recordBuffer;
+  }
+
+  public int byteOffset() {
+    return byteOffset;
+  }
+
+  public int byteLength() {
+    return byteLength;
+  }
+
+  public List<OccursDimension> dimensions() {
+    return dimensions;
+  }
+
+  public ResolvedDataItem parent() {
+    return parent;
+  }
+
+  public ResolvedDataItem redefinesTarget() {
+    return redefinesTarget;
+  }
+
+  public boolean isRedefines() {
+    return redefinesTarget != null;
+  }
+
+  public List<ResolvedDataItem> children() {
+    return children;
+  }
+
+  void setChildren(List<ResolvedDataItem> children) {
+    this.children = List.copyOf(children);
+  }
+
+  public List<ResolvedConditionName> conditionNames() {
+    return conditionNames;
+  }
+
+  void setConditionNames(List<ResolvedConditionName> conditionNames) {
+    this.conditionNames = List.copyOf(conditionNames);
+  }
+
+  public int signMode() {
+    if (!signed) {
+      return 0;
+    }
+    SignClause sign = ast.sign();
+    if (sign == null) {
+      return 1;
+    }
+    if (sign.position() == SignPosition.TRAILING) {
+      return sign.separate() ? 3 : 1;
+    }
+    return sign.separate() ? 4 : 2;
+  }
+
   public String cobolName() {
-    return ast.name();
+    return ast.displayName();
   }
 
   public DataCategory category() {
+    if (group) {
+      return DataCategory.ALPHANUMERIC;
+    }
     return javaType.isNumeric() ? DataCategory.NUMERIC : ast.pic().category();
   }
 
   public boolean isNumeric() {
-    return javaType.isNumeric();
+    return !group && javaType.isNumeric();
   }
 
   public boolean isFloatingPoint() {
-    return javaType.isFloatingPoint();
+    return !group && javaType.isFloatingPoint();
   }
 
   public boolean isString() {
-    return javaType == JavaTypeKind.STRING;
+    return group || javaType == JavaTypeKind.STRING;
   }
 
   public boolean isAlphanumeric() {
-    return javaType == JavaTypeKind.STRING && ast.pic().category() == DataCategory.ALPHANUMERIC;
+    return group
+        || (javaType == JavaTypeKind.STRING && ast.pic().category() == DataCategory.ALPHANUMERIC);
   }
 
   public boolean isAlphabetic() {
-    return javaType == JavaTypeKind.STRING && ast.pic().category() == DataCategory.ALPHABETIC;
+    return !group
+        && javaType == JavaTypeKind.STRING
+        && ast.pic().category() == DataCategory.ALPHABETIC;
+  }
+
+  @Override
+  public boolean equals(Object o) {
+    if (this == o) {
+      return true;
+    }
+    if (!(o instanceof ResolvedDataItem other)) {
+      return false;
+    }
+    return integerDigits == other.integerDigits
+        && fractionalDigits == other.fractionalDigits
+        && signed == other.signed
+        && length == other.length
+        && group == other.group
+        && byteOffset == other.byteOffset
+        && byteLength == other.byteLength
+        && ast.equals(other.ast)
+        && javaType == other.javaType
+        && javaFieldName.equals(other.javaFieldName)
+        && effectiveUsage == other.effectiveUsage
+        && storageKind == other.storageKind
+        && Objects.equals(recordBuffer, other.recordBuffer);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(
+        ast,
+        javaType,
+        javaFieldName,
+        integerDigits,
+        fractionalDigits,
+        signed,
+        length,
+        effectiveUsage,
+        storageKind,
+        group,
+        recordBuffer,
+        byteOffset,
+        byteLength);
+  }
+
+  @Override
+  public String toString() {
+    return "ResolvedDataItem["
+        + cobolName()
+        + ", type="
+        + javaType
+        + ", storage="
+        + storageKind
+        + ", off="
+        + byteOffset
+        + ", len="
+        + byteLength
+        + "]";
   }
 }

@@ -1,10 +1,13 @@
 package dev.cblang.cli;
 
+import dev.cblang.frontend.SourceFormat;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Objects;
 
-public record CliOptions(Command command, String sourceFile, Path outputDir) {
+public record CliOptions(
+    Command command, String sourceFile, Path outputDir, SourceFormat sourceFormat) {
   public enum Command {
     BUILD,
     RUN
@@ -18,9 +21,14 @@ public record CliOptions(Command command, String sourceFile, Path outputDir) {
     }
   }
 
+  public CliOptions(Command command, String sourceFile, Path outputDir) {
+    this(command, sourceFile, outputDir, SourceFormat.FIXED);
+  }
+
   public CliOptions {
     Objects.requireNonNull(command, "command");
     Objects.requireNonNull(sourceFile, "sourceFile");
+    Objects.requireNonNull(sourceFormat, "sourceFormat");
     if (sourceFile.isEmpty()) {
       throw new IllegalArgumentException("sourceFile must not be empty");
     }
@@ -59,6 +67,8 @@ public record CliOptions(Command command, String sourceFile, Path outputDir) {
     String sourceFile = null;
     Path outputDir = null;
     boolean seenOutputDir = false;
+    SourceFormat sourceFormat = SourceFormat.FIXED;
+    boolean seenFormat = false;
 
     for (int i = 1; i < args.length; i++) {
       String arg = args[i];
@@ -89,6 +99,34 @@ public record CliOptions(Command command, String sourceFile, Path outputDir) {
               "Invalid output directory path '" + dirArg + "': " + e.getMessage());
         }
         seenOutputDir = true;
+      } else if (arg.equals("--free")) {
+        if (seenFormat) {
+          throw new ParseException("Duplicate or conflicting source format option '" + arg + "'.");
+        }
+        sourceFormat = SourceFormat.FREE;
+        seenFormat = true;
+      } else if (arg.equals("--fixed")) {
+        if (seenFormat) {
+          throw new ParseException("Duplicate or conflicting source format option '" + arg + "'.");
+        }
+        sourceFormat = SourceFormat.FIXED;
+        seenFormat = true;
+      } else if (arg.equals("--format")) {
+        if (seenFormat) {
+          throw new ParseException("Duplicate or conflicting source format option '" + arg + "'.");
+        }
+        if (i + 1 >= args.length) {
+          throw new ParseException(
+              "Missing source format after '--format'. Expected 'fixed' or 'free'.");
+        }
+        sourceFormat = parseFormatValue(args[++i], "'--format'");
+        seenFormat = true;
+      } else if (arg.startsWith("--format=")) {
+        if (seenFormat) {
+          throw new ParseException("Duplicate or conflicting source format option '" + arg + "'.");
+        }
+        sourceFormat = parseFormatValue(arg.substring("--format=".length()), "'--format='");
+        seenFormat = true;
       } else if (arg.startsWith("-")) {
         throw new ParseException("Unknown option '" + arg + "' for '" + args[0] + "' command.");
       } else {
@@ -108,14 +146,29 @@ public record CliOptions(Command command, String sourceFile, Path outputDir) {
     if (command == Command.BUILD && outputDir == null) {
       outputDir = Path.of(".");
     }
-    return new CliOptions(command, sourceFile, outputDir);
+    return new CliOptions(command, sourceFile, outputDir, sourceFormat);
+  }
+
+  private static SourceFormat parseFormatValue(String value, String flagLabel)
+      throws ParseException {
+    if (value.isEmpty()) {
+      throw new ParseException(
+          "Missing source format after " + flagLabel + ". Expected 'fixed' or 'free'.");
+    }
+    return switch (value.toLowerCase(Locale.ROOT)) {
+      case "fixed" -> SourceFormat.FIXED;
+      case "free" -> SourceFormat.FREE;
+      default ->
+          throw new ParseException(
+              "Invalid source format '" + value + "'. Expected 'fixed' or 'free'.");
+    };
   }
 
   public static String usage() {
     return """
     Usage:
-      cblang build <file.cbl> [-o <output-dir>]
-      cblang run <file.cbl>\
+      cblang build <file.cbl> [-o <output-dir>] [--free | --fixed | --format <fixed|free>]
+      cblang run <file.cbl> [--free | --fixed | --format <fixed|free>]\
     """;
   }
 }

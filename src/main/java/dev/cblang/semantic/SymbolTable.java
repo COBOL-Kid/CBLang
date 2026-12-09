@@ -1,5 +1,6 @@
 package dev.cblang.semantic;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -11,17 +12,36 @@ import java.util.Set;
 public final class SymbolTable {
   private static final SymbolTable EMPTY = new SymbolTable(List.of());
 
-  private final Map<String, ResolvedDataItem> byName;
+  public sealed interface ResolutionResult
+      permits ResolutionResult.Found, ResolutionResult.NotFound, ResolutionResult.Ambiguous {
+    record Found(ResolvedRef ref) implements ResolutionResult {
+      public Found {
+        Objects.requireNonNull(ref, "ref");
+      }
+    }
+
+    record NotFound() implements ResolutionResult {}
+
+    record Ambiguous(int matchCount) implements ResolutionResult {}
+  }
+
   private final List<ResolvedDataItem> items;
+  private final List<ResolvedDataItem> rootItems;
+  private final List<RecordBuffer> recordBuffers;
+  private final List<ResolvedConditionName> conditionNames;
+  private final List<ResolvedIndexName> indexNames;
+  private final Map<String, List<ResolvedDataItem>> dataItemsByName;
+  private final Map<String, List<ResolvedConditionName>> conditionNamesByName;
+  private final Map<String, ResolvedIndexName> indexNamesByName;
 
   public SymbolTable(List<ResolvedDataItem> items) {
     Objects.requireNonNull(items, "items");
     List<ResolvedDataItem> copy = List.copyOf(items);
-    Map<String, ResolvedDataItem> map = HashMap.newHashMap(copy.size());
+    Map<String, List<ResolvedDataItem>> map = HashMap.newHashMap(copy.size());
     Set<String> javaNames = HashSet.newHashSet(copy.size());
     for (ResolvedDataItem item : copy) {
       String key = NamingUtil.canonicalCobolKey(item.ast().name());
-      if (map.put(key, item) != null) {
+      if (map.put(key, List.of(item)) != null) {
         throw new IllegalArgumentException(
             "Duplicate COBOL data item name: '" + item.ast().name() + "'");
       }
@@ -30,8 +50,64 @@ public final class SymbolTable {
             "Duplicate Java field name: '" + item.javaFieldName() + "'");
       }
     }
-    this.byName = Map.copyOf(map);
     this.items = copy;
+    this.rootItems = copy;
+    this.recordBuffers = List.of();
+    this.conditionNames = List.of();
+    this.indexNames = List.of();
+    this.dataItemsByName = Map.copyOf(map);
+    this.conditionNamesByName = Map.of();
+    this.indexNamesByName = Map.of();
+  }
+
+  public SymbolTable(
+      List<ResolvedDataItem> items,
+      List<ResolvedDataItem> rootItems,
+      List<RecordBuffer> recordBuffers,
+      List<ResolvedConditionName> conditionNames,
+      List<ResolvedIndexName> indexNames) {
+    Objects.requireNonNull(items, "items");
+    Objects.requireNonNull(rootItems, "rootItems");
+    Objects.requireNonNull(recordBuffers, "recordBuffers");
+    Objects.requireNonNull(conditionNames, "conditionNames");
+    Objects.requireNonNull(indexNames, "indexNames");
+
+    this.items = List.copyOf(items);
+    this.rootItems = List.copyOf(rootItems);
+    this.recordBuffers = List.copyOf(recordBuffers);
+    this.conditionNames = List.copyOf(conditionNames);
+    this.indexNames = List.copyOf(indexNames);
+
+    Map<String, List<ResolvedDataItem>> dataMap = new HashMap<>();
+    for (ResolvedDataItem item : this.items) {
+      if (!item.isFiller()) {
+        String key = NamingUtil.canonicalCobolKey(item.ast().name());
+        dataMap.computeIfAbsent(key, k -> new ArrayList<>()).add(item);
+      }
+    }
+    Map<String, List<ResolvedDataItem>> frozenData = HashMap.newHashMap(dataMap.size());
+    for (var entry : dataMap.entrySet()) {
+      frozenData.put(entry.getKey(), List.copyOf(entry.getValue()));
+    }
+    this.dataItemsByName = Map.copyOf(frozenData);
+
+    Map<String, List<ResolvedConditionName>> condMap = new HashMap<>();
+    for (ResolvedConditionName cond : this.conditionNames) {
+      String key = NamingUtil.canonicalCobolKey(cond.cobolName());
+      condMap.computeIfAbsent(key, k -> new ArrayList<>()).add(cond);
+    }
+    Map<String, List<ResolvedConditionName>> frozenCond = HashMap.newHashMap(condMap.size());
+    for (var entry : condMap.entrySet()) {
+      frozenCond.put(entry.getKey(), List.copyOf(entry.getValue()));
+    }
+    this.conditionNamesByName = Map.copyOf(frozenCond);
+
+    Map<String, ResolvedIndexName> idxMap = HashMap.newHashMap(this.indexNames.size());
+    for (ResolvedIndexName idx : this.indexNames) {
+      String key = NamingUtil.canonicalCobolKey(idx.cobolName());
+      idxMap.put(key, idx);
+    }
+    this.indexNamesByName = Map.copyOf(idxMap);
   }
 
   public static SymbolTable empty() {
@@ -42,15 +118,128 @@ public final class SymbolTable {
     if (cobolName == null) {
       return Optional.empty();
     }
-    return Optional.ofNullable(byName.get(NamingUtil.canonicalCobolKey(cobolName)));
+    ResolutionResult res = resolve(cobolName, List.of());
+    if (res instanceof ResolutionResult.Found(ResolvedRef.DataItemRef(ResolvedDataItem item))) {
+      return Optional.of(item);
+    }
+    return Optional.empty();
   }
 
   public boolean contains(String cobolName) {
-    return cobolName != null && byName.containsKey(NamingUtil.canonicalCobolKey(cobolName));
+    if (cobolName == null) {
+      return false;
+    }
+    String key = NamingUtil.canonicalCobolKey(cobolName);
+    return dataItemsByName.containsKey(key)
+        || conditionNamesByName.containsKey(key)
+        || indexNamesByName.containsKey(key);
+  }
+
+  public ResolutionResult resolve(String name, List<String> qualifiers) {
+    if (name == null) {
+      return new ResolutionResult.NotFound();
+    }
+    String key = NamingUtil.canonicalCobolKey(name);
+    List<String> canonQuals = new ArrayList<>(qualifiers.size());
+    for (String q : qualifiers) {
+      canonQuals.add(NamingUtil.canonicalCobolKey(q));
+    }
+
+    List<ResolvedRef> matches = new ArrayList<>();
+    List<ResolvedRef> exactMatches = new ArrayList<>();
+
+    List<ResolvedDataItem> dataCandidates = dataItemsByName.get(key);
+    if (dataCandidates != null) {
+      for (ResolvedDataItem item : dataCandidates) {
+        List<String> chain = nonFillerAncestorChain(item.parent());
+        if (isSubsequence(canonQuals, chain)) {
+          ResolvedRef ref = new ResolvedRef.DataItemRef(item);
+          matches.add(ref);
+          if (chain.equals(canonQuals)) {
+            exactMatches.add(ref);
+          }
+        }
+      }
+    }
+
+    List<ResolvedConditionName> condCandidates = conditionNamesByName.get(key);
+    if (condCandidates != null) {
+      for (ResolvedConditionName cond : condCandidates) {
+        List<String> chain = nonFillerAncestorChain(cond.parent());
+        if (isSubsequence(canonQuals, chain)) {
+          ResolvedRef ref = new ResolvedRef.ConditionNameRef(cond);
+          matches.add(ref);
+          if (chain.equals(canonQuals)) {
+            exactMatches.add(ref);
+          }
+        }
+      }
+    }
+
+    if (canonQuals.isEmpty()) {
+      ResolvedIndexName idx = indexNamesByName.get(key);
+      if (idx != null) {
+        ResolvedRef ref = new ResolvedRef.IndexNameRef(idx);
+        matches.add(ref);
+        exactMatches.add(ref);
+      }
+    }
+
+    if (matches.isEmpty()) {
+      return new ResolutionResult.NotFound();
+    }
+    if (matches.size() == 1) {
+      return new ResolutionResult.Found(matches.getFirst());
+    }
+    if (exactMatches.size() == 1) {
+      return new ResolutionResult.Found(exactMatches.getFirst());
+    }
+    return new ResolutionResult.Ambiguous(matches.size());
+  }
+
+  private static List<String> nonFillerAncestorChain(ResolvedDataItem start) {
+    List<String> chain = new ArrayList<>();
+    ResolvedDataItem curr = start;
+    while (curr != null) {
+      if (!curr.isFiller()) {
+        chain.add(NamingUtil.canonicalCobolKey(curr.ast().name()));
+      }
+      curr = curr.parent();
+    }
+    return chain;
+  }
+
+  private static boolean isSubsequence(List<String> needle, List<String> haystack) {
+    if (needle.isEmpty()) {
+      return true;
+    }
+    int ni = 0;
+    for (int hi = 0; hi < haystack.size() && ni < needle.size(); hi++) {
+      if (haystack.get(hi).equals(needle.get(ni))) {
+        ni++;
+      }
+    }
+    return ni == needle.size();
   }
 
   public List<ResolvedDataItem> items() {
     return items;
+  }
+
+  public List<ResolvedDataItem> rootItems() {
+    return rootItems;
+  }
+
+  public List<RecordBuffer> recordBuffers() {
+    return recordBuffers;
+  }
+
+  public List<ResolvedConditionName> conditionNames() {
+    return conditionNames;
+  }
+
+  public List<ResolvedIndexName> indexNames() {
+    return indexNames;
   }
 
   @Override
@@ -61,12 +250,15 @@ public final class SymbolTable {
     if (!(o instanceof SymbolTable other)) {
       return false;
     }
-    return items.equals(other.items);
+    return items.equals(other.items)
+        && recordBuffers.equals(other.recordBuffers)
+        && conditionNames.equals(other.conditionNames)
+        && indexNames.equals(other.indexNames);
   }
 
   @Override
   public int hashCode() {
-    return items.hashCode();
+    return Objects.hash(items, recordBuffers, conditionNames, indexNames);
   }
 
   @Override

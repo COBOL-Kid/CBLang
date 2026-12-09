@@ -71,7 +71,21 @@ public final class NamingUtil {
   // Generated class member/parameter names that instance fields must not shadow.
   private static final Set<String> RESERVED_CLASS_MEMBERS = Set.of("run", "main", "args");
 
-  // Core java.math and java.lang types that standalone generated classes must not shadow.
+  // java.lang.Object methods that generated private procedure methods must not clash with.
+  private static final Set<String> OBJECT_METHODS =
+      Set.of(
+          "toString",
+          "hashCode",
+          "equals",
+          "getClass",
+          "notify",
+          "notifyAll",
+          "wait",
+          "clone",
+          "finalize");
+
+  // Core JDK types referenced unqualified in standalone generated classes that PROGRAM-ID must not
+  // shadow.
   private static final Set<String> JDK_SHADOWED_TYPES =
       Set.of(
           "BigDecimal",
@@ -86,7 +100,22 @@ public final class NamingUtil {
           "StrictMath",
           "Object",
           "Integer",
-          "Character");
+          "Character",
+          "BufferedReader",
+          "InputStreamReader",
+          "IOException",
+          "StandardCharsets",
+          "LocalDate",
+          "LocalTime",
+          "Arrays",
+          "Float",
+          "Double",
+          "Long",
+          "BufferedWriter",
+          "Files",
+          "Path",
+          "RandomAccessFile",
+          "StandardOpenOption");
 
   private NamingUtil() {}
 
@@ -119,35 +148,11 @@ public final class NamingUtil {
 
   public static String toCamelCaseFieldName(String cobolName) {
     Objects.requireNonNull(cobolName, "cobolName");
-    StringBuilder sb = new StringBuilder(cobolName.length());
-    boolean inFirstSegment = true;
-    boolean startOfSegment = true;
-    for (int i = 0; i < cobolName.length(); i++) {
-      char ch = cobolName.charAt(i);
-      if (isAsciiAlnum(ch)) {
-        if (inFirstSegment) {
-          sb.append(toAsciiLower(ch));
-        } else {
-          sb.append(startOfSegment ? toAsciiUpper(ch) : toAsciiLower(ch));
-        }
-        startOfSegment = false;
-      } else if (!startOfSegment) {
-        // Only advance past the first segment after seeing at least one alphanumeric char.
-        inFirstSegment = false;
-        startOfSegment = true;
-      }
+    String base = toRawCamelCase(cobolName, "field");
+    if (isReservedFieldName(base)) {
+      return base + "_";
     }
-    if (sb.isEmpty()) {
-      return "field";
-    }
-    if (isAsciiDigit(sb.charAt(0))) {
-      sb.insert(0, '_');
-    }
-    String candidate = sb.toString();
-    if (isReservedFieldName(candidate)) {
-      return candidate + "_";
-    }
-    return candidate;
+    return base;
   }
 
   public static String resolveUniqueFieldName(String cobolName, Set<String> usedFieldNames) {
@@ -167,6 +172,60 @@ public final class NamingUtil {
       }
       suffix++;
     }
+  }
+
+  public static String resolveUniqueMethodName(String cobolName, Set<String> usedNames) {
+    Objects.requireNonNull(cobolName, "cobolName");
+    Objects.requireNonNull(usedNames, "usedNames");
+    String raw = toRawCamelCase(cobolName, "proc");
+    String base;
+    if (raw.startsWith("_cbl") || raw.startsWith("_buf_")) {
+      base = "p" + raw;
+    } else if (isReservedMethodName(raw)) {
+      base = raw + "_";
+    } else {
+      base = raw;
+    }
+    if (!usedNames.contains(base) && !isReservedMethodName(base)) {
+      return base;
+    }
+    String prefix = base.endsWith("_") ? base : base + "_";
+    int suffix = 2;
+    while (true) {
+      String candidate = prefix + suffix;
+      if (!usedNames.contains(candidate) && !isReservedMethodName(candidate)) {
+        return candidate;
+      }
+      suffix++;
+    }
+  }
+
+  private static String toRawCamelCase(String cobolName, String fallback) {
+    StringBuilder sb = new StringBuilder(cobolName.length());
+    boolean inFirstSegment = true;
+    boolean startOfSegment = true;
+    for (int i = 0; i < cobolName.length(); i++) {
+      char ch = cobolName.charAt(i);
+      if (isAsciiAlnum(ch)) {
+        if (inFirstSegment) {
+          sb.append(toAsciiLower(ch));
+        } else {
+          sb.append(startOfSegment ? toAsciiUpper(ch) : toAsciiLower(ch));
+        }
+        startOfSegment = false;
+      } else if (!startOfSegment) {
+        // Only advance past the first segment after seeing at least one alphanumeric char.
+        inFirstSegment = false;
+        startOfSegment = true;
+      }
+    }
+    if (sb.isEmpty()) {
+      return fallback;
+    }
+    if (isAsciiDigit(sb.charAt(0))) {
+      sb.insert(0, '_');
+    }
+    return sb.toString();
   }
 
   // Pure-ASCII uppercasing avoids Turkish tr-TR locale bugs and Unicode expansions ('ß' -> "SS").
@@ -192,6 +251,14 @@ public final class NamingUtil {
   private static boolean isReservedFieldName(String candidate) {
     return JAVA_KEYWORDS_AND_RESTRICTED.contains(candidate)
         || RESERVED_CLASS_MEMBERS.contains(candidate);
+  }
+
+  private static boolean isReservedMethodName(String candidate) {
+    return JAVA_KEYWORDS_AND_RESTRICTED.contains(candidate)
+        || RESERVED_CLASS_MEMBERS.contains(candidate)
+        || OBJECT_METHODS.contains(candidate)
+        || candidate.startsWith("_cbl")
+        || candidate.startsWith("_buf_");
   }
 
   private static String toAsciiLowerString(String value) {

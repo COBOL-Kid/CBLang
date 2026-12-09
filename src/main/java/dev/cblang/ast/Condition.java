@@ -2,6 +2,7 @@ package dev.cblang.ast;
 
 import dev.cblang.diagnostic.SourceSpan;
 
-public sealed interface Condition permits ComparisonCondition, NotCondition, LogicalCondition {
+public sealed interface Condition
+    permits ComparisonCondition, NotCondition, LogicalCondition, ConditionNameCondition {
   SourceSpan span();
 }
