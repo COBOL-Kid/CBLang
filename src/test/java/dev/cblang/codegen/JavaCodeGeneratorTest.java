@@ -2127,4 +2127,220 @@ class JavaCodeGeneratorTest {
     assertNoUnusedImports(gen);
     assertEquals("FALLTHROUGH\nP3\n", compileAndRun(gen).replace("\r\n", "\n"));
   }
+
+  @Test
+  void fileIoCodegenIsShadowingSafeAndZeroOverheadForNonFilePrograms() throws Exception {
+    // 1. Minimal Phase 1 program emits zero _CblFile / _cblCloseAll / try-finally overhead.
+    String minSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. HELLO-MIN.",
+            "PROCEDURE DIVISION.",
+            "    DISPLAY \"HI\".",
+            "    STOP RUN.");
+    DiagnosticBag minBag = new DiagnosticBag();
+    AnalyzedProgram minAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("min.cbl", minSrc, SourceFormat.FIXED, minBag),
+                    minBag),
+                minBag),
+            minBag);
+    assertFalse(minBag.hasErrors(), () -> "Errors: " + minBag.errors());
+    GeneratedJava minGen = JavaCodeGenerator.generate(minAnalyzed);
+    assertFalse(minGen.sourceCode().contains("_CblFile"));
+    assertFalse(minGen.sourceCode().contains("_cblCloseAll"));
+    assertFalse(minGen.sourceCode().contains("finally"));
+    assertFalse(minGen.sourceCode().contains("import "));
+
+    // 2. Shadowing stress: PROGRAM-ID. FILES. + 01 JAVA PIC X(4). compiles with -Xlint:all -Werror.
+    String shadowSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. FILES.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT F1 ASSIGN TO \"dummy_never_opened.txt\"",
+            "        ORGANIZATION IS LINE SEQUENTIAL",
+            "        FILE STATUS IS WS-ST.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD F1.",
+            "01 R1 PIC X(10).",
+            "WORKING-STORAGE SECTION.",
+            "01 JAVA PIC X(4) VALUE \"SAFE\".",
+            "01 WS-ST PIC X(2) VALUE \"00\".",
+            "PROCEDURE DIVISION.",
+            "    DISPLAY JAVA \"-\" WS-ST.",
+            "    STOP RUN.");
+    DiagnosticBag shadowBag = new DiagnosticBag();
+    AnalyzedProgram shadowAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "shadow_files.cbl", shadowSrc, SourceFormat.FIXED, shadowBag),
+                    shadowBag),
+                shadowBag),
+            shadowBag);
+    assertFalse(shadowBag.hasErrors(), () -> "Errors: " + shadowBag.errors());
+    GeneratedJava shadowGen = JavaCodeGenerator.generate(shadowAnalyzed);
+    assertEquals("FilesProgram", shadowGen.className());
+    assertStandaloneInvariants(shadowGen);
+    assertNoUnusedImports(shadowGen);
+    assertTrue(shadowGen.sourceCode().contains("class _CblFile"));
+    assertTrue(shadowGen.sourceCode().contains("_cblCloseAll()"));
+    assertEquals("SAFE-00\n", compileAndRun(shadowGen).replace("\r\n", "\n"));
+
+    // 3. Shadowing stress: PROGRAM-ID. ILLEGAL-ARGUMENT-EXCEPTION. + 01 JAVA PIC X(4). compiles
+    // cleanly with -Xlint:all -Werror (java.lang.IllegalArgumentException is not shadowed).
+    String iaeShadowSrc =
+        shadowSrc.replace("PROGRAM-ID. FILES.", "PROGRAM-ID. ILLEGAL-ARGUMENT-EXCEPTION.");
+    DiagnosticBag iaeBag = new DiagnosticBag();
+    AnalyzedProgram iaeAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "shadow_iae.cbl", iaeShadowSrc, SourceFormat.FIXED, iaeBag),
+                    iaeBag),
+                iaeBag),
+            iaeBag);
+    assertFalse(iaeBag.hasErrors(), () -> "Errors: " + iaeBag.errors());
+    GeneratedJava iaeGen = JavaCodeGenerator.generate(iaeAnalyzed);
+    assertEquals("IllegalArgumentException", iaeGen.className());
+    assertStandaloneInvariants(iaeGen);
+    assertNoUnusedImports(iaeGen);
+    assertEquals("SAFE-00\n", compileAndRun(iaeGen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void fileIoReadNotAtEndIntoNumericAndInvalidPathRegressions() throws Exception {
+    Path alphaFile = tempDir.resolve("alpha_in.txt");
+    Files.writeString(alphaFile, "12.5\n-34.75\n1234\n-98.76\n", StandardCharsets.ISO_8859_1);
+    Path numFile = tempDir.resolve("num_seq.dat");
+
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. FILE-IO-REGR.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT F-ALPHA ASSIGN TO \"" + alphaFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS LINE SEQUENTIAL",
+            "        FILE STATUS IS WS-ST1.",
+            "    SELECT F-NUM ASSIGN TO \"" + numFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL",
+            "        FILE STATUS IS WS-ST2.",
+            "    SELECT F-BAD ASSIGN TO WS-BAD-PATH",
+            "        ORGANIZATION IS LINE SEQUENTIAL",
+            "        FILE STATUS IS WS-ST3.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD F-ALPHA.",
+            "01 R-ALPHA PIC X(10).",
+            "FD F-NUM.",
+            "01 R-NUM PIC S9(4).",
+            "FD F-BAD.",
+            "01 R-BAD PIC X(10).",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-ST1 PIC X(2).",
+            "01 WS-ST2 PIC X(2).",
+            "01 WS-ST3 PIC X(2).",
+            "01 WS-KEEP PIC X(4) VALUE \"KEEP\".",
+            "01 WS-F1 USAGE COMP-1.",
+            "01 WS-F2 USAGE COMP-2.",
+            "01 WS-L PIC 9(2).",
+            "01 WS-D PIC 9(2)V9(1).",
+            "01 WS-NARROW PIC 9(2).",
+            "01 WS-BAD-PATH.",
+            "   05 FILLER PIC X(4) VALUE \"bad_\".",
+            "   05 WS-NUL PIC 9(2) USAGE COMP VALUE 0.",
+            "   05 FILLER PIC X(4) VALUE \".txt\".",
+            "PROCEDURE DIVISION.",
+            "    READ F-ALPHA INTO WS-KEEP",
+            "        AT END DISPLAY \"ERR-AE-47\"",
+            "        NOT AT END DISPLAY \"ERR-NAE-47\"",
+            "    END-READ.",
+            "    DISPLAY \"C1=\" WS-ST1 \"-\" WS-KEEP.",
+            "    READ F-ALPHA",
+            "        NOT AT END DISPLAY \"ERR-NAE2-47\"",
+            "    END-READ.",
+            "    DISPLAY \"C2=\" WS-ST1.",
+            "    OPEN INPUT F-ALPHA.",
+            "    READ F-ALPHA INTO WS-F1",
+            "        AT END DISPLAY \"ERR-AE-1\"",
+            "        NOT AT END DISPLAY \"F1=\" WS-F1",
+            "    END-READ.",
+            "    READ F-ALPHA INTO WS-F2",
+            "        NOT AT END DISPLAY \"F2=\" WS-F2",
+            "    END-READ.",
+            "    READ F-ALPHA INTO WS-L END-READ.",
+            "    DISPLAY \"L=\" WS-L.",
+            "    READ F-ALPHA INTO WS-D END-READ.",
+            "    DISPLAY \"D=\" WS-D.",
+            "    READ F-ALPHA",
+            "        AT END DISPLAY \"EOF=\" WS-ST1",
+            "        NOT AT END DISPLAY \"ERR-NAE-EOF\"",
+            "    END-READ.",
+            "    READ F-ALPHA",
+            "        AT END DISPLAY \"ERR-AE-46\"",
+            "        NOT AT END DISPLAY \"ERR-NAE-46\"",
+            "    END-READ.",
+            "    DISPLAY \"C3=\" WS-ST1.",
+            "    READ F-ALPHA",
+            "        NOT AT END DISPLAY \"ERR-NAE2-46\"",
+            "    END-READ.",
+            "    DISPLAY \"C4=\" WS-ST1.",
+            "    CLOSE F-ALPHA.",
+            "    OPEN OUTPUT F-NUM.",
+            "    MOVE -1234 TO R-NUM.",
+            "    WRITE R-NUM.",
+            "    CLOSE F-NUM.",
+            "    OPEN INPUT F-NUM.",
+            "    READ F-NUM INTO WS-NARROW END-READ.",
+            "    DISPLAY \"N=\" WS-NARROW.",
+            "    CLOSE F-NUM.",
+            "    OPEN OUTPUT F-BAD.",
+            "    DISPLAY \"BAD=\" WS-ST3.",
+            "    STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("file_io_regr.cbl", src, SourceFormat.FIXED, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    String expected =
+        String.join(
+            "\n",
+            "C1=47-KEEP",
+            "C2=47",
+            "F1=12.5",
+            "F2=-34.75",
+            "L=34",
+            "D=98.7",
+            "EOF=10",
+            "C3=46",
+            "C4=46",
+            "N=34",
+            "BAD=30",
+            "");
+    assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+  }
 }

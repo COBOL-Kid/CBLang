@@ -254,4 +254,14 @@ class NamingUtilTest {
         NullPointerException.class, () -> NamingUtil.resolveUniqueMethodName(null, Set.of()));
     assertThrows(NullPointerException.class, () -> NamingUtil.resolveUniqueMethodName("A", null));
   }
+
+  @Test
+  void protectsFileIoJdkTypesFromProgramIdShadowing() {
+    assertEquals("FilesProgram", NamingUtil.toPascalCaseClassName("FILES"));
+    assertEquals("PathProgram", NamingUtil.toPascalCaseClassName("PATH"));
+    assertEquals("BufferedWriterProgram", NamingUtil.toPascalCaseClassName("BUFFERED-WRITER"));
+    assertEquals("RandomAccessFileProgram", NamingUtil.toPascalCaseClassName("RANDOM-ACCESS-FILE"));
+    assertEquals(
+        "StandardOpenOptionProgram", NamingUtil.toPascalCaseClassName("STANDARD-OPEN-OPTION"));
+  }
 }

@@ -40,7 +40,7 @@ public enum TokenType {
   ZEROS,
   ZEROES,
 
-  // Statements and clauses (55)
+  // Statements and clauses (63)
   WITH,
   NO,
   ADVANCING,
@@ -96,6 +96,14 @@ public enum TokenType {
   EXIT,
   STOP,
   RUN,
+  OPEN,
+  CLOSE,
+  READ,
+  WRITE,
+  REWRITE,
+  END_READ,
+  END_WRITE,
+  END_REWRITE,
 
   // Relational and logical keywords (7)
   EQUAL,

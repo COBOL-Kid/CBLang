@@ -515,6 +515,11 @@ class AstModelTest {
                 case GoToStmt gt -> "GO_TO";
                 case ExitStmt ex -> "EXIT";
                 case EvaluateStmt ev -> "EVALUATE";
+                case OpenStmt op -> "OPEN";
+                case CloseStmt cl -> "CLOSE";
+                case ReadStmt rd -> "READ";
+                case WriteStmt wr -> "WRITE";
+                case RewriteStmt rw -> "REWRITE";
                 case StopRunStmt s -> "STOP_RUN";
               };
             })
@@ -593,5 +598,58 @@ class AstModelTest {
                 List.of(),
                 List.of(),
                 SPAN));
+  }
+
+  @Test
+  void fileIoAstNodesAndProgramCompatConstructors() {
+    FileControlEntry fc =
+        new FileControlEntry(
+            "IN-FILE",
+            "in.txt",
+            true,
+            FileOrganization.LINE_SEQUENTIAL,
+            new IdentifierRef("WS-ST", SPAN),
+            SPAN);
+    FileDescription fd = new FileDescription("IN-FILE", List.of(), SPAN);
+    Program p5 = new Program("P5", SPAN, List.of(), List.of(), SPAN);
+    Program p7 = new Program("P7", SPAN, List.of(), List.of(), List.of(), List.of(), SPAN);
+    Program p9 =
+        new Program(
+            "P9", SPAN, List.of(fc), List.of(fd), List.of(), List.of(), List.of(), List.of(), SPAN);
+    assertFalse(p5.hasFiles());
+    assertFalse(p7.hasFiles());
+    assertTrue(p9.hasFiles());
+    assertEquals(1, p9.fileControls().size());
+    assertEquals(1, p9.fileDescriptions().size());
+
+    OpenStmt open =
+        new OpenStmt(List.of(new OpenStmt.OpenEntry(OpenMode.INPUT, "IN-FILE", SPAN)), SPAN);
+    CloseStmt close = new CloseStmt(List.of(new CloseStmt.CloseEntry("IN-FILE", SPAN)), SPAN);
+    ReadStmt read =
+        new ReadStmt(
+            "IN-FILE",
+            SPAN,
+            new IdentifierRef("WS-REC", SPAN),
+            List.of(new ContinueStmt(SPAN)),
+            List.of(),
+            SPAN);
+    WriteStmt writeCompat = new WriteStmt(new IdentifierRef("OUT-REC", SPAN), null, SPAN);
+    WriteStmt.AdvancingClause advPage =
+        new WriteStmt.AdvancingClause(WriteStmt.AdvancingPosition.AFTER, null, true, SPAN);
+    WriteStmt writeAdv = new WriteStmt(new IdentifierRef("OUT-REC", SPAN), null, advPage, SPAN);
+    RewriteStmt rewrite = new RewriteStmt(new IdentifierRef("OUT-REC", SPAN), null, SPAN);
+
+    assertEquals(1, open.entries().size());
+    assertEquals(1, close.entries().size());
+    assertTrue(read.hasAtEnd());
+    assertNull(writeCompat.advancing());
+    assertTrue(writeAdv.advancing().page());
+    assertEquals("OUT-REC", rewrite.recordName().name());
+
+    assertThrows(IllegalArgumentException.class, () -> new OpenStmt(List.of(), SPAN));
+    assertThrows(IllegalArgumentException.class, () -> new CloseStmt(List.of(), SPAN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new WriteStmt.AdvancingClause(WriteStmt.AdvancingPosition.BEFORE, null, false, SPAN));
   }
 }

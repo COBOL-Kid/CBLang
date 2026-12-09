@@ -14,7 +14,8 @@ public record AnalyzedProgram(
     SymbolTable symbols,
     Map<IdentifierRef, ResolvedRef> resolvedRefs,
     ProcedureTable procedures,
-    Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures) {
+    Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures,
+    FileTable files) {
   public AnalyzedProgram {
     Objects.requireNonNull(ast, "ast");
     Objects.requireNonNull(javaClassName, "javaClassName");
@@ -25,6 +26,7 @@ public record AnalyzedProgram(
     Objects.requireNonNull(resolvedRefs, "resolvedRefs");
     Objects.requireNonNull(procedures, "procedures");
     Objects.requireNonNull(resolvedProcedures, "resolvedProcedures");
+    Objects.requireNonNull(files, "files");
     IdentityHashMap<IdentifierRef, ResolvedRef> copy = new IdentityHashMap<>(resolvedRefs);
     resolvedRefs = Collections.unmodifiableMap(copy);
     IdentityHashMap<ProcedureRef, ProcedureTable.ResolvedProcedure> procCopy =
@@ -39,7 +41,8 @@ public record AnalyzedProgram(
         symbols,
         new IdentityHashMap<>(),
         ProcedureTable.empty(),
-        new IdentityHashMap<>());
+        new IdentityHashMap<>(),
+        FileTable.empty());
   }
 
   public AnalyzedProgram(
@@ -48,7 +51,30 @@ public record AnalyzedProgram(
       SymbolTable symbols,
       Map<IdentifierRef, ResolvedRef> resolvedRefs) {
     this(
-        ast, javaClassName, symbols, resolvedRefs, ProcedureTable.empty(), new IdentityHashMap<>());
+        ast,
+        javaClassName,
+        symbols,
+        resolvedRefs,
+        ProcedureTable.empty(),
+        new IdentityHashMap<>(),
+        FileTable.empty());
+  }
+
+  public AnalyzedProgram(
+      Program ast,
+      String javaClassName,
+      SymbolTable symbols,
+      Map<IdentifierRef, ResolvedRef> resolvedRefs,
+      ProcedureTable procedures,
+      Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures) {
+    this(
+        ast,
+        javaClassName,
+        symbols,
+        resolvedRefs,
+        procedures,
+        resolvedProcedures,
+        FileTable.empty());
   }
 
   public ResolvedRef resolve(IdentifierRef ref) {
@@ -70,5 +96,9 @@ public record AnalyzedProgram(
 
   public ControlFlowMode controlFlowMode() {
     return procedures.controlFlowMode();
+  }
+
+  public boolean hasFiles() {
+    return !files.isEmpty();
   }
 }

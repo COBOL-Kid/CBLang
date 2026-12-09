@@ -5,6 +5,7 @@ import dev.cblang.ast.AcceptStmt;
 import dev.cblang.ast.AddStmt;
 import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
+import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComputeStmt;
 import dev.cblang.ast.Condition;
@@ -21,6 +22,9 @@ import dev.cblang.ast.ExitStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FileControlEntry;
+import dev.cblang.ast.FileDescription;
+import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.GoToStmt;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
@@ -31,6 +35,8 @@ import dev.cblang.ast.MoveStmt;
 import dev.cblang.ast.MultiplyStmt;
 import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OpenMode;
+import dev.cblang.ast.OpenStmt;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.Paragraph;
@@ -39,6 +45,8 @@ import dev.cblang.ast.PicClause;
 import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.ProcedureSection;
 import dev.cblang.ast.Program;
+import dev.cblang.ast.ReadStmt;
+import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.SetStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
@@ -46,9 +54,12 @@ import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.Usage;
+import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.semantic.DataLayoutCalculator.BuildNode;
+import dev.cblang.semantic.DataLayoutCalculator.FdBuildGroup;
+import dev.cblang.semantic.DataLayoutCalculator.FdLayoutResult;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -56,6 +67,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -77,7 +89,9 @@ public final class SemanticAnalyzer {
 
   private final SymbolTable symbols;
   private final Set<String> invalidSymbols;
+  private final Set<String> invalidFiles;
   private final DiagnosticBag diagnostics;
+  private FileTable files = FileTable.empty();
   private final Map<IdentifierRef, ResolvedRef> resolvedRefs = new IdentityHashMap<>();
   private final Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures =
       new IdentityHashMap<>();
@@ -95,9 +109,13 @@ public final class SemanticAnalyzer {
   private boolean hasExitSection;
 
   private SemanticAnalyzer(
-      SymbolTable symbols, Set<String> invalidSymbols, DiagnosticBag diagnostics) {
+      SymbolTable symbols,
+      Set<String> invalidSymbols,
+      Set<String> invalidFiles,
+      DiagnosticBag diagnostics) {
     this.symbols = symbols;
     this.invalidSymbols = invalidSymbols;
+    this.invalidFiles = invalidFiles;
     this.diagnostics = diagnostics;
   }
 
@@ -114,17 +132,99 @@ public final class SemanticAnalyzer {
     }
 
     Set<String> invalidSymbols = new HashSet<>();
+    Set<String> invalidFiles = new HashSet<>();
     Set<String> usedJavaFieldNames = new HashSet<>();
 
-    // Stage 1: Stack-based hierarchy construction, level validation, and USAGE inheritance.
-    List<BuildNode> roots = buildHierarchy(program.workingStorage(), invalidSymbols, diagnostics);
+    // Stage 1a: 1-to-1 SELECT <-> FD matching.
+    Map<String, FileControlEntry> selectsByKey = new LinkedHashMap<>();
+    for (FileControlEntry entry : program.fileControls()) {
+      String key = NamingUtil.canonicalCobolKey(entry.fileName());
+      if (selectsByKey.containsKey(key)) {
+        diagnostics.error(
+            entry.fileNameSpan(), "Duplicate SELECT for file '" + entry.fileName() + "'");
+      } else {
+        selectsByKey.put(key, entry);
+      }
+    }
+
+    Map<String, FileDescription> fdsByKey = new LinkedHashMap<>();
+    for (FileDescription fd : program.fileDescriptions()) {
+      String key = NamingUtil.canonicalCobolKey(fd.fileName());
+      if (fdsByKey.containsKey(key)) {
+        diagnostics.error(fd.fileNameSpan(), "Duplicate FD for file '" + fd.fileName() + "'");
+        recordItemNamesAsInvalid(fd.records(), invalidSymbols);
+      } else {
+        fdsByKey.put(key, fd);
+      }
+    }
+
+    for (Map.Entry<String, FileControlEntry> e : selectsByKey.entrySet()) {
+      if (!fdsByKey.containsKey(e.getKey())) {
+        FileControlEntry entry = e.getValue();
+        diagnostics.error(
+            entry.fileNameSpan(),
+            "SELECT file '" + entry.fileName() + "' has no matching FD in FILE SECTION");
+        invalidFiles.add(e.getKey());
+      }
+    }
+
+    for (Map.Entry<String, FileDescription> e : fdsByKey.entrySet()) {
+      if (!selectsByKey.containsKey(e.getKey())) {
+        FileDescription fd = e.getValue();
+        diagnostics.error(
+            fd.fileNameSpan(), "FD '" + fd.fileName() + "' has no matching SELECT in FILE-CONTROL");
+        invalidFiles.add(e.getKey());
+        recordItemNamesAsInvalid(fd.records(), invalidSymbols);
+      }
+    }
+
+    // Stage 1b: Stack-based hierarchy construction, level validation, and USAGE inheritance.
+    Set<String> rootSiblingKeys = new HashSet<>();
+    List<BuildNode> roots =
+        buildHierarchy(
+            program.workingStorage(), false, rootSiblingKeys, invalidSymbols, diagnostics);
     validateTreeNodes(roots, Usage.DISPLAY, invalidSymbols, diagnostics);
+
+    List<FdBuildGroup> fdGroups = new ArrayList<>();
+    for (Map.Entry<String, FileControlEntry> e : selectsByKey.entrySet()) {
+      String key = e.getKey();
+      FileDescription fd = fdsByKey.get(key);
+      if (fd == null) {
+        continue;
+      }
+      List<BuildNode> fdRoots =
+          buildHierarchy(fd.records(), true, rootSiblingKeys, invalidSymbols, diagnostics);
+      if (fdRoots.isEmpty()) {
+        diagnostics.error(
+            fd.fileNameSpan(),
+            "FD '" + fd.fileName() + "' must contain at least one level 01 record description");
+        invalidFiles.add(key);
+        continue;
+      }
+      for (BuildNode fdRoot : fdRoots) {
+        if (fdRoot.ast.redefinesTarget() != null) {
+          diagnostics.error(
+              fdRoot.ast.span(),
+              "REDEFINES clause is not allowed on level 01 record '"
+                  + fdRoot.ast.displayName()
+                  + "' in FILE SECTION; multiple 01 records under the same FD implicitly share the"
+                  + " record buffer");
+          fdRoot.valid = false;
+          if (!fdRoot.ast.filler() && fdRoot.ast.name() != null) {
+            invalidSymbols.add(NamingUtil.canonicalCobolKey(fdRoot.ast.name()));
+          }
+        }
+      }
+      validateTreeNodes(fdRoots, Usage.DISPLAY, invalidSymbols, diagnostics);
+      fdGroups.add(new FdBuildGroup(fd.fileName(), fdRoots));
+    }
 
     // Stage 2: Hybrid storage classification, byte layout, REDEFINES, OCCURS, and INDEXED BY.
     DataLayoutCalculator.LayoutResult layout =
-        DataLayoutCalculator.compute(roots, usedJavaFieldNames, invalidSymbols, diagnostics);
+        DataLayoutCalculator.compute(
+            roots, fdGroups, usedJavaFieldNames, invalidSymbols, diagnostics);
 
-    // Stage 3: Build hierarchical SymbolTable, validate VALUE/88s, and resolve ODO objects.
+    // Stage 3: Build hierarchical SymbolTable, validate VALUE/88s, ODOs, and FileTable.
     SymbolTable symbols =
         layout.allItems().isEmpty()
             ? SymbolTable.empty()
@@ -136,11 +236,14 @@ public final class SemanticAnalyzer {
                 layout.indexNames());
 
     validateIndexNameCollisions(layout, diagnostics);
-    validateAllInitialValues(layout.allItems(), diagnostics);
+    validateAllInitialValues(layout.allItems(), layout.fdBuffers(), diagnostics);
     validateAllConditionValues(layout.conditionNames(), diagnostics);
 
-    SemanticAnalyzer analyzer = new SemanticAnalyzer(symbols, invalidSymbols, diagnostics);
+    SemanticAnalyzer analyzer =
+        new SemanticAnalyzer(symbols, invalidSymbols, invalidFiles, diagnostics);
     analyzer.resolveOdoDimensions(layout.allItems());
+    FileTable fileTable = analyzer.buildFileTable(selectsByKey, layout, usedJavaFieldNames);
+    analyzer.files = fileTable;
 
     // Stage 4: Build procedure table (if paragraphs/sections exist) and analyze statements.
     if (!program.hasProcedures()) {
@@ -151,7 +254,8 @@ public final class SemanticAnalyzer {
           symbols,
           analyzer.resolvedRefs,
           ProcedureTable.empty(),
-          analyzer.resolvedProcedures);
+          analyzer.resolvedProcedures,
+          fileTable);
     }
 
     ProcedureTable procedures = analyzer.buildAndAnalyzeProcedures(program, usedJavaFieldNames);
@@ -161,7 +265,16 @@ public final class SemanticAnalyzer {
         symbols,
         analyzer.resolvedRefs,
         procedures,
-        analyzer.resolvedProcedures);
+        analyzer.resolvedProcedures,
+        fileTable);
+  }
+
+  private static void recordItemNamesAsInvalid(List<DataItem> items, Set<String> invalidSymbols) {
+    for (DataItem item : items) {
+      if (!item.filler() && item.name() != null) {
+        invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -169,11 +282,14 @@ public final class SemanticAnalyzer {
   // -------------------------------------------------------------------------
 
   private static List<BuildNode> buildHierarchy(
-      List<DataItem> items, Set<String> invalidSymbols, DiagnosticBag diagnostics) {
+      List<DataItem> items,
+      boolean fileSection,
+      Set<String> rootSiblingKeys,
+      Set<String> invalidSymbols,
+      DiagnosticBag diagnostics) {
     List<BuildNode> roots = new ArrayList<>();
     Deque<BuildNode> stack = new ArrayDeque<>();
     BuildNode lastDataNode = null;
-    Set<String> rootSiblingKeys = new HashSet<>();
     Map<BuildNode, Set<String>> childSiblingKeys = new IdentityHashMap<>();
     Map<BuildNode, Set<String>> condNameKeys = new IdentityHashMap<>();
 
@@ -191,6 +307,18 @@ public final class SemanticAnalyzer {
         if (!item.filler() && item.name() != null) {
           invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
         }
+        continue;
+      }
+
+      if (fileSection && level == 77) {
+        diagnostics.error(
+            item.span(),
+            "Level 77 data item '" + item.displayName() + "' is not allowed in FILE SECTION");
+        if (!item.filler() && item.name() != null) {
+          invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+        }
+        stack.clear();
+        lastDataNode = null;
         continue;
       }
 
@@ -503,10 +631,18 @@ public final class SemanticAnalyzer {
   }
 
   private static void validateAllInitialValues(
-      List<ResolvedDataItem> items, DiagnosticBag diagnostics) {
+      List<ResolvedDataItem> items, Set<RecordBuffer> fdBuffers, DiagnosticBag diagnostics) {
     for (ResolvedDataItem item : items) {
       Literal init = item.ast().initialValue();
       if (init == null) {
+        continue;
+      }
+      if (isFileSectionItem(item, fdBuffers)) {
+        diagnostics.error(
+            init.span(),
+            "VALUE clause is not allowed on FILE SECTION data item '"
+                + item.cobolName()
+                + "' (only allowed on level 88 condition names)");
         continue;
       }
       if (isInsideRedefines(item)) {
@@ -529,6 +665,156 @@ public final class SemanticAnalyzer {
       }
       validateInitialValue(item, init, diagnostics);
     }
+  }
+
+  private static boolean isFileSectionItem(ResolvedDataItem item, Set<RecordBuffer> fdBuffers) {
+    return item.recordBuffer() != null && fdBuffers.contains(item.recordBuffer());
+  }
+
+  private static boolean isValidFileStatusItem(ResolvedDataItem item) {
+    if (item.isAlphanumeric() && item.length() == 2) {
+      return true;
+    }
+    return item.isNumeric()
+        && !item.isGroup()
+        && item.effectiveUsage() == Usage.DISPLAY
+        && !item.signed()
+        && item.integerDigits() == 2
+        && item.fractionalDigits() == 0;
+  }
+
+  private FileTable buildFileTable(
+      Map<String, FileControlEntry> selectsByKey,
+      DataLayoutCalculator.LayoutResult layout,
+      Set<String> usedJavaFieldNames) {
+    if (selectsByKey.isEmpty()) {
+      return FileTable.empty();
+    }
+    List<ResolvedFile> resolvedFiles = new ArrayList<>();
+    for (Map.Entry<String, FileControlEntry> e : selectsByKey.entrySet()) {
+      String key = e.getKey();
+      FileControlEntry select = e.getValue();
+      FdLayoutResult fdLayout = layout.fdLayouts().get(key);
+      if (fdLayout == null) {
+        invalidFiles.add(key);
+        continue;
+      }
+
+      ResolvedAssign assign;
+      if (select.assignIsLiteral()) {
+        if (select.assignTarget().isBlank()) {
+          diagnostics.error(select.assignSpan(), "ASSIGN TO path literal must not be blank");
+          invalidFiles.add(key);
+          continue;
+        }
+        assign = new ResolvedAssign.LiteralPath(select.assignTarget());
+      } else {
+        SymbolTable.ResolutionResult res = symbols.resolve(select.assignTarget(), List.of());
+        switch (res) {
+          case SymbolTable.ResolutionResult.NotFound ignored ->
+              assign = new ResolvedAssign.DdName(select.assignTarget());
+          case SymbolTable.ResolutionResult.Ambiguous ignored -> {
+            diagnostics.error(
+                select.assignSpan(),
+                "Ambiguous ASSIGN TO data item '" + select.assignTarget() + "'");
+            invalidFiles.add(key);
+            continue;
+          }
+          case SymbolTable.ResolutionResult.Found(ResolvedRef found) -> {
+            if (found instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+              if (isFileSectionItem(item, layout.fdBuffers())) {
+                diagnostics.error(
+                    select.assignSpan(),
+                    "ASSIGN TO data item '"
+                        + item.cobolName()
+                        + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+                invalidFiles.add(key);
+                continue;
+              }
+              if (!item.isString()) {
+                diagnostics.error(
+                    select.assignSpan(),
+                    "ASSIGN TO data item '"
+                        + item.cobolName()
+                        + "' must be an alphanumeric or group item");
+                invalidFiles.add(key);
+                continue;
+              }
+              if (!item.dimensions().isEmpty()) {
+                diagnostics.error(
+                    select.assignSpan(),
+                    "ASSIGN TO data item '" + item.cobolName() + "' cannot be an OCCURS item");
+                invalidFiles.add(key);
+                continue;
+              }
+              assign = new ResolvedAssign.DynamicItem(item);
+            } else {
+              diagnostics.error(
+                  select.assignSpan(),
+                  "ASSIGN TO '"
+                      + select.assignTarget()
+                      + "' cannot reference a condition name or index name");
+              invalidFiles.add(key);
+              continue;
+            }
+          }
+        }
+      }
+
+      ResolvedDataItem statusItem = null;
+      if (select.fileStatus() != null) {
+        IdentifierRef statusRef = select.fileStatus();
+        if (statusRef.isSubscripted()) {
+          diagnostics.error(
+              statusRef.span(),
+              "FILE STATUS item '" + statusRef.name() + "' cannot be subscripted");
+        } else {
+          ResolvedRef foundStatus = resolveRefInternal(statusRef, false);
+          if (foundStatus instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+            if (isFileSectionItem(item, layout.fdBuffers())) {
+              diagnostics.error(
+                  statusRef.span(),
+                  "FILE STATUS item '"
+                      + item.cobolName()
+                      + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+            } else if (!item.dimensions().isEmpty()) {
+              diagnostics.error(
+                  statusRef.span(),
+                  "FILE STATUS item '" + item.cobolName() + "' cannot be an OCCURS item");
+            } else if (!isValidFileStatusItem(item)) {
+              diagnostics.error(
+                  statusRef.span(),
+                  "FILE STATUS item '"
+                      + item.cobolName()
+                      + "' must be a 2-character alphanumeric (PIC X(2)) or 2-digit unsigned"
+                      + " DISPLAY numeric (PIC 9(2)) item");
+            } else {
+              statusItem = item;
+            }
+          } else if (foundStatus != null) {
+            diagnostics.error(
+                statusRef.span(),
+                "FILE STATUS item '"
+                    + statusRef.name()
+                    + "' must be a data item, not a condition or index name");
+          }
+        }
+      }
+
+      String javaFieldName = "_cblFile" + resolvedFiles.size();
+      usedJavaFieldNames.add(javaFieldName);
+      resolvedFiles.add(
+          new ResolvedFile(
+              select.fileName(),
+              javaFieldName,
+              select.organization(),
+              assign,
+              fdLayout.buffer(),
+              fdLayout.records(),
+              statusItem,
+              select.span()));
+    }
+    return resolvedFiles.isEmpty() ? FileTable.empty() : new FileTable(resolvedFiles);
   }
 
   private static boolean isInsideRedefines(ResolvedDataItem item) {
@@ -866,6 +1152,146 @@ public final class SemanticAnalyzer {
       case GoToStmt goToStmt -> analyzeGoTo(goToStmt);
       case ExitStmt exitStmt -> analyzeExit(exitStmt);
       case EvaluateStmt evaluateStmt -> analyzeEvaluate(evaluateStmt);
+      case OpenStmt openStmt -> analyzeOpen(openStmt);
+      case CloseStmt closeStmt -> analyzeClose(closeStmt);
+      case ReadStmt readStmt -> analyzeRead(readStmt);
+      case WriteStmt writeStmt -> analyzeWrite(writeStmt);
+      case RewriteStmt rewriteStmt -> analyzeRewrite(rewriteStmt);
+    }
+  }
+
+  private ResolvedFile resolveFile(String fileName, SourceSpan span) {
+    ResolvedFile file = files.lookupFile(fileName);
+    if (file == null && !invalidFiles.contains(NamingUtil.canonicalCobolKey(fileName))) {
+      diagnostics.error(span, "Undefined file '" + fileName + "'");
+    }
+    return file;
+  }
+
+  private void analyzeOpen(OpenStmt stmt) {
+    Set<String> seenInStmt = new HashSet<>();
+    for (OpenStmt.OpenEntry entry : stmt.entries()) {
+      ResolvedFile file = resolveFile(entry.fileName(), entry.span());
+      String key = NamingUtil.canonicalCobolKey(entry.fileName());
+      if (!seenInStmt.add(key)) {
+        diagnostics.error(
+            entry.span(), "Duplicate file '" + entry.fileName() + "' in OPEN statement");
+        continue;
+      }
+      if (file != null
+          && entry.mode() == OpenMode.I_O
+          && file.organization() == FileOrganization.LINE_SEQUENTIAL) {
+        diagnostics.error(
+            entry.span(),
+            "OPEN I-O is not supported for LINE SEQUENTIAL file '"
+                + file.cobolName()
+                + "'; use ORGANIZATION IS SEQUENTIAL");
+      }
+    }
+  }
+
+  private void analyzeClose(CloseStmt stmt) {
+    Set<String> seenInStmt = new HashSet<>();
+    for (CloseStmt.CloseEntry entry : stmt.entries()) {
+      resolveFile(entry.fileName(), entry.span());
+      String key = NamingUtil.canonicalCobolKey(entry.fileName());
+      if (!seenInStmt.add(key)) {
+        diagnostics.error(
+            entry.span(), "Duplicate file '" + entry.fileName() + "' in CLOSE statement");
+      }
+    }
+  }
+
+  private void analyzeRead(ReadStmt stmt) {
+    ResolvedFile file = resolveFile(stmt.fileName(), stmt.fileNameSpan());
+    if (stmt.intoTarget() != null) {
+      ResolvedDataItem target = resolveDataItemWrite(stmt.intoTarget(), "READ INTO");
+      if (file != null && target != null && target.recordBuffer() == file.recordBuffer()) {
+        diagnostics.error(
+            stmt.intoTarget().span(),
+            "READ INTO target '"
+                + target.cobolName()
+                + "' cannot be in the same FD record area as file '"
+                + file.cobolName()
+                + "'");
+      }
+    }
+    analyzeStatements(stmt.atEnd());
+    analyzeStatements(stmt.notAtEnd());
+  }
+
+  private void analyzeWrite(WriteStmt stmt) {
+    ResolvedDataItem recItem = resolveDataItemRead(stmt.recordName(), "WRITE");
+    ResolvedFile file = null;
+    if (recItem != null) {
+      file = files.fileForRecord(recItem);
+      if (file == null) {
+        diagnostics.error(
+            stmt.recordName().span(),
+            "WRITE target '"
+                + recItem.cobolName()
+                + "' must be a level 01 record defined in an FD (FILE SECTION)");
+      }
+    }
+    if (stmt.fromSource() != null) {
+      ResolvedDataItem fromItem = null;
+      if (stmt.fromSource() instanceof IdentifierRef fromRef) {
+        fromItem = resolveDataItemRead(fromRef, "WRITE FROM");
+        if (file != null && fromItem != null && fromItem.recordBuffer() == file.recordBuffer()) {
+          diagnostics.error(
+              fromRef.span(),
+              "WRITE FROM source '"
+                  + fromItem.cobolName()
+                  + "' cannot be in the same FD record area as file '"
+                  + file.cobolName()
+                  + "'");
+        }
+      }
+      if (recItem != null && (fromItem != null || !(stmt.fromSource() instanceof IdentifierRef))) {
+        validateMoveCompatibility(stmt.fromSource(), fromItem, recItem, stmt.fromSource().span());
+      }
+    }
+    if (stmt.advancing() != null && !stmt.advancing().page()) {
+      validateIntegerOrIndexOperand(stmt.advancing().lines(), "WRITE ADVANCING", false);
+    }
+  }
+
+  private void analyzeRewrite(RewriteStmt stmt) {
+    ResolvedDataItem recItem = resolveDataItemRead(stmt.recordName(), "REWRITE");
+    ResolvedFile file = null;
+    if (recItem != null) {
+      file = files.fileForRecord(recItem);
+      if (file == null) {
+        diagnostics.error(
+            stmt.recordName().span(),
+            "REWRITE target '"
+                + recItem.cobolName()
+                + "' must be a level 01 record defined in an FD (FILE SECTION)");
+      } else if (file.organization() == FileOrganization.LINE_SEQUENTIAL) {
+        diagnostics.error(
+            stmt.recordName().span(),
+            "REWRITE is not supported for LINE SEQUENTIAL file '"
+                + file.cobolName()
+                + "'; use ORGANIZATION IS SEQUENTIAL");
+      }
+    }
+    if (stmt.fromSource() != null) {
+      ResolvedDataItem fromItem = null;
+      if (stmt.fromSource() instanceof IdentifierRef fromRef) {
+        fromItem = resolveDataItemRead(fromRef, "REWRITE FROM");
+        if (file != null && fromItem != null && fromItem.recordBuffer() == file.recordBuffer()) {
+          diagnostics.error(
+              fromRef.span(),
+              "REWRITE FROM source '"
+                  + fromItem.cobolName()
+                  + "' cannot be in the same FD record area as file '"
+                  + file.cobolName()
+                  + "'");
+        }
+      }
+      if (recItem != null && (fromItem != null || !(stmt.fromSource() instanceof IdentifierRef))) {
+        validateMoveCompatibility(stmt.fromSource(), fromItem, recItem, stmt.fromSource().span());
+      }
     }
   }
 

@@ -1764,24 +1764,4 @@ class Tier2BoundaryAndErrorTest {
     assertEquals(0, res.javaResult().exitCode(), res.javaResult().stderr());
     assertEquals("F\n", res.javaResult().normalizedStdout());
   }
-
-  @ParameterizedTest(name = "A14 deferred Phase 2/3 non-goal rejected: {0}")
-  @MethodSource("a14DeferredNonGoalCases")
-  void a14_deferredPhase2And3NonGoalsRejected(String caseName, String source, @TempDir Path tmp) {
-    Path cbl = writeCobol(tmp, "nongoal_" + caseName + ".cbl", source);
-    assertSourceErrorOnBuildAndRun(cbl, tmp);
-  }
-
-  static Stream<Arguments> a14DeferredNonGoalCases() {
-    return Stream.of(
-        Arguments.of(
-            "file_section",
-            lines(
-                areaA("IDENTIFICATION DIVISION."),
-                areaA("PROGRAM-ID. NG-FILE."),
-                areaA("DATA DIVISION."),
-                areaA("FILE SECTION."),
-                areaA("PROCEDURE DIVISION."),
-                areaB("STOP RUN."))));
-  }
 }

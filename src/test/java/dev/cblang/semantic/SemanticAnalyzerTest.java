@@ -2,7 +2,9 @@ package dev.cblang.semantic;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -1317,5 +1319,123 @@ class SemanticAnalyzerTest {
         hasErrorContaining(errBag, "EVALUATE value subject cannot be matched against TRUE/FALSE"));
     assertTrue(hasErrorContaining(errBag, "Incompatible types in EVALUATE WHEN comparison"));
     assertTrue(hasErrorContaining(errBag, "EVALUATE boolean subject requires a condition"));
+  }
+
+  @Test
+  void analyzesFileIoDeclarationsLayoutAndStatements() {
+    String okSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SEM-FILE-OK.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT F-LIT ASSIGN TO \"a.txt\" ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS WS-S1.",
+            "    SELECT F-DYN ASSIGN TO WS-PATH FILE STATUS IS WS-S2.",
+            "    SELECT F-DD ASSIGN TO MYDD FILE STATUS IS WS-S3.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD F-LIT.",
+            "01 REC-SINGLE PIC X(10).",
+            "   88 IS-END-MARK VALUE \"END       \".",
+            "FD F-DYN.",
+            "01 REC-SHORT PIC X(6).",
+            "01 REC-LONG PIC X(12).",
+            "FD F-DD.",
+            "01 REC-DD PIC X(8).",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-S1 PIC X(2).",
+            "01 WS-S2 PIC 9(2).",
+            "01 WS-S3.",
+            "   05 S3-A PIC X.",
+            "   05 S3-B PIC X.",
+            "01 WS-PATH PIC X(30) VALUE \"b.dat\".",
+            "PROCEDURE DIVISION.",
+            "    OPEN INPUT F-LIT I-O F-DYN OUTPUT F-DD.",
+            "    PERFORM UNTIL 1 = 2",
+            "        READ F-LIT AT END EXIT PERFORM END-READ",
+            "    END-PERFORM.",
+            "    REWRITE REC-LONG.",
+            "    WRITE REC-DD.",
+            "    CLOSE F-LIT F-DYN F-DD.",
+            "    STOP RUN.");
+    DiagnosticBag okBag = new DiagnosticBag();
+    AnalyzedProgram ok =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("sem_ok.cbl", okSrc, SourceFormat.FIXED, okBag),
+                    okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+    assertTrue(ok.hasFiles());
+    assertEquals(3, ok.files().files().size());
+    ResolvedFile fLit = ok.files().lookupFile("F-LIT");
+    assertInstanceOf(ResolvedAssign.LiteralPath.class, fLit.assign());
+    assertEquals(StorageKind.BUFFER, fLit.records().getFirst().storageKind());
+    ResolvedFile fDyn = ok.files().lookupFile("F-DYN");
+    assertInstanceOf(ResolvedAssign.DynamicItem.class, fDyn.assign());
+    assertEquals(12, fDyn.recordLength());
+    assertSame(
+        fDyn.records().get(0).recordBuffer(),
+        fDyn.records().get(1).recordBuffer(),
+        "Multiple 01 records under one FD share a single RecordBuffer");
+    ResolvedFile fDd = ok.files().lookupFile("F-DD");
+    assertInstanceOf(ResolvedAssign.DdName.class, fDd.assign());
+
+    // Error cases
+    String errSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SEM-FILE-ERR.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT ONLY-SEL ASSIGN TO \"a.dat\".",
+            "    SELECT F-BAD ASSIGN TO \"b.txt\" ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS WS-BAD-ST.",
+            "    SELECT F-EMPTY ASSIGN TO \"c.dat\".",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD ONLY-FD.",
+            "01 ORPHAN-REC PIC X(5).",
+            "FD F-BAD.",
+            "77 BAD-77 PIC X(2).",
+            "01 R-BAD PIC X(5) VALUE \"NOPE\".",
+            "01 R-REDEF REDEFINES R-BAD PIC X(5).",
+            "FD F-EMPTY.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-BAD-ST PIC X(3).",
+            "01 WS-PLAIN PIC X(5).",
+            "PROCEDURE DIVISION.",
+            "    OPEN I-O F-BAD.",
+            "    REWRITE R-BAD.",
+            "    WRITE WS-PLAIN.",
+            "    READ F-BAD AT END EXIT PERFORM END-READ.",
+            "    STOP RUN.");
+    DiagnosticBag errBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("sem_err.cbl", errSrc, SourceFormat.FIXED, errBag),
+                errBag),
+            errBag),
+        errBag);
+    assertTrue(hasErrorContaining(errBag, "has no matching FD"));
+    assertTrue(hasErrorContaining(errBag, "has no matching SELECT"));
+    assertTrue(
+        hasErrorContaining(errBag, "Level 77 data item 'BAD-77' is not allowed in FILE SECTION"));
+    assertTrue(hasErrorContaining(errBag, "VALUE clause is not allowed on FILE SECTION data item"));
+    assertTrue(hasErrorContaining(errBag, "REDEFINES clause is not allowed on level 01 record"));
+    assertTrue(hasErrorContaining(errBag, "must contain at least one level 01 record"));
+    assertTrue(hasErrorContaining(errBag, "FILE STATUS item 'WS-BAD-ST' must be a 2-character"));
+    assertTrue(hasErrorContaining(errBag, "OPEN I-O is not supported for LINE SEQUENTIAL"));
+    assertTrue(hasErrorContaining(errBag, "REWRITE is not supported for LINE SEQUENTIAL"));
+    assertTrue(hasErrorContaining(errBag, "WRITE target 'WS-PLAIN' must be a level 01 record"));
+    assertTrue(hasErrorContaining(errBag, "EXIT PERFORM can only appear inside an inline PERFORM"));
   }
 }

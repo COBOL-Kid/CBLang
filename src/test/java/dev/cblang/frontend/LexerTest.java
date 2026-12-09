@@ -49,7 +49,7 @@ class LexerTest {
 
   @Test
   void lexesAllKeywordsCaseInsensitivelyAndKeepsNonReservedIdentifiers() {
-    assertEquals(113, TokenType.values().length);
+    assertEquals(121, TokenType.values().length);
 
     Map<String, TokenType> allKeywords =
         Map.ofEntries(
@@ -141,6 +141,14 @@ class LexerTest {
             Map.entry("EXIT", TokenType.EXIT),
             Map.entry("STOP", TokenType.STOP),
             Map.entry("RUN", TokenType.RUN),
+            Map.entry("OPEN", TokenType.OPEN),
+            Map.entry("CLOSE", TokenType.CLOSE),
+            Map.entry("READ", TokenType.READ),
+            Map.entry("WRITE", TokenType.WRITE),
+            Map.entry("REWRITE", TokenType.REWRITE),
+            Map.entry("END-READ", TokenType.END_READ),
+            Map.entry("END-WRITE", TokenType.END_WRITE),
+            Map.entry("END-REWRITE", TokenType.END_REWRITE),
             Map.entry("EQUAL", TokenType.EQUAL),
             Map.entry("GREATER", TokenType.GREATER),
             Map.entry("THAN", TokenType.THAN),
@@ -148,7 +156,7 @@ class LexerTest {
             Map.entry("OR", TokenType.OR),
             Map.entry("AND", TokenType.AND),
             Map.entry("NOT", TokenType.NOT));
-    assertEquals(95, allKeywords.size());
+    assertEquals(103, allKeywords.size());
 
     // Verify Locale.ROOT case folding even under Turkish default locale ('i' -> 'I').
     Locale originalLocale = Locale.getDefault();
@@ -560,5 +568,36 @@ class LexerTest {
     Lexer.tokenize(fixedPre, fixedBag);
     assertEquals(1, fixedBag.errors().size());
     assertTrue(fixedBag.errors().get(0).message().contains("Unexpected character '&'"));
+  }
+
+  @Test
+  void keepsContextualFileIoWordsAsIdentifiers() {
+    List<String> contextualWords =
+        List.of(
+            "RECORD",
+            "NEXT",
+            "FILE",
+            "STATUS",
+            "INPUT",
+            "OUTPUT",
+            "EXTEND",
+            "I-O",
+            "SELECT",
+            "ASSIGN",
+            "FD",
+            "AT",
+            "END",
+            "LINE",
+            "LINES",
+            "PAGE",
+            "ORGANIZATION",
+            "SEQUENTIAL");
+    for (String word : contextualWords) {
+      DiagnosticBag bag = new DiagnosticBag();
+      List<Token> tokens = lex(word, bag);
+      assertFalse(bag.hasErrors(), "Unexpected error for contextual word " + word);
+      assertEquals(2, tokens.size());
+      assertEquals(TokenType.IDENT, tokens.get(0).type(), "Expected IDENT for " + word);
+    }
   }
 }

@@ -110,7 +110,12 @@ public final class NamingUtil {
           "Arrays",
           "Float",
           "Double",
-          "Long");
+          "Long",
+          "BufferedWriter",
+          "Files",
+          "Path",
+          "RandomAccessFile",
+          "StandardOpenOption");
 
   private NamingUtil() {}
 

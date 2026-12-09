@@ -5,6 +5,7 @@ import dev.cblang.ast.AcceptStmt;
 import dev.cblang.ast.AddStmt;
 import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
+import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
 import dev.cblang.ast.ComputeStmt;
@@ -22,6 +23,7 @@ import dev.cblang.ast.ExitStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.GoToStmt;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
@@ -33,24 +35,32 @@ import dev.cblang.ast.MoveStmt;
 import dev.cblang.ast.MultiplyStmt;
 import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OpenStmt;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.PerformStmt;
+import dev.cblang.ast.ReadStmt;
+import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.SetStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
 import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
+import dev.cblang.ast.WriteStmt;
 import dev.cblang.codegen.CodegenHelpers.Helper;
 import dev.cblang.semantic.AnalyzedProgram;
 import dev.cblang.semantic.ControlFlowMode;
+import dev.cblang.semantic.FileTable;
 import dev.cblang.semantic.JavaTypeKind;
+import dev.cblang.semantic.NamingUtil;
 import dev.cblang.semantic.OccursDimension;
 import dev.cblang.semantic.ProcedureTable;
 import dev.cblang.semantic.RecordBuffer;
+import dev.cblang.semantic.ResolvedAssign;
 import dev.cblang.semantic.ResolvedConditionName;
 import dev.cblang.semantic.ResolvedDataItem;
+import dev.cblang.semantic.ResolvedFile;
 import dev.cblang.semantic.ResolvedIndexName;
 import dev.cblang.semantic.ResolvedRef;
 import dev.cblang.semantic.SymbolTable;
@@ -85,6 +95,7 @@ public final class JavaCodeGenerator {
     private final AnalyzedProgram program;
     private final SymbolTable symbols;
     private final ProcedureTable procedures;
+    private final FileTable files;
     private final ControlFlowMode mode;
     private final Set<String> imports = new TreeSet<>();
     private final EnumSet<Helper> helpers = EnumSet.noneOf(Helper.class);
@@ -113,6 +124,7 @@ public final class JavaCodeGenerator {
       this.program = program;
       this.symbols = program.symbols();
       this.procedures = program.procedures();
+      this.files = program.files();
       this.mode = program.controlFlowMode();
     }
 
@@ -132,10 +144,25 @@ public final class JavaCodeGenerator {
         emitInitBuffersMethod();
       }
 
+      boolean hasFiles = !files.isEmpty();
       switch (mode) {
-        case FLAT -> emitStatements(program.ast().statements(), 2);
-        case STRUCTURED -> emitStructuredProcedures();
-        case DISPATCHER -> emitDispatcherProcedures();
+        case FLAT -> {
+          if (hasFiles) {
+            line(2, "try {");
+            emitStatements(program.ast().statements(), 3);
+            line(2, "} finally {");
+            line(3, "_cblCloseAll();");
+            line(2, "}");
+          } else {
+            emitStatements(program.ast().statements(), 2);
+          }
+        }
+        case STRUCTURED -> emitStructuredProcedures(hasFiles);
+        case DISPATCHER -> emitDispatcherProcedures(hasFiles);
+      }
+
+      if (hasFiles) {
+        emitCloseAllMethod();
       }
 
       for (Helper helper : helpers) {
@@ -181,7 +208,19 @@ public final class JavaCodeGenerator {
       return new GeneratedJava(className, out.toString());
     }
 
-    private void emitStructuredProcedures() {
+    private void emitCloseAllMethod() {
+      StringBuilder prev = currentBuf;
+      currentBuf = methodsBuf;
+      methodsBuf.append('\n');
+      line(1, "private void _cblCloseAll() {");
+      for (ResolvedFile file : files.files()) {
+        line(2, file.javaFieldName() + ".closeQuietly();");
+      }
+      line(1, "}");
+      currentBuf = prev;
+    }
+
+    private void emitStructuredProcedures(boolean hasFiles) {
       // Emit all procedure unit methods first so we know whether STOP_RUN_EXC / EXIT_SECTION_EXC
       // are actually reachable before emitting run().
       currentBuf = methodsBuf;
@@ -194,14 +233,25 @@ public final class JavaCodeGenerator {
       currentBuf = bodyBuf;
 
       boolean catchStop = helpers.contains(Helper.STOP_RUN_EXC);
-      int baseIndent = catchStop ? 3 : 2;
-      if (catchStop) {
+      boolean wrapTry = catchStop || hasFiles;
+      int baseIndent = wrapTry ? 3 : 2;
+      if (wrapTry) {
         line(2, "try {");
       }
       emitStructuredCallRange(0, procedures.units().size() - 1, baseIndent);
-      if (catchStop) {
+      if (catchStop && hasFiles) {
         line(2, "} catch (_CblStopRun _stop) {");
         line(3, "return;");
+        line(2, "} finally {");
+        line(3, "_cblCloseAll();");
+        line(2, "}");
+      } else if (catchStop) {
+        line(2, "} catch (_CblStopRun _stop) {");
+        line(3, "return;");
+        line(2, "}");
+      } else if (hasFiles) {
+        line(2, "} finally {");
+        line(3, "_cblCloseAll();");
         line(2, "}");
       }
     }
@@ -230,7 +280,7 @@ public final class JavaCodeGenerator {
       }
     }
 
-    private void emitDispatcherProcedures() {
+    private void emitDispatcherProcedures(boolean hasFiles) {
       List<ProcedureTable.ProcedureUnit> units = procedures.units();
       currentBuf = methodsBuf;
       for (ProcedureTable.ProcedureUnit unit : units) {
@@ -300,7 +350,15 @@ public final class JavaCodeGenerator {
 
       currentBuf = bodyBuf;
       if (!units.isEmpty()) {
-        line(2, "_cblExec(0, " + (units.size() - 1) + ");");
+        if (hasFiles) {
+          line(2, "try {");
+          line(3, "_cblExec(0, " + (units.size() - 1) + ");");
+          line(2, "} finally {");
+          line(3, "_cblCloseAll();");
+          line(2, "}");
+        } else {
+          line(2, "_cblExec(0, " + (units.size() - 1) + ");");
+        }
       }
     }
 
@@ -706,6 +764,22 @@ public final class JavaCodeGenerator {
       for (ResolvedIndexName idx : symbols.indexNames()) {
         fieldsBuf.append("    private int ").append(idx.javaFieldName()).append(" = 1;\n");
       }
+      if (!files.isEmpty()) {
+        useHelper(Helper.FILE_IO);
+        for (ResolvedFile file : files.files()) {
+          boolean lineSeq = file.organization() == FileOrganization.LINE_SEQUENTIAL;
+          fieldsBuf
+              .append("    private final _CblFile ")
+              .append(file.javaFieldName())
+              .append(" = new _CblFile(")
+              .append(lineSeq)
+              .append(", ")
+              .append(file.recordBuffer().javaFieldName())
+              .append(", ")
+              .append(file.recordLength())
+              .append(");\n");
+        }
+      }
     }
 
     private void emitInitBuffersMethod() {
@@ -905,7 +979,243 @@ public final class JavaCodeGenerator {
         case GoToStmt goToStmt -> emitGoTo(goToStmt, indent);
         case ExitStmt exitStmt -> emitExit(exitStmt, indent);
         case EvaluateStmt evaluateStmt -> emitEvaluate(evaluateStmt, indent);
+        case OpenStmt openStmt -> {
+          emitOpen(openStmt, indent);
+          yield false;
+        }
+        case CloseStmt closeStmt -> {
+          emitClose(closeStmt, indent);
+          yield false;
+        }
+        case ReadStmt readStmt -> emitReadStmt(readStmt, indent);
+        case WriteStmt writeStmt -> {
+          emitWrite(writeStmt, indent);
+          yield false;
+        }
+        case RewriteStmt rewriteStmt -> {
+          emitRewrite(rewriteStmt, indent);
+          yield false;
+        }
       };
+    }
+
+    // --- File I/O statements ---
+
+    private void emitSetFileStatus(ResolvedFile file, String statusExpr, int indent) {
+      ResolvedDataItem statusItem = file.fileStatus();
+      if (statusItem == null) {
+        return;
+      }
+      String offExpr = statusItem.isBufferBacked() ? emitOffsetExpr(statusItem, List.of()) : null;
+      if (statusItem.isString()) {
+        line(indent, emitWriteStmtAtOffset(statusItem, offExpr, statusExpr));
+      } else if (statusItem.javaType() == JavaTypeKind.LONG) {
+        line(
+            indent,
+            emitWriteStmtAtOffset(statusItem, offExpr, "Long.parseLong(" + statusExpr + ")"));
+      } else {
+        useImport(IMPORT_BIG_DECIMAL);
+        line(
+            indent,
+            emitWriteStmtAtOffset(statusItem, offExpr, "new BigDecimal(" + statusExpr + ")"));
+      }
+    }
+
+    private void emitOpen(OpenStmt stmt, int indent) {
+      for (OpenStmt.OpenEntry entry : stmt.entries()) {
+        ResolvedFile file = files.lookupFile(entry.fileName());
+        String modeConst =
+            switch (entry.mode()) {
+              case INPUT -> "_CblFile.INPUT";
+              case OUTPUT -> "_CblFile.OUTPUT";
+              case EXTEND -> "_CblFile.EXTEND";
+              case I_O -> "_CblFile.IO";
+            };
+        String targetExpr;
+        boolean ddName;
+        switch (file.assign()) {
+          case ResolvedAssign.LiteralPath(String path) -> {
+            targetExpr = CodegenHelpers.escapeJavaString(path);
+            ddName = false;
+          }
+          case ResolvedAssign.DynamicItem(ResolvedDataItem item) -> {
+            String offExpr = item.isBufferBacked() ? emitOffsetExpr(item, List.of()) : null;
+            targetExpr = emitReadAtOffset(item, offExpr);
+            ddName = false;
+          }
+          case ResolvedAssign.DdName(String name) -> {
+            targetExpr = CodegenHelpers.escapeJavaString(NamingUtil.canonicalCobolKey(name));
+            ddName = true;
+          }
+        }
+        String call =
+            file.javaFieldName() + ".open(" + modeConst + ", " + targetExpr + ", " + ddName + ")";
+        if (file.fileStatus() != null) {
+          emitSetFileStatus(file, call, indent);
+        } else {
+          line(indent, call + ";");
+        }
+      }
+    }
+
+    private void emitClose(CloseStmt stmt, int indent) {
+      for (CloseStmt.CloseEntry entry : stmt.entries()) {
+        ResolvedFile file = files.lookupFile(entry.fileName());
+        String call = file.javaFieldName() + ".close()";
+        if (file.fileStatus() != null) {
+          emitSetFileStatus(file, call, indent);
+        } else {
+          line(indent, call + ";");
+        }
+      }
+    }
+
+    private boolean emitReadStmt(ReadStmt stmt, int indent) {
+      ResolvedFile file = files.lookupFile(stmt.fileName());
+      boolean needTmp = file.fileStatus() != null || stmt.intoTarget() != null || stmt.hasAtEnd();
+      if (!needTmp) {
+        line(indent, file.javaFieldName() + ".read();");
+        return false;
+      }
+      String tmp = nextTemp();
+      line(indent, "String " + tmp + " = " + file.javaFieldName() + ".read();");
+      emitSetFileStatus(file, tmp, indent);
+
+      boolean hasAtEnd = !stmt.atEnd().isEmpty();
+      boolean hasNotAtEnd = !stmt.notAtEnd().isEmpty();
+      IdentifierRef intoRef = stmt.intoTarget();
+
+      if (hasAtEnd && hasNotAtEnd) {
+        line(indent, "if (\"10\".equals(" + tmp + ")) {");
+        emitStatements(stmt.atEnd(), indent + 1);
+        line(indent, "} else if (\"00\".equals(" + tmp + ")) {");
+        if (intoRef != null) {
+          emitReadIntoTransfer(file, intoRef, indent + 1);
+        }
+        emitStatements(stmt.notAtEnd(), indent + 1);
+        line(indent, "}");
+        return false;
+      }
+      if (hasAtEnd) {
+        line(indent, "if (\"10\".equals(" + tmp + ")) {");
+        emitStatements(stmt.atEnd(), indent + 1);
+        if (intoRef != null) {
+          line(indent, "} else if (\"00\".equals(" + tmp + ")) {");
+          emitReadIntoTransfer(file, intoRef, indent + 1);
+        }
+        line(indent, "}");
+        return false;
+      }
+      if (hasNotAtEnd) {
+        line(indent, "if (\"00\".equals(" + tmp + ")) {");
+        if (intoRef != null) {
+          emitReadIntoTransfer(file, intoRef, indent + 1);
+        }
+        emitStatements(stmt.notAtEnd(), indent + 1);
+        line(indent, "}");
+        return false;
+      }
+      if (intoRef != null) {
+        line(indent, "if (\"00\".equals(" + tmp + ")) {");
+        emitReadIntoTransfer(file, intoRef, indent + 1);
+        line(indent, "}");
+      }
+      return false;
+    }
+
+    private void emitReadIntoTransfer(ResolvedFile file, IdentifierRef intoRef, int indent) {
+      ResolvedDataItem target = resolve(intoRef);
+      if (target.isGroup() || target.isString()) {
+        String offExpr = emitOffsetExpr(target, intoRef.subscripts());
+        useHelper(Helper.GET_ALPHA);
+        String alphaExpr =
+            "_cblGetAlpha("
+                + file.recordBuffer().javaFieldName()
+                + ", 0, "
+                + file.recordLength()
+                + ")";
+        if (!target.isBufferBacked()) {
+          useHelper(Helper.FIX_ALPHA);
+          alphaExpr = "_cblFixAlpha(" + alphaExpr + ", " + target.length() + ")";
+        }
+        line(indent, emitWriteStmtAtOffset(target, offExpr, alphaExpr));
+      } else {
+        ResolvedDataItem firstRec = file.records().getFirst();
+        if (firstRec.isNumeric()) {
+          String offExpr = emitOffsetExpr(target, intoRef.subscripts());
+          emitMoveFromItem(firstRec, emitReadAtOffset(firstRec, "0"), target, offExpr, indent);
+        } else {
+          useHelper(Helper.GET_ALPHA);
+          useHelper(Helper.PARSE_DEC);
+          String alphaExpr =
+              "_cblGetAlpha("
+                  + file.recordBuffer().javaFieldName()
+                  + ", 0, "
+                  + file.recordLength()
+                  + ")";
+          assignFromBigDecimal(
+              intoRef, target, "_cblParseDec(" + alphaExpr + ")", false, null, false, indent);
+        }
+      }
+    }
+
+    private void emitWrite(WriteStmt stmt, int indent) {
+      ResolvedDataItem rec = resolve(stmt.recordName());
+      ResolvedFile file = files.fileForRecord(rec);
+      if (stmt.fromSource() != null) {
+        emitMove(new MoveStmt(stmt.fromSource(), List.of(stmt.recordName()), stmt.span()), indent);
+      }
+      String beforeExpr = "0";
+      String afterExpr = "1";
+      if (stmt.advancing() != null) {
+        WriteStmt.AdvancingClause adv = stmt.advancing();
+        if (adv.page()) {
+          if (adv.position() == WriteStmt.AdvancingPosition.BEFORE) {
+            beforeExpr = "0";
+            afterExpr = "-1";
+          } else {
+            beforeExpr = "-1";
+            afterExpr = "1";
+          }
+        } else {
+          String linesExpr = emitIntegerOperandAsLong(adv.lines());
+          if (adv.position() == WriteStmt.AdvancingPosition.BEFORE) {
+            beforeExpr = "0";
+            afterExpr = "(int) Math.max(0L, " + linesExpr + ")";
+          } else {
+            beforeExpr = "(int) Math.max(0L, (" + linesExpr + ") - 1L)";
+            afterExpr = "1";
+          }
+        }
+      }
+      String call =
+          file.javaFieldName()
+              + ".write("
+              + rec.byteLength()
+              + ", "
+              + beforeExpr
+              + ", "
+              + afterExpr
+              + ")";
+      if (file.fileStatus() != null) {
+        emitSetFileStatus(file, call, indent);
+      } else {
+        line(indent, call + ";");
+      }
+    }
+
+    private void emitRewrite(RewriteStmt stmt, int indent) {
+      ResolvedDataItem rec = resolve(stmt.recordName());
+      ResolvedFile file = files.fileForRecord(rec);
+      if (stmt.fromSource() != null) {
+        emitMove(new MoveStmt(stmt.fromSource(), List.of(stmt.recordName()), stmt.span()), indent);
+      }
+      String call = file.javaFieldName() + ".rewrite()";
+      if (file.fileStatus() != null) {
+        emitSetFileStatus(file, call, indent);
+      } else {
+        line(indent, call + ";");
+      }
     }
 
     private boolean emitStopRun(int indent) {
@@ -1041,6 +1351,10 @@ public final class JavaCodeGenerator {
           case ComputeStmt comp -> {
             scanStatementsForExitPerform(comp.onSizeError(), flags);
             scanStatementsForExitPerform(comp.notOnSizeError(), flags);
+          }
+          case ReadStmt read -> {
+            scanStatementsForExitPerform(read.atEnd(), flags);
+            scanStatementsForExitPerform(read.notAtEnd(), flags);
           }
           // Do NOT descend into nested inline PERFORMs: their EXIT PERFORM targets themselves.
           default -> {}

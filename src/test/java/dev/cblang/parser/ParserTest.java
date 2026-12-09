@@ -14,6 +14,7 @@ import dev.cblang.ast.AddStmt;
 import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.BinaryOp;
+import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
 import dev.cblang.ast.ComputeStmt;
@@ -27,6 +28,7 @@ import dev.cblang.ast.DivideStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
 import dev.cblang.ast.LogicalCondition;
@@ -35,8 +37,11 @@ import dev.cblang.ast.MoveStmt;
 import dev.cblang.ast.MultiplyStmt;
 import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OpenStmt;
 import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.Program;
+import dev.cblang.ast.ReadStmt;
+import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
 import dev.cblang.ast.StringLiteral;
@@ -44,6 +49,7 @@ import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.UnaryOp;
 import dev.cblang.ast.Usage;
+import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.Diagnostic;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.Severity;
@@ -297,7 +303,7 @@ class ParserTest {
     assertTrue(hasErrorContaining(badProgIdBag, "Expected program name identifier"));
     assertEquals(1, badProgId.statements().size());
 
-    // Unsupported FILE/LINKAGE/LOCAL-STORAGE sections & unexpected ENVIRONMENT content recover
+    // Unsupported LINKAGE/LOCAL-STORAGE sections & unexpected ENVIRONMENT content recover
     // cleanly
     DiagnosticBag secBag = new DiagnosticBag();
     Program secProg =
@@ -306,12 +312,8 @@ class ParserTest {
                 areaA("IDENTIFICATION DIVISION."),
                 areaA("PROGRAM-ID. SEC-REC."),
                 areaA("ENVIRONMENT DIVISION."),
-                areaA("INPUT-OUTPUT SECTION."),
-                areaB("FILE-CONTROL."),
+                areaA("CUSTOM SECTION."),
                 areaA("DATA DIVISION."),
-                areaA("FILE SECTION."),
-                areaA("FD MY-FILE."),
-                areaA("01 MY-REC PIC X(80)."),
                 areaA("LINKAGE SECTION."),
                 areaA("01 LK-ARG PIC 9(4)."),
                 areaA("LOCAL-STORAGE SECTION."),
@@ -322,7 +324,6 @@ class ParserTest {
                 areaB("DISPLAY WS-OK.")),
             secBag);
     assertTrue(hasErrorContaining(secBag, "ENVIRONMENT DIVISION"));
-    assertTrue(hasErrorContaining(secBag, "FILE SECTION"));
     assertTrue(hasErrorContaining(secBag, "LINKAGE SECTION"));
     assertTrue(hasErrorContaining(secBag, "LOCAL-STORAGE SECTION"));
     assertEquals(1, secProg.workingStorage().size());
@@ -2267,5 +2268,91 @@ class ParserTest {
     assertTrue(
         hasErrorContaining(errBag, "'WHEN OTHER' must be the last WHEN clause in EVALUATE"),
         () -> "Expected WHEN OTHER ordering error, got: " + errBag.errors());
+  }
+
+  @Test
+  void parsesSequentialFileIoDeclarationsAndStatements() {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. FILE-PARSE.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT IN-FILE ASSIGN TO \"in.txt\"",
+            "        ORGANIZATION IS LINE SEQUENTIAL",
+            "        ACCESS MODE IS SEQUENTIAL",
+            "        FILE STATUS IS WS-ST.",
+            "    SELECT OUT-FILE ASSIGN TO OUTDD.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD IN-FILE LABEL RECORDS ARE STANDARD.",
+            "01 IN-REC PIC X(40).",
+            "FD OUT-FILE.",
+            "01 OUT-REC PIC X(40).",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-ST PIC X(2).",
+            "01 WS-BUF PIC X(40).",
+            "01 WS-FLAG PIC 9 VALUE 0.",
+            "PROCEDURE DIVISION.",
+            "    OPEN INPUT IN-FILE OUTPUT OUT-FILE.",
+            "    READ IN-FILE INTO WS-BUF",
+            "        AT END",
+            "            IF WS-FLAG = 0",
+            "                MOVE 1 TO WS-FLAG",
+            "        NOT AT END",
+            "            WRITE OUT-REC FROM WS-BUF AFTER ADVANCING 2 LINES END-WRITE",
+            "            REWRITE OUT-REC FROM WS-BUF END-REWRITE",
+            "    END-READ.",
+            "    CLOSE IN-FILE OUT-FILE.",
+            "    STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("file_parse.cbl", src, SourceFormat.FIXED, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    assertTrue(prog.hasFiles());
+    assertEquals(2, prog.fileControls().size());
+    assertEquals(FileOrganization.LINE_SEQUENTIAL, prog.fileControls().get(0).organization());
+    assertEquals(FileOrganization.SEQUENTIAL, prog.fileControls().get(1).organization());
+    assertEquals(2, prog.fileDescriptions().size());
+    assertEquals(4, prog.statements().size());
+    assertInstanceOf(OpenStmt.class, prog.statements().get(0));
+    ReadStmt read = assertInstanceOf(ReadStmt.class, prog.statements().get(1));
+    assertEquals(1, read.atEnd().size());
+    assertInstanceOf(IfStmt.class, read.atEnd().get(0));
+    assertEquals(2, read.notAtEnd().size());
+    WriteStmt write = assertInstanceOf(WriteStmt.class, read.notAtEnd().get(0));
+    assertNotNull(write.advancing());
+    assertEquals(WriteStmt.AdvancingPosition.AFTER, write.advancing().position());
+    assertInstanceOf(RewriteStmt.class, read.notAtEnd().get(1));
+    assertInstanceOf(CloseStmt.class, prog.statements().get(2));
+
+    // Reject unsupported INDEXED organization & stray AT END
+    String badSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. FILE-BAD.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT BAD-F ASSIGN TO \"x.dat\" ORGANIZATION IS INDEXED.",
+            "PROCEDURE DIVISION.",
+            "    AT END DISPLAY \"STRAY\".",
+            "    STOP RUN.");
+    DiagnosticBag badBag = new DiagnosticBag();
+    Parser.parse(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("file_bad.cbl", badSrc, SourceFormat.FIXED, badBag),
+            badBag),
+        badBag);
+    assertTrue(hasErrorContaining(badBag, "Unsupported ORGANIZATION 'INDEXED'"));
+    assertTrue(hasErrorContaining(badBag, "Unexpected 'AT END' without matching 'READ'"));
   }
 }

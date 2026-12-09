@@ -47,7 +47,7 @@ public final class Lexer {
           Map.entry("ZERO", TokenType.ZERO),
           Map.entry("ZEROS", TokenType.ZEROS),
           Map.entry("ZEROES", TokenType.ZEROES),
-          // Statements / Clauses (55)
+          // Statements / Clauses (63)
           Map.entry("WITH", TokenType.WITH),
           Map.entry("NO", TokenType.NO),
           Map.entry("ADVANCING", TokenType.ADVANCING),
@@ -103,6 +103,14 @@ public final class Lexer {
           Map.entry("EXIT", TokenType.EXIT),
           Map.entry("STOP", TokenType.STOP),
           Map.entry("RUN", TokenType.RUN),
+          Map.entry("OPEN", TokenType.OPEN),
+          Map.entry("CLOSE", TokenType.CLOSE),
+          Map.entry("READ", TokenType.READ),
+          Map.entry("WRITE", TokenType.WRITE),
+          Map.entry("REWRITE", TokenType.REWRITE),
+          Map.entry("END-READ", TokenType.END_READ),
+          Map.entry("END-WRITE", TokenType.END_WRITE),
+          Map.entry("END-REWRITE", TokenType.END_REWRITE),
           // Relational / Logical (7)
           Map.entry("EQUAL", TokenType.EQUAL),
           Map.entry("GREATER", TokenType.GREATER),

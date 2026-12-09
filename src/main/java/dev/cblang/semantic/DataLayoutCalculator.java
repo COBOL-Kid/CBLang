@@ -40,13 +40,19 @@ final class DataLayoutCalculator {
     }
   }
 
+  record FdBuildGroup(String fileName, List<BuildNode> roots) {}
+
+  record FdLayoutResult(RecordBuffer buffer, List<ResolvedDataItem> records) {}
+
   record LayoutResult(
       List<ResolvedDataItem> allItems,
       List<ResolvedDataItem> rootItems,
       List<RecordBuffer> recordBuffers,
       List<ResolvedConditionName> conditionNames,
       List<ResolvedIndexName> indexNames,
-      List<OccursDimension> odoDimensions) {}
+      List<OccursDimension> odoDimensions,
+      Map<String, FdLayoutResult> fdLayouts,
+      Set<RecordBuffer> fdBuffers) {}
 
   private final Set<String> usedJavaFieldNames;
   private final Set<String> invalidSymbols;
@@ -59,6 +65,8 @@ final class DataLayoutCalculator {
   private final List<ResolvedIndexName> indexNames = new ArrayList<>();
   private final List<OccursDimension> odoDimensions = new ArrayList<>();
   private final Set<String> seenIndexKeys = new HashSet<>();
+  private final Map<String, FdLayoutResult> fdLayouts = new HashMap<>();
+  private final Set<RecordBuffer> fdBuffers = new HashSet<>();
 
   private DataLayoutCalculator(
       Set<String> usedJavaFieldNames, Set<String> invalidSymbols, DiagnosticBag diagnostics) {
@@ -69,14 +77,15 @@ final class DataLayoutCalculator {
 
   static LayoutResult compute(
       List<BuildNode> roots,
+      List<FdBuildGroup> fdGroups,
       Set<String> usedJavaFieldNames,
       Set<String> invalidSymbols,
       DiagnosticBag diagnostics) {
     return new DataLayoutCalculator(usedJavaFieldNames, invalidSymbols, diagnostics)
-        .computeAll(roots);
+        .computeAll(roots, fdGroups);
   }
 
-  private LayoutResult computeAll(List<BuildNode> roots) {
+  private LayoutResult computeAll(List<BuildNode> roots, List<FdBuildGroup> fdGroups) {
     // Group top-level roots into clusters: each non-REDEFINES root starts a cluster;
     // immediately following REDEFINES roots join that cluster.
     List<List<BuildNode>> clusters = new ArrayList<>();
@@ -128,8 +137,59 @@ final class DataLayoutCalculator {
       }
     }
 
+    for (FdBuildGroup fdGroup : fdGroups) {
+      layoutAndBuildFdGroup(fdGroup);
+    }
+
     return new LayoutResult(
-        allItems, rootItems, recordBuffers, conditionNames, indexNames, odoDimensions);
+        allItems,
+        rootItems,
+        recordBuffers,
+        conditionNames,
+        indexNames,
+        odoDimensions,
+        fdLayouts,
+        fdBuffers);
+  }
+
+  private void layoutAndBuildFdGroup(FdBuildGroup fdGroup) {
+    int maxBytes = 0;
+    boolean hasValidRoot = false;
+    for (BuildNode root : fdGroup.roots()) {
+      if (!root.valid) {
+        continue;
+      }
+      layoutNode(root, 0);
+      if (root.valid) {
+        hasValidRoot = true;
+        maxBytes = Math.max(maxBytes, root.totalByteSize);
+      }
+    }
+    if (!hasValidRoot || maxBytes <= 0) {
+      return;
+    }
+
+    String bufFieldName = allocateBufferFieldName(fdGroup.fileName());
+    RecordBuffer buffer = new RecordBuffer(bufFieldName, maxBytes, fdGroup.fileName());
+    recordBuffers.add(buffer);
+    fdBuffers.add(buffer);
+
+    Map<BuildNode, ResolvedDataItem> builtMap = new HashMap<>();
+    List<ResolvedDataItem> fdRecords = new ArrayList<>();
+    for (BuildNode root : fdGroup.roots()) {
+      if (!root.valid) {
+        continue;
+      }
+      // FD 01 records are always BUFFER-backed and excluded from rootItems so _cblInitBuffers()
+      // space-fills the shared buffer without overlapping 01 records clobbering each other.
+      ResolvedDataItem resolvedRoot =
+          buildBufferTree(root, buffer, null, null, List.of(), builtMap);
+      if (resolvedRoot != null) {
+        fdRecords.add(resolvedRoot);
+      }
+    }
+    fdLayouts.put(
+        NamingUtil.canonicalCobolKey(fdGroup.fileName()), new FdLayoutResult(buffer, fdRecords));
   }
 
   private ResolvedDataItem buildPlainItem(BuildNode node) {

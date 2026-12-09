@@ -19,6 +19,11 @@ public sealed interface Statement
         PerformStmt,
         GoToStmt,
         ExitStmt,
-        EvaluateStmt {
+        EvaluateStmt,
+        OpenStmt,
+        CloseStmt,
+        ReadStmt,
+        WriteStmt,
+        RewriteStmt {
   SourceSpan span();
 }

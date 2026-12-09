@@ -6,6 +6,7 @@ import dev.cblang.ast.AddStmt;
 import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.BinaryOp;
+import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
 import dev.cblang.ast.ComputeStmt;
@@ -24,6 +25,9 @@ import dev.cblang.ast.ExitStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FileControlEntry;
+import dev.cblang.ast.FileDescription;
+import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.GoToStmt;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
@@ -36,6 +40,8 @@ import dev.cblang.ast.MultiplyStmt;
 import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.OccursClause;
+import dev.cblang.ast.OpenMode;
+import dev.cblang.ast.OpenStmt;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.Paragraph;
@@ -44,6 +50,8 @@ import dev.cblang.ast.PicClause;
 import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.ProcedureSection;
 import dev.cblang.ast.Program;
+import dev.cblang.ast.ReadStmt;
+import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.SetStmt;
 import dev.cblang.ast.SignClause;
 import dev.cblang.ast.SignPosition;
@@ -54,6 +62,7 @@ import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.UnaryOp;
 import dev.cblang.ast.Usage;
+import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourcePosition;
 import dev.cblang.diagnostic.SourceSpan;
@@ -84,6 +93,9 @@ public final class Parser {
   private int openIfsWithoutElse;
   private int openSizeErrorAwaitingNot;
   private int activeSizeErrorDepth;
+  private int openAtEndAwaitingNot;
+  private int activeAtEndDepth;
+  private boolean inFileSection;
   private boolean unterminatedBlockAtProcedureEnd;
 
   private boolean seenProgramId;
@@ -123,6 +135,8 @@ public final class Parser {
   // -------------------------------------------------------------------------
 
   private Program parseProgram() {
+    List<FileControlEntry> fileControls = new ArrayList<>();
+    List<FileDescription> fileDescriptions = new ArrayList<>();
     List<DataItem> workingStorage = new ArrayList<>();
     List<Statement> statements = new ArrayList<>();
     List<Paragraph> paragraphs = new ArrayList<>();
@@ -151,7 +165,8 @@ public final class Parser {
           parseIdentificationDivisionBody();
         }
         case ENVIRONMENT -> {
-          if (seenEnvironment) {
+          boolean duplicate = seenEnvironment;
+          if (duplicate) {
             diagnostics.error(peek().span(), "Duplicate ENVIRONMENT DIVISION");
           } else if (maxDivisionOrder > 2) {
             diagnostics.error(
@@ -161,7 +176,7 @@ public final class Parser {
           seenEnvironment = true;
           maxDivisionOrder = Math.max(maxDivisionOrder, 2);
           parseDivisionHeader("ENVIRONMENT");
-          parseEnvironmentDivisionBody();
+          parseEnvironmentDivisionBody(duplicate ? new ArrayList<>() : fileControls);
         }
         case DATA -> {
           boolean duplicate = seenData;
@@ -174,7 +189,9 @@ public final class Parser {
           seenData = true;
           maxDivisionOrder = Math.max(maxDivisionOrder, 3);
           parseDivisionHeader("DATA");
-          parseDataDivisionBody(duplicate ? new ArrayList<>() : workingStorage);
+          parseDataDivisionBody(
+              duplicate ? new ArrayList<>() : fileDescriptions,
+              duplicate ? new ArrayList<>() : workingStorage);
         }
         case PROCEDURE -> {
           boolean duplicate = seenProcedure;
@@ -225,6 +242,8 @@ public final class Parser {
     return new Program(
         programId,
         resolvedProgramIdSpan,
+        fileControls,
+        fileDescriptions,
         workingStorage,
         statements,
         paragraphs,
@@ -335,7 +354,7 @@ public final class Parser {
     seenProgramId = true;
   }
 
-  private void parseEnvironmentDivisionBody() {
+  private void parseEnvironmentDivisionBody(List<FileControlEntry> fileControls) {
     boolean seenConfig = false;
     boolean seenInputOutput = false;
 
@@ -355,11 +374,24 @@ public final class Parser {
         Token tok = peek();
         checkAreaA(tok);
         advance();
-        if (seenInputOutput) {
+        boolean duplicateIo = seenInputOutput;
+        if (duplicateIo) {
           diagnostics.error(tok.span(), "Duplicate INPUT-OUTPUT SECTION");
         }
         seenInputOutput = true;
         parseSectionHeaderTail("INPUT-OUTPUT");
+        if (isIdentAt(0, "FILE-CONTROL")) {
+          Token fcTok = peek();
+          checkAreaA(fcTok);
+          advance();
+          if (at(TokenType.PERIOD)) {
+            advance();
+          } else {
+            diagnostics.error(
+                peek().span(), "Expected '.' after 'FILE-CONTROL', found " + describeFound(peek()));
+          }
+          parseFileControlEntries(duplicateIo ? new ArrayList<>() : fileControls);
+        }
       } else {
         if (at(TokenType.WORKING_STORAGE)) {
           diagnostics.error(peek().span(), "WORKING-STORAGE SECTION must appear in DATA DIVISION");
@@ -384,6 +416,225 @@ public final class Parser {
     }
   }
 
+  private void parseFileControlEntries(List<FileControlEntry> fileControls) {
+    while (!at(TokenType.EOF)
+        && !isDivisionStart()
+        && !at(TokenType.CONFIGURATION)
+        && !at(TokenType.INPUT_OUTPUT)
+        && !at(TokenType.WORKING_STORAGE)
+        && !(at(TokenType.IDENT) && atOffset(1, TokenType.SECTION))) {
+      int before = pos;
+      if (isIdentAt(0, "SELECT")) {
+        FileControlEntry entry = parseSelectEntry();
+        if (entry != null) {
+          fileControls.add(entry);
+        }
+      } else {
+        diagnostics.error(
+            peek().span(), "Expected 'SELECT' in FILE-CONTROL, found " + describeFound(peek()));
+        advance();
+        recoverSelectEntry();
+      }
+      if (pos == before && !at(TokenType.EOF)) {
+        advance();
+      }
+    }
+  }
+
+  private FileControlEntry parseSelectEntry() {
+    Token selectTok = consumeAreaB();
+    if (isIdentAt(0, "OPTIONAL")) {
+      advance();
+    }
+    if (!at(TokenType.IDENT)) {
+      diagnostics.error(
+          peek().span(), "Expected file name after 'SELECT', found " + describeFound(peek()));
+      recoverSelectEntry();
+      return null;
+    }
+    Token fileNameTok = advance();
+
+    String assignTarget = null;
+    boolean assignIsLiteral = false;
+    SourceSpan assignSpan = null;
+    boolean seenAssign = false;
+    FileOrganization organization = FileOrganization.SEQUENTIAL;
+    boolean seenOrganization = false;
+    boolean seenAccess = false;
+    IdentifierRef fileStatus = null;
+    boolean seenFileStatus = false;
+    boolean valid = true;
+
+    while (!at(TokenType.EOF)
+        && !at(TokenType.PERIOD)
+        && !isDivisionStart()
+        && !at(TokenType.CONFIGURATION)
+        && !at(TokenType.INPUT_OUTPUT)
+        && !at(TokenType.WORKING_STORAGE)
+        && !isIdentAt(0, "SELECT")) {
+      int before = pos;
+      if (isIdentAt(0, "ASSIGN")) {
+        Token assignTok = advance();
+        if (seenAssign) {
+          diagnostics.error(assignTok.span(), "Duplicate ASSIGN clause in SELECT entry");
+        }
+        seenAssign = true;
+        match(TokenType.TO);
+        if (at(TokenType.STRING)) {
+          Token strTok = advance();
+          assignTarget = strTok.lexeme();
+          assignIsLiteral = true;
+          assignSpan = strTok.span();
+        } else if (at(TokenType.IDENT)) {
+          Token idTok = advance();
+          assignTarget = idTok.lexeme();
+          assignIsLiteral = false;
+          assignSpan = idTok.span();
+        } else {
+          diagnostics.error(
+              peek().span(),
+              "Expected file path literal or identifier after 'ASSIGN', found "
+                  + describeFound(peek()));
+          valid = false;
+        }
+      } else if (isIdentAt(0, "ORGANIZATION")) {
+        Token orgTok = advance();
+        if (seenOrganization) {
+          diagnostics.error(orgTok.span(), "Duplicate ORGANIZATION clause in SELECT entry");
+        }
+        seenOrganization = true;
+        match(TokenType.IS);
+        if (isIdentAt(0, "LINE")) {
+          advance();
+          if (isIdentAt(0, "SEQUENTIAL")) {
+            advance();
+            organization = FileOrganization.LINE_SEQUENTIAL;
+          } else {
+            diagnostics.error(
+                peek().span(),
+                "Expected 'SEQUENTIAL' after 'LINE', found " + describeFound(peek()));
+            valid = false;
+          }
+        } else if (isIdentAt(0, "SEQUENTIAL")) {
+          advance();
+          organization = FileOrganization.SEQUENTIAL;
+        } else if (isIdentAt(0, "INDEXED") || isIdentAt(0, "RELATIVE")) {
+          Token badOrg = advance();
+          diagnostics.error(
+              badOrg.span(),
+              "Unsupported ORGANIZATION '"
+                  + badOrg.lexeme().toUpperCase(Locale.ROOT)
+                  + "' in Phase 2; only SEQUENTIAL and LINE SEQUENTIAL are supported");
+          valid = false;
+        } else {
+          diagnostics.error(
+              peek().span(),
+              "Expected 'SEQUENTIAL' or 'LINE SEQUENTIAL' after 'ORGANIZATION', found "
+                  + describeFound(peek()));
+          valid = false;
+        }
+      } else if (isIdentAt(0, "ACCESS")) {
+        Token accTok = advance();
+        if (seenAccess) {
+          diagnostics.error(accTok.span(), "Duplicate ACCESS MODE clause in SELECT entry");
+        }
+        seenAccess = true;
+        if (isIdentAt(0, "MODE")) {
+          advance();
+        }
+        match(TokenType.IS);
+        if (isIdentAt(0, "SEQUENTIAL")) {
+          advance();
+        } else if (isIdentAt(0, "RANDOM") || isIdentAt(0, "DYNAMIC")) {
+          Token badAcc = advance();
+          diagnostics.error(
+              badAcc.span(),
+              "Unsupported ACCESS MODE '"
+                  + badAcc.lexeme().toUpperCase(Locale.ROOT)
+                  + "' in Phase 2; only SEQUENTIAL is supported");
+          valid = false;
+        } else {
+          diagnostics.error(
+              peek().span(),
+              "Expected 'SEQUENTIAL' in ACCESS MODE clause, found " + describeFound(peek()));
+          valid = false;
+        }
+      } else if ((isIdentAt(0, "FILE") && isIdentAt(1, "STATUS")) || isIdentAt(0, "STATUS")) {
+        Token statusTok = peek();
+        if (isIdentAt(0, "FILE")) {
+          advance();
+        }
+        advance(); // STATUS
+        if (seenFileStatus) {
+          diagnostics.error(statusTok.span(), "Duplicate FILE STATUS clause in SELECT entry");
+        }
+        seenFileStatus = true;
+        match(TokenType.IS);
+        IdentifierRef ref = parseIdentifierRef();
+        if (ref != null) {
+          fileStatus = ref;
+        } else {
+          valid = false;
+        }
+      } else {
+        Token bad = advance();
+        diagnostics.error(bad.span(), "Unexpected " + describeFound(bad) + " in SELECT entry");
+        valid = false;
+      }
+      if (pos == before && !at(TokenType.EOF)) {
+        advance();
+      }
+    }
+
+    SourceSpan endSpan = previous().span();
+    if (at(TokenType.PERIOD)) {
+      endSpan = advance().span();
+    } else {
+      diagnostics.error(
+          peek().span(),
+          "Expected '.' after SELECT entry for '"
+              + fileNameTok.lexeme()
+              + "', found "
+              + describeFound(peek()));
+    }
+
+    if (!seenAssign || assignTarget == null || assignSpan == null) {
+      if (!seenAssign) {
+        diagnostics.error(
+            fileNameTok.span(),
+            "Missing required ASSIGN clause in SELECT for file '" + fileNameTok.lexeme() + "'");
+      }
+      return null;
+    }
+    if (!valid) {
+      return null;
+    }
+    return new FileControlEntry(
+        fileNameTok.lexeme(),
+        fileNameTok.span(),
+        assignTarget,
+        assignIsLiteral,
+        assignSpan,
+        organization,
+        fileStatus,
+        span(selectTok.span(), endSpan));
+  }
+
+  private void recoverSelectEntry() {
+    while (!at(TokenType.EOF)
+        && !isDivisionStart()
+        && !at(TokenType.CONFIGURATION)
+        && !at(TokenType.INPUT_OUTPUT)
+        && !at(TokenType.WORKING_STORAGE)
+        && !isIdentAt(0, "SELECT")) {
+      if (at(TokenType.PERIOD)) {
+        advance();
+        return;
+      }
+      advance();
+    }
+  }
+
   private void parseSectionHeaderTail(String sectionName) {
     if (at(TokenType.SECTION)) {
       advance();
@@ -401,7 +652,9 @@ public final class Parser {
     }
   }
 
-  private void parseDataDivisionBody(List<DataItem> workingStorage) {
+  private void parseDataDivisionBody(
+      List<FileDescription> fileDescriptions, List<DataItem> workingStorage) {
+    boolean seenFileSection = false;
     boolean seenWorkingStorage = false;
 
     while (!at(TokenType.EOF) && !isDivisionStart()) {
@@ -426,6 +679,41 @@ public final class Parser {
             advance();
           }
         }
+      } else if (isIdentAt(0, "FILE") && atOffset(1, TokenType.SECTION)) {
+        Token fileTok = peek();
+        checkAreaA(fileTok);
+        advance();
+        boolean duplicate = seenFileSection;
+        if (duplicate) {
+          diagnostics.error(fileTok.span(), "Duplicate FILE SECTION");
+        } else if (seenWorkingStorage) {
+          diagnostics.error(fileTok.span(), "FILE SECTION must precede WORKING-STORAGE SECTION");
+        }
+        seenFileSection = true;
+        parseSectionHeaderTail("FILE");
+        List<FileDescription> targetList = duplicate ? new ArrayList<>() : fileDescriptions;
+        while (!at(TokenType.EOF) && !isDivisionStart() && !isDataSectionStart()) {
+          int before = pos;
+          if (isIdentAt(0, "FD")) {
+            FileDescription fd = parseFileDescription();
+            if (fd != null) {
+              targetList.add(fd);
+            }
+          } else {
+            diagnostics.error(
+                peek().span(), "Expected 'FD' in FILE SECTION, found " + describeFound(peek()));
+            advance();
+            while (!at(TokenType.EOF)
+                && !isDivisionStart()
+                && !isDataSectionStart()
+                && !isIdentAt(0, "FD")) {
+              advance();
+            }
+          }
+          if (pos == before && !at(TokenType.EOF)) {
+            advance();
+          }
+        }
       } else if (at(TokenType.IDENT) && atOffset(1, TokenType.SECTION)) {
         Token secTok = advance();
         advance(); // SECTION
@@ -434,7 +722,7 @@ public final class Parser {
             secTok.span(),
             "Unsupported section '"
                 + secTok.lexeme().toUpperCase(Locale.ROOT)
-                + " SECTION' in Phase 1");
+                + " SECTION' in Phase 2");
         skipUntilDataSectionOrDivision();
       } else if ((at(TokenType.CONFIGURATION) || at(TokenType.INPUT_OUTPUT))
           && atOffset(1, TokenType.SECTION)) {
@@ -451,7 +739,8 @@ public final class Parser {
         if (at(TokenType.NUMBER)) {
           diagnostics.error(
               peek().span(),
-              "Data items in DATA DIVISION must appear inside WORKING-STORAGE SECTION");
+              "Data items in DATA DIVISION must appear inside FILE SECTION or WORKING-STORAGE"
+                  + " SECTION");
         } else {
           diagnostics.error(
               peek().span(), "Unexpected " + describeFound(peek()) + " in DATA DIVISION");
@@ -462,6 +751,166 @@ public final class Parser {
     }
   }
 
+  private FileDescription parseFileDescription() {
+    Token fdTok = peek();
+    checkAreaA(fdTok);
+    advance(); // FD
+
+    if (!at(TokenType.IDENT)) {
+      diagnostics.error(
+          peek().span(), "Expected file name after 'FD', found " + describeFound(peek()));
+      while (!at(TokenType.EOF)
+          && !isDivisionStart()
+          && !isDataSectionStart()
+          && !isIdentAt(0, "FD")) {
+        if (at(TokenType.PERIOD)) {
+          advance();
+          break;
+        }
+        advance();
+      }
+      return null;
+    }
+    Token fileNameTok = advance();
+
+    // Parse optional FD clauses until period.
+    while (!at(TokenType.EOF)
+        && !at(TokenType.PERIOD)
+        && !isDivisionStart()
+        && !isDataSectionStart()
+        && !isIdentAt(0, "FD")
+        && !(at(TokenType.NUMBER) && startsNewLine(pos) && isCobolLevelLexeme(peek().lexeme()))) {
+      int before = pos;
+      if (isIdentAt(0, "LABEL")) {
+        advance();
+        if (isIdentAt(0, "RECORD") || isIdentAt(0, "RECORDS")) {
+          advance();
+        }
+        if (at(TokenType.IS) || isIdentAt(0, "ARE")) {
+          advance();
+        }
+        if (isIdentAt(0, "STANDARD") || isIdentAt(0, "OMITTED")) {
+          advance();
+        } else {
+          diagnostics.error(
+              peek().span(),
+              "Expected 'STANDARD' or 'OMITTED' in LABEL RECORDS clause, found "
+                  + describeFound(peek()));
+        }
+      } else if (isIdentAt(0, "RECORDING")) {
+        advance();
+        if (isIdentAt(0, "MODE")) {
+          advance();
+        }
+        match(TokenType.IS);
+        if (at(TokenType.IDENT)) {
+          advance();
+        } else {
+          diagnostics.error(
+              peek().span(),
+              "Expected recording mode after 'RECORDING', found " + describeFound(peek()));
+        }
+      } else if (isIdentAt(0, "BLOCK")) {
+        advance();
+        if (isIdentAt(0, "CONTAINS")) {
+          advance();
+        }
+        if (at(TokenType.NUMBER)) {
+          advance();
+        }
+        if (match(TokenType.TO) && at(TokenType.NUMBER)) {
+          advance();
+        }
+        if (isIdentAt(0, "RECORDS") || isIdentAt(0, "CHARACTERS")) {
+          advance();
+        }
+      } else if (isIdentAt(0, "RECORD")) {
+        advance();
+        if (isIdentAt(0, "CONTAINS")) {
+          advance();
+          if (at(TokenType.NUMBER)) {
+            advance();
+          }
+          if (match(TokenType.TO) && at(TokenType.NUMBER)) {
+            advance();
+          }
+          if (isIdentAt(0, "CHARACTERS")) {
+            advance();
+          }
+        } else {
+          // Skip RECORD [IS] VARYING ... clauses cleanly.
+          while (!at(TokenType.EOF)
+              && !at(TokenType.PERIOD)
+              && !isDivisionStart()
+              && !isDataSectionStart()
+              && !isIdentAt(0, "FD")
+              && !isIdentAt(0, "LABEL")
+              && !isIdentAt(0, "RECORDING")
+              && !isIdentAt(0, "BLOCK")
+              && !(at(TokenType.DATA) && !atOffset(1, TokenType.DIVISION))) {
+            advance();
+          }
+        }
+      } else if (at(TokenType.DATA) && !atOffset(1, TokenType.DIVISION)) {
+        advance();
+        if (isIdentAt(0, "RECORD") || isIdentAt(0, "RECORDS")) {
+          advance();
+        }
+        if (at(TokenType.IS) || isIdentAt(0, "ARE")) {
+          advance();
+        }
+        while (at(TokenType.IDENT)
+            && !isIdentAt(0, "LABEL")
+            && !isIdentAt(0, "RECORDING")
+            && !isIdentAt(0, "BLOCK")
+            && !isIdentAt(0, "RECORD")
+            && !isIdentAt(0, "FD")) {
+          advance();
+        }
+      } else {
+        Token bad = advance();
+        diagnostics.error(bad.span(), "Unexpected " + describeFound(bad) + " in FD entry");
+      }
+      if (pos == before && !at(TokenType.EOF)) {
+        advance();
+      }
+    }
+
+    SourceSpan endSpan = previous().span();
+    if (at(TokenType.PERIOD)) {
+      endSpan = advance().span();
+    } else {
+      diagnostics.error(
+          peek().span(),
+          "Expected '.' after FD '" + fileNameTok.lexeme() + "', found " + describeFound(peek()));
+    }
+
+    List<DataItem> records = new ArrayList<>();
+    boolean prevInFileSection = inFileSection;
+    inFileSection = true;
+    try {
+      while (!at(TokenType.EOF)
+          && !isDivisionStart()
+          && !isDataSectionStart()
+          && !isIdentAt(0, "FD")) {
+        int before = pos;
+        DataItem item = parseDataItem();
+        if (item != null) {
+          records.add(item);
+          endSpan = item.span();
+        }
+        if (pos == before && !at(TokenType.EOF)) {
+          advance();
+        }
+      }
+    } finally {
+      inFileSection = prevInFileSection;
+    }
+
+    return new FileDescription(
+        fileNameTok.lexeme(), fileNameTok.span(), records, span(fdTok.span(), endSpan));
+  }
+
   private void skipUntilDataSectionOrDivision() {
     while (!at(TokenType.EOF) && !isDivisionStart() && !isDataSectionStart()) {
       advance();
@@ -469,7 +918,7 @@ public final class Parser {
   }
 
   // -------------------------------------------------------------------------
-  // WORKING-STORAGE data items (F11-F14)
+  // WORKING-STORAGE and FILE SECTION data items (F11-F14)
   // -------------------------------------------------------------------------
 
   private DataItem parseDataItem() {
@@ -477,7 +926,10 @@ public final class Parser {
       Token bad = advance();
       diagnostics.error(
           bad.span(),
-          "Expected level number in WORKING-STORAGE SECTION, found " + describeFound(bad));
+          "Expected level number in "
+              + (inFileSection ? "FILE SECTION" : "WORKING-STORAGE SECTION")
+              + ", found "
+              + describeFound(bad));
       if (bad.type() != TokenType.PERIOD) {
         recoverDataItem();
       }
@@ -836,7 +1288,10 @@ public final class Parser {
   }
 
   private boolean isMissingDataItemPeriodBoundary() {
-    if (at(TokenType.EOF) || isDivisionStart() || isDataSectionStart()) {
+    if (at(TokenType.EOF)
+        || isDivisionStart()
+        || isDataSectionStart()
+        || (inFileSection && isIdentAt(0, "FD"))) {
       return true;
     }
     if (at(TokenType.NUMBER)) {
@@ -922,7 +1377,10 @@ public final class Parser {
   }
 
   private void recoverDataItem() {
-    while (!at(TokenType.EOF) && !isDivisionStart() && !isDataSectionStart()) {
+    while (!at(TokenType.EOF)
+        && !isDivisionStart()
+        && !isDataSectionStart()
+        && !(inFileSection && isIdentAt(0, "FD"))) {
       if (at(TokenType.PERIOD)) {
         advance();
         return;
@@ -1225,6 +1683,11 @@ public final class Parser {
       case PERFORM -> parsePerformStmt();
       case EVALUATE -> parseEvaluateStmt();
       case EXIT -> parseExitStmt();
+      case OPEN -> parseOpenStmt();
+      case CLOSE -> parseCloseStmt();
+      case READ -> parseReadStmt();
+      case WRITE -> parseWriteStmt();
+      case REWRITE -> parseRewriteStmt();
       default -> {
         if (isIdentAt(0, "GO") && atOffset(1, TokenType.TO)) {
           yield parseGoToStmt();
@@ -1240,6 +1703,12 @@ public final class Parser {
       consumeSizeErrorHeader();
       diagnostics.error(
           startTok.span(), "Unexpected 'ON SIZE ERROR' without matching arithmetic statement");
+      return null;
+    }
+    if ((isIdentAt(0, "AT") && isIdentAt(1, "END")) || isNotAtEndStart()) {
+      Token startTok = peek();
+      consumeAtEndHeader();
+      diagnostics.error(startTok.span(), "Unexpected 'AT END' without matching 'READ' statement");
       return null;
     }
     if (at(TokenType.WHEN)) {
@@ -1273,6 +1742,331 @@ public final class Parser {
     diagnostics.error(bad.span(), "Unexpected " + describeFound(bad) + "; expected a statement");
     synchronizeToStatementOrPeriod();
     return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // M2.5: Sequential File I/O statements (OPEN, CLOSE, READ, WRITE, REWRITE)
+  // -------------------------------------------------------------------------
+
+  private OpenMode parseOpenModeIfPresent() {
+    if (!at(TokenType.IDENT)) {
+      return null;
+    }
+    return switch (peek().lexeme().toUpperCase(Locale.ROOT)) {
+      case "INPUT" -> OpenMode.INPUT;
+      case "OUTPUT" -> OpenMode.OUTPUT;
+      case "EXTEND" -> OpenMode.EXTEND;
+      case "I-O" -> OpenMode.I_O;
+      default -> null;
+    };
+  }
+
+  private Statement parseOpenStmt() {
+    Token startTok = consumeAreaB();
+    List<OpenStmt.OpenEntry> entries = new ArrayList<>();
+    SourceSpan endSpan = startTok.span();
+
+    while (!isAtProcedureEnd() && !at(TokenType.PERIOD)) {
+      OpenMode mode = parseOpenModeIfPresent();
+      if (mode == null) {
+        break;
+      }
+      Token modeTok = advance();
+      endSpan = modeTok.span();
+      int countForMode = 0;
+      while (at(TokenType.IDENT)
+          && parseOpenModeIfPresent() == null
+          && !isDeferredKeywordAtCurrentPos(true, activeSizeErrorDepth > 0)
+          && !(activeAtEndDepth > 0 && isOnAtEndStart())) {
+        Token fileTok = advance();
+        entries.add(new OpenStmt.OpenEntry(mode, fileTok.lexeme(), fileTok.span()));
+        endSpan = fileTok.span();
+        countForMode++;
+      }
+      if (countForMode == 0) {
+        diagnostics.error(
+            peek().span(),
+            "Expected file name after 'OPEN "
+                + modeTok.lexeme().toUpperCase(Locale.ROOT)
+                + "', found "
+                + describeFound(peek()));
+      }
+    }
+
+    if (entries.isEmpty()) {
+      diagnostics.error(
+          peek().span(),
+          "Expected INPUT, OUTPUT, EXTEND, or I-O after 'OPEN', found " + describeFound(peek()));
+      synchronizeToStatementOrPeriod();
+      return null;
+    }
+    return new OpenStmt(entries, span(startTok.span(), endSpan));
+  }
+
+  private Statement parseCloseStmt() {
+    Token startTok = consumeAreaB();
+    List<CloseStmt.CloseEntry> entries = new ArrayList<>();
+    SourceSpan endSpan = startTok.span();
+
+    while (at(TokenType.IDENT)
+        && !isDeferredKeywordAtCurrentPos(true, activeSizeErrorDepth > 0)
+        && !(activeAtEndDepth > 0 && isOnAtEndStart())) {
+      Token fileTok = advance();
+      entries.add(new CloseStmt.CloseEntry(fileTok.lexeme(), fileTok.span()));
+      endSpan = fileTok.span();
+      if (match(TokenType.WITH)) {
+        endSpan = previous().span();
+      }
+      if (at(TokenType.NO) && isIdentAt(1, "REWIND")) {
+        advance(); // NO
+        endSpan = advance().span(); // REWIND
+      } else if (isIdentAt(0, "LOCK")) {
+        endSpan = advance().span();
+      }
+    }
+
+    if (entries.isEmpty()) {
+      diagnostics.error(
+          peek().span(), "Expected file name after 'CLOSE', found " + describeFound(peek()));
+      synchronizeToStatementOrPeriod();
+      return null;
+    }
+    return new CloseStmt(entries, span(startTok.span(), endSpan));
+  }
+
+  private record AtEndResult(List<Statement> atEnd, List<Statement> notAtEnd) {
+    static final AtEndResult EMPTY = new AtEndResult(List.of(), List.of());
+  }
+
+  private Statement parseReadStmt() {
+    Token startTok = consumeAreaB();
+    if (!at(TokenType.IDENT)) {
+      diagnostics.error(
+          peek().span(), "Expected file name after 'READ', found " + describeFound(peek()));
+      synchronizeToStatementOrPeriod();
+      return null;
+    }
+    Token fileTok = advance();
+
+    if (isIdentAt(0, "NEXT") && !isIdentAt(1, "SENTENCE")) {
+      advance();
+      if (isIdentAt(0, "RECORD")) {
+        advance();
+      }
+    } else if (isIdentAt(0, "RECORD")) {
+      advance();
+    }
+
+    IdentifierRef intoTarget = null;
+    if (match(TokenType.INTO)) {
+      intoTarget = parseIdentifierRef();
+      if (intoTarget == null) {
+        synchronizeToStatementOrPeriod();
+        return null;
+      }
+    }
+
+    AtEndResult atEndResult = parseAtEndClauses(startTok);
+    return new ReadStmt(
+        fileTok.lexeme(),
+        fileTok.span(),
+        intoTarget,
+        atEndResult.atEnd(),
+        atEndResult.notAtEnd(),
+        span(startTok.span(), previous().span()));
+  }
+
+  private AtEndResult parseAtEndClauses(Token startTok) {
+    if (!isAtEndStart()) {
+      matchAreaBClause(TokenType.END_READ);
+      return AtEndResult.EMPTY;
+    }
+    if (!enterNesting(peek())) {
+      synchronizeToPeriod();
+      return AtEndResult.EMPTY;
+    }
+    activeTerminators.push(TokenType.END_READ);
+    activeAtEndDepth++;
+    boolean holdingNotSlot = false;
+    try {
+      List<Statement> atEnd = new ArrayList<>();
+      List<Statement> notAtEnd = new ArrayList<>();
+      boolean sawAtEnd = false;
+
+      if (isOnAtEndStart()) {
+        sawAtEnd = true;
+        Token clauseStart = consumeAtEndHeader();
+        boolean onAttempted = false;
+        openAtEndAwaitingNot++;
+        holdingNotSlot = true;
+        while (!isAtProcedureEnd()
+            && !at(TokenType.PERIOD)
+            && !at(TokenType.END_READ)
+            && !isNotAtEndStart()
+            && !isEnclosingScopeBoundary(TokenType.END_READ)) {
+          if (isOnAtEndStart()) {
+            Token dup = consumeAtEndHeader();
+            diagnostics.error(dup.span(), "Duplicate 'AT END' clause in READ statement");
+            onAttempted = true;
+            continue;
+          }
+          int before = pos;
+          Statement stmt = parseStatement();
+          if (stmt != null) {
+            atEnd.add(stmt);
+          }
+          onAttempted = true;
+          if (pos == before && !isAtProcedureEnd()) {
+            advance();
+          }
+        }
+        if (atEnd.isEmpty() && !onAttempted) {
+          diagnostics.error(clauseStart.span(), "'AT END' clause requires at least one statement");
+        }
+      }
+
+      if (isNotAtEndStart()) {
+        if (holdingNotSlot) {
+          openAtEndAwaitingNot--;
+          holdingNotSlot = false;
+        }
+        Token clauseStart = consumeAtEndHeader();
+        boolean notAttempted = false;
+        while (!isAtProcedureEnd()
+            && !at(TokenType.PERIOD)
+            && !at(TokenType.END_READ)
+            && !isEnclosingScopeBoundary(TokenType.END_READ)
+            && !(isNotAtEndStart() && openAtEndAwaitingNot > 0)) {
+          if (isOnAtEndStart()) {
+            Token badOn = consumeAtEndHeader();
+            diagnostics.error(
+                badOn.span(),
+                sawAtEnd
+                    ? "Duplicate 'AT END' clause in READ statement"
+                    : "'AT END' must precede 'NOT AT END' in READ statement");
+            notAttempted = true;
+            continue;
+          }
+          if (isNotAtEndStart()) {
+            Token dupNot = consumeAtEndHeader();
+            diagnostics.error(dupNot.span(), "Duplicate 'NOT AT END' clause in READ statement");
+            notAttempted = true;
+            continue;
+          }
+          int before = pos;
+          Statement stmt = parseStatement();
+          if (stmt != null) {
+            notAtEnd.add(stmt);
+          }
+          notAttempted = true;
+          if (pos == before && !isAtProcedureEnd()) {
+            advance();
+          }
+        }
+        if (notAtEnd.isEmpty() && !notAttempted) {
+          diagnostics.error(
+              clauseStart.span(), "'NOT AT END' clause requires at least one statement");
+        }
+      }
+
+      if (holdingNotSlot) {
+        openAtEndAwaitingNot--;
+        holdingNotSlot = false;
+      }
+
+      if (at(TokenType.END_READ)) {
+        consumeAreaB();
+      } else if (at(TokenType.PERIOD)
+          || isEnclosingScopeBoundary(TokenType.END_READ)
+          || (isNotAtEndStart() && openAtEndAwaitingNot > 0)) {
+        // Leave enclosing boundary unconsumed for outer scope.
+      } else {
+        diagnostics.error(
+            startTok.span(),
+            "Unterminated READ statement: expected 'END-READ' or '.' before "
+                + describeFound(peek()));
+        unterminatedBlockAtProcedureEnd = true;
+      }
+
+      return new AtEndResult(atEnd, notAtEnd);
+    } finally {
+      if (holdingNotSlot) {
+        openAtEndAwaitingNot--;
+      }
+      activeAtEndDepth--;
+      activeTerminators.pop();
+      nestingDepth--;
+    }
+  }
+
+  private Statement parseWriteStmt() {
+    Token startTok = consumeAreaB();
+    IdentifierRef recordName = parseIdentifierRef();
+    if (recordName == null) {
+      synchronizeToStatementOrPeriod();
+      return null;
+    }
+
+    Operand fromSource = null;
+    if (match(TokenType.FROM)) {
+      fromSource = parseOperand();
+      if (fromSource == null) {
+        synchronizeToStatementOrPeriod();
+        return null;
+      }
+    }
+
+    WriteStmt.AdvancingClause advancing = null;
+    if (at(TokenType.BEFORE) || at(TokenType.AFTER)) {
+      Token posTok = advance();
+      WriteStmt.AdvancingPosition advPos =
+          posTok.type() == TokenType.BEFORE
+              ? WriteStmt.AdvancingPosition.BEFORE
+              : WriteStmt.AdvancingPosition.AFTER;
+      match(TokenType.ADVANCING);
+      if (isIdentAt(0, "PAGE")) {
+        Token pageTok = advance();
+        advancing =
+            new WriteStmt.AdvancingClause(advPos, null, true, span(posTok.span(), pageTok.span()));
+      } else {
+        Operand lines = parseOperand();
+        if (lines == null) {
+          synchronizeToStatementOrPeriod();
+          return null;
+        }
+        SourceSpan advEnd = lines.span();
+        if (isIdentAt(0, "LINE") || isIdentAt(0, "LINES")) {
+          advEnd = advance().span();
+        }
+        advancing =
+            new WriteStmt.AdvancingClause(advPos, lines, false, span(posTok.span(), advEnd));
+      }
+    }
+
+    matchAreaBClause(TokenType.END_WRITE);
+    return new WriteStmt(
+        recordName, fromSource, advancing, span(startTok.span(), previous().span()));
+  }
+
+  private Statement parseRewriteStmt() {
+    Token startTok = consumeAreaB();
+    IdentifierRef recordName = parseIdentifierRef();
+    if (recordName == null) {
+      synchronizeToStatementOrPeriod();
+      return null;
+    }
+
+    Operand fromSource = null;
+    if (match(TokenType.FROM)) {
+      fromSource = parseOperand();
+      if (fromSource == null) {
+        synchronizeToStatementOrPeriod();
+        return null;
+      }
+    }
+
+    matchAreaBClause(TokenType.END_REWRITE);
+    return new RewriteStmt(recordName, fromSource, span(startTok.span(), previous().span()));
   }
 
   // -------------------------------------------------------------------------
@@ -2806,7 +3600,10 @@ public final class Parser {
         && activeTerminators.contains(TokenType.END_EVALUATE)) {
       return true;
     }
-    return ownEndToken == TokenType.END_IF
+    if (ownEndToken != TokenType.END_READ && isNotAtEndStart() && openAtEndAwaitingNot > 0) {
+      return true;
+    }
+    return (ownEndToken == TokenType.END_IF || ownEndToken == TokenType.END_READ)
         && isNotOnSizeErrorStart()
         && openSizeErrorAwaitingNot > 0;
   }
@@ -3618,6 +4415,34 @@ public final class Parser {
     return startTok;
   }
 
+  private boolean isOnAtEndStart() {
+    return (isIdentAt(0, "AT") && isIdentAt(1, "END")) || isIdentAt(0, "END");
+  }
+
+  private boolean isNotAtEndStart() {
+    if (!at(TokenType.NOT)) {
+      return false;
+    }
+    return (isIdentAt(1, "AT") && isIdentAt(2, "END")) || isIdentAt(1, "END");
+  }
+
+  private boolean isAtEndStart() {
+    return isOnAtEndStart() || isNotAtEndStart();
+  }
+
+  private Token consumeAtEndHeader() {
+    Token startTok = consumeAreaB();
+    if (startTok.type() == TokenType.NOT) {
+      if (isIdentAt(0, "AT")) {
+        advance();
+      }
+      advance(); // END
+    } else if (startTok.lexeme().equalsIgnoreCase("AT")) {
+      advance(); // END
+    }
+    return startTok;
+  }
+
   private static String matchingVerbForTerminator(TokenType type) {
     return switch (type) {
       case END_IF -> "IF";
@@ -3629,6 +4454,9 @@ public final class Parser {
       case END_DISPLAY -> "DISPLAY";
       case END_PERFORM -> "PERFORM";
       case END_EVALUATE -> "EVALUATE";
+      case END_READ -> "READ";
+      case END_WRITE -> "WRITE";
+      case END_REWRITE -> "REWRITE";
       default -> null;
     };
   }
@@ -3644,6 +4472,9 @@ public final class Parser {
       case END_DISPLAY -> "END-DISPLAY";
       case END_PERFORM -> "END-PERFORM";
       case END_EVALUATE -> "END-EVALUATE";
+      case END_READ -> "END-READ";
+      case END_WRITE -> "END-WRITE";
+      case END_REWRITE -> "END-REWRITE";
       default -> type.name();
     };
   }
@@ -3672,7 +4503,12 @@ public final class Parser {
           INITIALIZE,
           PERFORM,
           EVALUATE,
-          EXIT ->
+          EXIT,
+          OPEN,
+          CLOSE,
+          READ,
+          WRITE,
+          REWRITE ->
           true;
       default -> isIdentAt(0, "GO") && atOffset(1, TokenType.TO);
     };
@@ -3792,6 +4628,10 @@ public final class Parser {
 
   private Token peek() {
     return tokens.get(pos);
+  }
+
+  private Token previous() {
+    return tokens.get(Math.max(0, pos - 1));
   }
 
   private Token peekAt(int offset) {

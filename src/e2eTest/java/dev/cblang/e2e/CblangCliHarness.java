@@ -322,11 +322,20 @@ public final class CblangCliHarness {
 
   public static ProcessResult runWithIsolatedTmp(
       Path cobolFile, Path workingDir, Path isolatedTmp) {
-    return runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp, null);
+    return runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp, null, Map.of());
   }
 
   public static ProcessResult runWithIsolatedTmp(
       Path cobolFile, Path workingDir, Path isolatedTmp, String stdin) {
+    return runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp, stdin, Map.of());
+  }
+
+  public static ProcessResult runWithIsolatedTmp(
+      Path cobolFile,
+      Path workingDir,
+      Path isolatedTmp,
+      String stdin,
+      Map<String, String> extraEnv) {
     try {
       Files.createDirectories(isolatedTmp);
     } catch (IOException e) {
@@ -337,6 +346,9 @@ public final class CblangCliHarness {
     String tmpArg = tmpProp.contains(" ") ? "\"" + tmpProp + "\"" : tmpProp;
 
     Map<String, String> env = new HashMap<>();
+    if (extraEnv != null) {
+      env.putAll(extraEnv);
+    }
     env.put("JAVA_OPTS", appendJvmOption(System.getenv("JAVA_OPTS"), tmpArg));
     env.put("CBLANG_OPTS", appendJvmOption(System.getenv("CBLANG_OPTS"), tmpArg));
     env.put("CBLANG_TMPDIR", tmpPath);
@@ -357,14 +369,20 @@ public final class CblangCliHarness {
    * isolated {@code java.io.tmpdir} contains leftover artifacts after exit (success or error).
    */
   public static ProcessResult runClean(Path cobolFile, Path workingDir) {
-    return runCleanInternal(cobolFile, workingDir, null);
+    return runCleanInternal(cobolFile, workingDir, null, Map.of());
   }
 
   public static ProcessResult runCleanWithStdin(Path cobolFile, Path workingDir, String stdin) {
-    return runCleanInternal(cobolFile, workingDir, stdin);
+    return runCleanInternal(cobolFile, workingDir, stdin, Map.of());
   }
 
-  private static ProcessResult runCleanInternal(Path cobolFile, Path workingDir, String stdin) {
+  public static ProcessResult runCleanWithEnv(
+      Path cobolFile, Path workingDir, Map<String, String> extraEnv) {
+    return runCleanInternal(cobolFile, workingDir, null, extraEnv);
+  }
+
+  private static ProcessResult runCleanInternal(
+      Path cobolFile, Path workingDir, String stdin, Map<String, String> extraEnv) {
     Set<String> cwdBefore = snapshotTree(workingDir);
     Path isolatedTmp;
     try {
@@ -373,7 +391,8 @@ public final class CblangCliHarness {
       return fail("Failed to create isolated temporary directory", e);
     }
     try {
-      ProcessResult result = runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp, stdin);
+      ProcessResult result =
+          runWithIsolatedTmp(cobolFile, workingDir, isolatedTmp, stdin, extraEnv);
       Set<String> cwdAfter = snapshotTree(workingDir);
       assertEquals(
           cwdBefore,
@@ -472,6 +491,18 @@ public final class CblangCliHarness {
             classesDir.toAbsolutePath().normalize().toString(),
             className);
     return exec(command, classesDir, Map.of(), true, DEFAULT_TIMEOUT, stdin);
+  }
+
+  public static ProcessResult javaStandaloneWithEnv(
+      String className, Path classesDir, Path workingDir, Map<String, String> extraEnv) {
+    List<String> command =
+        List.of(
+            resolveJdkTool("java").toString(),
+            "-cp",
+            classesDir.toAbsolutePath().normalize().toString(),
+            className);
+    return exec(
+        command, workingDir, extraEnv != null ? extraEnv : Map.of(), true, DEFAULT_TIMEOUT, null);
   }
 
   // O(N)-time, O(1)-stack linear scanner avoids regex recursion StackOverflowError on long
@@ -713,6 +744,57 @@ public final class CblangCliHarness {
                 + javaSource);
 
     ProcessResult javaResult = javaStandaloneWithStdin(expectedClassName, outDir, stdin);
+    return new StandaloneResult(buildResult, javaFile, javaSource, javacResult, javaResult);
+  }
+
+  public static StandaloneResult buildCompileAndRunStandaloneWithEnv(
+      Path cobolFile,
+      Path outDir,
+      Path workingDir,
+      String expectedClassName,
+      Map<String, String> extraEnv) {
+    ProcessResult buildResult = build(cobolFile, outDir, workingDir);
+    assertEquals(
+        0,
+        buildResult.exitCode(),
+        () ->
+            "cblang build failed for "
+                + cobolFile
+                + "\nstdout:\n"
+                + buildResult.stdout()
+                + "\nstderr:\n"
+                + buildResult.stderr());
+    assertEquals(
+        "",
+        buildResult.normalizedStderr(),
+        () -> "Expected empty stderr from cblang build, got:\n" + buildResult.stderr());
+
+    Path javaFile = outDir.resolve(expectedClassName + ".java");
+    assertTrue(Files.isRegularFile(javaFile), () -> "Expected generated Java file at " + javaFile);
+
+    String javaSource;
+    try {
+      javaSource = Files.readString(javaFile, StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      return fail("Failed to read generated Java file " + javaFile, e);
+    }
+
+    assertStandaloneJavaContract(javaSource, expectedClassName, false);
+
+    ProcessResult javacResult = javacStandalone(javaFile, outDir);
+    assertEquals(
+        0,
+        javacResult.exitCode(),
+        () ->
+            "Standalone javac failed for "
+                + javaFile
+                + "\nstderr:\n"
+                + javacResult.stderr()
+                + "\nsource:\n"
+                + javaSource);
+
+    ProcessResult javaResult =
+        javaStandaloneWithEnv(expectedClassName, outDir, workingDir, extraEnv);
     return new StandaloneResult(buildResult, javaFile, javaSource, javacResult, javaResult);
   }
 

@@ -777,6 +777,294 @@ final class CodegenHelpers {
                     super(null, null, false, false);
                 }
             }
+        """),
+    FILE_IO(
+        List.of(
+            "java.io.BufferedReader",
+            "java.io.BufferedWriter",
+            "java.io.IOException",
+            "java.io.RandomAccessFile",
+            "java.nio.charset.StandardCharsets",
+            "java.nio.file.Files",
+            "java.nio.file.Path",
+            "java.nio.file.StandardOpenOption",
+            "java.util.Arrays"),
+        """
+            private static final class _CblFile {
+                static final int INPUT = 1;
+                static final int OUTPUT = 2;
+                static final int EXTEND = 3;
+                static final int IO = 4;
+
+                private final boolean lineSeq;
+                private final byte[] buf;
+                private final int recLen;
+                private int mode;
+                private boolean atEof;
+                private long lastReadPos = -1L;
+                private BufferedReader reader;
+                private BufferedWriter writer;
+                private RandomAccessFile raf;
+
+                _CblFile(boolean lineSeq, byte[] buf, int recLen) {
+                    this.lineSeq = lineSeq;
+                    this.buf = buf;
+                    this.recLen = recLen;
+                }
+
+                private static Path resolvePath(String target, boolean ddName) {
+                    if (ddName) {
+                        String v = System.getenv("DD_" + target);
+                        if (v != null && !v.isEmpty()) {
+                            return Path.of(v);
+                        }
+                        v = System.getenv(target);
+                        if (v != null && !v.isEmpty()) {
+                            return Path.of(v);
+                        }
+                        return Path.of(target);
+                    }
+                    return Path.of(target.trim());
+                }
+
+                String open(int openMode, String target, boolean ddName) {
+                    if (mode != 0) {
+                        return "41";
+                    }
+                    if (target == null || target.trim().isEmpty()) {
+                        return "30";
+                    }
+                    if (lineSeq && openMode == IO) {
+                        return "30";
+                    }
+                    try {
+                        Path p = resolvePath(target, ddName);
+                        if (openMode == INPUT) {
+                            if (!Files.exists(p)) {
+                                return "35";
+                            }
+                            if (Files.isDirectory(p)) {
+                                return "30";
+                            }
+                            if (lineSeq) {
+                                reader = Files.newBufferedReader(p, StandardCharsets.ISO_8859_1);
+                            } else {
+                                raf = new RandomAccessFile(p.toFile(), "r");
+                            }
+                        } else if (openMode == OUTPUT) {
+                            if (Files.isDirectory(p)) {
+                                return "30";
+                            }
+                            if (lineSeq) {
+                                writer = Files.newBufferedWriter(
+                                        p,
+                                        StandardCharsets.ISO_8859_1,
+                                        StandardOpenOption.CREATE,
+                                        StandardOpenOption.TRUNCATE_EXISTING,
+                                        StandardOpenOption.WRITE);
+                            } else {
+                                raf = new RandomAccessFile(p.toFile(), "rw");
+                                raf.setLength(0L);
+                            }
+                        } else if (openMode == EXTEND) {
+                            if (Files.isDirectory(p)) {
+                                return "30";
+                            }
+                            if (lineSeq) {
+                                writer = Files.newBufferedWriter(
+                                        p,
+                                        StandardCharsets.ISO_8859_1,
+                                        StandardOpenOption.CREATE,
+                                        StandardOpenOption.APPEND,
+                                        StandardOpenOption.WRITE);
+                            } else {
+                                raf = new RandomAccessFile(p.toFile(), "rw");
+                                raf.seek(raf.length());
+                            }
+                        } else if (openMode == IO) {
+                            if (!Files.exists(p)) {
+                                return "35";
+                            }
+                            if (Files.isDirectory(p)) {
+                                return "30";
+                            }
+                            raf = new RandomAccessFile(p.toFile(), "rw");
+                        } else {
+                            return "30";
+                        }
+                        mode = openMode;
+                        atEof = false;
+                        lastReadPos = -1L;
+                        return "00";
+                    } catch (IOException | java.lang.IllegalArgumentException e) {
+                        closeQuietly();
+                        return "30";
+                    }
+                }
+
+                String read() {
+                    if (mode != INPUT && mode != IO) {
+                        return "47";
+                    }
+                    if (atEof) {
+                        return "46";
+                    }
+                    lastReadPos = -1L;
+                    try {
+                        if (lineSeq) {
+                            String line = reader.readLine();
+                            if (line == null) {
+                                atEof = true;
+                                return "10";
+                            }
+                            int n = Math.min(line.length(), recLen);
+                            for (int i = 0; i < n; i++) {
+                                buf[i] = (byte) line.charAt(i);
+                            }
+                            if (n < recLen) {
+                                Arrays.fill(buf, n, recLen, (byte) 0x20);
+                            }
+                            return "00";
+                        }
+                        long pos = raf.getFilePointer();
+                        int total = 0;
+                        while (total < recLen) {
+                            int r = raf.read(buf, total, recLen - total);
+                            if (r < 0) {
+                                break;
+                            }
+                            total += r;
+                        }
+                        if (total == 0) {
+                            atEof = true;
+                            return "10";
+                        }
+                        if (total < recLen) {
+                            Arrays.fill(buf, total, recLen, (byte) 0x20);
+                        }
+                        lastReadPos = pos;
+                        return "00";
+                    } catch (IOException e) {
+                        return "30";
+                    }
+                }
+
+                String write(int writeLen, int beforeAdv, int afterAdv) {
+                    if (mode != OUTPUT && mode != EXTEND) {
+                        return "48";
+                    }
+                    lastReadPos = -1L;
+                    try {
+                        if (lineSeq) {
+                            if (beforeAdv < 0) {
+                                writer.write('\\f');
+                            } else {
+                                for (int i = 0; i < beforeAdv; i++) {
+                                    writer.write('\\n');
+                                }
+                            }
+                            int end = Math.min(writeLen, recLen);
+                            while (end > 0 && buf[end - 1] == (byte) 0x20) {
+                                end--;
+                            }
+                            for (int i = 0; i < end; i++) {
+                                writer.write(buf[i] & 0xFF);
+                            }
+                            if (afterAdv < 0) {
+                                writer.write('\\f');
+                            } else {
+                                for (int i = 0; i < afterAdv; i++) {
+                                    writer.write('\\n');
+                                }
+                            }
+                            return "00";
+                        }
+                        raf.write(buf, 0, recLen);
+                        return "00";
+                    } catch (IOException e) {
+                        return "30";
+                    }
+                }
+
+                String rewrite() {
+                    if (mode != IO) {
+                        return "49";
+                    }
+                    if (lineSeq || lastReadPos < 0L) {
+                        return "43";
+                    }
+                    try {
+                        raf.seek(lastReadPos);
+                        raf.write(buf, 0, recLen);
+                        lastReadPos = -1L;
+                        return "00";
+                    } catch (IOException e) {
+                        return "30";
+                    }
+                }
+
+                String close() {
+                    if (mode == 0) {
+                        return "42";
+                    }
+                    mode = 0;
+                    atEof = false;
+                    lastReadPos = -1L;
+                    try {
+                        if (reader != null) {
+                            BufferedReader r = reader;
+                            reader = null;
+                            r.close();
+                        }
+                        if (writer != null) {
+                            BufferedWriter w = writer;
+                            writer = null;
+                            w.close();
+                        }
+                        if (raf != null) {
+                            RandomAccessFile f = raf;
+                            raf = null;
+                            f.close();
+                        }
+                        return "00";
+                    } catch (IOException e) {
+                        return "30";
+                    }
+                }
+
+                void closeQuietly() {
+                    if (mode == 0 && reader == null && writer == null && raf == null) {
+                        return;
+                    }
+                    mode = 0;
+                    atEof = false;
+                    lastReadPos = -1L;
+                    try {
+                        if (reader != null) {
+                            BufferedReader r = reader;
+                            reader = null;
+                            r.close();
+                        }
+                    } catch (IOException ignored) {
+                    }
+                    try {
+                        if (writer != null) {
+                            BufferedWriter w = writer;
+                            writer = null;
+                            w.close();
+                        }
+                    } catch (IOException ignored) {
+                    }
+                    try {
+                        if (raf != null) {
+                            RandomAccessFile f = raf;
+                            raf = null;
+                            f.close();
+                        }
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
         """);
 
     final List<String> requiredImports;
