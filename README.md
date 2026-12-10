@@ -2,7 +2,7 @@
 
 **A modern approach to COBOL — transpiled to Java.**
 
-> **Status:** Phase 1 & Phase 2 implemented — fixed-format and free-format COBOL-to-Java transpiler and runner with hierarchical `byte[]` records, procedure control flow, and sequential file I/O. See [docs/phase-1-design.md](docs/phase-1-design.md) and [docs/phase-2-design.md](docs/phase-2-design.md) for the full design specifications.
+> **Status:** Phase 1 & Phase 2 implemented — fixed-format and free-format COBOL-to-Java transpiler and runner with hierarchical `byte[]` records, procedure control flow, and sequential file I/O. See [docs/phase-1-design.md](docs/phase-1-design.md) and [docs/phase-2-design.md](docs/phase-2-design.md) for the implemented specifications, and [docs/phase-3-design.md](docs/phase-3-design.md) for the Phase 3 planning draft.
 
 ## Overview
 
@@ -110,27 +110,34 @@ javac out/HelloWorld.java && java -cp out HelloWorld
   - Hierarchical `01`–`49`/`77`/`88` records, `FILLER`, hybrid plain/`byte[]` storage with `COMP-3` BCD / IBM-zoned + `SIGN` / big-endian binary / IEEE-754 codecs, `REDEFINES`, `OCCURS` (multi-dimensional, `DEPENDING ON`, `INDEXED BY`), `OF`/`IN` qualification, level-88 + `SET`, and `INITIALIZE`
   - Paragraphs, sections, inline and out-of-line `PERFORM` (`THRU`, `TIMES`, `UNTIL`, `VARYING`/`AFTER`), `GO TO` (+ `DEPENDING ON`), `EXIT` (`PERFORM [CYCLE]`, `PARAGRAPH`, `SECTION`), full `EVALUATE`, and adaptive 3-mode code generation
   - Sequential File I/O (`FILE-CONTROL`/`SELECT`/`ASSIGN TO`, `FILE SECTION`/`FD`, `LINE SEQUENTIAL` & fixed-length `SEQUENTIAL`, `OPEN`/`READ`/`WRITE`/`REWRITE`/`CLOSE`, 2-char `FILE STATUS`, and on-demand `_CblFile` with `try/finally` close hygiene)
-- **Phase 3 — Modern Extensions & Platform Integration *(Planned)***
-  - Modern hybrid syntax extensions layered alongside classic COBOL compatibility
-  - Interoperability with Java libraries
-  - Mainframe & enterprise COBOL extensions (`COPY`, `CALL`/`LINKAGE SECTION`, numeric-edited `PIC`s, `STRING`/`UNSTRING`/`INSPECT`, VSAM `RELATIVE`/`INDEXED` files, and z/OS EBCDIC considerations)
+- **Phase 3 — Enterprise COBOL & Java Interoperability *(Planned — [design draft](docs/phase-3-design.md))***
+  - Copybooks & multi-file builds (`COPY`/`REPLACE`, `-I`/`--copybook-path`, include-stack diagnostics)
+  - Subprograms & modular linkage (`CALL`, `CANCEL`, `EXIT PROGRAM`/`GOBACK`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, `PROCEDURE DIVISION USING`/`RETURNING`, `RETURN-CODE`, `BY REFERENCE`/`CONTENT`/`VALUE`)
+  - Enterprise COBOL completion (edited `PIC` masks, `STRING`/`UNSTRING`/`INSPECT`, reference modification, `CORRESPONDING`, `SEARCH`/`SEARCH ALL`, core intrinsic `FUNCTION`s, remaining figuratives/conditions/clauses)
+  - Bidirectional Java library interoperability (`--package`, `-cp`/`--classpath`, classpath-checked Java calls, typed Java entrypoints/record views) and VSAM-style `RELATIVE`/`INDEXED` file I/O backed by an optional zero-dependency `cblang-runtime` module (`CblFileBackend` SPI)
+- **Phase 4 — Modern Hybrid Syntax & z/OS Integration *(Planned)***
+  - Modern hybrid CBLang syntax extensions layered alongside classic fixed-format and free-format COBOL compatibility
+  - Runtime EBCDIC codepages (`IBM-037`/`IBM-1047`), EBCDIC zoned decimal encoding, and `SPECIAL-NAMES` collating sequences
+  - z/OS dataset & platform integration (JZOS `ZFile`/QSAM/PDS/VSAM adapters via `CblFileBackend` SPI, HFP considerations, z/OS execution ergonomics)
+  - Additional mainframe subsystems as needed (`SORT`/`MERGE`, `DECLARATIVES`, level `66` `RENAMES`, `SYNCHRONIZED`/`GLOBAL`/`EXTERNAL`, `POINTER`, `NEXT SENTENCE`, and `EXEC SQL`/`CICS` preprocessors)
 
 ## Key Design Hurdles Ahead
 
-Core challenges to address in Phase 3:
+Core challenges to address in Phases 3 and 4:
 
-- **Modern hybrid syntax:** Layering ergonomic modern extensions cleanly alongside classic fixed-format and free-format COBOL compatibility.
-- **Java library interoperability:** Calling Java APIs and exchanging COBOL record structures seamlessly without breaking standalone output ergonomics.
-- **Mainframe & enterprise COBOL:** Supporting `COPY`/`REPLACE`, `CALL`/`LINKAGE SECTION`, numeric-edited `PIC` masks, and `RELATIVE`/`INDEXED` (VSAM) datasets.
-- **z/OS considerations:** Accounting for mainframe-oriented concerns such as runtime EBCDIC character encoding, record-oriented datasets, and z/OS execution environments.
+- **Standalone vs. optional runtime boundary:** Keeping simple programs 100% standalone with zero runtime dependencies while isolating heavy stateful subsystems (`RELATIVE`/`INDEXED` files, dynamic `CALL`, z/OS dataset adapters) in a zero-third-party-dependency `cblang-runtime` module.
+- **Multi-program linkage & `BY REFERENCE` aliasing:** Binding `LINKAGE SECTION` buffer slices cleanly across `CALL` boundaries, including promoting or bridging Phase 2's plain-field `01`/`77` items when passed `BY REFERENCE`.
+- **Java library interoperability & packaging:** Supporting opt-in `--package` and `-cp`/`--classpath`, compile-time classpath type checking, and bidirectional COBOL ↔ Java record marshaling without breaking standalone CLI defaults.
+- **Modern hybrid syntax (Phase 4):** Layering ergonomic modern extensions cleanly alongside classic fixed-format and free-format COBOL compatibility.
+- **z/OS & EBCDIC integration (Phase 4):** Supporting runtime EBCDIC codepages, EBCDIC zoned decimal/collating semantics, and pluggable JZOS dataset backends atop Phase 2's `byte[]` buffers and Phase 3's `CblFileBackend` SPI.
 
 ## Tech Stack
 
 - **Transpiler Language:** Java 21 (`record` types, `sealed interface`s, pattern-matching `switch`)
-- **Build Tool:** Gradle 8.8 with Kotlin DSL (`build.gradle.kts`) and bundled wrapper (`./gradlew`)
+- **Build Tool:** Gradle 9.9.3 with Kotlin DSL (`build.gradle.kts`) and bundled wrapper (`./gradlew`)
 - **Frontend & Parser:** Hand-written fixed/free-format preprocessor, lexer, and recursive descent parser
 - **Runtime Dependencies:** Zero external dependencies (standard JDK 21 only, including `javax.tools.JavaCompiler` and a hand-written CLI argument parser)
-- **Testing:** JUnit 5 (`5.14.5`) across unit/fixture tests (`src/test/`) and an isolated opaque-box CLI E2E suite (`src/e2eTest/`)
+- **Testing:** JUnit Jupiter (`6.1.3`) across unit/fixture tests (`src/test/`) and an isolated opaque-box CLI E2E suite (`src/e2eTest/`)
 - **Target Output:** Standalone Java 21 source (`<ClassName>.java`) running directly on the JVM with no runtime jar
 
 ## License

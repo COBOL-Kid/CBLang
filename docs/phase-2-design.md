@@ -12,13 +12,16 @@ This document records the agreed architectural and language decisions for **Phas
 - **Sequential File I/O:** `FILE-CONTROL` / `SELECT` / `ASSIGN TO`, `FILE SECTION` / `FD`, `LINE SEQUENTIAL` and fixed-length `SEQUENTIAL` files, `OPEN`/`READ`/`WRITE`/`REWRITE`/`CLOSE`, and standard 2-character `FILE STATUS`.
 
 ### Explicitly Deferred Beyond Phase 2
-- Numeric-edited `PIC` masks (`Z`, `$`, `,`, `.`, `+`, `-`, `*`, `CR`, `DB`, etc.)
-- `MOVE CORRESPONDING` / `ADD CORRESPONDING` / `SUBTRACT CORRESPONDING`
-- `RELATIVE` and `INDEXED` (VSAM) file organizations
-- `COPY` / `REPLACE` copybook preprocessing
-- `CALL` and `LINKAGE SECTION` subprogram linkage
-- `STRING`, `UNSTRING`, and `INSPECT`
-- Runtime EBCDIC character encoding (Phase 3)
+- Numeric-edited and alphanumeric-edited `PIC` masks (`Z`, `$`, `,`, `.`, `+`, `-`, `*`, `B`, `0`, `/`, `CR`, `DB`, etc.) *(Phase 3)*
+- `COPY` / `REPLACE` copybook preprocessing and multi-file compilation *(Phase 3)*
+- `CALL`, `CANCEL`, `EXIT PROGRAM` / `GOBACK`, `PROCEDURE DIVISION USING` / `RETURNING`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, and `RETURN-CODE` *(Phase 3)*
+- `STRING`, `UNSTRING`, `INSPECT`, reference modification (`item(start:length)`), and intrinsic `FUNCTION` calls *(Phase 3)*
+- `MOVE CORRESPONDING` / `ADD CORRESPONDING` / `SUBTRACT CORRESPONDING` and `SEARCH` / `SEARCH ALL` (with `OCCURS ... KEY IS`) *(Phase 3)*
+- `RELATIVE` and `INDEXED` (VSAM) file organizations, `ACCESS MODE RANDOM` / `DYNAMIC`, `START` / `DELETE`, variable-length sequential records (`RECORD IS VARYING`), and `SELECT OPTIONAL` runtime semantics *(Phase 3)*
+- Additional classic COBOL clauses and constructs: figurative constants (`HIGH-VALUE(S)`, `LOW-VALUE(S)`, `QUOTE(S)`, `ALL`), class/sign conditions (`IS NUMERIC`, `IS ALPHABETIC`, `IS POSITIVE`/`NEGATIVE`/`ZERO`), abbreviated combined conditions, `JUSTIFIED`, `BLANK WHEN ZERO`, `COMP-5`, `USAGE INDEX`, `IDENTIFICATION DIVISION` metadata paragraphs / `END PROGRAM` *(Phase 3)*; level `66` `RENAMES`, `SYNCHRONIZED`/`GLOBAL`/`EXTERNAL`, `POINTER`, `NEXT SENTENCE`, `SORT`/`MERGE`, `DECLARATIVES`, and `SPECIAL-NAMES` (`CONFIGURATION SECTION` is currently accepted only when empty) *(Phase 4+)*
+- Runtime EBCDIC character encoding, EBCDIC collating sequence, and z/OS dataset / JZOS integration *(Phase 4)*
+
+See [docs/phase-3-design.md](phase-3-design.md) for the Phase 3 planning draft.
 
 ## 2. Source Formats (Fixed & Free Modes)
 
@@ -117,7 +120,8 @@ To keep generated Java idiomatic when unstructured jumps are absent while suppor
   3. Unquoted DD-name `<NAME>` → checks environment variable `DD_<NAME>`, then `<NAME>`, then falls back to literal filename `<NAME>`.
 - **`DATA DIVISION`:** `FILE SECTION.` → `FD <file>.` followed by one or more `01` record descriptions sharing the file's `byte[]` record buffer.
 - **Statements:** `OPEN INPUT|OUTPUT|EXTEND|I-O`, `READ [INTO] [AT END / NOT AT END] [END-READ]`, `WRITE [FROM] [BEFORE|AFTER ADVANCING] [END-WRITE]`, `REWRITE [FROM] [END-REWRITE]`, and `CLOSE`.
-- **Runtime:** Standalone on-demand `private static final class _CblFile`, standard 2-character `FILE STATUS` codes (`00`, `10`, `22`, `30`, `35`, `41`, `42`, `47`, `48`, `49`, etc.), and `try { ... } finally { _cblCloseAll(); }` close hygiene emitted only when files are declared.
+- **Runtime:** Standalone on-demand `private static final class _CblFile`, standard 2-character `FILE STATUS` codes (`00`, `10`, `30`, `35`, `41`, `42`, `43`, `46`, `47`, `48`, `49`), and `try { ... } finally { _cblCloseAll(); }` close hygiene emitted only when files are declared.
+- **Syntax Compatibility:** Classic `FD` metadata clauses (`LABEL RECORDS`, `RECORDING MODE`, `BLOCK CONTAINS`, `RECORD CONTAINS`, `RECORD IS VARYING`, `DATA RECORDS`) and `SELECT OPTIONAL` are accepted syntactically for source compatibility, while Phase 2 runtime I/O implements fixed-length `SEQUENTIAL` and `ISO-8859-1` `LINE SEQUENTIAL` files (`ACCESS MODE SEQUENTIAL` only).
 
 ## 8. Standalone Java Output Invariant
 
