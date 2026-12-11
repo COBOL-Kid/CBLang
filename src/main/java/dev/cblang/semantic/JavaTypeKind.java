@@ -6,10 +6,11 @@ public enum JavaTypeKind {
   LONG,
   BIG_DECIMAL,
   FLOAT,
-  DOUBLE;
+  DOUBLE,
+  OBJECT_REF;
 
   public boolean isNumeric() {
-    return this != STRING && this != INT;
+    return this != STRING && this != INT && this != OBJECT_REF;
   }
 
   public boolean isFloatingPoint() {

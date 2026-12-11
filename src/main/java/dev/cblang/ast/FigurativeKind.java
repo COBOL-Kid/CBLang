@@ -6,5 +6,6 @@ public enum FigurativeKind {
   HIGH_VALUE,
   LOW_VALUE,
   QUOTE,
-  ALL
+  ALL,
+  NULL
 }

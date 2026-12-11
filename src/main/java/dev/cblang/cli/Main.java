@@ -162,8 +162,25 @@ public final class Main {
       effectiveFormat = SourceFormat.FIXED;
     }
 
-    // Resolve extra classpath (cblang.toml [libraries].classpath + sorted *.jar in lib-dirs).
-    List<Path> extraClasspath = resolveExtraClasspath(config, List.of(), err);
+    // Resolve effective Java package (CLI > profile > base > "").
+    String effectivePackage;
+    if (options.packageName() != null) {
+      effectivePackage = options.packageName();
+    } else if (config.compiler().packageName() != null
+        && !config.compiler().packageName().isEmpty()) {
+      String cfgPkg = config.compiler().packageName();
+      if (!JavaSourceCompiler.isValidPackageName(cfgPkg)) {
+        err.println("error: invalid compiler.package '" + cfgPkg + "' in cblang.toml");
+        return EXIT_ERROR;
+      }
+      effectivePackage = cfgPkg;
+    } else {
+      effectivePackage = "";
+    }
+
+    // Resolve extra classpath (CLI -cp + cblang.toml [libraries].classpath + sorted *.jar in
+    // lib-dirs).
+    List<Path> extraClasspath = resolveExtraClasspath(config, options.classpathEntries(), err);
     if (extraClasspath == null) {
       return EXIT_ERROR;
     }
@@ -218,15 +235,17 @@ public final class Main {
     Map<Path, String> sourceToClass = new LinkedHashMap<>();
     Map<String, String> seenClassToSource = new LinkedHashMap<>();
     for (String sourceFile : sourceFiles) {
-      GeneratedJava generated = transpileSource(sourceFile, effectiveFormat, copybookResolver, err);
+      GeneratedJava generated =
+          transpileSource(
+              sourceFile, effectiveFormat, copybookResolver, extraClasspath, effectivePackage, err);
       if (generated == null) {
         return EXIT_ERROR;
       }
-      String prevSource = seenClassToSource.putIfAbsent(generated.className(), sourceFile);
+      String prevSource = seenClassToSource.putIfAbsent(generated.fqcn(), sourceFile);
       if (prevSource != null) {
         err.println(
             "error: duplicate generated Java class '"
-                + generated.className()
+                + generated.fqcn()
                 + "' produced by '"
                 + prevSource
                 + "' and '"
@@ -235,7 +254,7 @@ public final class Main {
         return EXIT_ERROR;
       }
       generatedUnits.add(generated);
-      sourceToClass.put(Path.of(sourceFile).toAbsolutePath().normalize(), generated.className());
+      sourceToClass.put(Path.of(sourceFile).toAbsolutePath().normalize(), generated.fqcn());
     }
 
     if (options.command() == CliOptions.Command.BUILD) {
@@ -260,7 +279,7 @@ public final class Main {
 
       String mainClass = null;
       if (generatedUnits.size() == 1) {
-        mainClass = generatedUnits.get(0).className();
+        mainClass = generatedUnits.get(0).fqcn();
       } else if (config.project().entrypoint() != null
           && !config.project().entrypoint().isBlank()) {
         try {
@@ -280,10 +299,9 @@ public final class Main {
     try {
       entryClassName =
           sourceToClass.getOrDefault(
-              Path.of(runEntrySource).toAbsolutePath().normalize(),
-              generatedUnits.get(0).className());
+              Path.of(runEntrySource).toAbsolutePath().normalize(), generatedUnits.get(0).fqcn());
     } catch (InvalidPathException ignored) {
-      entryClassName = generatedUnits.get(0).className();
+      entryClassName = generatedUnits.get(0).fqcn();
     }
 
     Map<String, String> forwardedProps = new LinkedHashMap<>();
@@ -401,7 +419,12 @@ public final class Main {
   }
 
   private static GeneratedJava transpileSource(
-      String sourceFile, SourceFormat format, CopybookResolver copybookResolver, PrintStream err) {
+      String sourceFile,
+      SourceFormat format,
+      CopybookResolver copybookResolver,
+      List<Path> extraClasspath,
+      String packageName,
+      PrintStream err) {
     Path sourcePath;
     try {
       sourcePath = Path.of(sourceFile);
@@ -453,7 +476,7 @@ public final class Main {
 
     AnalyzedProgram analyzed = null;
     if (!diagnostics.hasErrors()) {
-      analyzed = SemanticAnalyzer.analyze(ast, diagnostics);
+      analyzed = SemanticAnalyzer.analyze(ast, diagnostics, extraClasspath);
     }
 
     diagnostics.printTo(err);
@@ -461,7 +484,7 @@ public final class Main {
       return null;
     }
 
-    return JavaCodeGenerator.generate(analyzed);
+    return JavaCodeGenerator.generate(analyzed, packageName);
   }
 
   private static int executeBuild(
@@ -548,12 +571,16 @@ public final class Main {
     }
 
     for (GeneratedJava generated : generatedUnits) {
-      Path outputFile = outputDir.resolve(generated.className() + ".java");
+      Path outputFile = outputDir.resolve(generated.relativeJavaPath());
       if (Files.isDirectory(outputFile)) {
         err.println("error: output target is a directory: " + outputFile);
         return EXIT_ERROR;
       }
       try {
+        Path parent = outputFile.getParent();
+        if (parent != null) {
+          Files.createDirectories(parent);
+        }
         Files.writeString(outputFile, generated.sourceCode(), StandardCharsets.UTF_8);
       } catch (IOException e) {
         err.println(

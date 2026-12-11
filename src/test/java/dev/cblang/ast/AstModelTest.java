@@ -347,6 +347,7 @@ class AstModelTest {
                             case LOW_VALUE -> "LOW_VALUE";
                             case QUOTE -> "QUOTE";
                             case ALL -> "ALL";
+                            case NULL -> "NULL";
                           };
                 })
             .toList();
@@ -532,6 +533,7 @@ class AstModelTest {
                 case UnstringStmt un -> "UNSTRING";
                 case InspectStmt ins -> "INSPECT";
                 case SearchStmt sr -> "SEARCH";
+                case InvokeStmt inv -> "INVOKE";
                 case StopRunStmt s -> "STOP_RUN";
               };
             })

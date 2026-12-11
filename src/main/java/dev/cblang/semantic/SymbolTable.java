@@ -45,6 +45,26 @@ public final class SymbolTable {
           null,
           null);
 
+  public static final ResolvedDataItem EXCEPTION_OBJECT_ITEM =
+      new ResolvedDataItem(
+          new DataItem(77, "EXCEPTION-OBJECT", null, Usage.OBJECT_REFERENCE, null, SYNTHETIC_SPAN),
+          JavaTypeKind.OBJECT_REF,
+          "_cblExceptionObject",
+          0,
+          0,
+          false,
+          0,
+          Usage.OBJECT_REFERENCE,
+          StorageKind.PLAIN,
+          false,
+          null,
+          0,
+          0,
+          List.of(),
+          null,
+          null,
+          "java.lang.Throwable");
+
   public sealed interface ResolutionResult
       permits ResolutionResult.Found, ResolutionResult.NotFound, ResolutionResult.Ambiguous {
     record Found(ResolvedRef ref) implements ResolutionResult {
@@ -221,6 +241,9 @@ public final class SymbolTable {
     if (matches.isEmpty()) {
       if (canonQuals.isEmpty() && key.equals("RETURN-CODE")) {
         return new ResolutionResult.Found(new ResolvedRef.DataItemRef(RETURN_CODE_ITEM));
+      }
+      if (canonQuals.isEmpty() && key.equals("EXCEPTION-OBJECT")) {
+        return new ResolutionResult.Found(new ResolvedRef.DataItemRef(EXCEPTION_OBJECT_ITEM));
       }
       return new ResolutionResult.NotFound();
     }

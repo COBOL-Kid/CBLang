@@ -1,12 +1,15 @@
 package dev.cblang.cli;
 
+import dev.cblang.compiler.JavaSourceCompiler;
 import dev.cblang.frontend.SourceFormat;
+import java.io.File;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 public record CliOptions(
     Command command,
@@ -22,7 +25,9 @@ public record CliOptions(
     Path jarFile,
     boolean copyRuntime,
     List<Path> copybookPaths,
-    List<String> programArgs) {
+    List<String> programArgs,
+    String packageName,
+    List<Path> classpathEntries) {
   public enum Command {
     BUILD,
     RUN,
@@ -56,6 +61,8 @@ public record CliOptions(
         null,
         false,
         List.of(),
+        List.of(),
+        null,
         List.of());
   }
 
@@ -70,6 +77,10 @@ public record CliOptions(
     }
     copybookPaths = copybookPaths != null ? List.copyOf(copybookPaths) : List.of();
     programArgs = programArgs != null ? List.copyOf(programArgs) : List.of();
+    classpathEntries = classpathEntries != null ? List.copyOf(classpathEntries) : List.of();
+    if (packageName != null && !JavaSourceCompiler.isValidPackageName(packageName)) {
+      throw new IllegalArgumentException("Invalid Java package name: '" + packageName + "'");
+    }
     if (command == Command.BUILD) {
       Objects.requireNonNull(outputDir, "outputDir");
     } else if (outputDir != null) {
@@ -81,9 +92,13 @@ public record CliOptions(
     if (command != Command.RUN && !programArgs.isEmpty()) {
       throw new IllegalArgumentException("programArgs are only supported for RUN command");
     }
-    if (command == Command.CLASSPATH && (!sourceFiles.isEmpty() || !copybookPaths.isEmpty())) {
+    if (command == Command.CLASSPATH
+        && (!sourceFiles.isEmpty()
+            || !copybookPaths.isEmpty()
+            || !classpathEntries.isEmpty()
+            || packageName != null)) {
       throw new IllegalArgumentException(
-          "CLASSPATH command does not accept source or copybook paths");
+          "CLASSPATH command does not accept source, copybook, package, or classpath options");
     }
   }
 
@@ -138,6 +153,8 @@ public record CliOptions(
           null,
           false,
           List.of(),
+          List.of(),
+          null,
           List.of());
     }
 
@@ -154,6 +171,8 @@ public record CliOptions(
     boolean copyRuntime = false;
     List<Path> copybookPaths = new ArrayList<>();
     List<String> programArgs = new ArrayList<>();
+    String packageName = null;
+    List<Path> classpathEntries = new ArrayList<>();
 
     for (int i = 1; i < args.length; i++) {
       String arg = args[i];
@@ -197,6 +216,36 @@ public record CliOptions(
           i++;
         }
         copybookPaths.add(parsePathArg(val, "copybook path"));
+      } else if (arg.equals("--package") || arg.startsWith("--package=")) {
+        if (packageName != null) {
+          throw new ParseException("Duplicate option '--package'.");
+        }
+        String val = extractFlagValue(arg, "--package", args, i);
+        if (arg.equals("--package")) {
+          i++;
+        }
+        if (!JavaSourceCompiler.isValidPackageName(val)) {
+          throw new ParseException("Invalid Java package name '" + val + "'.");
+        }
+        packageName = val;
+      } else if (arg.equals("-cp") || arg.equals("--classpath") || arg.startsWith("--classpath=")) {
+        String flag = arg.equals("-cp") ? "-cp" : "--classpath";
+        String val = extractFlagValue(arg, flag, args, i);
+        if (arg.equals(flag)) {
+          i++;
+        }
+        String[] segments = val.split(Pattern.quote(File.pathSeparator), -1);
+        int added = 0;
+        for (String seg : segments) {
+          if (!seg.isEmpty()) {
+            classpathEntries.add(parsePathArg(seg, "classpath entry"));
+            added++;
+          }
+        }
+        if (added == 0) {
+          throw new ParseException(
+              "Value for '" + flag + "' must contain at least one classpath entry.");
+        }
       } else if (arg.equals("--free")) {
         if (seenFormat) {
           throw new ParseException("Duplicate or conflicting source format option '" + arg + "'.");
@@ -319,7 +368,9 @@ public record CliOptions(
         jarFile,
         copyRuntime,
         copybookPaths,
-        programArgs);
+        programArgs,
+        packageName,
+        classpathEntries);
   }
 
   private static String extractFlagValue(String arg, String flag, String[] args, int index)
@@ -368,8 +419,8 @@ public record CliOptions(
   public static String usage() {
     return """
     Usage:
-      cblang build [<file.cbl>...] [-o <output-dir>] [--free | --fixed | --format <fixed|free>] [-I <dir>]... [--config <file> | --no-config] [--profile <name>] [--compile | --jar <out.jar>] [--copy-runtime]
-      cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>] [-I <dir>]... [--config <file> | --no-config] [--profile <name>] [-- <program-args>...]
+      cblang build [<file.cbl>...] [-o <output-dir>] [--free | --fixed | --format <fixed|free>] [-I <dir>]... [--package <java.pkg>] [-cp <classpath>]... [--config <file> | --no-config] [--profile <name>] [--compile | --jar <out.jar>] [--copy-runtime]
+      cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>] [-I <dir>]... [--package <java.pkg>] [-cp <classpath>]... [--config <file> | --no-config] [--profile <name>] [-- <program-args>...]
       cblang classpath\
     """;
   }

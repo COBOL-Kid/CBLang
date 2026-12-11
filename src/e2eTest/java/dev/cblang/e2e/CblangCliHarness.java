@@ -488,19 +488,45 @@ public final class CblangCliHarness {
   }
 
   public static ProcessResult javacStandalone(Path javaFile, Path outDir) {
+    return javacStandalone(javaFile, outDir, null);
+  }
+
+  public static ProcessResult javacStandalone(Path javaFile, Path outDir, String extraCp) {
+    Path normOut = outDir.toAbsolutePath().normalize();
+    Path normJava = javaFile.toAbsolutePath().normalize();
+    String sourceArg =
+        normJava.startsWith(normOut)
+            ? normOut.relativize(normJava).toString()
+            : normJava.toString();
+    String cp =
+        (extraCp == null || extraCp.isEmpty())
+            ? resolveRuntimeClasspath()
+            : resolveRuntimeClasspath() + java.io.File.pathSeparator + extraCp;
     List<String> command =
         List.of(
             resolveJdkTool("javac").toString(),
             "-encoding",
             "UTF-8",
             "-cp",
-            resolveRuntimeClasspath(),
-            javaFile.getFileName().toString());
+            cp,
+            "-d",
+            normOut.toString(),
+            sourceArg);
     return exec(command, outDir, Map.of(), true, DEFAULT_TIMEOUT);
   }
 
   public static ProcessResult javaStandalone(String className, Path classesDir) {
     return javaStandaloneWithStdin(className, classesDir, null);
+  }
+
+  public static ProcessResult javaStandalone(String className, Path classesDir, String extraCp) {
+    String cp =
+        classesDir.toAbsolutePath().normalize()
+            + java.io.File.pathSeparator
+            + resolveRuntimeClasspath()
+            + ((extraCp == null || extraCp.isEmpty()) ? "" : java.io.File.pathSeparator + extraCp);
+    List<String> command = List.of(resolveJdkTool("java").toString(), "-cp", cp, className);
+    return exec(command, classesDir, Map.of(), true, DEFAULT_TIMEOUT, null);
   }
 
   public static ProcessResult javaStandaloneWithStdin(
@@ -599,6 +625,14 @@ public final class CblangCliHarness {
 
   public static void assertStandaloneJavaContract(
       String javaSource, String expectedClassName, boolean requireZeroHelpersAndImports) {
+    assertStandaloneJavaContract(javaSource, null, expectedClassName, requireZeroHelpersAndImports);
+  }
+
+  public static void assertStandaloneJavaContract(
+      String javaSource,
+      String expectedPackage,
+      String expectedClassName,
+      boolean requireZeroHelpersAndImports) {
     String stripped = stripJavaLiteralsAndComments(javaSource);
 
     assertFalse(
@@ -609,11 +643,20 @@ public final class CblangCliHarness {
         INLINE_HELPER_METHOD_PATTERN.matcher(stripped).find(),
         () -> "Generated Java must not emit migrated inline _cbl* helper methods:\n" + javaSource);
 
-    assertFalse(
-        PACKAGE_DECL_PATTERN.matcher(stripped).find(),
-        () ->
-            "Generated Java must be in the unnamed package (no package declaration):\n"
-                + javaSource);
+    if (expectedPackage == null || expectedPackage.isEmpty()) {
+      assertFalse(
+          PACKAGE_DECL_PATTERN.matcher(stripped).find(),
+          () ->
+              "Generated Java must be in the unnamed package (no package declaration):\n"
+                  + javaSource);
+    } else {
+      Pattern expectedPkgPattern =
+          Pattern.compile("(?m)^\\s*package\\s+" + Pattern.quote(expectedPackage) + "\\s*;");
+      assertTrue(
+          expectedPkgPattern.matcher(stripped).find(),
+          () ->
+              "Expected package declaration 'package " + expectedPackage + ";' in:\n" + javaSource);
+    }
 
     Matcher importMatcher = IMPORT_DECL_PATTERN.matcher(stripped);
     List<String> imports = new ArrayList<>();

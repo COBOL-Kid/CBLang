@@ -119,16 +119,21 @@ public final class JavaSourceCompiler {
 
     for (GeneratedJava source : sources) {
       Objects.requireNonNull(source, "source");
+      String packageName = source.packageName();
+      if (!packageName.isEmpty() && !isValidPackageName(packageName)) {
+        return failedResult(
+            outputDir,
+            source.relativeJavaPath(),
+            "Invalid Java package name: '" + packageName + "'");
+      }
       String className = source.className();
       if (!isValidSimpleClassName(className)) {
         return failedResult(
-            outputDir,
-            className + JavaFileObject.Kind.SOURCE.extension,
-            "Invalid Java class name: '" + className + "'");
+            outputDir, source.relativeJavaPath(), "Invalid Java class name: '" + className + "'");
       }
     }
 
-    String fallbackFileName = sources.get(0).className() + JavaFileObject.Kind.SOURCE.extension;
+    String fallbackFileName = sources.get(0).relativeJavaPath();
     if (compiler == null) {
       return failedResult(
           outputDir,
@@ -160,7 +165,7 @@ public final class JavaSourceCompiler {
         List<String> options = List.of("-encoding", "UTF-8", "-proc:none", "-implicit:none");
         List<JavaFileObject> units = new ArrayList<>(sources.size());
         for (GeneratedJava source : sources) {
-          units.add(new InMemoryJavaSource(source.className(), source.sourceCode()));
+          units.add(new InMemoryJavaSource(source.relativeJavaPath(), source.sourceCode()));
         }
         JavaCompiler.CompilationTask task =
             compiler.getTask(compilerOutput, fileManager, collector, options, null, units);
@@ -183,7 +188,7 @@ public final class JavaSourceCompiler {
       String rawOutput = compilerOutput.toString().trim();
       String message =
           rawOutput.isEmpty()
-              ? "Java compilation failed for '" + sources.get(0).className() + "'"
+              ? "Java compilation failed for '" + sources.get(0).fqcn() + "'"
               : rawOutput;
       translated.add(
           new Diagnostic(Severity.ERROR, new SourcePosition(fallbackFileName, 1, 1), message));
@@ -198,6 +203,25 @@ public final class JavaSourceCompiler {
     return name != null
         && isValidIdentifierSegment(name, 0, name.length())
         && !RESTRICTED_TYPE_NAMES.contains(name);
+  }
+
+  public static boolean isValidPackageName(String packageName) {
+    if (packageName == null || packageName.isEmpty()) {
+      return false;
+    }
+    int start = 0;
+    while (true) {
+      int dot = packageName.indexOf('.', start);
+      int end = (dot == -1) ? packageName.length() : dot;
+      if (!isValidIdentifierSegment(packageName, start, end)
+          || RESTRICTED_TYPE_NAMES.contains(packageName.substring(start, end))) {
+        return false;
+      }
+      if (dot == -1) {
+        return true;
+      }
+      start = dot + 1;
+    }
   }
 
   static boolean isValidIdentifierSegment(String s, int start, int end) {
@@ -284,9 +308,9 @@ public final class JavaSourceCompiler {
     private final String displayName;
     private final String sourceCode;
 
-    InMemoryJavaSource(String className, String sourceCode) {
-      super(URI.create("string:///" + className + Kind.SOURCE.extension), Kind.SOURCE);
-      this.displayName = className + Kind.SOURCE.extension;
+    InMemoryJavaSource(String relativeJavaPath, String sourceCode) {
+      super(URI.create("string:///" + relativeJavaPath), Kind.SOURCE);
+      this.displayName = relativeJavaPath;
       this.sourceCode = sourceCode;
     }
 

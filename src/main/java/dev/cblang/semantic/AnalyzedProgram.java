@@ -2,6 +2,7 @@ package dev.cblang.semantic;
 
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.InvokeStmt;
 import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.SearchStmt;
@@ -21,7 +22,10 @@ public record AnalyzedProgram(
     Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures,
     FileTable files,
     Map<Statement, List<CorrespondingPair>> correspondingPairs,
-    Map<SearchStmt, ResolvedSearch> resolvedSearches) {
+    Map<SearchStmt, ResolvedSearch> resolvedSearches,
+    Map<String, ResolvedClass> resolvedClasses,
+    Map<InvokeStmt, ResolvedInvoke> resolvedInvokes,
+    boolean usesExceptionObject) {
 
   public record CorrespondingPair(
       ResolvedDataItem source, ResolvedDataItem target, IdentifierRef targetRef) {
@@ -69,6 +73,8 @@ public record AnalyzedProgram(
     Objects.requireNonNull(files, "files");
     Objects.requireNonNull(correspondingPairs, "correspondingPairs");
     Objects.requireNonNull(resolvedSearches, "resolvedSearches");
+    Objects.requireNonNull(resolvedClasses, "resolvedClasses");
+    Objects.requireNonNull(resolvedInvokes, "resolvedInvokes");
     IdentityHashMap<IdentifierRef, ResolvedRef> copy = new IdentityHashMap<>(resolvedRefs);
     resolvedRefs = Collections.unmodifiableMap(copy);
     IdentityHashMap<ProcedureRef, ProcedureTable.ResolvedProcedure> procCopy =
@@ -80,6 +86,9 @@ public record AnalyzedProgram(
     IdentityHashMap<SearchStmt, ResolvedSearch> searchCopy =
         new IdentityHashMap<>(resolvedSearches);
     resolvedSearches = Collections.unmodifiableMap(searchCopy);
+    resolvedClasses = Map.copyOf(resolvedClasses);
+    IdentityHashMap<InvokeStmt, ResolvedInvoke> invCopy = new IdentityHashMap<>(resolvedInvokes);
+    resolvedInvokes = Collections.unmodifiableMap(invCopy);
   }
 
   public AnalyzedProgram(Program ast, String javaClassName, SymbolTable symbols) {
@@ -92,7 +101,10 @@ public record AnalyzedProgram(
         new IdentityHashMap<>(),
         FileTable.empty(),
         new IdentityHashMap<>(),
-        new IdentityHashMap<>());
+        new IdentityHashMap<>(),
+        Map.of(),
+        new IdentityHashMap<>(),
+        false);
   }
 
   public AnalyzedProgram(
@@ -109,7 +121,10 @@ public record AnalyzedProgram(
         new IdentityHashMap<>(),
         FileTable.empty(),
         new IdentityHashMap<>(),
-        new IdentityHashMap<>());
+        new IdentityHashMap<>(),
+        Map.of(),
+        new IdentityHashMap<>(),
+        false);
   }
 
   public AnalyzedProgram(
@@ -128,7 +143,10 @@ public record AnalyzedProgram(
         resolvedProcedures,
         FileTable.empty(),
         new IdentityHashMap<>(),
-        new IdentityHashMap<>());
+        new IdentityHashMap<>(),
+        Map.of(),
+        new IdentityHashMap<>(),
+        false);
   }
 
   public AnalyzedProgram(
@@ -148,7 +166,35 @@ public record AnalyzedProgram(
         resolvedProcedures,
         files,
         new IdentityHashMap<>(),
-        new IdentityHashMap<>());
+        new IdentityHashMap<>(),
+        Map.of(),
+        new IdentityHashMap<>(),
+        false);
+  }
+
+  public AnalyzedProgram(
+      Program ast,
+      String javaClassName,
+      SymbolTable symbols,
+      Map<IdentifierRef, ResolvedRef> resolvedRefs,
+      ProcedureTable procedures,
+      Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures,
+      FileTable files,
+      Map<Statement, List<CorrespondingPair>> correspondingPairs,
+      Map<SearchStmt, ResolvedSearch> resolvedSearches) {
+    this(
+        ast,
+        javaClassName,
+        symbols,
+        resolvedRefs,
+        procedures,
+        resolvedProcedures,
+        files,
+        correspondingPairs,
+        resolvedSearches,
+        Map.of(),
+        new IdentityHashMap<>(),
+        false);
   }
 
   public ResolvedRef resolve(IdentifierRef ref) {
@@ -174,6 +220,10 @@ public record AnalyzedProgram(
 
   public ResolvedSearch resolvedSearch(SearchStmt stmt) {
     return resolvedSearches.get(stmt);
+  }
+
+  public ResolvedInvoke resolvedInvoke(InvokeStmt stmt) {
+    return resolvedInvokes.get(stmt);
   }
 
   public ControlFlowMode controlFlowMode() {

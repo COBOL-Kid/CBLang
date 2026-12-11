@@ -25,6 +25,7 @@ public final class ResolvedDataItem {
   private final List<OccursDimension> dimensions;
   private final ResolvedDataItem parent;
   private final ResolvedDataItem redefinesTarget;
+  private final String objectClassTypeName;
   private List<ResolvedDataItem> children = List.of();
   private List<ResolvedConditionName> conditionNames = List.of();
 
@@ -52,6 +53,7 @@ public final class ResolvedDataItem {
         0,
         List.of(),
         null,
+        null,
         null);
   }
 
@@ -72,6 +74,44 @@ public final class ResolvedDataItem {
       List<OccursDimension> dimensions,
       ResolvedDataItem parent,
       ResolvedDataItem redefinesTarget) {
+    this(
+        ast,
+        javaType,
+        javaFieldName,
+        integerDigits,
+        fractionalDigits,
+        signed,
+        length,
+        effectiveUsage,
+        storageKind,
+        group,
+        recordBuffer,
+        byteOffset,
+        byteLength,
+        dimensions,
+        parent,
+        redefinesTarget,
+        null);
+  }
+
+  public ResolvedDataItem(
+      DataItem ast,
+      JavaTypeKind javaType,
+      String javaFieldName,
+      int integerDigits,
+      int fractionalDigits,
+      boolean signed,
+      int length,
+      Usage effectiveUsage,
+      StorageKind storageKind,
+      boolean group,
+      RecordBuffer recordBuffer,
+      int byteOffset,
+      int byteLength,
+      List<OccursDimension> dimensions,
+      ResolvedDataItem parent,
+      ResolvedDataItem redefinesTarget,
+      String objectClassTypeName) {
     Objects.requireNonNull(ast, "ast");
     Objects.requireNonNull(javaType, "javaType");
     Objects.requireNonNull(javaFieldName, "javaFieldName");
@@ -116,6 +156,10 @@ public final class ResolvedDataItem {
     this.dimensions = List.copyOf(dimensions);
     this.parent = parent;
     this.redefinesTarget = redefinesTarget;
+    this.objectClassTypeName =
+        javaType == JavaTypeKind.OBJECT_REF
+            ? (objectClassTypeName != null ? objectClassTypeName : "java.lang.Object")
+            : objectClassTypeName;
   }
 
   private static void validateTypeInvariants(
@@ -191,9 +235,12 @@ public final class ResolvedDataItem {
         }
       }
       case BIG_DECIMAL -> {
-        if (usage == Usage.COMP_1 || usage == Usage.COMP_2 || usage == Usage.INDEX) {
+        if (usage == Usage.COMP_1
+            || usage == Usage.COMP_2
+            || usage == Usage.INDEX
+            || usage == Usage.OBJECT_REFERENCE) {
           throw new IllegalArgumentException(
-              "BIG_DECIMAL item cannot have USAGE COMP-1, COMP-2, or INDEX");
+              "BIG_DECIMAL item cannot have USAGE COMP-1, COMP-2, INDEX, or OBJECT REFERENCE");
         }
         if (ast.pic() == null || ast.pic().category() != DataCategory.NUMERIC) {
           throw new IllegalArgumentException("BIG_DECIMAL item requires a NUMERIC PIC");
@@ -232,6 +279,16 @@ public final class ResolvedDataItem {
         if (integerDigits != 0 || fractionalDigits != 0 || !signed || length != 0) {
           throw new IllegalArgumentException(
               "DOUBLE item must have integerDigits=0, fractionalDigits=0, signed=true, length=0");
+        }
+      }
+      case OBJECT_REF -> {
+        if (usage != Usage.OBJECT_REFERENCE || ast.pic() != null) {
+          throw new IllegalArgumentException(
+              "OBJECT_REF item requires USAGE OBJECT REFERENCE and no PIC clause");
+        }
+        if (integerDigits != 0 || fractionalDigits != 0 || signed || length != 0) {
+          throw new IllegalArgumentException(
+              "OBJECT_REF item must have integerDigits=0, fractionalDigits=0, signed=false, length=0");
         }
       }
     }
@@ -355,6 +412,9 @@ public final class ResolvedDataItem {
     if (group) {
       return DataCategory.ALPHANUMERIC;
     }
+    if (isObjectRef()) {
+      return DataCategory.ALPHANUMERIC;
+    }
     if (isNumericEdited()) {
       return DataCategory.NUMERIC_EDITED;
     }
@@ -362,6 +422,14 @@ public final class ResolvedDataItem {
       return DataCategory.NUMERIC;
     }
     return javaType.isNumeric() ? DataCategory.NUMERIC : ast.pic().category();
+  }
+
+  public boolean isObjectRef() {
+    return !group && javaType == JavaTypeKind.OBJECT_REF;
+  }
+
+  public String objectClassTypeName() {
+    return objectClassTypeName;
   }
 
   public boolean isNumeric() {
@@ -475,6 +543,7 @@ public final class ResolvedDataItem {
       case COMP_1 -> 4;
       case COMP_2 -> 8;
       case INDEX -> 4;
+      case OBJECT_REFERENCE -> 0;
     };
   }
 

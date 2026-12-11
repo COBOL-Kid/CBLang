@@ -33,7 +33,7 @@ public enum TokenType {
   SIGN,
   TIMES,
 
-  // Figurative constants (12)
+  // Figurative constants (14)
   SPACE,
   SPACES,
   ZERO,
@@ -46,8 +46,10 @@ public enum TokenType {
   QUOTE,
   QUOTES,
   ALL,
+  NULL,
+  NULLS,
 
-  // Statements and clauses (71)
+  // Statements and clauses (73)
   WITH,
   NO,
   ADVANCING,
@@ -118,6 +120,8 @@ public enum TokenType {
   END_UNSTRING,
   SEARCH,
   END_SEARCH,
+  INVOKE,
+  END_INVOKE,
 
   // Relational and logical keywords (7)
   EQUAL,

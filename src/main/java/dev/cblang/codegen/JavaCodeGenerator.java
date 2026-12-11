@@ -32,6 +32,7 @@ import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
 import dev.cblang.ast.InitializeStmt;
 import dev.cblang.ast.InspectStmt;
+import dev.cblang.ast.InvokeStmt;
 import dev.cblang.ast.Literal;
 import dev.cblang.ast.LogicalCondition;
 import dev.cblang.ast.LogicalOp;
@@ -65,10 +66,12 @@ import dev.cblang.semantic.OccursDimension;
 import dev.cblang.semantic.ProcedureTable;
 import dev.cblang.semantic.RecordBuffer;
 import dev.cblang.semantic.ResolvedAssign;
+import dev.cblang.semantic.ResolvedClass;
 import dev.cblang.semantic.ResolvedConditionName;
 import dev.cblang.semantic.ResolvedDataItem;
 import dev.cblang.semantic.ResolvedFile;
 import dev.cblang.semantic.ResolvedIndexName;
+import dev.cblang.semantic.ResolvedInvoke;
 import dev.cblang.semantic.ResolvedRef;
 import dev.cblang.semantic.SymbolTable;
 import java.math.BigDecimal;
@@ -100,18 +103,27 @@ public final class JavaCodeGenerator {
   private static final String IMPORT_CBL_CONSOLE = "dev.cblang.runtime.io.CblConsole";
   private static final String IMPORT_CBL_FILE = "dev.cblang.runtime.io.CblFile";
   private static final String IMPORT_CBL_OPEN_MODE = "dev.cblang.runtime.io.CblOpenMode";
+  private static final String IMPORT_CBL_INTEROP = "dev.cblang.runtime.interop.CblInterop";
+  private static final String IMPORT_CBL_INTEROP_EXCEPTION =
+      "dev.cblang.runtime.interop.CblInteropException";
   private static final int DISPLAY_STRING_BUILDER_THRESHOLD = 32;
   private static final int SUM_ACCUMULATOR_THRESHOLD = 32;
 
   private JavaCodeGenerator() {}
 
   public static GeneratedJava generate(AnalyzedProgram program) {
+    return generate(program, "");
+  }
+
+  public static GeneratedJava generate(AnalyzedProgram program, String packageName) {
     Objects.requireNonNull(program, "program");
-    return new Emitter(program).emit();
+    Objects.requireNonNull(packageName, "packageName");
+    return new Emitter(program, packageName).emit();
   }
 
   private static final class Emitter {
     private final AnalyzedProgram program;
+    private final String packageName;
     private final SymbolTable symbols;
     private final ProcedureTable procedures;
     private final FileTable files;
@@ -119,6 +131,7 @@ public final class JavaCodeGenerator {
     private final Set<String> imports = new TreeSet<>();
     private boolean emittedStopRun = false;
     private boolean emittedExitSection = false;
+    private boolean usesRawTypes = false;
     private final StringBuilder fieldsBuf = new StringBuilder();
     private final StringBuilder bodyBuf = new StringBuilder();
     private final StringBuilder methodsBuf = new StringBuilder();
@@ -140,8 +153,9 @@ public final class JavaCodeGenerator {
       }
     }
 
-    Emitter(AnalyzedProgram program) {
+    Emitter(AnalyzedProgram program, String packageName) {
       this.program = program;
+      this.packageName = packageName;
       this.symbols = program.symbols();
       this.procedures = program.procedures();
       this.files = program.files();
@@ -196,11 +210,17 @@ public final class JavaCodeGenerator {
                   + methodsBuf.length()
                   + initBuffersBuf.length()
                   + 512);
+      if (!packageName.isEmpty()) {
+        out.append("package ").append(packageName).append(";\n\n");
+      }
       for (String imp : imports) {
         out.append("import ").append(imp).append(";\n");
       }
       if (!imports.isEmpty()) {
         out.append('\n');
+      }
+      if (usesRawTypes) {
+        out.append("@SuppressWarnings({\"rawtypes\", \"unchecked\"})\n");
       }
       out.append("public class ").append(className).append(" {\n");
       if (!fieldsBuf.isEmpty()) {
@@ -254,7 +274,7 @@ public final class JavaCodeGenerator {
       out.append("        }\n");
       out.append("    }\n");
       out.append("}\n");
-      return new GeneratedJava(className, out.toString());
+      return new GeneratedJava(packageName, className, out.toString());
     }
 
     private void emitCloseAllMethod() {
@@ -444,6 +464,7 @@ public final class JavaCodeGenerator {
         }
         case FLOAT -> "float";
         case DOUBLE -> "double";
+        case OBJECT_REF -> "Object";
       };
     }
 
@@ -561,7 +582,7 @@ public final class JavaCodeGenerator {
         case INT -> "((long) " + read + ")";
         case BIG_DECIMAL -> read + ".longValue()";
         case FLOAT, DOUBLE -> "((long) " + read + ")";
-        case STRING ->
+        case STRING, OBJECT_REF ->
             throw new IllegalArgumentException("Expected numeric item: " + item.cobolName());
       };
     }
@@ -595,6 +616,9 @@ public final class JavaCodeGenerator {
     private String emitReadAtOffset(ResolvedDataItem item, String offExpr) {
       if (item == SymbolTable.RETURN_CODE_ITEM) {
         return "((long) _cblReturnCode)";
+      }
+      if (item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
+        return "_cblExceptionObject";
       }
       if (!item.isBufferBacked()) {
         return item.javaFieldName();
@@ -726,6 +750,8 @@ public final class JavaCodeGenerator {
           useImport(IMPORT_CBL_CODEC);
           yield "((int) CblCodec.getBinLong(" + buf + ", " + offExpr + ", 4, true))";
         }
+        case OBJECT_REFERENCE ->
+            throw new IllegalStateException("OBJECT REFERENCE item cannot be buffer-backed");
       };
     }
 
@@ -768,6 +794,9 @@ public final class JavaCodeGenerator {
     private String emitWriteStmtAtOffset(ResolvedDataItem item, String offExpr, String valExpr) {
       if (item == SymbolTable.RETURN_CODE_ITEM) {
         return "_cblReturnCode = (int) (" + valExpr + ");";
+      }
+      if (item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
+        return "_cblExceptionObject = " + valExpr + ";";
       }
       if (!item.isBufferBacked()) {
         return item.javaFieldName() + " = " + valExpr + ";";
@@ -942,17 +971,34 @@ public final class JavaCodeGenerator {
           useImport(IMPORT_CBL_CODEC);
           yield "CblCodec.putBinLong(" + buf + ", " + offExpr + ", 4, " + valExpr + ");";
         }
+        case OBJECT_REFERENCE ->
+            throw new IllegalStateException("OBJECT REFERENCE item cannot be buffer-backed");
       };
     }
 
     // --- WORKING-STORAGE fields & _cblInitBuffers() ---
 
     private void emitFields() {
+      if (program.usesExceptionObject()) {
+        fieldsBuf.append("    private java.lang.Throwable _cblExceptionObject = null;\n");
+      }
       for (ResolvedDataItem item : symbols.items()) {
         if (item.isBufferBacked()) {
           continue;
         }
-        String type = javaTypeName(item.javaType());
+        String type;
+        if (item.isObjectRef()) {
+          type = item.objectClassTypeName();
+          String alias = item.ast().objectClassAlias();
+          if (alias != null) {
+            ResolvedClass rc = program.resolvedClasses().get(NamingUtil.canonicalCobolKey(alias));
+            if (rc != null && rc.generic()) {
+              usesRawTypes = true;
+            }
+          }
+        } else {
+          type = javaTypeName(item.javaType());
+        }
         String init = emitInitialValue(item);
         fieldsBuf
             .append("    private ")
@@ -1062,6 +1108,7 @@ public final class JavaCodeGenerator {
       return switch (item.javaType()) {
         case STRING -> emitStringInitialValue(item, init);
         case INT -> "1";
+        case OBJECT_REF -> "null";
         case LONG -> {
           if (init == null || isZeroFigurative(init)) {
             yield "0L";
@@ -1144,6 +1191,7 @@ public final class JavaCodeGenerator {
         case LOW_VALUE -> CodegenHelpers.repeatedCharExpr('\u0000', width);
         case QUOTE -> CodegenHelpers.repeatedCharExpr('"', width);
         case ALL -> CodegenHelpers.repeatedStringExpr(fig.allLiteral(), width);
+        case NULL -> throw new IllegalStateException("Unexpected NULL figurative for string width");
       };
     }
 
@@ -1155,6 +1203,7 @@ public final class JavaCodeGenerator {
         case LOW_VALUE -> "\"\\u0000\"";
         case QUOTE -> "\"\\\"\"";
         case ALL -> CodegenHelpers.escapeJavaString(fig.allLiteral());
+        case NULL -> throw new IllegalStateException("Unexpected NULL figurative for single char");
       };
     }
 
@@ -1268,7 +1317,403 @@ public final class JavaCodeGenerator {
           yield false;
         }
         case SearchStmt searchStmt -> emitSearch(searchStmt, indent);
+        case InvokeStmt invokeStmt -> emitInvoke(invokeStmt, indent);
       };
+    }
+
+    // --- OO COBOL INVOKE statement ---
+
+    private boolean emitInvoke(InvokeStmt stmt, int indent) {
+      ResolvedInvoke resolved = program.resolvedInvoke(stmt);
+      if (resolved == null) {
+        return false;
+      }
+      if (resolved.usesRawTypes()) {
+        usesRawTypes = true;
+      }
+      if (stmt.hasExceptionHandlers()) {
+        useImport(IMPORT_CBL_STOP_RUN);
+        useImport(IMPORT_CBL_EXIT_SECTION);
+        String okVar = nextTemp();
+        String exVar = nextTemp();
+        String srVar = nextTemp();
+        String esVar = nextTemp();
+        line(indent, "boolean " + okVar + " = false;");
+        line(indent, "try {");
+        emitInvokeBody(stmt, resolved, indent + 1);
+        line(indent + 1, okVar + " = true;");
+        line(indent, "} catch (Throwable " + exVar + ") {");
+        line(indent + 1, "if (" + exVar + " instanceof CblStopRun " + srVar + ") {");
+        line(indent + 2, "throw " + srVar + ";");
+        line(indent + 1, "}");
+        line(indent + 1, "if (" + exVar + " instanceof CblExitSection " + esVar + ") {");
+        line(indent + 2, "throw " + esVar + ";");
+        line(indent + 1, "}");
+        if (program.usesExceptionObject()) {
+          line(indent + 1, "_cblExceptionObject = " + exVar + ";");
+        }
+        line(indent, "}");
+
+        boolean hasOn = !stmt.onException().isEmpty();
+        boolean hasNotOn = !stmt.notOnException().isEmpty();
+        if (hasOn && hasNotOn) {
+          line(indent, "if (" + okVar + ") {");
+          boolean notTerm = emitStatements(stmt.notOnException(), indent + 1);
+          line(indent, "} else {");
+          boolean onTerm = emitStatements(stmt.onException(), indent + 1);
+          line(indent, "}");
+          return notTerm && onTerm;
+        } else if (hasOn) {
+          line(indent, "if (!" + okVar + ") {");
+          emitStatements(stmt.onException(), indent + 1);
+          line(indent, "}");
+          return false;
+        } else {
+          line(indent, "if (" + okVar + ") {");
+          emitStatements(stmt.notOnException(), indent + 1);
+          line(indent, "}");
+          return false;
+        }
+      }
+
+      if (!resolved.throwsCheckedException()) {
+        emitInvokeBody(stmt, resolved, indent);
+        return false;
+      }
+
+      useImport(IMPORT_CBL_INTEROP_EXCEPTION);
+      String reVar = nextTemp();
+      line(indent, "try {");
+      emitInvokeBody(stmt, resolved, indent + 1);
+      line(indent, "} catch (RuntimeException " + reVar + ") {");
+      line(indent + 1, "throw " + reVar + ";");
+      if (resolved.throwsThrowable()) {
+        String errVar = nextTemp();
+        String thVar = nextTemp();
+        line(indent, "} catch (Error " + errVar + ") {");
+        line(indent + 1, "throw " + errVar + ";");
+        line(indent, "} catch (Throwable " + thVar + ") {");
+        line(indent + 1, "throw new CblInteropException(" + thVar + ");");
+      } else {
+        String chVar = nextTemp();
+        line(indent, "} catch (Exception " + chVar + ") {");
+        line(indent + 1, "throw new CblInteropException(" + chVar + ");");
+      }
+      line(indent, "}");
+      return false;
+    }
+
+    private void emitInvokeBody(InvokeStmt stmt, ResolvedInvoke resolved, int indent) {
+      List<String> argExprs = new ArrayList<>(resolved.args().size());
+      List<String> copyBackStmts = new ArrayList<>();
+
+      for (ResolvedInvoke.ResolvedInvokeArg rArg : resolved.args()) {
+        if (rArg.copyBackBytes()) {
+          IdentifierRef idRef = (IdentifierRef) rArg.astArg().operand();
+          ResolvedDataItem item = resolve(idRef);
+          useImport(IMPORT_CBL_INTEROP);
+          String arrVar = nextTemp();
+          if (item.isBufferBacked()) {
+            String offVar = nextTemp();
+            line(indent, "int " + offVar + " = " + emitOffsetExpr(item, idRef.subscripts()) + ";");
+            line(
+                indent,
+                "byte[] "
+                    + arrVar
+                    + " = CblInterop.sliceBytes("
+                    + item.recordBuffer().javaFieldName()
+                    + ", "
+                    + offVar
+                    + ", "
+                    + item.byteLength()
+                    + ");");
+            copyBackStmts.add(
+                "CblInterop.copyBackBytes("
+                    + arrVar
+                    + ", "
+                    + item.recordBuffer().javaFieldName()
+                    + ", "
+                    + offVar
+                    + ", "
+                    + item.byteLength()
+                    + ");");
+          } else {
+            line(
+                indent,
+                "byte[] " + arrVar + " = CblInterop.stringToBytes(" + emitRead(idRef) + ");");
+            useImport(IMPORT_CBL_DATA);
+            copyBackStmts.add(
+                emitWriteStmt(
+                    idRef,
+                    "CblData.fixAlpha(CblInterop.bytesToString("
+                        + arrVar
+                        + "), "
+                        + item.length()
+                        + ")"));
+          }
+          argExprs.add(arrVar);
+        } else {
+          argExprs.add(emitInvokeArgExpr(rArg));
+        }
+      }
+
+      String joinedArgs = String.join(", ", argExprs);
+      String callExpr =
+          switch (resolved.kind()) {
+            case CONSTRUCTOR -> "new " + resolved.ownerJavaTypeName() + "(" + joinedArgs + ")";
+            case STATIC_METHOD ->
+                resolved.ownerJavaTypeName() + "." + resolved.methodName() + "(" + joinedArgs + ")";
+            case INSTANCE_METHOD ->
+                emitRead(stmt.target()) + "." + resolved.methodName() + "(" + joinedArgs + ")";
+          };
+
+      if (stmt.returningTarget() != null) {
+        String retVar = nextTemp();
+        line(indent, resolved.returnJavaTypeName() + " " + retVar + " = " + callExpr + ";");
+        for (String cb : copyBackStmts) {
+          line(indent, cb);
+        }
+        emitInvokeReturnAssign(stmt.returningTarget(), resolved, retVar, indent);
+      } else {
+        line(indent, callExpr + ";");
+        for (String cb : copyBackStmts) {
+          line(indent, cb);
+        }
+      }
+    }
+
+    private String emitInvokeArgExpr(ResolvedInvoke.ResolvedInvokeArg rArg) {
+      Operand op = rArg.astArg().operand();
+      return switch (rArg.marshalKind()) {
+        case VOID -> throw new IllegalStateException("VOID argument marshalKind");
+        case NULL -> "((" + rArg.targetJavaTypeName() + ") null)";
+        case OBJECT_REF -> emitRead((IdentifierRef) op);
+        case STRING, CHAR_SEQUENCE -> emitOperandAsString(op);
+        case BYTES_FROM_GROUP -> {
+          useImport(IMPORT_CBL_INTEROP);
+          IdentifierRef idRef = (IdentifierRef) op;
+          ResolvedDataItem item = resolve(idRef);
+          if (item.isBufferBacked()) {
+            yield "CblInterop.sliceBytes("
+                + item.recordBuffer().javaFieldName()
+                + ", "
+                + emitOffsetExpr(item, idRef.subscripts())
+                + ", "
+                + item.byteLength()
+                + ")";
+          }
+          yield "CblInterop.stringToBytes(" + emitRead(idRef) + ")";
+        }
+        case BYTES_FROM_ALPHA -> {
+          useImport(IMPORT_CBL_INTEROP);
+          yield "CblInterop.stringToBytes(" + emitOperandAsString(op) + ")";
+        }
+        case BYTE -> "((byte) (" + emitOperandAsLong(op) + "))";
+        case SHORT -> "((short) (" + emitOperandAsLong(op) + "))";
+        case INT -> "((int) (" + emitOperandAsLong(op) + "))";
+        case LONG -> emitOperandAsLong(op);
+        case BOOLEAN -> {
+          useImport(IMPORT_CBL_INTEROP);
+          if (isOperandBigDecimal(op)) {
+            yield "CblInterop.toBoolean(" + emitOperandAsBigDecimal(op) + ")";
+          }
+          yield "CblInterop.toBoolean(" + emitOperandAsLong(op) + ")";
+        }
+        case FLOAT -> "((float) (" + emitOperandAsDouble(op) + "))";
+        case DOUBLE -> emitOperandAsDouble(op);
+        case BIG_DECIMAL -> emitOperandAsBigDecimal(op);
+      };
+    }
+
+    private boolean isOperandBigDecimal(Operand op) {
+      if (op instanceof IdentifierRef ref && !ref.hasRefMod()) {
+        ResolvedRef resolved = resolveRef(ref);
+        return resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+            && item.javaType() == JavaTypeKind.BIG_DECIMAL;
+      }
+      return false;
+    }
+
+    private String emitOperandAsString(Operand op) {
+      return switch (op) {
+        case IdentifierRef ref -> emitRead(ref);
+        case StringLiteral str -> CodegenHelpers.escapeJavaString(str.value());
+        case FigurativeLiteral fig -> emitFigurativeSingleChar(fig);
+        case FunctionCall fn -> emitAlphaFunctionCall(fn);
+        case NumericLiteral num -> CodegenHelpers.escapeJavaString(num.raw());
+      };
+    }
+
+    private String emitOperandAsLong(Operand op) {
+      String exact = tryEmitExactLong(new OperandExpr(op, op.span()));
+      if (exact != null) {
+        return exact;
+      }
+      if (op instanceof IdentifierRef ref && !ref.hasRefMod()) {
+        ResolvedDataItem item = resolve(ref);
+        if (item.javaType() == JavaTypeKind.BIG_DECIMAL) {
+          return emitRead(ref) + ".longValue()";
+        }
+        if (item.isFloatingPoint()) {
+          return "((long) (" + emitRead(ref) + "))";
+        }
+      }
+      return emitBigDecimalExpr(new OperandExpr(op, op.span())) + ".longValue()";
+    }
+
+    private String emitOperandAsDouble(Operand op) {
+      return emitDoubleExpr(new OperandExpr(op, op.span()));
+    }
+
+    private String emitOperandAsBigDecimal(Operand op) {
+      return emitBigDecimalExpr(new OperandExpr(op, op.span()));
+    }
+
+    private void emitInvokeReturnAssign(
+        IdentifierRef targetRef, ResolvedInvoke resolved, String retVar, int indent) {
+      ResolvedDataItem target = resolve(targetRef);
+      if (target.isObjectRef()) {
+        line(indent, emitWriteStmt(targetRef, retVar));
+        return;
+      }
+      if (target.isGroup() || target.isString()) {
+        String strExpr =
+            switch (resolved.returnMarshalKind()) {
+              case STRING -> "(" + retVar + " == null ? \"\" : " + retVar + ")";
+              case CHAR_SEQUENCE -> {
+                useImport(IMPORT_CBL_INTEROP);
+                yield "CblInterop.toStringOrEmpty(" + retVar + ")";
+              }
+              case BYTES_FROM_GROUP, BYTES_FROM_ALPHA -> {
+                useImport(IMPORT_CBL_INTEROP);
+                yield "CblInterop.bytesToString(" + retVar + ")";
+              }
+              default -> throw new IllegalStateException("Unexpected string return marshal");
+            };
+        if (target.isGroup()
+            && resolved.returnMarshalKind() == ResolvedInvoke.MarshalKind.BYTES_FROM_GROUP
+            && target.isBufferBacked()) {
+          useImport(IMPORT_CBL_INTEROP);
+          line(
+              indent,
+              "CblInterop.copyBackBytes("
+                  + retVar
+                  + ", "
+                  + target.recordBuffer().javaFieldName()
+                  + ", "
+                  + emitOffsetExpr(target, targetRef.subscripts())
+                  + ", "
+                  + target.byteLength()
+                  + ");");
+          return;
+        }
+        useImport(IMPORT_CBL_DATA);
+        String fixed =
+            target.isJustifiedRight()
+                ? "CblData.fixAlphaRight(" + strExpr + ", " + target.length() + ")"
+                : "CblData.fixAlpha(" + strExpr + ", " + target.length() + ")";
+        line(indent, emitWriteStmt(targetRef, fixed));
+        return;
+      }
+
+      // Numeric or USAGE INDEX target
+      boolean boxed = resolved.returnBoxed();
+      switch (resolved.returnMarshalKind()) {
+        case BOOLEAN -> {
+          useImport(IMPORT_CBL_INTEROP);
+          String longVal = "CblInterop.fromBoolean(" + retVar + ")";
+          assignNumericFromLong(targetRef, target, longVal, indent);
+        }
+        case BYTE, SHORT, INT, LONG -> {
+          String longVal;
+          if (boxed) {
+            useImport(IMPORT_CBL_INTEROP);
+            longVal = "CblInterop.unboxLong(" + retVar + ")";
+          } else {
+            longVal =
+                resolved.returnMarshalKind() == ResolvedInvoke.MarshalKind.LONG
+                    ? retVar
+                    : "((long) " + retVar + ")";
+          }
+          assignNumericFromLong(targetRef, target, longVal, indent);
+        }
+        case FLOAT, DOUBLE -> {
+          String dblVal;
+          if (boxed) {
+            useImport(IMPORT_CBL_INTEROP);
+            dblVal =
+                resolved.returnMarshalKind() == ResolvedInvoke.MarshalKind.FLOAT
+                    ? "((double) CblInterop.unboxFloat(" + retVar + "))"
+                    : "CblInterop.unboxDouble(" + retVar + ")";
+          } else {
+            dblVal =
+                resolved.returnMarshalKind() == ResolvedInvoke.MarshalKind.DOUBLE
+                    ? retVar
+                    : "((double) " + retVar + ")";
+          }
+          if (target.javaType() == JavaTypeKind.FLOAT) {
+            line(indent, emitWriteStmt(targetRef, "((float) (" + dblVal + "))"));
+          } else if (target.javaType() == JavaTypeKind.DOUBLE) {
+            line(indent, emitWriteStmt(targetRef, dblVal));
+          } else {
+            useImport(IMPORT_BIG_DECIMAL);
+            assignFromBigDecimal(
+                targetRef,
+                target,
+                "BigDecimal.valueOf(" + dblVal + ")",
+                false,
+                null,
+                false,
+                indent);
+          }
+        }
+        case BIG_DECIMAL -> {
+          useImport(IMPORT_CBL_INTEROP);
+          useImport(IMPORT_BIG_DECIMAL);
+          String decVal = "CblInterop.nonNullDec(" + retVar + ")";
+          assignFromBigDecimal(targetRef, target, decVal, false, null, false, indent);
+        }
+        default -> throw new IllegalStateException("Unexpected numeric return marshal");
+      }
+    }
+
+    private void assignNumericFromLong(
+        IdentifierRef targetRef, ResolvedDataItem target, String longExpr, int indent) {
+      if (target.isUsageIndex()) {
+        line(indent, emitWriteStmt(targetRef, "((int) (" + longExpr + "))"));
+        return;
+      }
+      if (target.javaType() == JavaTypeKind.LONG) {
+        useImport(IMPORT_CBL_DATA);
+        if (target.isComp5()) {
+          line(
+              indent,
+              emitWriteStmt(
+                  targetRef,
+                  "CblData.fixComp5Long("
+                      + longExpr
+                      + ", "
+                      + target.comp5ByteWidth()
+                      + ", "
+                      + target.signed()
+                      + ")"));
+        } else {
+          long mod = CodegenHelpers.pow10Long(target.integerDigits());
+          line(
+              indent,
+              emitWriteStmt(
+                  targetRef,
+                  "CblData.fixLong(" + longExpr + ", " + mod + "L, " + target.signed() + ")"));
+        }
+      } else if (target.javaType() == JavaTypeKind.FLOAT) {
+        line(indent, emitWriteStmt(targetRef, "((float) (" + longExpr + "))"));
+      } else if (target.javaType() == JavaTypeKind.DOUBLE) {
+        line(indent, emitWriteStmt(targetRef, "((double) (" + longExpr + "))"));
+      } else {
+        useImport(IMPORT_BIG_DECIMAL);
+        assignFromBigDecimal(
+            targetRef, target, "BigDecimal.valueOf(" + longExpr + ")", false, null, false, indent);
+      }
     }
 
     // --- File I/O statements ---
@@ -2274,6 +2719,10 @@ public final class JavaCodeGenerator {
             scanStatementsForExitPerform(unstr.onOverflow(), flags);
             scanStatementsForExitPerform(unstr.notOnOverflow(), flags);
           }
+          case InvokeStmt inv -> {
+            scanStatementsForExitPerform(inv.onException(), flags);
+            scanStatementsForExitPerform(inv.notOnException(), flags);
+          }
           // Do NOT descend into nested inline PERFORMs: their EXIT PERFORM targets themselves.
           default -> {}
         }
@@ -2982,7 +3431,7 @@ public final class JavaCodeGenerator {
                   + item.fractionalDigits()
                   + ")";
             }
-            case FLOAT, DOUBLE -> "String.valueOf(" + readExpr + ")";
+            case FLOAT, DOUBLE, OBJECT_REF -> "String.valueOf(" + readExpr + ")";
           };
         }
         case StringLiteral str -> CodegenHelpers.escapeJavaString(str.value());
@@ -3223,7 +3672,7 @@ public final class JavaCodeGenerator {
               + src.integerDigits()
               + ")";
         }
-        case FLOAT, DOUBLE -> "String.valueOf(" + srcNativeExpr + ")";
+        case FLOAT, DOUBLE, OBJECT_REF -> "String.valueOf(" + srcNativeExpr + ")";
       };
     }
 
@@ -3341,7 +3790,7 @@ public final class JavaCodeGenerator {
                     + dst.isBlankWhenZero()
                     + ")";
               }
-              case STRING, INT ->
+              case STRING, INT, OBJECT_REF ->
                   throw new IllegalArgumentException(
                       "Cannot MOVE non-numeric item to numeric-edited target: " + dst.cobolName());
             };
@@ -3431,9 +3880,10 @@ public final class JavaCodeGenerator {
               }
               line(indent, emitWriteStmtAtOffset(dst, dstOff, alpha));
             }
-            case FLOAT, DOUBLE, INT ->
+            case FLOAT, DOUBLE, INT, OBJECT_REF ->
                 throw new IllegalArgumentException(
-                    "Cannot MOVE floating-point/index item to string target: " + dst.cobolName());
+                    "Cannot MOVE floating-point/index/object item to string target: "
+                        + dst.cobolName());
           }
         }
         case LONG -> {
@@ -3468,9 +3918,10 @@ public final class JavaCodeGenerator {
                           + ", "
                           + dst.signed()
                           + ", false)";
-                  case STRING, INT ->
+                  case STRING, INT, OBJECT_REF ->
                       throw new IllegalArgumentException(
-                          "Cannot MOVE string/index item to COMP-5 target: " + dst.cobolName());
+                          "Cannot MOVE string/index/object item to COMP-5 target: "
+                              + dst.cobolName());
                 };
             line(indent, emitWriteStmtAtOffset(dst, dstOff, expr));
             return;
@@ -3519,9 +3970,10 @@ public final class JavaCodeGenerator {
                           + ", "
                           + dst.signed()
                           + ", false).longValue()";
-                  case STRING, INT ->
+                  case STRING, INT, OBJECT_REF ->
                       throw new IllegalArgumentException(
-                          "Cannot MOVE string/index item to LONG target: " + dst.cobolName());
+                          "Cannot MOVE string/index/object item to LONG target: "
+                              + dst.cobolName());
                 };
             line(indent, emitWriteStmtAtOffset(dst, dstOff, expr));
             return;
@@ -3582,9 +4034,9 @@ public final class JavaCodeGenerator {
                           + dst.signed()
                           + ")"));
             }
-            case STRING, INT ->
+            case STRING, INT, OBJECT_REF ->
                 throw new IllegalArgumentException(
-                    "Cannot MOVE string/index item to LONG target: " + dst.cobolName());
+                    "Cannot MOVE string/index/object item to LONG target: " + dst.cobolName());
           }
         }
         case BIG_DECIMAL -> {
@@ -3597,9 +4049,9 @@ public final class JavaCodeGenerator {
                   case BIG_DECIMAL -> srcExpr;
                   case FLOAT -> "CblData.floatToDec(" + srcExpr + ")";
                   case DOUBLE -> "CblData.doubleToDec(" + srcExpr + ")";
-                  case STRING, INT ->
+                  case STRING, INT, OBJECT_REF ->
                       throw new IllegalArgumentException(
-                          "Cannot MOVE string/index item to BIG_DECIMAL target: "
+                          "Cannot MOVE string/index/object item to BIG_DECIMAL target: "
                               + dst.cobolName());
                 };
             line(
@@ -4975,7 +5427,7 @@ public final class JavaCodeGenerator {
             useImport(IMPORT_CBL_DATA);
             yield "CblData.checkDouble((" + bdExpr + ").doubleValue())";
           }
-          case STRING, INT ->
+          case STRING, INT, OBJECT_REF ->
               throw new IllegalArgumentException(
                   "Cannot assign numeric result to target: " + target.cobolName());
         };
@@ -5040,7 +5492,7 @@ public final class JavaCodeGenerator {
         }
         case FLOAT -> "(" + bdExpr + ").floatValue() + 0.0f";
         case DOUBLE -> "(" + bdExpr + ").doubleValue() + 0.0d";
-        case STRING, INT ->
+        case STRING, INT, OBJECT_REF ->
             throw new IllegalArgumentException(
                 "Cannot assign numeric result to target: " + target.cobolName());
       };
@@ -5100,7 +5552,7 @@ public final class JavaCodeGenerator {
             useImport(IMPORT_CBL_DATA);
             yield "CblData.checkDouble(" + dblExpr + ")";
           }
-          case STRING, INT ->
+          case STRING, INT, OBJECT_REF ->
               throw new IllegalArgumentException(
                   "Cannot assign numeric result to target: " + target.cobolName());
         };
@@ -5146,7 +5598,7 @@ public final class JavaCodeGenerator {
         }
         case FLOAT -> "(float) (" + dblExpr + ") + 0.0f";
         case DOUBLE -> "(" + dblExpr + ") + 0.0d";
-        case STRING, INT ->
+        case STRING, INT, OBJECT_REF ->
             throw new IllegalArgumentException(
                 "Cannot assign numeric result to target: " + target.cobolName());
       };
@@ -5357,6 +5809,22 @@ public final class JavaCodeGenerator {
           }
         }
         case SetStmt.ToValue toValue -> {
+          boolean isObjSet =
+              (toValue.value() instanceof FigurativeLiteral fig
+                      && fig.kind() == FigurativeKind.NULL)
+                  || (toValue.value() instanceof IdentifierRef idRef
+                      && resolveRef(idRef) instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+                      && item.isObjectRef());
+          if (isObjSet) {
+            String srcExpr =
+                toValue.value() instanceof FigurativeLiteral
+                    ? "null"
+                    : emitRead((IdentifierRef) toValue.value());
+            for (IdentifierRef target : toValue.targets()) {
+              line(indent, emitWriteStmt(target, srcExpr));
+            }
+            break;
+          }
           String srcLong = emitIntegerOperandAsLong(toValue.value());
           if (toValue.targets().size() > 1) {
             String tmp = nextTemp();
@@ -5485,7 +5953,7 @@ public final class JavaCodeGenerator {
         int indent,
         int loopDepth) {
       if (!item.isGroup()) {
-        if (item.isUsageIndex()) {
+        if (item.isUsageIndex() || item.isObjectRef()) {
           return;
         }
         ReplacingSnapshot snap = replacing.get(item.category());
@@ -5653,7 +6121,7 @@ public final class JavaCodeGenerator {
         case LONG, INT, FLOAT -> "((double) " + read + ")";
         case BIG_DECIMAL -> read + ".doubleValue()";
         case DOUBLE -> read;
-        case STRING ->
+        case STRING, OBJECT_REF ->
             throw new IllegalArgumentException(
                 "Expected numeric item for double expression: " + item.cobolName());
       };
@@ -6079,7 +6547,11 @@ public final class JavaCodeGenerator {
       String opSym = opSymbol(cmp.op());
       String result;
 
-      if (isNumericOrZero(left) && isNumericOrZero(right)) {
+      if (isObjectRefOrNull(left) || isObjectRefOrNull(right)) {
+        String leftRef = emitObjectRefCompareOperand(left);
+        String rightRef = emitObjectRefCompareOperand(right);
+        result = "(" + leftRef + " == " + rightRef + ")";
+      } else if (isNumericOrZero(left) && isNumericOrZero(right)) {
         if (exprContainsFloatingPoint(left) || exprContainsFloatingPoint(right)) {
           // Use Java relational ops (never Double.compare) so -0.0 == 0.0 is true.
           result = "(" + emitDoubleExpr(left) + " " + opSym + " " + emitDoubleExpr(right) + ")";
@@ -6110,6 +6582,32 @@ public final class JavaCodeGenerator {
       }
 
       return cmp.negated() ? "!" + result : result;
+    }
+
+    private boolean isObjectRefOrNull(Expr expr) {
+      if (!(expr instanceof OperandExpr opExpr)) {
+        return false;
+      }
+      return switch (opExpr.operand()) {
+        case FigurativeLiteral fig -> fig.kind() == FigurativeKind.NULL;
+        case IdentifierRef ref -> {
+          if (ref.hasRefMod()) {
+            yield false;
+          }
+          ResolvedRef resolved = resolveRef(ref);
+          yield resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+              && item.isObjectRef();
+        }
+        default -> false;
+      };
+    }
+
+    private String emitObjectRefCompareOperand(Expr expr) {
+      Operand op = ((OperandExpr) expr).operand();
+      if (op instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL) {
+        return "null";
+      }
+      return emitRead((IdentifierRef) op);
     }
 
     private boolean isNumericOrZero(Expr expr) {

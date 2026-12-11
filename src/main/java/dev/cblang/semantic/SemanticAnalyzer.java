@@ -33,6 +33,7 @@ import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
 import dev.cblang.ast.InitializeStmt;
 import dev.cblang.ast.InspectStmt;
+import dev.cblang.ast.InvokeStmt;
 import dev.cblang.ast.Literal;
 import dev.cblang.ast.LogicalCondition;
 import dev.cblang.ast.LogicalOp;
@@ -52,6 +53,7 @@ import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.ProcedureSection;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.ReadStmt;
+import dev.cblang.ast.RepositoryEntry;
 import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.SearchStmt;
 import dev.cblang.ast.SetStmt;
@@ -70,6 +72,8 @@ import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.semantic.DataLayoutCalculator.BuildNode;
 import dev.cblang.semantic.DataLayoutCalculator.FdBuildGroup;
 import dev.cblang.semantic.DataLayoutCalculator.FdLayoutResult;
+import java.lang.reflect.Modifier;
+import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -82,7 +86,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 public final class SemanticAnalyzer {
   private static final int MAX_NUMERIC_PIC_DIGITS = 1_000;
@@ -95,12 +101,18 @@ public final class SemanticAnalyzer {
     STRING_LITERAL,
     ZERO_FIGURATIVE,
     SPACE_FIGURATIVE,
+    OBJECT_REF,
+    NULL_FIGURATIVE,
     UNKNOWN
   }
 
   private final SymbolTable symbols;
   private final Set<String> invalidSymbols;
   private final Set<String> invalidFiles;
+  private final Map<String, ResolvedClass> resolvedClasses;
+  private final Map<String, Class<?>> loadedClasses;
+  private final Set<String> invalidRepositoryAliases;
+  private final Supplier<ClasspathResolver> resolverSupplier;
   private final DiagnosticBag diagnostics;
   private FileTable files = FileTable.empty();
   private final Map<IdentifierRef, ResolvedRef> resolvedRefs = new IdentityHashMap<>();
@@ -110,6 +122,7 @@ public final class SemanticAnalyzer {
       new IdentityHashMap<>();
   private final Map<SearchStmt, AnalyzedProgram.ResolvedSearch> resolvedSearches =
       new IdentityHashMap<>();
+  private final Map<InvokeStmt, ResolvedInvoke> resolvedInvokes = new IdentityHashMap<>();
   private final Map<String, ProcedureTable.ResolvedSection> sectionsByKey = new HashMap<>();
   private final Map<Integer, Map<String, ProcedureTable.ResolvedProcedure>> paragraphsBySection =
       new HashMap<>();
@@ -122,171 +135,281 @@ public final class SemanticAnalyzer {
   private boolean hasGoTo;
   private boolean hasStopRun;
   private boolean hasExitSection;
+  private boolean usesExceptionObject;
 
   private SemanticAnalyzer(
       SymbolTable symbols,
       Set<String> invalidSymbols,
       Set<String> invalidFiles,
+      Map<String, ResolvedClass> resolvedClasses,
+      Map<String, Class<?>> loadedClasses,
+      Set<String> invalidRepositoryAliases,
+      Supplier<ClasspathResolver> resolverSupplier,
       DiagnosticBag diagnostics) {
     this.symbols = symbols;
     this.invalidSymbols = invalidSymbols;
     this.invalidFiles = invalidFiles;
+    this.resolvedClasses = resolvedClasses;
+    this.loadedClasses = loadedClasses;
+    this.invalidRepositoryAliases = invalidRepositoryAliases;
+    this.resolverSupplier = resolverSupplier;
     this.diagnostics = diagnostics;
   }
 
   public static AnalyzedProgram analyze(Program program, DiagnosticBag diagnostics) {
+    return analyze(program, diagnostics, List.of());
+  }
+
+  public static AnalyzedProgram analyze(
+      Program program, DiagnosticBag diagnostics, List<Path> extraClasspath) {
     Objects.requireNonNull(program, "program");
     Objects.requireNonNull(diagnostics, "diagnostics");
+    Objects.requireNonNull(extraClasspath, "extraClasspath");
 
-    String javaClassName;
-    if (program.programId().isBlank()) {
-      diagnostics.error(program.programIdSpan(), "PROGRAM-ID must not be blank");
-      javaClassName = "CobolProgram";
-    } else {
-      javaClassName = NamingUtil.toPascalCaseClassName(program.programId());
-    }
-
-    Set<String> invalidSymbols = new HashSet<>();
-    Set<String> invalidFiles = new HashSet<>();
-    Set<String> usedJavaFieldNames = new HashSet<>();
-
-    // Stage 1a: 1-to-1 SELECT <-> FD matching.
-    Map<String, FileControlEntry> selectsByKey = new LinkedHashMap<>();
-    for (FileControlEntry entry : program.fileControls()) {
-      String key = NamingUtil.canonicalCobolKey(entry.fileName());
-      if (selectsByKey.containsKey(key)) {
-        diagnostics.error(
-            entry.fileNameSpan(), "Duplicate SELECT for file '" + entry.fileName() + "'");
-      } else {
-        selectsByKey.put(key, entry);
-      }
-    }
-
-    Map<String, FileDescription> fdsByKey = new LinkedHashMap<>();
-    for (FileDescription fd : program.fileDescriptions()) {
-      String key = NamingUtil.canonicalCobolKey(fd.fileName());
-      if (fdsByKey.containsKey(key)) {
-        diagnostics.error(fd.fileNameSpan(), "Duplicate FD for file '" + fd.fileName() + "'");
-        recordItemNamesAsInvalid(fd.records(), invalidSymbols);
-      } else {
-        fdsByKey.put(key, fd);
-      }
-    }
-
-    for (Map.Entry<String, FileControlEntry> e : selectsByKey.entrySet()) {
-      if (!fdsByKey.containsKey(e.getKey())) {
-        FileControlEntry entry = e.getValue();
-        diagnostics.error(
-            entry.fileNameSpan(),
-            "SELECT file '" + entry.fileName() + "' has no matching FD in FILE SECTION");
-        invalidFiles.add(e.getKey());
-      }
-    }
-
-    for (Map.Entry<String, FileDescription> e : fdsByKey.entrySet()) {
-      if (!selectsByKey.containsKey(e.getKey())) {
-        FileDescription fd = e.getValue();
-        diagnostics.error(
-            fd.fileNameSpan(), "FD '" + fd.fileName() + "' has no matching SELECT in FILE-CONTROL");
-        invalidFiles.add(e.getKey());
-        recordItemNamesAsInvalid(fd.records(), invalidSymbols);
-      }
-    }
-
-    // Stage 1b: Stack-based hierarchy construction, level validation, and USAGE inheritance.
-    Set<String> rootSiblingKeys = new HashSet<>();
-    List<BuildNode> roots =
-        buildHierarchy(
-            program.workingStorage(), false, rootSiblingKeys, invalidSymbols, diagnostics);
-    validateTreeNodes(roots, Usage.DISPLAY, invalidSymbols, diagnostics);
-
-    List<FdBuildGroup> fdGroups = new ArrayList<>();
-    for (Map.Entry<String, FileControlEntry> e : selectsByKey.entrySet()) {
-      String key = e.getKey();
-      FileDescription fd = fdsByKey.get(key);
-      if (fd == null) {
-        continue;
-      }
-      List<BuildNode> fdRoots =
-          buildHierarchy(fd.records(), true, rootSiblingKeys, invalidSymbols, diagnostics);
-      if (fdRoots.isEmpty()) {
-        diagnostics.error(
-            fd.fileNameSpan(),
-            "FD '" + fd.fileName() + "' must contain at least one level 01 record description");
-        invalidFiles.add(key);
-        continue;
-      }
-      for (BuildNode fdRoot : fdRoots) {
-        if (fdRoot.ast.redefinesTarget() != null) {
-          diagnostics.error(
-              fdRoot.ast.span(),
-              "REDEFINES clause is not allowed on level 01 record '"
-                  + fdRoot.ast.displayName()
-                  + "' in FILE SECTION; multiple 01 records under the same FD implicitly share the"
-                  + " record buffer");
-          fdRoot.valid = false;
-          if (!fdRoot.ast.filler() && fdRoot.ast.name() != null) {
-            invalidSymbols.add(NamingUtil.canonicalCobolKey(fdRoot.ast.name()));
+    ClasspathResolver[] resolverHolder = new ClasspathResolver[1];
+    Supplier<ClasspathResolver> resolverSupplier =
+        () -> {
+          if (resolverHolder[0] == null) {
+            resolverHolder[0] = ClasspathResolver.create(extraClasspath);
           }
+          return resolverHolder[0];
+        };
+
+    try {
+      String javaClassName;
+      if (program.programId().isBlank()) {
+        diagnostics.error(program.programIdSpan(), "PROGRAM-ID must not be blank");
+        javaClassName = "CobolProgram";
+      } else {
+        javaClassName = NamingUtil.toPascalCaseClassName(program.programId());
+      }
+
+      Set<String> invalidSymbols = new HashSet<>();
+      Set<String> invalidFiles = new HashSet<>();
+      Set<String> usedJavaFieldNames = new HashSet<>();
+
+      // Stage 0: Resolve REPOSITORY class entries via isolated ClasspathResolver.
+      Map<String, ResolvedClass> resolvedClasses = new LinkedHashMap<>();
+      Map<String, Class<?>> loadedClasses = new HashMap<>();
+      Set<String> invalidRepositoryAliases = new HashSet<>();
+      if (!program.repositoryEntries().isEmpty()) {
+        ClasspathResolver resolver = resolverSupplier.get();
+        for (RepositoryEntry entry : program.repositoryEntries()) {
+          String aliasKey = NamingUtil.canonicalCobolKey(entry.alias());
+          if (resolvedClasses.containsKey(aliasKey)
+              || invalidRepositoryAliases.contains(aliasKey)) {
+            diagnostics.error(
+                entry.aliasSpan(), "Duplicate REPOSITORY class alias '" + entry.alias() + "'");
+            continue;
+          }
+          Optional<Class<?>> resolved = resolver.resolveClass(entry.className());
+          if (resolved.isEmpty()) {
+            diagnostics.error(
+                entry.classNameSpan(),
+                "Class '"
+                    + entry.className()
+                    + "' in REPOSITORY entry '"
+                    + entry.alias()
+                    + "' could not be found on the classpath");
+            invalidRepositoryAliases.add(aliasKey);
+            continue;
+          }
+          Class<?> cls = resolved.get();
+          if (!ClasspathResolver.isPubliclyAccessible(cls)) {
+            diagnostics.error(
+                entry.classNameSpan(),
+                "Class '"
+                    + entry.className()
+                    + "' in REPOSITORY entry '"
+                    + entry.alias()
+                    + "' is not publicly accessible");
+            invalidRepositoryAliases.add(aliasKey);
+            continue;
+          }
+          resolvedClasses.put(
+              aliasKey,
+              new ResolvedClass(
+                  entry.alias(),
+                  cls.getName(),
+                  ClasspathResolver.javaSourceTypeName(cls),
+                  cls.getTypeParameters().length > 0,
+                  cls.isInterface(),
+                  Modifier.isAbstract(cls.getModifiers())));
+          loadedClasses.put(aliasKey, cls);
         }
       }
-      validateTreeNodes(fdRoots, Usage.DISPLAY, invalidSymbols, diagnostics);
-      fdGroups.add(new FdBuildGroup(fd.fileName(), fdRoots));
-    }
 
-    // Stage 2: Hybrid storage classification, byte layout, REDEFINES, OCCURS, and INDEXED BY.
-    DataLayoutCalculator.LayoutResult layout =
-        DataLayoutCalculator.compute(
-            roots, fdGroups, usedJavaFieldNames, invalidSymbols, diagnostics);
+      // Stage 1a: 1-to-1 SELECT <-> FD matching.
+      Map<String, FileControlEntry> selectsByKey = new LinkedHashMap<>();
+      for (FileControlEntry entry : program.fileControls()) {
+        String key = NamingUtil.canonicalCobolKey(entry.fileName());
+        if (selectsByKey.containsKey(key)) {
+          diagnostics.error(
+              entry.fileNameSpan(), "Duplicate SELECT for file '" + entry.fileName() + "'");
+        } else {
+          selectsByKey.put(key, entry);
+        }
+      }
 
-    // Stage 3: Build hierarchical SymbolTable, validate VALUE/88s, ODOs, and FileTable.
-    SymbolTable symbols =
-        layout.allItems().isEmpty()
-            ? SymbolTable.empty()
-            : new SymbolTable(
-                layout.allItems(),
-                layout.rootItems(),
-                layout.recordBuffers(),
-                layout.conditionNames(),
-                layout.indexNames());
+      Map<String, FileDescription> fdsByKey = new LinkedHashMap<>();
+      for (FileDescription fd : program.fileDescriptions()) {
+        String key = NamingUtil.canonicalCobolKey(fd.fileName());
+        if (fdsByKey.containsKey(key)) {
+          diagnostics.error(fd.fileNameSpan(), "Duplicate FD for file '" + fd.fileName() + "'");
+          recordItemNamesAsInvalid(fd.records(), invalidSymbols);
+        } else {
+          fdsByKey.put(key, fd);
+        }
+      }
 
-    validateIndexNameCollisions(layout, diagnostics);
-    validateAllInitialValues(layout.allItems(), layout.fdBuffers(), diagnostics);
-    validateAllConditionValues(layout.conditionNames(), diagnostics);
+      for (Map.Entry<String, FileControlEntry> e : selectsByKey.entrySet()) {
+        if (!fdsByKey.containsKey(e.getKey())) {
+          FileControlEntry entry = e.getValue();
+          diagnostics.error(
+              entry.fileNameSpan(),
+              "SELECT file '" + entry.fileName() + "' has no matching FD in FILE SECTION");
+          invalidFiles.add(e.getKey());
+        }
+      }
 
-    SemanticAnalyzer analyzer =
-        new SemanticAnalyzer(symbols, invalidSymbols, invalidFiles, diagnostics);
-    analyzer.resolveOdoDimensions(layout.allItems());
-    analyzer.resolveOccursKeys(layout.allItems());
-    FileTable fileTable = analyzer.buildFileTable(selectsByKey, layout, usedJavaFieldNames);
-    analyzer.files = fileTable;
+      for (Map.Entry<String, FileDescription> e : fdsByKey.entrySet()) {
+        if (!selectsByKey.containsKey(e.getKey())) {
+          FileDescription fd = e.getValue();
+          diagnostics.error(
+              fd.fileNameSpan(),
+              "FD '" + fd.fileName() + "' has no matching SELECT in FILE-CONTROL");
+          invalidFiles.add(e.getKey());
+          recordItemNamesAsInvalid(fd.records(), invalidSymbols);
+        }
+      }
 
-    // Stage 4: Build procedure table (if paragraphs/sections exist) and analyze statements.
-    if (!program.hasProcedures()) {
-      analyzer.analyzeStatements(program.statements());
+      // Stage 1b: Stack-based hierarchy construction, level validation, and USAGE inheritance.
+      Set<String> rootSiblingKeys = new HashSet<>();
+      List<BuildNode> roots =
+          buildHierarchy(
+              program.workingStorage(), false, rootSiblingKeys, invalidSymbols, diagnostics);
+      validateTreeNodes(
+          roots,
+          Usage.DISPLAY,
+          false,
+          resolvedClasses,
+          invalidRepositoryAliases,
+          invalidSymbols,
+          diagnostics);
+
+      List<FdBuildGroup> fdGroups = new ArrayList<>();
+      for (Map.Entry<String, FileControlEntry> e : selectsByKey.entrySet()) {
+        String key = e.getKey();
+        FileDescription fd = fdsByKey.get(key);
+        if (fd == null) {
+          continue;
+        }
+        List<BuildNode> fdRoots =
+            buildHierarchy(fd.records(), true, rootSiblingKeys, invalidSymbols, diagnostics);
+        if (fdRoots.isEmpty()) {
+          diagnostics.error(
+              fd.fileNameSpan(),
+              "FD '" + fd.fileName() + "' must contain at least one level 01 record description");
+          invalidFiles.add(key);
+          continue;
+        }
+        for (BuildNode fdRoot : fdRoots) {
+          if (fdRoot.ast.redefinesTarget() != null) {
+            diagnostics.error(
+                fdRoot.ast.span(),
+                "REDEFINES clause is not allowed on level 01 record '"
+                    + fdRoot.ast.displayName()
+                    + "' in FILE SECTION; multiple 01 records under the same FD implicitly share the"
+                    + " record buffer");
+            fdRoot.valid = false;
+            if (!fdRoot.ast.filler() && fdRoot.ast.name() != null) {
+              invalidSymbols.add(NamingUtil.canonicalCobolKey(fdRoot.ast.name()));
+            }
+          }
+        }
+        validateTreeNodes(
+            fdRoots,
+            Usage.DISPLAY,
+            true,
+            resolvedClasses,
+            invalidRepositoryAliases,
+            invalidSymbols,
+            diagnostics);
+        fdGroups.add(new FdBuildGroup(fd.fileName(), fdRoots));
+      }
+
+      // Stage 2: Hybrid storage classification, byte layout, REDEFINES, OCCURS, and INDEXED BY.
+      DataLayoutCalculator.LayoutResult layout =
+          DataLayoutCalculator.compute(
+              roots, fdGroups, usedJavaFieldNames, invalidSymbols, resolvedClasses, diagnostics);
+
+      // Stage 3: Build hierarchical SymbolTable, validate VALUE/88s, ODOs, and FileTable.
+      SymbolTable symbols =
+          layout.allItems().isEmpty()
+              ? SymbolTable.empty()
+              : new SymbolTable(
+                  layout.allItems(),
+                  layout.rootItems(),
+                  layout.recordBuffers(),
+                  layout.conditionNames(),
+                  layout.indexNames());
+
+      validateIndexNameCollisions(layout, diagnostics);
+      validateAllInitialValues(layout.allItems(), layout.fdBuffers(), diagnostics);
+      validateAllConditionValues(layout.conditionNames(), diagnostics);
+
+      SemanticAnalyzer analyzer =
+          new SemanticAnalyzer(
+              symbols,
+              invalidSymbols,
+              invalidFiles,
+              resolvedClasses,
+              loadedClasses,
+              invalidRepositoryAliases,
+              resolverSupplier,
+              diagnostics);
+      analyzer.resolveOdoDimensions(layout.allItems());
+      analyzer.resolveOccursKeys(layout.allItems());
+      FileTable fileTable = analyzer.buildFileTable(selectsByKey, layout, usedJavaFieldNames);
+      analyzer.files = fileTable;
+
+      // Stage 4: Build procedure table (if paragraphs/sections exist) and analyze statements.
+      if (!program.hasProcedures()) {
+        analyzer.analyzeStatements(program.statements());
+        return new AnalyzedProgram(
+            program,
+            javaClassName,
+            symbols,
+            analyzer.resolvedRefs,
+            ProcedureTable.empty(),
+            analyzer.resolvedProcedures,
+            fileTable,
+            analyzer.correspondingPairs,
+            analyzer.resolvedSearches,
+            resolvedClasses,
+            analyzer.resolvedInvokes,
+            analyzer.usesExceptionObject);
+      }
+
+      ProcedureTable procedures = analyzer.buildAndAnalyzeProcedures(program, usedJavaFieldNames);
       return new AnalyzedProgram(
           program,
           javaClassName,
           symbols,
           analyzer.resolvedRefs,
-          ProcedureTable.empty(),
+          procedures,
           analyzer.resolvedProcedures,
           fileTable,
           analyzer.correspondingPairs,
-          analyzer.resolvedSearches);
+          analyzer.resolvedSearches,
+          resolvedClasses,
+          analyzer.resolvedInvokes,
+          analyzer.usesExceptionObject);
+    } finally {
+      if (resolverHolder[0] != null) {
+        resolverHolder[0].close();
+      }
     }
-
-    ProcedureTable procedures = analyzer.buildAndAnalyzeProcedures(program, usedJavaFieldNames);
-    return new AnalyzedProgram(
-        program,
-        javaClassName,
-        symbols,
-        analyzer.resolvedRefs,
-        procedures,
-        analyzer.resolvedProcedures,
-        fileTable,
-        analyzer.correspondingPairs,
-        analyzer.resolvedSearches);
   }
 
   private static void recordItemNamesAsInvalid(List<DataItem> items, Set<String> invalidSymbols) {
@@ -488,6 +611,9 @@ public final class SemanticAnalyzer {
   private static void validateTreeNodes(
       List<BuildNode> nodes,
       Usage inheritedUsage,
+      boolean inFileSection,
+      Map<String, ResolvedClass> resolvedClasses,
+      Set<String> invalidRepositoryAliases,
       Set<String> invalidSymbols,
       DiagnosticBag diagnostics) {
     for (BuildNode node : nodes) {
@@ -509,6 +635,12 @@ public final class SemanticAnalyzer {
 
       if (node.isGroup()) {
         boolean groupOk = true;
+        if (effective == Usage.OBJECT_REFERENCE) {
+          diagnostics.error(
+              item.span(),
+              "Group item '" + item.displayName() + "' cannot have USAGE OBJECT REFERENCE");
+          groupOk = false;
+        }
         if (item.pic() != null) {
           diagnostics.error(
               item.pic().span(),
@@ -537,10 +669,69 @@ public final class SemanticAnalyzer {
           markNodeInvalid(node, invalidSymbols);
           continue;
         }
-        validateTreeNodes(node.children, effective, invalidSymbols, diagnostics);
+        validateTreeNodes(
+            node.children,
+            effective,
+            inFileSection,
+            resolvedClasses,
+            invalidRepositoryAliases,
+            invalidSymbols,
+            diagnostics);
       } else {
         PicClause pic = item.pic();
-        if (effective == Usage.INDEX) {
+        if (effective == Usage.OBJECT_REFERENCE) {
+          if (inFileSection || node.parent != null) {
+            diagnostics.error(
+                item.span(),
+                "USAGE OBJECT REFERENCE item '"
+                    + item.displayName()
+                    + "' must be a level 01 or 77 item in WORKING-STORAGE");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (pic != null) {
+            diagnostics.error(
+                pic.span(),
+                "Data item '"
+                    + item.displayName()
+                    + "' with USAGE OBJECT REFERENCE must not have a PIC clause");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (item.sign() != null
+              || item.justifiedRight()
+              || item.blankWhenZero()
+              || item.occurs() != null
+              || item.redefinesTarget() != null) {
+            diagnostics.error(
+                item.span(),
+                "Data item '"
+                    + item.displayName()
+                    + "' with USAGE OBJECT REFERENCE cannot have SIGN, JUSTIFIED, BLANK WHEN ZERO,"
+                    + " OCCURS, or REDEFINES");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (item.objectClassAlias() != null) {
+            String aliasKey = NamingUtil.canonicalCobolKey(item.objectClassAlias());
+            if (!resolvedClasses.containsKey(aliasKey)
+                && !invalidRepositoryAliases.contains(aliasKey)) {
+              diagnostics.error(
+                  item.objectClassAliasSpan() != null ? item.objectClassAliasSpan() : item.span(),
+                  "Unknown REPOSITORY class alias '"
+                      + item.objectClassAlias()
+                      + "' on USAGE OBJECT REFERENCE item '"
+                      + item.displayName()
+                      + "'");
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
+            if (invalidRepositoryAliases.contains(aliasKey)) {
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
+          }
+        } else if (effective == Usage.INDEX) {
           if (pic != null) {
             diagnostics.error(
                 pic.span(),
@@ -1076,6 +1267,16 @@ public final class SemanticAnalyzer {
           "USAGE INDEX item '" + resolved.cobolName() + "' cannot have a VALUE clause");
       return;
     }
+    if (resolved.isObjectRef()) {
+      if (!(initialValue instanceof FigurativeLiteral fig) || fig.kind() != FigurativeKind.NULL) {
+        diagnostics.error(
+            initialValue.span(),
+            "USAGE OBJECT REFERENCE item '"
+                + resolved.cobolName()
+                + "' can only be initialized with VALUE NULL");
+      }
+      return;
+    }
     if (resolved.isNumeric()) {
       switch (initialValue) {
         case NumericLiteral num -> {
@@ -1125,7 +1326,15 @@ public final class SemanticAnalyzer {
     } else if (resolved.isAlphanumeric() || resolved.isAlphanumericEdited()) {
       switch (initialValue) {
         case StringLiteral str -> {}
-        case FigurativeLiteral fig -> {}
+        case FigurativeLiteral fig -> {
+          if (fig.kind() == FigurativeKind.NULL) {
+            diagnostics.error(
+                fig.span(),
+                "Figurative constant NULL cannot initialize alphanumeric data item '"
+                    + resolved.cobolName()
+                    + "'");
+          }
+        }
         case NumericLiteral num ->
             diagnostics.error(
                 num.span(),
@@ -1347,7 +1556,495 @@ public final class SemanticAnalyzer {
       case UnstringStmt unstringStmt -> analyzeUnstring(unstringStmt);
       case InspectStmt inspectStmt -> analyzeInspect(inspectStmt);
       case SearchStmt searchStmt -> analyzeSearch(searchStmt);
+      case InvokeStmt invokeStmt -> analyzeInvoke(invokeStmt);
     }
+  }
+
+  private Class<?> resolveObjectRefClass(ResolvedDataItem item) {
+    if (item == null || !item.isObjectRef()) {
+      return null;
+    }
+    if (item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
+      return Throwable.class;
+    }
+    String alias = item.ast().objectClassAlias();
+    if (alias == null) {
+      return Object.class;
+    }
+    return loadedClasses.get(NamingUtil.canonicalCobolKey(alias));
+  }
+
+  private void analyzeInvoke(InvokeStmt stmt) {
+    IdentifierRef targetRef = stmt.target();
+    boolean isClassAliasTarget = false;
+    Class<?> ownerClass = null;
+    boolean targetValid = true;
+
+    if (targetRef.qualifiers().isEmpty()
+        && targetRef.subscripts().isEmpty()
+        && !targetRef.hasRefMod()) {
+      String key = NamingUtil.canonicalCobolKey(targetRef.name());
+      if (loadedClasses.containsKey(key)) {
+        isClassAliasTarget = true;
+        ownerClass = loadedClasses.get(key);
+      } else if (invalidRepositoryAliases.contains(key)) {
+        isClassAliasTarget = true;
+        targetValid = false;
+      }
+    }
+
+    if (!isClassAliasTarget) {
+      ResolvedDataItem targetItem = resolveDataItemRead(targetRef, "INVOKE");
+      if (targetItem == null) {
+        targetValid = false;
+      } else if (!targetItem.isObjectRef()) {
+        diagnostics.error(
+            targetRef.span(),
+            "INVOKE target '"
+                + targetItem.cobolName()
+                + "' must be a REPOSITORY class alias or USAGE OBJECT REFERENCE item");
+        targetValid = false;
+      } else {
+        ownerClass = resolveObjectRefClass(targetItem);
+        if (ownerClass == null) {
+          targetValid = false;
+        }
+      }
+    }
+
+    boolean isConstructor = stmt.methodName().equals("NEW");
+    if (isConstructor && !isClassAliasTarget && targetValid) {
+      diagnostics.error(
+          stmt.methodNameSpan(),
+          "Constructor \"NEW\" must be invoked on a REPOSITORY class alias, not an object"
+              + " instance");
+      targetValid = false;
+    }
+
+    // Analyze USING arguments
+    List<ClasspathResolver.CobolArg> cobolArgs = new ArrayList<>(stmt.arguments().size());
+    List<ResolvedDataItem> argDataItems = new ArrayList<>(stmt.arguments().size());
+    boolean argsValid = true;
+    for (InvokeStmt.UsingArg usingArg : stmt.arguments()) {
+      Operand op = usingArg.operand();
+      ResolvedDataItem argItem = null;
+      if (usingArg.mode() == InvokeStmt.PassingMode.BY_REFERENCE) {
+        if (!(op instanceof IdentifierRef ref)) {
+          diagnostics.error(
+              op.span(), "INVOKE USING BY REFERENCE argument must be a mutable data item");
+          argsValid = false;
+          cobolArgs.add(null);
+          argDataItems.add(null);
+          continue;
+        }
+        if (ref.hasRefMod()) {
+          diagnostics.error(
+              ref.span(), "INVOKE USING BY REFERENCE argument cannot use reference modification");
+          argsValid = false;
+          cobolArgs.add(null);
+          argDataItems.add(null);
+          continue;
+        }
+        argItem = resolveDataItemWrite(ref, "INVOKE USING BY REFERENCE");
+        if (argItem == null) {
+          argsValid = false;
+          cobolArgs.add(null);
+          argDataItems.add(null);
+          continue;
+        }
+        if (argItem == SymbolTable.EXCEPTION_OBJECT_ITEM) {
+          diagnostics.error(
+              ref.span(), "Special register EXCEPTION-OBJECT cannot be passed BY REFERENCE");
+          argsValid = false;
+          cobolArgs.add(null);
+          argDataItems.add(null);
+          continue;
+        }
+        cobolArgs.add(classifyDataItemArg(argItem));
+        argDataItems.add(argItem);
+      } else {
+        ClasspathResolver.CobolArg classified = classifyOperandArg(op);
+        if (classified == null) {
+          argsValid = false;
+        }
+        if (op instanceof IdentifierRef ref
+            && !ref.hasRefMod()
+            && resolvedRefs.get(ref) instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+          argItem = item;
+        }
+        cobolArgs.add(classified);
+        argDataItems.add(argItem);
+      }
+    }
+
+    // Resolve RETURNING target (always analyze ref even if call fails)
+    ResolvedDataItem returningItem = null;
+    boolean returningValid = true;
+    if (stmt.returningTarget() != null) {
+      if (stmt.returningTarget().hasRefMod()) {
+        diagnostics.error(
+            stmt.returningTarget().span(),
+            "INVOKE RETURNING target cannot use reference modification");
+        returningValid = false;
+      } else {
+        returningItem = resolveDataItemWrite(stmt.returningTarget(), "INVOKE RETURNING");
+        if (returningItem == null) {
+          returningValid = false;
+        } else if (returningItem == SymbolTable.EXCEPTION_OBJECT_ITEM) {
+          diagnostics.error(
+              stmt.returningTarget().span(), "Special register EXCEPTION-OBJECT is read-only");
+          returningValid = false;
+        }
+      }
+    }
+
+    if (targetValid && argsValid && ownerClass != null && !stmt.methodName().isBlank()) {
+      ClasspathResolver resolver = resolverSupplier.get();
+      ClasspathResolver.ResolveResult res =
+          isConstructor
+              ? resolver.resolveConstructor(ownerClass, cobolArgs)
+              : resolver.resolveMethod(
+                  ownerClass, stmt.methodName(), isClassAliasTarget, cobolArgs);
+      switch (res) {
+        case ClasspathResolver.ResolveResult.NotFound(String reason) ->
+            diagnostics.error(stmt.methodNameSpan(), reason);
+        case ClasspathResolver.ResolveResult.Ambiguous(List<String> sigs) ->
+            diagnostics.error(
+                stmt.methodNameSpan(),
+                "Ambiguous INVOKE call for '"
+                    + stmt.methodName()
+                    + "' on '"
+                    + ClasspathResolver.javaSourceTypeName(ownerClass)
+                    + "'; matching overloads: "
+                    + String.join(", ", sigs));
+        case ClasspathResolver.ResolveResult.Found(
+                java.lang.reflect.Executable exec,
+                boolean usedVarArgs,
+                int fixedParamCount) -> {
+          Class<?>[] paramTypes = exec.getParameterTypes();
+          List<ResolvedInvoke.ResolvedInvokeArg> resolvedArgs =
+              new ArrayList<>(stmt.arguments().size());
+          boolean usesRawTypes = ownerClass.getTypeParameters().length > 0;
+          for (int i = 0; i < stmt.arguments().size(); i++) {
+            InvokeStmt.UsingArg uArg = stmt.arguments().get(i);
+            ClasspathResolver.CobolArg cArg = cobolArgs.get(i);
+            ResolvedDataItem argItem = argDataItems.get(i);
+            Class<?> paramType =
+                usedVarArgs && i >= fixedParamCount
+                    ? paramTypes[fixedParamCount].getComponentType()
+                    : paramTypes[i];
+            if (paramType.getTypeParameters().length > 0) {
+              usesRawTypes = true;
+            }
+            ResolvedInvoke.MarshalKind mk = marshalKindForArg(cArg, paramType);
+            boolean copyBack =
+                uArg.mode() == InvokeStmt.PassingMode.BY_REFERENCE
+                    && paramType == byte[].class
+                    && argItem != null
+                    && (argItem.isGroup() || argItem.isString());
+            resolvedArgs.add(
+                new ResolvedInvoke.ResolvedInvokeArg(
+                    uArg, ClasspathResolver.javaSourceTypeName(paramType), mk, copyBack));
+          }
+
+          Class<?> returnType =
+              isConstructor ? ownerClass : ((java.lang.reflect.Method) exec).getReturnType();
+          if (returnType.getTypeParameters().length > 0) {
+            usesRawTypes = true;
+          }
+          ResolvedInvoke.MarshalKind retMarshal = ResolvedInvoke.MarshalKind.VOID;
+          boolean retBoxed = false;
+          if (stmt.returningTarget() != null && returningValid && returningItem != null) {
+            if (returnType == void.class) {
+              diagnostics.error(
+                  stmt.returningTarget().span(),
+                  "Cannot use RETURNING with void method '" + stmt.methodName() + "'");
+            } else {
+              retMarshal =
+                  validateAndClassifyReturn(
+                      returnType, returningItem, stmt.returningTarget().span());
+              retBoxed = isBoxedReturnType(returnType);
+            }
+          }
+
+          boolean throwsChecked = false;
+          boolean throwsThrowable = false;
+          for (Class<?> exType : exec.getExceptionTypes()) {
+            if (!RuntimeException.class.isAssignableFrom(exType)
+                && !Error.class.isAssignableFrom(exType)) {
+              throwsChecked = true;
+              if (!Exception.class.isAssignableFrom(exType)) {
+                throwsThrowable = true;
+              }
+            }
+          }
+
+          ResolvedInvoke.InvokeKind kind =
+              isConstructor
+                  ? ResolvedInvoke.InvokeKind.CONSTRUCTOR
+                  : (isClassAliasTarget
+                      ? ResolvedInvoke.InvokeKind.STATIC_METHOD
+                      : ResolvedInvoke.InvokeKind.INSTANCE_METHOD);
+          resolvedInvokes.put(
+              stmt,
+              new ResolvedInvoke(
+                  kind,
+                  ClasspathResolver.javaSourceTypeName(ownerClass),
+                  stmt.methodName(),
+                  resolvedArgs,
+                  usedVarArgs,
+                  fixedParamCount,
+                  ClasspathResolver.javaSourceTypeName(returnType),
+                  retMarshal,
+                  retBoxed,
+                  throwsChecked,
+                  throwsThrowable,
+                  usesRawTypes));
+        }
+      }
+    }
+
+    analyzeStatements(stmt.onException());
+    analyzeStatements(stmt.notOnException());
+  }
+
+  private ClasspathResolver.CobolArg classifyOperandArg(Operand op) {
+    return switch (op) {
+      case IdentifierRef ref -> {
+        ResolvedRef resolved = resolveRef(ref);
+        if (resolved == null) {
+          yield null;
+        }
+        if (ref.hasRefMod()) {
+          yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+        }
+        yield switch (resolved) {
+          case ResolvedRef.IndexNameRef ignored ->
+              ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+          case ResolvedRef.ConditionNameRef(ResolvedConditionName cond) -> {
+            diagnostics.error(
+                ref.span(),
+                "Condition name '" + cond.cobolName() + "' cannot be passed as INVOKE argument");
+            yield null;
+          }
+          case ResolvedRef.DataItemRef(ResolvedDataItem item) -> classifyDataItemArg(item);
+        };
+      }
+      case StringLiteral ignored ->
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      case NumericLiteral num -> {
+        if (num.raw().indexOf('.') >= 0) {
+          yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.DECIMAL_SCALED);
+        }
+        try {
+          long v = Long.parseLong(num.raw());
+          if (v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE) {
+            yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+          }
+          yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_64);
+        } catch (NumberFormatException e) {
+          yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.DECIMAL_UNSCALED);
+        }
+      }
+      case FigurativeLiteral fig -> {
+        if (fig.kind() == FigurativeKind.NULL) {
+          yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.NULL_LITERAL);
+        }
+        if (fig.kind() == FigurativeKind.ZERO) {
+          yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+        }
+        yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      }
+      case FunctionCall fn -> {
+        ExprKind k = analyzeFunctionCall(fn);
+        if (k == ExprKind.UNKNOWN) {
+          yield null;
+        }
+        if (k == ExprKind.NUMERIC) {
+          yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.DECIMAL_SCALED);
+        }
+        yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      }
+    };
+  }
+
+  private ClasspathResolver.CobolArg classifyDataItemArg(ResolvedDataItem item) {
+    if (item.isObjectRef()) {
+      Class<?> cls = resolveObjectRefClass(item);
+      return cls != null ? ClasspathResolver.CobolArg.objectRef(cls) : null;
+    }
+    if (item.isGroup()) {
+      return ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.GROUP);
+    }
+    if (item.isUsageIndex()) {
+      return ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+    }
+    return switch (item.javaType()) {
+      case STRING -> ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      case INT -> ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+      case LONG ->
+          item.integerDigits() <= 9
+              ? ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32)
+              : ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_64);
+      case BIG_DECIMAL ->
+          item.fractionalDigits() == 0
+              ? ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.DECIMAL_UNSCALED)
+              : ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.DECIMAL_SCALED);
+      case FLOAT -> ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.FLOAT);
+      case DOUBLE -> ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.DOUBLE);
+      case OBJECT_REF -> ClasspathResolver.CobolArg.objectRef(Object.class);
+    };
+  }
+
+  private static ResolvedInvoke.MarshalKind marshalKindForArg(
+      ClasspathResolver.CobolArg arg, Class<?> paramType) {
+    if (arg.kind() == ClasspathResolver.CobolArgKind.NULL_LITERAL) {
+      return ResolvedInvoke.MarshalKind.NULL;
+    }
+    if (arg.kind() == ClasspathResolver.CobolArgKind.OBJECT_REF) {
+      return ResolvedInvoke.MarshalKind.OBJECT_REF;
+    }
+    if (paramType == byte[].class) {
+      return arg.kind() == ClasspathResolver.CobolArgKind.GROUP
+          ? ResolvedInvoke.MarshalKind.BYTES_FROM_GROUP
+          : ResolvedInvoke.MarshalKind.BYTES_FROM_ALPHA;
+    }
+    if (paramType == String.class) {
+      return ResolvedInvoke.MarshalKind.STRING;
+    }
+    if (paramType == CharSequence.class) {
+      return ResolvedInvoke.MarshalKind.CHAR_SEQUENCE;
+    }
+    if (paramType == byte.class || paramType == Byte.class) {
+      return ResolvedInvoke.MarshalKind.BYTE;
+    }
+    if (paramType == short.class || paramType == Short.class) {
+      return ResolvedInvoke.MarshalKind.SHORT;
+    }
+    if (paramType == int.class || paramType == Integer.class) {
+      return ResolvedInvoke.MarshalKind.INT;
+    }
+    if (paramType == long.class || paramType == Long.class) {
+      return ResolvedInvoke.MarshalKind.LONG;
+    }
+    if (paramType == boolean.class || paramType == Boolean.class) {
+      return ResolvedInvoke.MarshalKind.BOOLEAN;
+    }
+    if (paramType == float.class || paramType == Float.class) {
+      return ResolvedInvoke.MarshalKind.FLOAT;
+    }
+    if (paramType == double.class || paramType == Double.class) {
+      return ResolvedInvoke.MarshalKind.DOUBLE;
+    }
+    if (paramType == java.math.BigDecimal.class) {
+      return ResolvedInvoke.MarshalKind.BIG_DECIMAL;
+    }
+    // Fallback for Object / Number parameter types: marshal using natural Java representation
+    return switch (arg.kind()) {
+      case ALPHA, GROUP -> ResolvedInvoke.MarshalKind.STRING;
+      case INT_32 -> ResolvedInvoke.MarshalKind.INT;
+      case INT_64 -> ResolvedInvoke.MarshalKind.LONG;
+      case DECIMAL_UNSCALED, DECIMAL_SCALED -> ResolvedInvoke.MarshalKind.BIG_DECIMAL;
+      case FLOAT -> ResolvedInvoke.MarshalKind.FLOAT;
+      case DOUBLE -> ResolvedInvoke.MarshalKind.DOUBLE;
+      case OBJECT_REF -> ResolvedInvoke.MarshalKind.OBJECT_REF;
+      case NULL_LITERAL -> ResolvedInvoke.MarshalKind.NULL;
+    };
+  }
+
+  private ResolvedInvoke.MarshalKind validateAndClassifyReturn(
+      Class<?> returnType, ResolvedDataItem target, SourceSpan span) {
+    if (target.isObjectRef()) {
+      if (returnType.isPrimitive()) {
+        diagnostics.error(
+            span,
+            "Cannot assign primitive Java return type '"
+                + returnType.getName()
+                + "' to USAGE OBJECT REFERENCE target '"
+                + target.cobolName()
+                + "'");
+        return ResolvedInvoke.MarshalKind.OBJECT_REF;
+      }
+      Class<?> targetCls = resolveObjectRefClass(target);
+      if (targetCls != null && !targetCls.isAssignableFrom(returnType)) {
+        diagnostics.error(
+            span,
+            "Incompatible INVOKE RETURNING type: cannot assign '"
+                + ClasspathResolver.javaSourceTypeName(returnType)
+                + "' to '"
+                + ClasspathResolver.javaSourceTypeName(targetCls)
+                + "'");
+      }
+      return ResolvedInvoke.MarshalKind.OBJECT_REF;
+    }
+    if (target.isGroup() || target.isString()) {
+      if (returnType == String.class) {
+        return ResolvedInvoke.MarshalKind.STRING;
+      }
+      if (returnType == byte[].class) {
+        return target.isGroup()
+            ? ResolvedInvoke.MarshalKind.BYTES_FROM_GROUP
+            : ResolvedInvoke.MarshalKind.BYTES_FROM_ALPHA;
+      }
+      if (CharSequence.class.isAssignableFrom(returnType)) {
+        return ResolvedInvoke.MarshalKind.CHAR_SEQUENCE;
+      }
+      diagnostics.error(
+          span,
+          "Cannot assign Java return type '"
+              + ClasspathResolver.javaSourceTypeName(returnType)
+              + "' to alphanumeric/group target '"
+              + target.cobolName()
+              + "'");
+      return ResolvedInvoke.MarshalKind.STRING;
+    }
+    // Numeric or USAGE INDEX target
+    if (returnType == boolean.class || returnType == Boolean.class) {
+      return ResolvedInvoke.MarshalKind.BOOLEAN;
+    }
+    if (returnType == byte.class || returnType == Byte.class) {
+      return ResolvedInvoke.MarshalKind.BYTE;
+    }
+    if (returnType == short.class || returnType == Short.class) {
+      return ResolvedInvoke.MarshalKind.SHORT;
+    }
+    if (returnType == int.class || returnType == Integer.class) {
+      return ResolvedInvoke.MarshalKind.INT;
+    }
+    if (returnType == long.class || returnType == Long.class) {
+      return ResolvedInvoke.MarshalKind.LONG;
+    }
+    if (!target.isUsageIndex()) {
+      if (returnType == float.class || returnType == Float.class) {
+        return ResolvedInvoke.MarshalKind.FLOAT;
+      }
+      if (returnType == double.class || returnType == Double.class) {
+        return ResolvedInvoke.MarshalKind.DOUBLE;
+      }
+      if (returnType == java.math.BigDecimal.class) {
+        return ResolvedInvoke.MarshalKind.BIG_DECIMAL;
+      }
+    }
+    diagnostics.error(
+        span,
+        "Cannot assign Java return type '"
+            + ClasspathResolver.javaSourceTypeName(returnType)
+            + "' to "
+            + (target.isUsageIndex() ? "USAGE INDEX" : "numeric")
+            + " target '"
+            + target.cobolName()
+            + "'");
+    return ResolvedInvoke.MarshalKind.LONG;
+  }
+
+  private static boolean isBoxedReturnType(Class<?> returnType) {
+    return returnType == Boolean.class
+        || returnType == Byte.class
+        || returnType == Short.class
+        || returnType == Integer.class
+        || returnType == Long.class
+        || returnType == Float.class
+        || returnType == Double.class;
   }
 
   private ResolvedFile resolveFile(String fileName, SourceSpan span) {
@@ -1396,7 +2093,11 @@ public final class SemanticAnalyzer {
     ResolvedFile file = resolveFile(stmt.fileName(), stmt.fileNameSpan());
     if (stmt.intoTarget() != null) {
       ResolvedDataItem target = resolveDataItemWrite(stmt.intoTarget(), "READ INTO");
-      if (file != null && target != null && target.recordBuffer() == file.recordBuffer()) {
+      if (target != null && target.isObjectRef()) {
+        diagnostics.error(
+            stmt.intoTarget().span(),
+            "OBJECT REFERENCE item '" + target.cobolName() + "' cannot be used in READ INTO");
+      } else if (file != null && target != null && target.recordBuffer() == file.recordBuffer()) {
         diagnostics.error(
             stmt.intoTarget().span(),
             "READ INTO target '"
@@ -1756,16 +2457,30 @@ public final class SemanticAnalyzer {
           analyzeCondition(cond);
           subjectKinds.add(new EvalSubjectKind.BooleanSubject());
         }
-        case EvaluateStmt.EvaluateSubject.ExprSubject(Expr expr, SourceSpan ignored) -> {
+        case EvaluateStmt.EvaluateSubject.ExprSubject(Expr expr, SourceSpan span) -> {
           if (expr instanceof OperandExpr(IdentifierRef ref, SourceSpan ignored2)) {
             ResolvedRef resolved = resolveRef(ref);
             if (resolved instanceof ResolvedRef.ConditionNameRef) {
               subjectKinds.add(new EvalSubjectKind.BooleanSubject());
             } else {
-              subjectKinds.add(new EvalSubjectKind.ValueSubject(exprKindOfResolvedRef(resolved)));
+              ExprKind kind = exprKindOfResolvedRef(resolved);
+              if (kind == ExprKind.OBJECT_REF || kind == ExprKind.NULL_FIGURATIVE) {
+                diagnostics.error(
+                    span, "OBJECT REFERENCE or NULL cannot be used as an EVALUATE subject");
+                subjectKinds.add(new EvalSubjectKind.ValueSubject(ExprKind.UNKNOWN));
+              } else {
+                subjectKinds.add(new EvalSubjectKind.ValueSubject(kind));
+              }
             }
           } else {
-            subjectKinds.add(new EvalSubjectKind.ValueSubject(analyzeExpr(expr)));
+            ExprKind kind = analyzeExpr(expr);
+            if (kind == ExprKind.OBJECT_REF || kind == ExprKind.NULL_FIGURATIVE) {
+              diagnostics.error(
+                  span, "OBJECT REFERENCE or NULL cannot be used as an EVALUATE subject");
+              subjectKinds.add(new EvalSubjectKind.ValueSubject(ExprKind.UNKNOWN));
+            } else {
+              subjectKinds.add(new EvalSubjectKind.ValueSubject(kind));
+            }
           }
         }
       }
@@ -1848,12 +2563,17 @@ public final class SemanticAnalyzer {
               Expr high,
               SourceSpan span) -> {
         ExprKind lowKind = analyzeExpr(low);
-        if (!areComparable(expectedKind, lowKind)) {
+        if (lowKind == ExprKind.OBJECT_REF || lowKind == ExprKind.NULL_FIGURATIVE) {
+          diagnostics.error(low.span(), "OBJECT REFERENCE or NULL cannot be used in EVALUATE WHEN");
+        } else if (!areComparable(expectedKind, lowKind)) {
           diagnostics.error(span, "Incompatible types in EVALUATE WHEN comparison");
         }
         if (high != null) {
           ExprKind highKind = analyzeExpr(high);
-          if (!areComparable(expectedKind, highKind) || !areComparable(lowKind, highKind)) {
+          if (highKind == ExprKind.OBJECT_REF || highKind == ExprKind.NULL_FIGURATIVE) {
+            diagnostics.error(
+                high.span(), "OBJECT REFERENCE or NULL cannot be used in EVALUATE WHEN THRU");
+          } else if (!areComparable(expectedKind, highKind) || !areComparable(lowKind, highKind)) {
             diagnostics.error(span, "Incompatible types in EVALUATE WHEN THRU range");
           }
         }
@@ -1866,6 +2586,9 @@ public final class SemanticAnalyzer {
       return ExprKind.NUMERIC;
     }
     if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+      if (item.isObjectRef()) {
+        return ExprKind.OBJECT_REF;
+      }
       if (item.isGroup()) {
         return ExprKind.ALPHANUMERIC;
       }
@@ -1889,6 +2612,8 @@ public final class SemanticAnalyzer {
           diagnostics.error(
               ref.span(), "Condition name '" + cond.cobolName() + "' cannot be used in DISPLAY");
         }
+      } else if (op instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL) {
+        diagnostics.error(fig.span(), "Figurative constant NULL cannot be used in DISPLAY");
       } else if (op instanceof FunctionCall fn) {
         analyzeFunctionCall(fn);
       }
@@ -1954,7 +2679,18 @@ public final class SemanticAnalyzer {
             srcRef.span(),
             "USAGE INDEX item '" + sourceItem.cobolName() + "' cannot be used in MOVE; use SET");
         sourceUnknown = true;
+      } else if (sourceItem != null && sourceItem.isObjectRef()) {
+        diagnostics.error(
+            srcRef.span(),
+            "USAGE OBJECT REFERENCE item '"
+                + sourceItem.cobolName()
+                + "' cannot be used in MOVE; use SET");
+        sourceUnknown = true;
       }
+    } else if (stmt.source() instanceof FigurativeLiteral fig
+        && fig.kind() == FigurativeKind.NULL) {
+      diagnostics.error(fig.span(), "Figurative constant NULL cannot be used in MOVE; use SET");
+      sourceUnknown = true;
     } else if (stmt.source() instanceof FunctionCall fn) {
       fnSourceKind = analyzeFunctionCall(fn);
       sourceUnknown = (fnSourceKind == ExprKind.UNKNOWN);
@@ -1968,6 +2704,14 @@ public final class SemanticAnalyzer {
         diagnostics.error(
             targetRef.span(),
             "USAGE INDEX item '"
+                + targetItem.cobolName()
+                + "' cannot be modified by MOVE; use SET");
+        continue;
+      }
+      if (targetItem.isObjectRef()) {
+        diagnostics.error(
+            targetRef.span(),
+            "USAGE OBJECT REFERENCE item '"
                 + targetItem.cobolName()
                 + "' cannot be modified by MOVE; use SET");
         continue;
@@ -2426,13 +3170,22 @@ public final class SemanticAnalyzer {
     ResolvedDataItem target = resolveDataItemWrite(stmt.target(), "ACCEPT");
     if (stmt.source() == AcceptSource.ENVIRONMENT && stmt.environmentName() != null) {
       ExprKind envKind = analyzeOperand(stmt.environmentName());
-      if (envKind == ExprKind.NUMERIC || envKind == ExprKind.ZERO_FIGURATIVE) {
+      if (envKind == ExprKind.NUMERIC
+          || envKind == ExprKind.ZERO_FIGURATIVE
+          || envKind == ExprKind.NULL_FIGURATIVE
+          || envKind == ExprKind.OBJECT_REF) {
         diagnostics.error(
             stmt.environmentName().span(),
             "ACCEPT FROM ENVIRONMENT variable name must be alphanumeric or string literal");
       }
     }
     if (target == null) {
+      return;
+    }
+    if (target.isObjectRef()) {
+      diagnostics.error(
+          stmt.target().span(),
+          "OBJECT REFERENCE item '" + target.cobolName() + "' cannot be used in ACCEPT");
       return;
     }
     boolean stringSource =
@@ -2471,6 +3224,9 @@ public final class SemanticAnalyzer {
         ResolvedRef srcRef = null;
         boolean srcIsIndex = false;
         boolean srcIsInt = false;
+        boolean srcIsObjectRef = false;
+        boolean srcIsNull = false;
+        ResolvedDataItem srcObjectItem = null;
         boolean srcOk = true;
         switch (toValue.value()) {
           case IdentifierRef idRef -> {
@@ -2480,7 +3236,10 @@ public final class SemanticAnalyzer {
             } else if (srcRef instanceof ResolvedRef.IndexNameRef) {
               srcIsIndex = true;
             } else if (srcRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
-              if (item.isUsageIndex()) {
+              if (item.isObjectRef()) {
+                srcIsObjectRef = true;
+                srcObjectItem = item;
+              } else if (item.isUsageIndex()) {
                 srcIsIndex = true;
               } else if (isIntegerNumeric(item)) {
                 srcIsInt = true;
@@ -2489,7 +3248,7 @@ public final class SemanticAnalyzer {
                     idRef.span(),
                     "SET ... TO source '"
                         + item.cobolName()
-                        + "' must be an index name or integer numeric item");
+                        + "' must be an index name, object reference, or integer numeric item");
                 srcOk = false;
               }
             } else {
@@ -2510,6 +3269,8 @@ public final class SemanticAnalyzer {
           case FigurativeLiteral fig -> {
             if (fig.kind() == FigurativeKind.ZERO) {
               srcIsInt = true;
+            } else if (fig.kind() == FigurativeKind.NULL) {
+              srcIsNull = true;
             } else {
               diagnostics.error(fig.span(), "SET ... TO source cannot be " + fig.kind());
               srcOk = false;
@@ -2542,7 +3303,34 @@ public final class SemanticAnalyzer {
                   "SET index target '" + target.name() + "' requires an integer or index source");
             }
           } else if (tRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
-            if (item.isUsageIndex()) {
+            if (item.isObjectRef()) {
+              if (item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
+                diagnostics.error(target.span(), "Special register EXCEPTION-OBJECT is read-only");
+              } else if (!srcIsObjectRef && !srcIsNull) {
+                diagnostics.error(
+                    target.span(),
+                    "SET OBJECT REFERENCE target '"
+                        + item.cobolName()
+                        + "' requires NULL or an OBJECT REFERENCE source");
+              } else if (srcIsObjectRef) {
+                Class<?> dstCls = resolveObjectRefClass(item);
+                Class<?> srcCls = resolveObjectRefClass(srcObjectItem);
+                if (dstCls != null && srcCls != null && !dstCls.isAssignableFrom(srcCls)) {
+                  diagnostics.error(
+                      target.span(),
+                      "Incompatible OBJECT REFERENCE assignment: cannot assign '"
+                          + ClasspathResolver.javaSourceTypeName(srcCls)
+                          + "' to '"
+                          + ClasspathResolver.javaSourceTypeName(dstCls)
+                          + "'");
+                }
+              }
+            } else if (srcIsObjectRef || srcIsNull) {
+              diagnostics.error(
+                  target.span(),
+                  "OBJECT REFERENCE or NULL can only be assigned to a USAGE OBJECT REFERENCE"
+                      + " target");
+            } else if (item.isUsageIndex()) {
               if (!srcIsIndex && !srcIsInt) {
                 diagnostics.error(
                     target.span(),
@@ -2564,7 +3352,7 @@ public final class SemanticAnalyzer {
                 target.span(),
                 "SET ... TO target '"
                     + target.name()
-                    + "' must be an index name or integer numeric data item");
+                    + "' must be an index name, object reference, or integer numeric data item");
           }
         }
       }
@@ -2633,7 +3421,12 @@ public final class SemanticAnalyzer {
       if (target.hasRefMod()) {
         diagnostics.error(target.span(), "INITIALIZE target cannot be reference-modified");
       }
-      resolveDataItemWrite(target, "INITIALIZE");
+      ResolvedDataItem targetItem = resolveDataItemWrite(target, "INITIALIZE");
+      if (targetItem != null && targetItem.isObjectRef()) {
+        diagnostics.error(
+            target.span(),
+            "OBJECT REFERENCE item '" + targetItem.cobolName() + "' cannot be used in INITIALIZE");
+      }
     }
     EnumSet<DataCategory> seenCategories = EnumSet.noneOf(DataCategory.class);
     for (InitializeStmt.ReplacingClause clause : stmt.replacing()) {
@@ -2660,6 +3453,18 @@ public final class SemanticAnalyzer {
 
   private void validateInitializeReplacingOperand(
       DataCategory category, Operand value, ResolvedDataItem valItem, SourceSpan span) {
+    if (value instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL) {
+      diagnostics.error(span, "Figurative constant NULL cannot be used in INITIALIZE REPLACING");
+      return;
+    }
+    if (value instanceof IdentifierRef && valItem != null && valItem.isObjectRef()) {
+      diagnostics.error(
+          span,
+          "OBJECT REFERENCE item '"
+              + valItem.cobolName()
+              + "' cannot be used in INITIALIZE REPLACING");
+      return;
+    }
     switch (category) {
       case NUMERIC, NUMERIC_EDITED -> {
         switch (value) {
@@ -2752,9 +3557,11 @@ public final class SemanticAnalyzer {
     for (StringStmt.SourceGroup group : stmt.sources()) {
       for (Operand op : group.operands()) {
         analyzeOperand(op);
+        rejectNullFigurative(op, "STRING");
       }
       if (group.delimiter() != null) {
         analyzeOperand(group.delimiter());
+        rejectNullFigurative(group.delimiter(), "STRING");
       }
     }
     ResolvedDataItem intoItem = resolveDataItemWrite(stmt.intoTarget(), "STRING");
@@ -2784,9 +3591,15 @@ public final class SemanticAnalyzer {
     }
     for (UnstringStmt.DelimiterSpec spec : stmt.delimiters()) {
       analyzeOperand(spec.value());
+      rejectNullFigurative(spec.value(), "UNSTRING");
     }
     for (UnstringStmt.IntoTarget t : stmt.intoTargets()) {
-      resolveDataItemWrite(t.target(), "UNSTRING INTO");
+      ResolvedDataItem intoItem = resolveDataItemWrite(t.target(), "UNSTRING INTO");
+      if (intoItem != null && intoItem.isObjectRef()) {
+        diagnostics.error(
+            t.target().span(),
+            "OBJECT REFERENCE item '" + intoItem.cobolName() + "' cannot be used in UNSTRING INTO");
+      }
       if (t.delimiterIn() != null) {
         if (stmt.delimiters().isEmpty()) {
           diagnostics.error(
@@ -2849,6 +3662,7 @@ public final class SemanticAnalyzer {
       for (InspectStmt.TallyRule rule : clause.rules()) {
         if (rule.pattern() != null) {
           analyzeOperand(rule.pattern());
+          rejectNullFigurative(rule.pattern(), "INSPECT");
         }
         validateInspectBounds(rule.bounds());
       }
@@ -2856,8 +3670,10 @@ public final class SemanticAnalyzer {
     for (InspectStmt.ReplaceRule rule : stmt.replacements()) {
       if (rule.pattern() != null) {
         analyzeOperand(rule.pattern());
+        rejectNullFigurative(rule.pattern(), "INSPECT");
       }
       analyzeOperand(rule.replacement());
+      rejectNullFigurative(rule.replacement(), "INSPECT");
       if (rule.mode() == InspectStmt.ReplaceMode.CHARACTERS) {
         Integer replLen = staticOperandLength(rule.replacement());
         if (replLen != null && replLen != 1) {
@@ -2886,7 +3702,9 @@ public final class SemanticAnalyzer {
     if (stmt.converting() != null) {
       InspectStmt.ConvertingClause conv = stmt.converting();
       analyzeOperand(conv.from());
+      rejectNullFigurative(conv.from(), "INSPECT");
       analyzeOperand(conv.to());
+      rejectNullFigurative(conv.to(), "INSPECT");
       Integer fromLen = staticOperandLength(conv.from());
       Integer toLen = staticOperandLength(conv.to());
       if (fromLen != null
@@ -2910,6 +3728,7 @@ public final class SemanticAnalyzer {
     boolean seenAfter = false;
     for (InspectStmt.BoundClause b : bounds) {
       analyzeOperand(b.delimiter());
+      rejectNullFigurative(b.delimiter(), "INSPECT");
       if (b.kind() == InspectStmt.BoundKind.BEFORE) {
         if (seenBefore) {
           diagnostics.error(b.span(), "Duplicate BEFORE clause in INSPECT");
@@ -2921,6 +3740,12 @@ public final class SemanticAnalyzer {
         }
         seenAfter = true;
       }
+    }
+  }
+
+  private void rejectNullFigurative(Operand op, String context) {
+    if (op instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL) {
+      diagnostics.error(fig.span(), "Figurative constant NULL cannot be used in " + context);
     }
   }
 
@@ -3152,7 +3977,17 @@ public final class SemanticAnalyzer {
     String name = fn.name().toUpperCase(Locale.ROOT);
     List<ExprKind> argKinds = new ArrayList<>(fn.arguments().size());
     for (Expr arg : fn.arguments()) {
-      argKinds.add(analyzeExpr(arg));
+      ExprKind kind = analyzeExpr(arg);
+      if (kind == ExprKind.NULL_FIGURATIVE || kind == ExprKind.OBJECT_REF) {
+        diagnostics.error(
+            arg.span(),
+            (kind == ExprKind.NULL_FIGURATIVE ? "Figurative constant NULL" : "OBJECT REFERENCE")
+                + " cannot be passed as an argument to FUNCTION "
+                + name);
+        argKinds.add(ExprKind.UNKNOWN);
+      } else {
+        argKinds.add(kind);
+      }
     }
     if (fn.hasRefMod()) {
       ExprKind startKind = analyzeExpr(fn.refMod().start());
@@ -3332,6 +4167,13 @@ public final class SemanticAnalyzer {
                   + describeExprKind(leftKind)
                   + " with "
                   + describeExprKind(rightKind));
+        } else if ((leftKind == ExprKind.OBJECT_REF
+                || leftKind == ExprKind.NULL_FIGURATIVE
+                || rightKind == ExprKind.OBJECT_REF
+                || rightKind == ExprKind.NULL_FIGURATIVE)
+            && cmp.op() != ComparisonOp.EQ) {
+          diagnostics.error(
+              cmp.span(), "Object reference comparison only supports '=' and 'NOT ='");
         }
       }
     }
@@ -3394,6 +4236,9 @@ public final class SemanticAnalyzer {
             yield ExprKind.UNKNOWN;
           }
           case ResolvedRef.DataItemRef(ResolvedDataItem item) -> {
+            if (item.isObjectRef()) {
+              yield ExprKind.OBJECT_REF;
+            }
             if (item.isAlphabetic()) {
               yield ExprKind.ALPHABETIC;
             }
@@ -3406,8 +4251,15 @@ public final class SemanticAnalyzer {
       }
       case NumericLiteral num -> ExprKind.NUMERIC;
       case StringLiteral str -> ExprKind.STRING_LITERAL;
-      case FigurativeLiteral fig ->
-          fig.kind() == FigurativeKind.ZERO ? ExprKind.ZERO_FIGURATIVE : ExprKind.SPACE_FIGURATIVE;
+      case FigurativeLiteral fig -> {
+        if (fig.kind() == FigurativeKind.ZERO) {
+          yield ExprKind.ZERO_FIGURATIVE;
+        }
+        if (fig.kind() == FigurativeKind.NULL) {
+          yield ExprKind.NULL_FIGURATIVE;
+        }
+        yield ExprKind.SPACE_FIGURATIVE;
+      }
       case FunctionCall fn -> analyzeFunctionCall(fn);
     };
   }
@@ -3505,6 +4357,10 @@ public final class SemanticAnalyzer {
       return null;
     }
     if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+      if (item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
+        diagnostics.error(ref.span(), "Special register EXCEPTION-OBJECT is read-only");
+        return null;
+      }
       return item;
     }
     if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
@@ -3568,6 +4424,10 @@ public final class SemanticAnalyzer {
     return switch (res) {
       case SymbolTable.ResolutionResult.Found(ResolvedRef found) -> {
         resolvedRefs.put(ref, found);
+        if (found instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+            && item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
+          usesExceptionObject = true;
+        }
         if (validateSubscripts) {
           int expectedDims =
               switch (found) {
@@ -3654,6 +4514,13 @@ public final class SemanticAnalyzer {
     if (left == ExprKind.UNKNOWN || right == ExprKind.UNKNOWN) {
       return true;
     }
+    if (left == ExprKind.OBJECT_REF
+        || left == ExprKind.NULL_FIGURATIVE
+        || right == ExprKind.OBJECT_REF
+        || right == ExprKind.NULL_FIGURATIVE) {
+      return (left == ExprKind.OBJECT_REF || left == ExprKind.NULL_FIGURATIVE)
+          && (right == ExprKind.OBJECT_REF || right == ExprKind.NULL_FIGURATIVE);
+    }
     if (isNumericOrZero(left) && isNumericOrZero(right)) {
       return true;
     }
@@ -3687,6 +4554,8 @@ public final class SemanticAnalyzer {
       case STRING_LITERAL -> "string literal";
       case ZERO_FIGURATIVE -> "ZERO";
       case SPACE_FIGURATIVE -> "SPACE";
+      case OBJECT_REF -> "object reference";
+      case NULL_FIGURATIVE -> "NULL";
       case UNKNOWN -> "unknown";
     };
   }
@@ -3717,6 +4586,7 @@ public final class SemanticAnalyzer {
       case BINARY -> "BINARY";
       case PACKED_DECIMAL -> "PACKED-DECIMAL";
       case INDEX -> "INDEX";
+      case OBJECT_REFERENCE -> "OBJECT REFERENCE";
     };
   }
 }

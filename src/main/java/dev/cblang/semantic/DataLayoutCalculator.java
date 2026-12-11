@@ -56,6 +56,7 @@ final class DataLayoutCalculator {
 
   private final Set<String> usedJavaFieldNames;
   private final Set<String> invalidSymbols;
+  private final Map<String, ResolvedClass> resolvedClasses;
   private final DiagnosticBag diagnostics;
 
   private final List<ResolvedDataItem> allItems = new ArrayList<>();
@@ -69,9 +70,13 @@ final class DataLayoutCalculator {
   private final Set<RecordBuffer> fdBuffers = new HashSet<>();
 
   private DataLayoutCalculator(
-      Set<String> usedJavaFieldNames, Set<String> invalidSymbols, DiagnosticBag diagnostics) {
+      Set<String> usedJavaFieldNames,
+      Set<String> invalidSymbols,
+      Map<String, ResolvedClass> resolvedClasses,
+      DiagnosticBag diagnostics) {
     this.usedJavaFieldNames = usedJavaFieldNames;
     this.invalidSymbols = invalidSymbols;
+    this.resolvedClasses = resolvedClasses;
     this.diagnostics = diagnostics;
   }
 
@@ -80,8 +85,10 @@ final class DataLayoutCalculator {
       List<FdBuildGroup> fdGroups,
       Set<String> usedJavaFieldNames,
       Set<String> invalidSymbols,
+      Map<String, ResolvedClass> resolvedClasses,
       DiagnosticBag diagnostics) {
-    return new DataLayoutCalculator(usedJavaFieldNames, invalidSymbols, diagnostics)
+    return new DataLayoutCalculator(
+            usedJavaFieldNames, invalidSymbols, resolvedClasses, diagnostics)
         .computeAll(roots, fdGroups);
   }
 
@@ -205,6 +212,7 @@ final class DataLayoutCalculator {
     int fracDigits = 0;
     boolean signed = false;
     int length = 0;
+    String objectClassTypeName = null;
     switch (javaType) {
       case STRING -> length = pic.length();
       case INT -> signed = true;
@@ -215,6 +223,15 @@ final class DataLayoutCalculator {
         length = pic.totalDigits();
       }
       case FLOAT, DOUBLE -> signed = true;
+      case OBJECT_REF -> {
+        String alias = ast.objectClassAlias();
+        if (alias != null) {
+          ResolvedClass rc = resolvedClasses.get(NamingUtil.canonicalCobolKey(alias));
+          objectClassTypeName = rc != null ? rc.javaSourceTypeName() : "java.lang.Object";
+        } else {
+          objectClassTypeName = "java.lang.Object";
+        }
+      }
     }
 
     return new ResolvedDataItem(
@@ -233,7 +250,8 @@ final class DataLayoutCalculator {
         0,
         List.of(),
         null,
-        null);
+        null,
+        objectClassTypeName);
   }
 
   private void layoutAndBuildCluster(List<BuildNode> cluster) {
@@ -432,6 +450,12 @@ final class DataLayoutCalculator {
               + String.format("%02d", node.ast.level()));
       return false;
     }
+    if (lastBase.effectiveUsage == Usage.OBJECT_REFERENCE) {
+      diagnostics.error(
+          node.ast.span(),
+          "Cannot REDEFINES USAGE OBJECT REFERENCE data item '" + lastBase.ast.displayName() + "'");
+      return false;
+    }
     if (lastBase.ast.occurs() != null) {
       diagnostics.error(
           node.ast.span(),
@@ -518,6 +542,7 @@ final class DataLayoutCalculator {
       case COMP_1 -> 4;
       case COMP_2 -> 8;
       case INDEX -> 4;
+      case OBJECT_REFERENCE -> 0;
     };
   }
 
@@ -563,6 +588,7 @@ final class DataLayoutCalculator {
           length = pic.totalDigits();
         }
         case FLOAT, DOUBLE -> signed = true;
+        case OBJECT_REF -> {}
       }
     }
 
@@ -665,6 +691,7 @@ final class DataLayoutCalculator {
       case COMP_1 -> JavaTypeKind.FLOAT;
       case COMP_2 -> JavaTypeKind.DOUBLE;
       case INDEX -> JavaTypeKind.INT;
+      case OBJECT_REFERENCE -> JavaTypeKind.OBJECT_REF;
       case COMP_3, PACKED_DECIMAL -> JavaTypeKind.BIG_DECIMAL;
       case DISPLAY, COMP, COMP_4, COMP_5, BINARY -> {
         if (pic.category() != DataCategory.NUMERIC) {

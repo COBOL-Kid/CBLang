@@ -10,5 +10,6 @@ public enum Usage {
   COMP_5,
   BINARY,
   PACKED_DECIMAL,
-  INDEX
+  INDEX,
+  OBJECT_REFERENCE
 }

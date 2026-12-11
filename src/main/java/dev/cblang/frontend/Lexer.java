@@ -41,7 +41,7 @@ public final class Lexer {
           Map.entry("OCCURS", TokenType.OCCURS),
           Map.entry("SIGN", TokenType.SIGN),
           Map.entry("TIMES", TokenType.TIMES),
-          // Figurative (12)
+          // Figurative (14)
           Map.entry("SPACE", TokenType.SPACE),
           Map.entry("SPACES", TokenType.SPACES),
           Map.entry("ZERO", TokenType.ZERO),
@@ -54,7 +54,9 @@ public final class Lexer {
           Map.entry("QUOTE", TokenType.QUOTE),
           Map.entry("QUOTES", TokenType.QUOTES),
           Map.entry("ALL", TokenType.ALL),
-          // Statements / Clauses (71)
+          Map.entry("NULL", TokenType.NULL),
+          Map.entry("NULLS", TokenType.NULLS),
+          // Statements / Clauses (73)
           Map.entry("WITH", TokenType.WITH),
           Map.entry("NO", TokenType.NO),
           Map.entry("ADVANCING", TokenType.ADVANCING),
@@ -125,6 +127,8 @@ public final class Lexer {
           Map.entry("END-UNSTRING", TokenType.END_UNSTRING),
           Map.entry("SEARCH", TokenType.SEARCH),
           Map.entry("END-SEARCH", TokenType.END_SEARCH),
+          Map.entry("INVOKE", TokenType.INVOKE),
+          Map.entry("END-INVOKE", TokenType.END_INVOKE),
           // Relational / Logical (7)
           Map.entry("EQUAL", TokenType.EQUAL),
           Map.entry("GREATER", TokenType.GREATER),
