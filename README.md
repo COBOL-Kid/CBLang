@@ -2,7 +2,7 @@
 
 **A modern approach to COBOL — transpiled to Java.**
 
-> **Status:** Phase 1 & Phase 2 implemented — fixed-format and free-format COBOL-to-Java transpiler and runner with hierarchical `byte[]` records, procedure control flow, and sequential file I/O. See [docs/phase-1-design.md](docs/phase-1-design.md) and [docs/phase-2-design.md](docs/phase-2-design.md) for the implemented specifications, and [docs/phase-3-design.md](docs/phase-3-design.md) for the Phase 3 planning draft.
+> **Status:** Phase 1 & Phase 2 implemented — fixed-format and free-format COBOL-to-Java transpiler and runner with hierarchical `byte[]` records, procedure control flow, and sequential file I/O. See [docs/phase-1-design.md](docs/phase-1-design.md) and [docs/phase-2-design.md](docs/phase-2-design.md) for the implemented specifications, and [docs/phase-3-design.md](docs/phase-3-design.md) for the Phase 3 design specification.
 
 ## Overview
 
@@ -110,26 +110,27 @@ javac out/HelloWorld.java && java -cp out HelloWorld
   - Hierarchical `01`–`49`/`77`/`88` records, `FILLER`, hybrid plain/`byte[]` storage with `COMP-3` BCD / IBM-zoned + `SIGN` / big-endian binary / IEEE-754 codecs, `REDEFINES`, `OCCURS` (multi-dimensional, `DEPENDING ON`, `INDEXED BY`), `OF`/`IN` qualification, level-88 + `SET`, and `INITIALIZE`
   - Paragraphs, sections, inline and out-of-line `PERFORM` (`THRU`, `TIMES`, `UNTIL`, `VARYING`/`AFTER`), `GO TO` (+ `DEPENDING ON`), `EXIT` (`PERFORM [CYCLE]`, `PARAGRAPH`, `SECTION`), full `EVALUATE`, and adaptive 3-mode code generation
   - Sequential File I/O (`FILE-CONTROL`/`SELECT`/`ASSIGN TO`, `FILE SECTION`/`FD`, `LINE SEQUENTIAL` & fixed-length `SEQUENTIAL`, `OPEN`/`READ`/`WRITE`/`REWRITE`/`CLOSE`, 2-char `FILE STATUS`, and on-demand `_CblFile` with `try/finally` close hygiene)
-- **Phase 3 — Enterprise COBOL & Java Interoperability *(Planned — [design draft](docs/phase-3-design.md))***
-  - Copybooks & multi-file builds (`COPY`/`REPLACE`, `-I`/`--copybook-path`, include-stack diagnostics)
-  - Subprograms & modular linkage (`CALL`, `CANCEL`, `EXIT PROGRAM`/`GOBACK`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, `PROCEDURE DIVISION USING`/`RETURNING`, `RETURN-CODE`, `BY REFERENCE`/`CONTENT`/`VALUE`)
-  - Enterprise COBOL completion (edited `PIC` masks, `STRING`/`UNSTRING`/`INSPECT`, reference modification, `CORRESPONDING`, `SEARCH`/`SEARCH ALL`, core intrinsic `FUNCTION`s, remaining figuratives/conditions/clauses)
-  - Bidirectional Java library interoperability (`--package`, `-cp`/`--classpath`, classpath-checked Java calls, typed Java entrypoints/record views) and VSAM-style `RELATIVE`/`INDEXED` file I/O backed by an optional zero-dependency `cblang-runtime` module (`CblFileBackend` SPI)
-- **Phase 4 — Modern Hybrid Syntax & z/OS Integration *(Planned)***
-  - Modern hybrid CBLang syntax extensions layered alongside classic fixed-format and free-format COBOL compatibility
+- **Phase 3 — Enterprise COBOL, Configuration & Runtime Interoperability *(Planned — [design spec](docs/phase-3-design.md))***
+  - First-class zero-dependency `cblang-runtime` module (migrating Phase 1–2 inline helpers and unifying all File I/O behind `CblFileBackend` SPI) plus standardized `cblang.toml` project/runtime configuration with profiles (`local`/`zos`), optional `--compile`/`--jar`, and `cblang classpath`
+  - Copybooks & multi-file builds (`COPY`/`REPLACE`, `-I`/`--copybook-path`, `cblang.toml` library mappings, JAR-bundled copybooks under `META-INF/cblang/copybooks/`, include-stack diagnostics)
+  - Enterprise COBOL completion & batch ergonomics (edited `PIC` masks, `STRING`/`UNSTRING`/`INSPECT`, reference modification, `CORRESPONDING`, `SEARCH`/`SEARCH ALL`, core intrinsic `FUNCTION`s, remaining figuratives/conditions/clauses, `RETURN-CODE`, `STOP RUN [RETURNING]`, single-program `GOBACK`, `DISPLAY UPON SYSERR`, `ACCEPT FROM COMMAND-LINE`/`ENVIRONMENT-VALUE`)
+  - Java library interoperability & unified File I/O (`--package`, `-cp`/`--classpath`, standard OO COBOL `REPOSITORY`/`INVOKE`, compile-time classpath type checking, `CblRuntimeContext`, standard JAR package convention with `ServiceLoader` SPI, and `RELATIVE`/`INDEXED` VSAM-style File I/O)
+- **Phase 4 — Subprograms, Modern Hybrid Syntax & z/OS Integration *(Planned)***
+  - Subprograms & modular linkage (`CALL`, `CANCEL`, `EXIT PROGRAM`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, `PROCEDURE DIVISION USING`/`RETURNING`, plain-field `BY REFERENCE` bridging, and typed Java record views)
+  - Modern hybrid CBLang syntax extensions layered alongside classic fixed-format and free-format COBOL compatibility (including ergonomic shorthand over Phase 3's `REPOSITORY`/`INVOKE` interop backend)
   - Runtime EBCDIC codepages (`IBM-037`/`IBM-1047`), EBCDIC zoned decimal encoding, and `SPECIAL-NAMES` collating sequences
-  - z/OS dataset & platform integration (JZOS `ZFile`/QSAM/PDS/VSAM adapters via `CblFileBackend` SPI, HFP considerations, z/OS execution ergonomics)
+  - Concrete IBM z/OS modules (`cblang-zos-jzos` implementing `CblFileBackend` over JZOS `ZFile`/QSAM/PDS/VSAM + JZOS facades, `cblang-zos-cics` JCICS adapter package + copybooks, HFP considerations)
   - Additional mainframe subsystems as needed (`SORT`/`MERGE`, `DECLARATIVES`, level `66` `RENAMES`, `SYNCHRONIZED`/`GLOBAL`/`EXTERNAL`, `POINTER`, `NEXT SENTENCE`, and `EXEC SQL`/`CICS` preprocessors)
 
 ## Key Design Hurdles Ahead
 
 Core challenges to address in Phases 3 and 4:
 
-- **Standalone vs. optional runtime boundary:** Keeping simple programs 100% standalone with zero runtime dependencies while isolating heavy stateful subsystems (`RELATIVE`/`INDEXED` files, dynamic `CALL`, z/OS dataset adapters) in a zero-third-party-dependency `cblang-runtime` module.
-- **Multi-program linkage & `BY REFERENCE` aliasing:** Binding `LINKAGE SECTION` buffer slices cleanly across `CALL` boundaries, including promoting or bridging Phase 2's plain-field `01`/`77` items when passed `BY REFERENCE`.
-- **Java library interoperability & packaging:** Supporting opt-in `--package` and `-cp`/`--classpath`, compile-time classpath type checking, and bidirectional COBOL ↔ Java record marshaling without breaking standalone CLI defaults.
+- **First-class runtime & configuration resolution:** Migrating Phase 1–2 inline helpers into a pure JDK 21 `cblang-runtime` module and resolving `cblang.toml` / profiles / `DD_*` mappings cleanly at runtime ("build once, run anywhere") without baking local paths into generated Java.
+- **OO COBOL Java interop & JAR package model:** Supporting opt-in `--package` and `-cp`/`--classpath`, compile-time classpath overload/type checking for `REPOSITORY`/`INVOKE`, COBOL ↔ Java `byte[]`/type marshaling, and JAR-bundled copybooks + `ServiceLoader` backends.
+- **Multi-program linkage & `BY REFERENCE` aliasing (Phase 4):** Binding `LINKAGE SECTION` buffer slices cleanly across `CALL` boundaries, including promoting or bridging Phase 2's plain-field `01`/`77` items when passed `BY REFERENCE` and generating typed Java record views.
 - **Modern hybrid syntax (Phase 4):** Layering ergonomic modern extensions cleanly alongside classic fixed-format and free-format COBOL compatibility.
-- **z/OS & EBCDIC integration (Phase 4):** Supporting runtime EBCDIC codepages, EBCDIC zoned decimal/collating semantics, and pluggable JZOS dataset backends atop Phase 2's `byte[]` buffers and Phase 3's `CblFileBackend` SPI.
+- **z/OS & EBCDIC integration (Phase 4):** Supporting runtime EBCDIC codepages, EBCDIC zoned decimal/collating semantics, and concrete JZOS/JCICS modules atop Phase 2's `byte[]` buffers and Phase 3's `CblFileBackend` SPI and JAR package convention.
 
 ## Tech Stack
 

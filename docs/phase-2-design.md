@@ -14,14 +14,14 @@ This document records the agreed architectural and language decisions for **Phas
 ### Explicitly Deferred Beyond Phase 2
 - Numeric-edited and alphanumeric-edited `PIC` masks (`Z`, `$`, `,`, `.`, `+`, `-`, `*`, `B`, `0`, `/`, `CR`, `DB`, etc.) *(Phase 3)*
 - `COPY` / `REPLACE` copybook preprocessing and multi-file compilation *(Phase 3)*
-- `CALL`, `CANCEL`, `EXIT PROGRAM` / `GOBACK`, `PROCEDURE DIVISION USING` / `RETURNING`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, and `RETURN-CODE` *(Phase 3)*
+- `RETURN-CODE` and single-program `GOBACK` *(Phase 3)*; subprograms and modular linkage (`CALL`, `CANCEL`, `EXIT PROGRAM`, `PROCEDURE DIVISION USING` / `RETURNING`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`) *(Phase 4)*
 - `STRING`, `UNSTRING`, `INSPECT`, reference modification (`item(start:length)`), and intrinsic `FUNCTION` calls *(Phase 3)*
 - `MOVE CORRESPONDING` / `ADD CORRESPONDING` / `SUBTRACT CORRESPONDING` and `SEARCH` / `SEARCH ALL` (with `OCCURS ... KEY IS`) *(Phase 3)*
 - `RELATIVE` and `INDEXED` (VSAM) file organizations, `ACCESS MODE RANDOM` / `DYNAMIC`, `START` / `DELETE`, variable-length sequential records (`RECORD IS VARYING`), and `SELECT OPTIONAL` runtime semantics *(Phase 3)*
 - Additional classic COBOL clauses and constructs: figurative constants (`HIGH-VALUE(S)`, `LOW-VALUE(S)`, `QUOTE(S)`, `ALL`), class/sign conditions (`IS NUMERIC`, `IS ALPHABETIC`, `IS POSITIVE`/`NEGATIVE`/`ZERO`), abbreviated combined conditions, `JUSTIFIED`, `BLANK WHEN ZERO`, `COMP-5`, `USAGE INDEX`, `IDENTIFICATION DIVISION` metadata paragraphs / `END PROGRAM` *(Phase 3)*; level `66` `RENAMES`, `SYNCHRONIZED`/`GLOBAL`/`EXTERNAL`, `POINTER`, `NEXT SENTENCE`, `SORT`/`MERGE`, `DECLARATIVES`, and `SPECIAL-NAMES` (`CONFIGURATION SECTION` is currently accepted only when empty) *(Phase 4+)*
 - Runtime EBCDIC character encoding, EBCDIC collating sequence, and z/OS dataset / JZOS integration *(Phase 4)*
 
-See [docs/phase-3-design.md](phase-3-design.md) for the Phase 3 planning draft.
+See [docs/phase-3-design.md](phase-3-design.md) for the Phase 3 design specification.
 
 ## 2. Source Formats (Fixed & Free Modes)
 
