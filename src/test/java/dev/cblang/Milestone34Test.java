@@ -1,0 +1,512 @@
+package dev.cblang;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import dev.cblang.ast.Program;
+import dev.cblang.cli.CliOptions;
+import dev.cblang.codegen.GeneratedJava;
+import dev.cblang.codegen.JavaCodeGenerator;
+import dev.cblang.compiler.CompileResult;
+import dev.cblang.compiler.JavaSourceCompiler;
+import dev.cblang.compiler.ProgramRunner;
+import dev.cblang.compiler.RunResult;
+import dev.cblang.compiler.RuntimeClasspath;
+import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.frontend.Lexer;
+import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.SourceFormat;
+import dev.cblang.frontend.SourcePreprocessor;
+import dev.cblang.parser.Parser;
+import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.JavaTypeKind;
+import dev.cblang.semantic.SemanticAnalyzer;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import javax.tools.DiagnosticCollector;
+import javax.tools.JavaCompiler;
+import javax.tools.JavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.ToolProvider;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class Milestone34Test {
+
+  private static AnalyzedProgram analyzeFree(
+      String cobol, List<Path> extraCp, DiagnosticBag diagnostics) {
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("test.cbl", cobol, SourceFormat.FREE, diagnostics);
+    Program ast = Parser.parse(Lexer.tokenize(pre, diagnostics), diagnostics);
+    if (diagnostics.hasErrors()) {
+      return null;
+    }
+    return SemanticAnalyzer.analyze(ast, diagnostics, extraCp);
+  }
+
+  private static void compileStrictXlint(GeneratedJava gen, Path tempDir, List<Path> extraCp)
+      throws IOException {
+    Path javaFile = tempDir.resolve(gen.relativeJavaPath());
+    Files.createDirectories(javaFile.getParent());
+    Files.writeString(javaFile, gen.sourceCode(), StandardCharsets.UTF_8);
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertNotNull(compiler, "JDK compiler required");
+    DiagnosticCollector<JavaFileObject> collector = new DiagnosticCollector<>();
+    StringBuilder cp = new StringBuilder(RuntimeClasspath.runtimeEntry().toString());
+    for (Path p : extraCp) {
+      cp.append(File.pathSeparator).append(p.toAbsolutePath().normalize());
+    }
+    try (StandardJavaFileManager fm =
+        compiler.getStandardFileManager(collector, null, StandardCharsets.UTF_8)) {
+      List<String> opts =
+          List.of(
+              "-Xlint:all",
+              "-Werror",
+              "-encoding",
+              "UTF-8",
+              "-cp",
+              cp.toString(),
+              "-d",
+              tempDir.toString());
+      Boolean ok =
+          compiler
+              .getTask(
+                  null,
+                  fm,
+                  collector,
+                  opts,
+                  null,
+                  fm.getJavaFileObjectsFromPaths(List.of(javaFile)))
+              .call();
+      assertTrue(
+          Boolean.TRUE.equals(ok),
+          () ->
+              "Strict -Xlint:all -Werror compilation failed:\n"
+                  + collector.getDiagnostics()
+                  + "\nSource:\n"
+                  + gen.sourceCode());
+    }
+  }
+
+  @Test
+  void cliOptionsParsesPackageAndRepeatableClasspath() throws Exception {
+    String cpArg = "a.jar" + File.pathSeparator + "b.jar";
+    CliOptions build =
+        CliOptions.parse(
+            new String[] {
+              "build", "--package", "com.acme.payroll", "-cp", cpArg, "--classpath=c.jar", "p.cbl"
+            });
+    assertEquals("com.acme.payroll", build.packageName());
+    assertEquals(
+        List.of(Path.of("a.jar"), Path.of("b.jar"), Path.of("c.jar")), build.classpathEntries());
+
+    CliOptions run =
+        CliOptions.parse(
+            new String[] {"run", "--package=org.example.app", "--classpath", "lib.jar", "p.cbl"});
+    assertEquals("org.example.app", run.packageName());
+    assertEquals(List.of(Path.of("lib.jar")), run.classpathEntries());
+
+    // Invalid package names rejected
+    for (String bad :
+        List.of("com..acme", ".com", "com.", "com.class.foo", "com.record.foo", "com.123", "_")) {
+      assertThrows(
+          CliOptions.ParseException.class,
+          () -> CliOptions.parse(new String[] {"build", "--package", bad, "p.cbl"}),
+          "Should reject package: " + bad);
+    }
+    // Duplicate --package rejected
+    assertThrows(
+        CliOptions.ParseException.class,
+        () ->
+            CliOptions.parse(new String[] {"build", "--package", "a.b", "--package=c.d", "p.cbl"}));
+    // Empty -cp rejected
+    assertThrows(
+        CliOptions.ParseException.class,
+        () -> CliOptions.parse(new String[] {"build", "-cp", File.pathSeparator, "p.cbl"}));
+    // classpath subcommand rejects --package
+    assertThrows(
+        CliOptions.ParseException.class,
+        () -> CliOptions.parse(new String[] {"classpath", "--package", "a.b"}));
+  }
+
+  @Test
+  void generatedJavaPackageAndInMemoryCompilation(@TempDir Path tempDir) throws Exception {
+    GeneratedJava unnamed = new GeneratedJava("Hello", "public class Hello {}");
+    assertEquals("", unnamed.packageName());
+    assertEquals("Hello", unnamed.fqcn());
+    assertEquals("Hello.java", unnamed.relativeJavaPath());
+
+    GeneratedJava packaged =
+        new GeneratedJava(
+            "com.acme.app",
+            "Hello",
+            "package com.acme.app;\npublic class Hello { public static void main(String[] a) { System.out.println(\"OK\"); } }\n");
+    assertEquals("com.acme.app.Hello", packaged.fqcn());
+    assertEquals("com/acme/app/Hello.java", packaged.relativeJavaPath());
+
+    CompileResult cr = JavaSourceCompiler.compile(packaged, tempDir);
+    assertTrue(cr.success(), () -> "Compile failed: " + cr.diagnostics());
+    assertTrue(Files.exists(tempDir.resolve("com/acme/app/Hello.class")));
+
+    RunResult rr = ProgramRunner.runCapturing(tempDir, packaged.fqcn());
+    assertEquals(0, rr.exitCode());
+    assertEquals("OK", rr.stdout().trim());
+
+    // Invalid package rejected without creating outputDir
+    Path badOut = tempDir.resolve("never-created");
+    CompileResult bad =
+        JavaSourceCompiler.compile(new GeneratedJava("com.class.bad", "Foo", ""), badOut);
+    assertFalse(bad.success());
+    assertFalse(Files.exists(badOut));
+  }
+
+  @Test
+  void contextualKeywordsStillWorkAsUserDataItemNames() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CTX-NAMES.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 OBJECT PIC X(4) VALUE "OBJ1".
+        01 REFERENCE PIC X(4) VALUE "REF1".
+        01 CLASS PIC X(4) VALUE "CLS1".
+        01 REPOSITORY PIC X(4) VALUE "REP1".
+        01 USING PIC X(4) VALUE "USE1".
+        01 RETURNING PIC X(4) VALUE "RET1".
+        01 EXCEPTION PIC X(4) VALUE "EXC1".
+        01 CONTENT PIC X(4) VALUE "CNT1".
+        PROCEDURE DIVISION.
+        DISPLAY OBJECT REFERENCE CLASS REPOSITORY USING RETURNING EXCEPTION CONTENT.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, List.of(), diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+    assertNotNull(analyzed);
+  }
+
+  @Test
+  void semanticValidationEnforcesObjectRefAndInvokeRules() {
+    assertFalse(JavaTypeKind.OBJECT_REF.isNumeric());
+
+    // Reject MOVE with OBJECT REFERENCE, ordering comparison <, BY REFERENCE literal, RETURNING on
+    // void, and writing to EXCEPTION-OBJECT
+    String badCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-OO.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String"
+            CLASS JSB IS "java.lang.StringBuilder".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ USAGE OBJECT REFERENCE JSB VALUE NULL.
+        01 WS-X PIC X(10) VALUE "HELLO".
+        01 WS-N PIC 9(4) VALUE 0.
+        PROCEDURE DIVISION.
+        MOVE WS-OBJ TO WS-X.
+        IF WS-OBJ < NULL
+            DISPLAY "BAD"
+        END-IF.
+        INVOKE JSB "NEW" RETURNING WS-OBJ.
+        INVOKE WS-OBJ "append" USING BY REFERENCE "LIT".
+        INVOKE WS-OBJ "setLength" USING 0 RETURNING WS-N.
+        SET EXCEPTION-OBJECT TO NULL.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    analyzeFree(badCobol, List.of(), diag);
+    assertTrue(diag.hasErrors());
+    String allErrors = diag.all().toString();
+    assertTrue(allErrors.contains("cannot be used in MOVE"), allErrors);
+    assertTrue(allErrors.contains("only supports '=' and 'NOT ='"), allErrors);
+    assertTrue(allErrors.contains("BY REFERENCE argument must be a mutable data item"), allErrors);
+    assertTrue(allErrors.contains("void method"), allErrors);
+    assertTrue(allErrors.contains("EXCEPTION-OBJECT is read-only"), allErrors);
+  }
+
+  @Test
+  void codegenEmitsPackagedStrictXlintCleanInteropCode(@TempDir Path tempDir) throws IOException {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INTEROP-UNIT.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JLIST IS "java.util.ArrayList"
+            CLASS JINT IS "java.lang.Integer".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-LIST USAGE OBJECT REFERENCE JLIST VALUE NULL.
+        01 WS-ADDED PIC 9(1) VALUE 0.
+        01 WS-PARSED PIC S9(9) VALUE 0.
+        01 WS-MSG PIC X(40) VALUE SPACES.
+        PROCEDURE DIVISION.
+        INVOKE JLIST "NEW" RETURNING WS-LIST.
+        IF WS-LIST NOT = NULL
+            INVOKE WS-LIST "add" USING "HELLO" RETURNING WS-ADDED
+        END-IF.
+        INVOKE JINT "parseInt" USING "not-a-number" RETURNING WS-PARSED
+            ON EXCEPTION
+                INVOKE EXCEPTION-OBJECT "getMessage" RETURNING WS-MSG
+                DISPLAY WS-MSG
+            NOT ON EXCEPTION
+                DISPLAY "OK"
+        END-INVOKE.
+        SET WS-LIST TO NULL.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, List.of(), diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed, "com.acme.interop");
+    assertEquals("com.acme.interop", gen.packageName());
+    assertEquals("com.acme.interop.InteropUnit", gen.fqcn());
+    assertEquals("com/acme/interop/InteropUnit.java", gen.relativeJavaPath());
+    assertTrue(gen.sourceCode().startsWith("package com.acme.interop;\n\n"));
+    assertTrue(gen.sourceCode().contains("@SuppressWarnings({\"rawtypes\", \"unchecked\"})"));
+    assertTrue(gen.sourceCode().contains("java.util.ArrayList"));
+    assertFalse(gen.sourceCode().contains("import java.util.ArrayList;"));
+    assertTrue(gen.sourceCode().contains("instanceof CblStopRun"));
+    assertTrue(gen.sourceCode().contains("instanceof CblExitSection"));
+
+    compileStrictXlint(gen, tempDir, List.of());
+  }
+
+  @Test
+  void primitiveLongAndDoubleInvokeReturningCompilesUnderStrictXlint(@TempDir Path tempDir)
+      throws IOException {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PRIM-RET.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JLONG IS "java.lang.Long"
+            CLASS JMATH IS "java.lang.Math".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-L  PIC S9(18) VALUE 0.
+        01 WS-L5 PIC S9(18) COMP-5 VALUE 0.
+        01 WS-D  PIC S9(9)V99 VALUE 0.
+        01 WS-F1 COMP-1 VALUE 0.
+        01 WS-F2 COMP-2 VALUE 0.
+        01 WS-IX USAGE INDEX.
+        01 WS-I  PIC S9(9) VALUE 0.
+        PROCEDURE DIVISION.
+        INVOKE JLONG "parseLong" USING "1234567890123" RETURNING WS-L.
+        INVOKE JLONG "parseLong" USING "1234567890123" RETURNING WS-L5.
+        INVOKE JLONG "parseLong" USING "42" RETURNING WS-D.
+        INVOKE JLONG "parseLong" USING "42" RETURNING WS-F1.
+        INVOKE JLONG "parseLong" USING "42" RETURNING WS-F2.
+        INVOKE JLONG "parseLong" USING "7" RETURNING WS-IX.
+        INVOKE JMATH "sqrt" USING WS-F2 RETURNING WS-F2.
+        INVOKE JMATH "sqrt" USING WS-F2 RETURNING WS-F1.
+        INVOKE JMATH "sqrt" USING WS-F2 RETURNING WS-D.
+        INVOKE JMATH "sqrt" USING WS-F2 RETURNING WS-I.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, List.of(), diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed, "");
+    compileStrictXlint(gen, tempDir, List.of());
+  }
+
+  @Test
+  void rejectsFloatingAndBigDecimalReturnIntoUsageIndex() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-IDX-RET.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JFLT IS "java.lang.Float"
+            CLASS JMATH IS "java.lang.Math"
+            CLASS JDEC IS "java.math.BigDecimal".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-IX USAGE INDEX.
+        01 WS-F2 COMP-2 VALUE 9.
+        PROCEDURE DIVISION.
+        INVOKE JFLT "parseFloat" USING "1.5" RETURNING WS-IX.
+        INVOKE JMATH "sqrt" USING WS-F2 RETURNING WS-IX.
+        INVOKE JDEC "valueOf" USING WS-F2 RETURNING WS-IX.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    analyzeFree(cobol, List.of(), diag);
+    assertTrue(diag.hasErrors());
+    assertEquals(3, diag.all().size(), () -> "Expected 3 errors, got: " + diag.all());
+    for (var d : diag.all()) {
+      assertTrue(d.message().contains("USAGE INDEX"), d.message());
+    }
+  }
+
+  @Test
+  void rejectsObjectRefAndExceptionObjectInWriteStatements() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-WRITES.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSB IS "java.lang.StringBuilder".
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT IN-FILE ASSIGN TO "in.dat"
+                ORGANIZATION IS LINE SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD IN-FILE.
+        01 IN-REC PIC X(20).
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ USAGE OBJECT REFERENCE JSB VALUE NULL.
+        01 WS-STR PIC X(20) VALUE "A,B".
+        PROCEDURE DIVISION.
+        ACCEPT WS-OBJ.
+        ACCEPT EXCEPTION-OBJECT.
+        INITIALIZE WS-OBJ.
+        INITIALIZE EXCEPTION-OBJECT.
+        UNSTRING WS-STR DELIMITED BY "," INTO WS-OBJ.
+        UNSTRING WS-STR DELIMITED BY "," INTO EXCEPTION-OBJECT.
+        READ IN-FILE INTO WS-OBJ.
+        READ IN-FILE INTO EXCEPTION-OBJECT.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    analyzeFree(cobol, List.of(), diag);
+    assertTrue(diag.hasErrors());
+    String allErrors = diag.all().toString();
+    assertTrue(allErrors.contains("cannot be used in ACCEPT"), allErrors);
+    assertTrue(allErrors.contains("cannot be used in INITIALIZE"), allErrors);
+    assertTrue(allErrors.contains("cannot be used in UNSTRING INTO"), allErrors);
+    assertTrue(allErrors.contains("cannot be used in READ INTO"), allErrors);
+    long readOnlyCount =
+        diag.all().stream()
+            .filter(d -> d.message().contains("EXCEPTION-OBJECT is read-only"))
+            .count();
+    assertEquals(4, readOnlyCount, () -> "Expected 4 read-only diagnostics, got: " + diag.all());
+  }
+
+  @Test
+  void rejectsNullFigurativeAndObjectRefInDisplayStringUnstringInspectEvaluate() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-NULL-OPS.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSB IS "java.lang.StringBuilder".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ USAGE OBJECT REFERENCE JSB VALUE NULL.
+        01 WS-IN  PIC X(10) VALUE "ABC".
+        01 WS-OUT PIC X(10) VALUE SPACES.
+        01 WS-CNT PIC 9(4) VALUE 0.
+        PROCEDURE DIVISION.
+        DISPLAY NULL.
+        STRING NULL DELIMITED BY SIZE INTO WS-OUT.
+        UNSTRING WS-IN DELIMITED BY NULL INTO WS-OUT.
+        INSPECT WS-IN TALLYING WS-CNT FOR ALL NULL.
+        INSPECT WS-IN REPLACING ALL "A" BY NULL.
+        INSPECT WS-IN CONVERTING "A" TO NULL.
+        EVALUATE WS-OBJ
+            WHEN NULL
+                DISPLAY "X"
+        END-EVALUATE.
+        EVALUATE WS-IN
+            WHEN NULL
+                DISPLAY "Y"
+        END-EVALUATE.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    analyzeFree(cobol, List.of(), diag);
+    assertTrue(diag.hasErrors());
+    String allErrors = diag.all().toString();
+    assertTrue(allErrors.contains("NULL cannot be used in DISPLAY"), allErrors);
+    assertTrue(allErrors.contains("NULL cannot be used in STRING"), allErrors);
+    assertTrue(allErrors.contains("NULL cannot be used in UNSTRING"), allErrors);
+    assertTrue(allErrors.contains("NULL cannot be used in INSPECT"), allErrors);
+    assertTrue(
+        allErrors.contains("OBJECT REFERENCE or NULL cannot be used as an EVALUATE subject"),
+        allErrors);
+    assertTrue(
+        allErrors.contains("OBJECT REFERENCE or NULL cannot be used in EVALUATE WHEN"), allErrors);
+  }
+
+  @Test
+  void rejectsNullAndObjectRefInInitializeReplacingFunctionAndAcceptEnvironment() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-NULL-GUARDS.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSB IS "java.lang.StringBuilder".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ USAGE OBJECT REFERENCE JSB VALUE NULL.
+        01 WS-SRC PIC X(10) VALUE "ABC".
+        01 WS-OUT PIC X(10) VALUE SPACES.
+        01 WS-LEN PIC 9(4) VALUE 0.
+        PROCEDURE DIVISION.
+        INITIALIZE WS-SRC REPLACING ALPHANUMERIC DATA BY NULL.
+        INITIALIZE WS-SRC REPLACING ALPHANUMERIC DATA BY WS-OBJ.
+        MOVE FUNCTION TRIM(NULL) TO WS-OUT.
+        MOVE FUNCTION LENGTH(NULL) TO WS-LEN.
+        MOVE FUNCTION UPPER-CASE(WS-OBJ) TO WS-OUT.
+        ACCEPT WS-OUT FROM ENVIRONMENT NULL.
+        ACCEPT WS-OUT FROM ENVIRONMENT WS-OBJ.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    analyzeFree(cobol, List.of(), diag);
+    assertTrue(diag.hasErrors());
+    assertEquals(7, diag.all().size(), () -> "Expected 7 errors, got: " + diag.all());
+    String allErrors = diag.all().toString();
+    assertTrue(
+        allErrors.contains("Figurative constant NULL cannot be used in INITIALIZE REPLACING"),
+        allErrors);
+    assertTrue(
+        allErrors.contains("OBJECT REFERENCE item 'WS-OBJ' cannot be used in INITIALIZE REPLACING"),
+        allErrors);
+    assertTrue(
+        allErrors.contains(
+            "Figurative constant NULL cannot be passed as an argument to FUNCTION TRIM"),
+        allErrors);
+    assertTrue(
+        allErrors.contains(
+            "Figurative constant NULL cannot be passed as an argument to FUNCTION LENGTH"),
+        allErrors);
+    assertTrue(
+        allErrors.contains(
+            "OBJECT REFERENCE cannot be passed as an argument to FUNCTION UPPER-CASE"),
+        allErrors);
+    long acceptEnvErrors =
+        diag.all().stream()
+            .filter(d ->
+                d.message()
+                    .contains(
+                        "ACCEPT FROM ENVIRONMENT variable name must be alphanumeric or string literal"))
+            .count();
+    assertEquals(
+        2, acceptEnvErrors, () -> "Expected 2 ACCEPT FROM ENVIRONMENT errors, got: " + diag.all());
+  }
+}

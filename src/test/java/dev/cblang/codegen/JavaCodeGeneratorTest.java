@@ -26,6 +26,7 @@ import dev.cblang.compiler.CompileResult;
 import dev.cblang.compiler.JavaSourceCompiler;
 import dev.cblang.compiler.ProgramRunner;
 import dev.cblang.compiler.RunResult;
+import dev.cblang.compiler.RuntimeClasspath;
 import dev.cblang.diagnostic.Diagnostic;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourceSpan;
@@ -40,6 +41,7 @@ import dev.cblang.semantic.AnalyzedProgram;
 import dev.cblang.semantic.SemanticAnalyzer;
 import dev.cblang.semantic.SymbolTable;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -112,7 +114,8 @@ class JavaCodeGeneratorTest {
     String src = generated.sourceCode();
     assertFalse(src.contains("package "), "Generated Java must be in unnamed package:\n" + src);
     assertFalse(
-        src.contains("dev.cblang"), "Generated Java must have zero dev.cblang references:\n" + src);
+        src.matches("(?s).*\\bdev\\.cblang\\.(?!runtime\\.).*"),
+        "Generated Java must have zero compiler-internal dev.cblang references:\n" + src);
     assertFalse(src.contains("\r"), "Generated Java must use LF line endings");
     assertTrue(src.endsWith("\n"), "Generated Java must end with LF");
     for (int i = 0; i < src.length(); i++) {
@@ -141,7 +144,7 @@ class JavaCodeGeneratorTest {
               "-d",
               dir.toString(),
               "-classpath",
-              dir.toString(),
+              dir + File.pathSeparator + RuntimeClasspath.runtimeEntry(),
               "-encoding",
               "UTF-8",
               "-Xlint:all",
@@ -181,7 +184,9 @@ class JavaCodeGeneratorTest {
 
   private String runIsolated(Path dir, String className) throws Exception {
     try (URLClassLoader loader =
-        new URLClassLoader(new URL[] {dir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
+        new URLClassLoader(
+            new URL[] {dir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()},
+            ClassLoader.getPlatformClassLoader())) {
       Class<?> cls = Class.forName(className, true, loader);
       Method main = cls.getMethod("main", String[].class);
       ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -201,7 +206,9 @@ class JavaCodeGeneratorTest {
   private Throwable compileAndExpectRuntimeFailure(GeneratedJava generated) throws Exception {
     Path dir = compileIsolated(generated);
     try (URLClassLoader loader =
-        new URLClassLoader(new URL[] {dir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
+        new URLClassLoader(
+            new URL[] {dir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()},
+            ClassLoader.getPlatformClassLoader())) {
       Class<?> cls = Class.forName(generated.className(), true, loader);
       Method main = cls.getMethod("main", String[].class);
       ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -232,10 +239,17 @@ class JavaCodeGeneratorTest {
 
     GeneratedJava gen = transpile(cobol);
     assertEquals("HelloWorld", gen.className());
-    assertFalse(gen.sourceCode().contains("import "), "Hello World must have zero imports");
+    assertTrue(
+        gen.sourceCode().contains("import dev.cblang.runtime.config.CblRuntimeContext;"),
+        "Hello World should import CblRuntimeContext");
+    assertFalse(
+        gen.sourceCode().contains("import java."), "Hello World must have zero JDK imports");
+    assertFalse(
+        gen.sourceCode().contains("import dev.cblang.runtime.data."),
+        "Hello World must not import unused data helpers");
     assertFalse(
         gen.sourceCode().contains("private static"), "Hello World must have zero helper methods");
-    assertFalse(gen.sourceCode().contains("private "), "Hello World must have zero fields");
+    assertNoUnusedImports(gen);
     assertEquals(gen, transpile(cobol), "Code generation must be deterministic");
     assertEquals("Hello, World!\n", compileAndRun(gen));
 
@@ -246,7 +260,10 @@ class JavaCodeGeneratorTest {
             areaA("PROGRAM-ID. EMPTY-PROG."),
             areaA("PROCEDURE DIVISION."));
     GeneratedJava emptyGen = transpile(emptyProc);
-    assertFalse(emptyGen.sourceCode().contains("import "));
+    assertTrue(
+        emptyGen.sourceCode().contains("import dev.cblang.runtime.config.CblRuntimeContext;"));
+    assertFalse(emptyGen.sourceCode().contains("import java."));
+    assertNoUnusedImports(emptyGen);
     assertEquals("", compileAndRun(emptyGen));
 
     // Null and defensive contract checks.
@@ -645,7 +662,9 @@ class JavaCodeGeneratorTest {
       throws Exception {
     Path dir = compileIsolated(generated);
     try (URLClassLoader loader =
-        new URLClassLoader(new URL[] {dir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
+        new URLClassLoader(
+            new URL[] {dir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()},
+            ClassLoader.getPlatformClassLoader())) {
       Class<?> cls = Class.forName(generated.className(), true, loader);
       Object instance = cls.getDeclaredConstructor().newInstance();
       Method run = cls.getMethod("run");
@@ -842,11 +861,14 @@ class JavaCodeGeneratorTest {
                 areaB("DISPLAY WS-D.")));
     GeneratedJava straightGen = transpile(straight);
     assertFalse(
-        straightGen.sourceCode().contains("_cblPow"),
-        "Dead code after STOP RUN must not emit _cblPow");
+        straightGen.sourceCode().contains("CblData.pow"),
+        "Dead code after STOP RUN must not emit CblData.pow");
     assertFalse(
-        straightGen.sourceCode().contains("_cblFmtDec"),
-        "Dead code after STOP RUN must not emit _cblFmtDec");
+        straightGen.sourceCode().contains("CblData.fmtDec"),
+        "Dead code after STOP RUN must not emit CblData.fmtDec");
+    assertFalse(
+        straightGen.sourceCode().contains("import dev.cblang.runtime.data.CblData;"),
+        "Dead code after STOP RUN must not import CblData");
     assertEquals("ALIVE\n", compileAndRun(straightGen));
 
     // 2. Both branches of IF/ELSE (and nested IF/ELSE) terminating + dead code after IF/ELSE + temp
@@ -1198,16 +1220,16 @@ class JavaCodeGeneratorTest {
                 areaB("STOP RUN.")));
     GeneratedJava longGen = transpile(pureLong);
     assertFalse(
-        longGen.sourceCode().contains("import "),
-        "Pure-long MOVE/IF/DISPLAY must have zero imports");
-    assertTrue(longGen.sourceCode().contains("_cblFmtLong"));
-    assertFalse(longGen.sourceCode().contains("_cblFixDec"));
-    assertFalse(longGen.sourceCode().contains("_cblCmpAlpha"));
+        longGen.sourceCode().contains("import java."),
+        "Pure-long MOVE/IF/DISPLAY must have zero JDK imports");
+    assertFalse(longGen.sourceCode().contains("CblCodec"));
+    assertTrue(longGen.sourceCode().contains("CblData.fmtLong"));
+    assertFalse(longGen.sourceCode().contains("CblData.fixDec"));
+    assertFalse(longGen.sourceCode().contains("CblData.cmpAlpha"));
     assertEquals("0012\n", compileAndRun(longGen));
     assertNoUnusedImports(longGen);
 
-    // Pure-PIC X program emits zero java.math imports and only _cblFixAlpha / _cblCmpAlpha when
-    // used.
+    // Pure-PIC X program emits zero java.math imports and only CblData.fixAlpha / CblData.cmpAlpha.
     String pureAlpha =
         programWithWs(
             "PURE-ALPHA",
@@ -1218,21 +1240,23 @@ class JavaCodeGeneratorTest {
                 areaB("STOP RUN.")));
     GeneratedJava alphaGen = transpile(pureAlpha);
     assertFalse(
-        alphaGen.sourceCode().contains("import "), "Pure-PIC X program must have zero imports");
-    assertTrue(alphaGen.sourceCode().contains("_cblFixAlpha"));
-    assertTrue(alphaGen.sourceCode().contains("_cblCmpAlpha"));
-    assertFalse(alphaGen.sourceCode().contains("_cblFmtLong"));
+        alphaGen.sourceCode().contains("import java."),
+        "Pure-PIC X program must have zero JDK imports");
+    assertFalse(alphaGen.sourceCode().contains("CblCodec"));
+    assertTrue(alphaGen.sourceCode().contains("CblData.fixAlpha"));
+    assertTrue(alphaGen.sourceCode().contains("CblData.cmpAlpha"));
+    assertFalse(alphaGen.sourceCode().contains("CblData.fmtLong"));
     assertEquals("HI    \n", compileAndRun(alphaGen));
     assertNoUnusedImports(alphaGen);
 
-    // Non-** BigDecimal program must not emit _cblPow or MathContext.
+    // Non-** BigDecimal program must not emit CblData.pow or MathContext.
     String decNoPow =
         programWithWs(
             "DEC-NO-POW",
             areaA("01 WS-D PIC 9(3)V99 VALUE 1.25."),
             fixedLines(areaB("ADD 2.50 TO WS-D."), areaB("DISPLAY WS-D."), areaB("STOP RUN.")));
     GeneratedJava decGen = transpile(decNoPow);
-    assertFalse(decGen.sourceCode().contains("_cblPow"));
+    assertFalse(decGen.sourceCode().contains("CblData.pow"));
     assertFalse(decGen.sourceCode().contains("MathContext"));
     assertEquals("003.75\n", compileAndRun(decGen));
     assertNoUnusedImports(decGen);
@@ -1601,7 +1625,7 @@ class JavaCodeGeneratorTest {
     assertStandaloneInvariants(flatGen);
     assertNoUnusedImports(flatGen);
     assertFalse(flatGen.sourceCode().contains("_cblExec"));
-    assertFalse(flatGen.sourceCode().contains("_CblStopRun"));
+    assertFalse(flatGen.sourceCode().contains("CblStopRun"));
     assertEquals("05|012\n", compileAndRun(flatGen).replace("\r\n", "\n"));
 
     // 2. Mode 1 STRUCTURED with PROGRAM-ID. RUNTIME-EXCEPTION + STOP RUN + EXIT SECTION + JLS 14.22
@@ -1649,9 +1673,8 @@ class JavaCodeGeneratorTest {
     assertStandaloneInvariants(structGen);
     assertNoUnusedImports(structGen);
     assertFalse(structGen.sourceCode().contains("_cblExec"));
-    assertTrue(structGen.sourceCode().contains("_CblStopRun"));
-    assertTrue(structGen.sourceCode().contains("serialVersionUID = 1L"));
-    assertTrue(structGen.sourceCode().contains("_CblExitSection"));
+    assertTrue(structGen.sourceCode().contains("CblStopRun"));
+    assertTrue(structGen.sourceCode().contains("CblExitSection"));
     assertEquals("W1\nAFTER-WORK\nSTOPPING\n", compileAndRun(structGen).replace("\r\n", "\n"));
 
     // 3. Mode 2 DISPATCHER with GO TO DEPENDING ON (including PIC 9(12) > Integer.MAX_VALUE)
@@ -2151,10 +2174,11 @@ class JavaCodeGeneratorTest {
             minBag);
     assertFalse(minBag.hasErrors(), () -> "Errors: " + minBag.errors());
     GeneratedJava minGen = JavaCodeGenerator.generate(minAnalyzed);
-    assertFalse(minGen.sourceCode().contains("_CblFile"));
+    assertFalse(minGen.sourceCode().contains("CblFile"));
     assertFalse(minGen.sourceCode().contains("_cblCloseAll"));
     assertFalse(minGen.sourceCode().contains("finally"));
-    assertFalse(minGen.sourceCode().contains("import "));
+    assertTrue(minGen.sourceCode().contains("import dev.cblang.runtime.config.CblRuntimeContext;"));
+    assertFalse(minGen.sourceCode().contains("import java."));
 
     // 2. Shadowing stress: PROGRAM-ID. FILES. + 01 JAVA PIC X(4). compiles with -Xlint:all -Werror.
     String shadowSrc =
@@ -2194,7 +2218,8 @@ class JavaCodeGeneratorTest {
     assertEquals("FilesProgram", shadowGen.className());
     assertStandaloneInvariants(shadowGen);
     assertNoUnusedImports(shadowGen);
-    assertTrue(shadowGen.sourceCode().contains("class _CblFile"));
+    assertTrue(shadowGen.sourceCode().contains("import dev.cblang.runtime.io.CblFile;"));
+    assertTrue(shadowGen.sourceCode().contains("private final CblFile "));
     assertTrue(shadowGen.sourceCode().contains("_cblCloseAll()"));
     assertEquals("SAFE-00\n", compileAndRun(shadowGen).replace("\r\n", "\n"));
 

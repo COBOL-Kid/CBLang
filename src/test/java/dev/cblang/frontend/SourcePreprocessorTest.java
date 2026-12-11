@@ -232,4 +232,67 @@ class SourcePreprocessorTest {
             .message()
             .contains("Cannot switch source format during an active string literal continuation"));
   }
+
+  @Test
+  void segmentedPreprocessedSourceMapsPositionsAndClampsCrossSegmentSpans() {
+    dev.cblang.diagnostic.SourcePosition rootCopySite =
+        new dev.cblang.diagnostic.SourcePosition("main.cbl", 10, 8);
+    java.util.List<PreprocessedSource.Segment> segments =
+        java.util.List.of(
+            new PreprocessedSource.Segment(0, "main.cbl", null),
+            new PreprocessedSource.Segment(3, "inc.cpy", rootCopySite),
+            new PreprocessedSource.Segment(6, "main.cbl", null));
+    // Notice line resets from 10 -> 1 at segment 1 and back to 11 at segment 2.
+    int[] lines = new int[] {9, 9, 9, 1, 1, 2, 11, 11};
+    int[] cols = new int[] {8, 9, 10, 12, 13, 8, 8, 9};
+    boolean[] free = new boolean[] {false, false, false, true, true, true, false, false};
+    PreprocessedSource src =
+        new PreprocessedSource(
+            "main.cbl",
+            "ABCDEFGH",
+            lines,
+            cols,
+            free,
+            new dev.cblang.diagnostic.SourcePosition("main.cbl", 12, 1),
+            segments);
+
+    assertEquals(
+        new dev.cblang.diagnostic.SourcePosition("main.cbl", 9, 8, null), src.positionAt(0));
+    assertEquals(
+        new dev.cblang.diagnostic.SourcePosition("inc.cpy", 1, 12, rootCopySite),
+        src.positionAt(3));
+    assertEquals(
+        new dev.cblang.diagnostic.SourcePosition("inc.cpy", 2, 8, rootCopySite), src.positionAt(5));
+    assertEquals(
+        new dev.cblang.diagnostic.SourcePosition("main.cbl", 11, 9, null), src.positionAt(7));
+
+    // Same-segment span inside copybook preserves includedFrom.
+    dev.cblang.diagnostic.SourceSpan innerSpan = src.span(3, 6);
+    assertEquals("inc.cpy", innerSpan.sourceName());
+    assertEquals(rootCopySite, innerSpan.includedFrom());
+    assertEquals(1, innerSpan.startLine());
+    assertEquals(2, innerSpan.endLine());
+
+    // Cross-segment span clamps to end of starting segment without throwing.
+    dev.cblang.diagnostic.SourceSpan crossSpan = src.span(1, 5);
+    assertEquals("main.cbl", crossSpan.sourceName());
+    assertEquals(9, crossSpan.startLine());
+    assertEquals(9, crossSpan.startColumn());
+    assertEquals(9, crossSpan.endLine());
+    assertEquals(10, crossSpan.endColumn());
+
+    // Non-monotonic coordinates within a single segment are still rejected.
+    int[] badLines = new int[] {9, 9, 8, 1, 1, 2, 11, 11};
+    org.junit.jupiter.api.Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new PreprocessedSource(
+                "main.cbl",
+                "ABCDEFGH",
+                badLines,
+                cols,
+                free,
+                new dev.cblang.diagnostic.SourcePosition("main.cbl", 12, 1),
+                segments));
+  }
 }

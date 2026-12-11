@@ -1,15 +1,21 @@
 package dev.cblang.ast;
 
 import dev.cblang.diagnostic.SourceSpan;
+import java.util.List;
 import java.util.Objects;
 
 public record FileControlEntry(
     String fileName,
     SourceSpan fileNameSpan,
+    boolean optional,
     String assignTarget,
     boolean assignIsLiteral,
     SourceSpan assignSpan,
     FileOrganization organization,
+    FileAccessMode accessMode,
+    IdentifierRef relativeKey,
+    IdentifierRef recordKey,
+    List<AlternateKeySpec> alternateKeys,
     IdentifierRef fileStatus,
     SourceSpan span) {
   public FileControlEntry {
@@ -24,7 +30,34 @@ public record FileControlEntry(
     }
     Objects.requireNonNull(assignSpan, "assignSpan");
     Objects.requireNonNull(organization, "organization");
+    accessMode = accessMode != null ? accessMode : FileAccessMode.SEQUENTIAL;
+    alternateKeys = alternateKeys != null ? List.copyOf(alternateKeys) : List.of();
     Objects.requireNonNull(span, "span");
+  }
+
+  public FileControlEntry(
+      String fileName,
+      SourceSpan fileNameSpan,
+      String assignTarget,
+      boolean assignIsLiteral,
+      SourceSpan assignSpan,
+      FileOrganization organization,
+      IdentifierRef fileStatus,
+      SourceSpan span) {
+    this(
+        fileName,
+        fileNameSpan,
+        false,
+        assignTarget,
+        assignIsLiteral,
+        assignSpan,
+        organization,
+        FileAccessMode.SEQUENTIAL,
+        null,
+        null,
+        List.of(),
+        fileStatus,
+        span);
   }
 
   public FileControlEntry(

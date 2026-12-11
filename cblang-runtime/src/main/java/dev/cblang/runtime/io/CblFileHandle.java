@@ -1,0 +1,62 @@
+package dev.cblang.runtime.io;
+
+/** Open file handle returned by a {@link CblFileBackend}. */
+public interface CblFileHandle {
+  String read(byte[] buf);
+
+  String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv);
+
+  String rewrite(byte[] buf);
+
+  String close();
+
+  void closeQuietly();
+
+  default String readPrevious(byte[] buf) {
+    return "30";
+  }
+
+  default String readRelative(byte[] buf, long relKey) {
+    return "30";
+  }
+
+  default String readByKey(byte[] buf, String keyName) {
+    return "30";
+  }
+
+  default String writeRelative(byte[] buf, int writeLen, long relKey) {
+    return "30";
+  }
+
+  default String rewrite(byte[] buf, int writeLen) {
+    return rewrite(buf);
+  }
+
+  default String rewriteRelative(byte[] buf, int writeLen, long relKey) {
+    return "30";
+  }
+
+  default String delete(byte[] buf) {
+    return "30";
+  }
+
+  default String deleteRelative(long relKey) {
+    return "30";
+  }
+
+  default String startRelative(long relKey, CblStartOp op) {
+    return "30";
+  }
+
+  default String startIndexed(byte[] buf, String keyName, CblStartOp op) {
+    return "30";
+  }
+
+  default int lastReadLength() {
+    return -1;
+  }
+
+  default long lastRelativeKey() {
+    return -1L;
+  }
+}

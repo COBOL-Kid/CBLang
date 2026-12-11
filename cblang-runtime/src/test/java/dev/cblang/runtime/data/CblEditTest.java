@@ -1,0 +1,68 @@
+package dev.cblang.runtime.data;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import java.math.BigDecimal;
+import org.junit.jupiter.api.Test;
+
+class CblEditTest {
+
+  @Test
+  void formatFixedCurrencyAndZeroSuppression() {
+    assertEquals(
+        "$ 1,234.56", CblEdit.formatNumericEdited(new BigDecimal("1234.56"), "$ZZ,ZZ9.99", false));
+    assertEquals("$     0.00", CblEdit.formatNumericEdited(BigDecimal.ZERO, "$ZZ,ZZ9.99", false));
+    assertEquals("          ", CblEdit.formatNumericEdited(BigDecimal.ZERO, "$ZZ,ZZ9.99", true));
+    assertEquals("  123", CblEdit.formatNumericEdited(123L, "ZZZZ9", false));
+    assertEquals("     ", CblEdit.formatNumericEdited(0L, "ZZZZZ", false));
+  }
+
+  @Test
+  void formatFloatingCurrencyAndSign() {
+    assertEquals(
+        "    $42.50", CblEdit.formatNumericEdited(new BigDecimal("42.50"), "$$$,$$9.99", false));
+    assertEquals(
+        "$12,345.67", CblEdit.formatNumericEdited(new BigDecimal("12345.67"), "$$$,$$9.99", false));
+    assertEquals(
+        "    -42.00", CblEdit.formatNumericEdited(new BigDecimal("-42.00"), "---,--9.99", false));
+    assertEquals(
+        "     42.00", CblEdit.formatNumericEdited(new BigDecimal("42.00"), "---,--9.99", false));
+    assertEquals(
+        "    +42.00", CblEdit.formatNumericEdited(new BigDecimal("42.00"), "+++,++9.99", false));
+    assertEquals(
+        "    -42.00", CblEdit.formatNumericEdited(new BigDecimal("-42.00"), "+++,++9.99", false));
+  }
+
+  @Test
+  void formatCheckProtectionAndCreditDebitAndInsertions() {
+    assertEquals(
+        "*****7.50", CblEdit.formatNumericEdited(new BigDecimal("7.50"), "**,**9.99", false));
+    assertEquals("***.**", CblEdit.formatNumericEdited(BigDecimal.ZERO, "***.**", false));
+    assertEquals(
+        "   123.45CR",
+        CblEdit.formatNumericEdited(new BigDecimal("-123.45"), "ZZ,ZZ9.99CR", false));
+    assertEquals(
+        "   123.45  ", CblEdit.formatNumericEdited(new BigDecimal("123.45"), "ZZ,ZZ9.99CR", false));
+    assertEquals(
+        "   123.45DB",
+        CblEdit.formatNumericEdited(new BigDecimal("-123.45"), "ZZ,ZZ9.99DB", false));
+    assertEquals("05/12/2026", CblEdit.formatNumericEdited(5122026L, "99/99/9999", false));
+    assertEquals("123 456", CblEdit.formatNumericEdited(123456L, "999B999", false));
+    assertEquals("12300", CblEdit.formatNumericEdited(123L, "99900", false));
+  }
+
+  @Test
+  void formatAlphanumericEdited() {
+    assertEquals("AB 12/340", CblEdit.formatAlphanumericEdited("AB1234", "XXB99/990"));
+    assertEquals("A  /  ", CblEdit.formatAlphanumericEdited("A", "XXB/XX"));
+  }
+
+  @Test
+  void deeditNumericRecoversSignedBigDecimal() {
+    assertEquals(new BigDecimal("1234.56"), CblEdit.deeditNumeric("$ 1,234.56", "$ZZ,ZZ9.99"));
+    assertEquals(new BigDecimal("-123.45"), CblEdit.deeditNumeric("   123.45CR", "ZZ,ZZ9.99CR"));
+    assertEquals(new BigDecimal("-42.00"), CblEdit.deeditNumeric("    -42.00", "---,--9.99"));
+    assertEquals(new BigDecimal("7.50"), CblEdit.deeditNumeric("*****7.50", "**,**9.99"));
+    assertEquals(BigDecimal.ZERO, CblEdit.deeditNumeric("          ", "$ZZ,ZZ9.99"));
+  }
+}

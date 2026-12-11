@@ -1,0 +1,325 @@
+package dev.cblang.runtime.data;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+/** Byte-array record buffer codecs for COBOL DISPLAY, zoned, COMP-3, BINARY, and COMP-1/COMP-2. */
+public final class CblCodec {
+  private CblCodec() {}
+
+  public static String getAlpha(byte[] buf, int off, int len) {
+    char[] cs = new char[len];
+    for (int i = 0; i < len; i++) {
+      cs[i] = (char) (buf[off + i] & 0xFF);
+    }
+    return new String(cs);
+  }
+
+  public static void putAlpha(byte[] buf, int off, int len, String s) {
+    int n = Math.min(s.length(), len);
+    for (int i = 0; i < n; i++) {
+      buf[off + i] = (byte) s.charAt(i);
+    }
+    for (int i = n; i < len; i++) {
+      buf[off + i] = (byte) 0x20;
+    }
+  }
+
+  public static long getZonedLong(byte[] buf, int off, int digits, int signMode) {
+    boolean neg = false;
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    if (signMode == 3) {
+      neg = (buf[off + digits] == (byte) '-');
+    } else if (signMode == 4) {
+      neg = (buf[off] == (byte) '-');
+    }
+    long v = 0L;
+    for (int i = 0; i < digits; i++) {
+      char c = (char) (buf[digitOff + i] & 0xFF);
+      int d = 0;
+      boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
+      if (overpunch) {
+        if (c == '{') {
+          d = 0;
+        } else if (c >= 'A' && c <= 'I') {
+          d = c - 'A' + 1;
+        } else if (c == '}') {
+          d = 0;
+          neg = true;
+        } else if (c >= 'J' && c <= 'R') {
+          d = c - 'J' + 1;
+          neg = true;
+        } else if (c >= '0' && c <= '9') {
+          d = c - '0';
+        }
+      } else if (c >= '0' && c <= '9') {
+        d = c - '0';
+      }
+      v = v * 10L + d;
+    }
+    return neg ? -v : v;
+  }
+
+  public static void putZonedLong(byte[] buf, int off, int digits, int signMode, long v) {
+    boolean neg = signMode != 0 && v < 0L;
+    long rem = v;
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    for (int i = digits - 1; i >= 0; i--) {
+      int d = Math.abs((int) (rem % 10L));
+      rem /= 10L;
+      buf[digitOff + i] = (byte) ('0' + d);
+    }
+    if (signMode == 1 || signMode == 2) {
+      int pos = (signMode == 1) ? digitOff + digits - 1 : digitOff;
+      int d = buf[pos] - '0';
+      buf[pos] = (byte) (neg ? (d == 0 ? '}' : ('J' + d - 1)) : (d == 0 ? '{' : ('A' + d - 1)));
+    } else if (signMode == 3) {
+      buf[off + digits] = (byte) (neg ? '-' : '+');
+    } else if (signMode == 4) {
+      buf[off] = (byte) (neg ? '-' : '+');
+    }
+  }
+
+  public static BigDecimal getZonedDec(byte[] buf, int off, int intD, int fracD, int signMode) {
+    int digits = intD + fracD;
+    boolean neg = false;
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    if (signMode == 3) {
+      neg = (buf[off + digits] == (byte) '-');
+    } else if (signMode == 4) {
+      neg = (buf[off] == (byte) '-');
+    }
+    char[] cs = new char[digits + 1];
+    for (int i = 0; i < digits; i++) {
+      char c = (char) (buf[digitOff + i] & 0xFF);
+      int d = 0;
+      boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
+      if (overpunch) {
+        if (c == '{') {
+          d = 0;
+        } else if (c >= 'A' && c <= 'I') {
+          d = c - 'A' + 1;
+        } else if (c == '}') {
+          d = 0;
+          neg = true;
+        } else if (c >= 'J' && c <= 'R') {
+          d = c - 'J' + 1;
+          neg = true;
+        } else if (c >= '0' && c <= '9') {
+          d = c - '0';
+        }
+      } else if (c >= '0' && c <= '9') {
+        d = c - '0';
+      }
+      cs[i + 1] = (char) ('0' + d);
+    }
+    cs[0] = neg ? '-' : '+';
+    return new BigDecimal(cs).movePointLeft(fracD);
+  }
+
+  public static void putZonedDec(
+      byte[] buf, int off, int intD, int fracD, int signMode, BigDecimal v) {
+    int digits = intD + fracD;
+    BigDecimal scaled = v.setScale(fracD, RoundingMode.DOWN);
+    boolean neg = signMode != 0 && scaled.signum() < 0;
+    String s = scaled.abs().unscaledValue().toString();
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    int pad = digits - s.length();
+    for (int i = 0; i < digits; i++) {
+      char ch = (i < pad) ? '0' : s.charAt(i - pad);
+      buf[digitOff + i] = (byte) ch;
+    }
+    if (signMode == 1 || signMode == 2) {
+      int pos = (signMode == 1) ? digitOff + digits - 1 : digitOff;
+      int d = buf[pos] - '0';
+      buf[pos] = (byte) (neg ? (d == 0 ? '}' : ('J' + d - 1)) : (d == 0 ? '{' : ('A' + d - 1)));
+    } else if (signMode == 3) {
+      buf[off + digits] = (byte) (neg ? '-' : '+');
+    } else if (signMode == 4) {
+      buf[off] = (byte) (neg ? '-' : '+');
+    }
+  }
+
+  public static long getComp3Long(byte[] buf, int off, int digits, boolean signed) {
+    int byteLen = (digits / 2) + 1;
+    int signNibble = buf[off + byteLen - 1] & 0x0F;
+    boolean neg = signed && (signNibble == 0x0B || signNibble == 0x0D);
+    long v = 0L;
+    int totalNibbles = byteLen * 2 - 1;
+    int startNibble = totalNibbles - digits;
+    for (int n = startNibble; n < totalNibbles; n++) {
+      int b = buf[off + (n / 2)] & 0xFF;
+      int d = (n % 2 == 0) ? (b >>> 4) : (b & 0x0F);
+      v = v * 10L + d;
+    }
+    return neg ? -v : v;
+  }
+
+  public static void putComp3Long(byte[] buf, int off, int digits, boolean signed, long v) {
+    int byteLen = (digits / 2) + 1;
+    for (int i = 0; i < byteLen; i++) {
+      buf[off + i] = 0;
+    }
+    boolean neg = signed && v < 0L;
+    long rem = v;
+    int signNibble = !signed ? 0x0F : (neg ? 0x0D : 0x0C);
+    buf[off + byteLen - 1] = (byte) signNibble;
+    int nibbleIdx = byteLen * 2 - 2;
+    for (int i = 0; i < digits; i++) {
+      int d = Math.abs((int) (rem % 10L));
+      rem /= 10L;
+      int bytePos = off + (nibbleIdx / 2);
+      if (nibbleIdx % 2 == 0) {
+        buf[bytePos] = (byte) ((buf[bytePos] & 0x0F) | (d << 4));
+      } else {
+        buf[bytePos] = (byte) ((buf[bytePos] & 0xF0) | d);
+      }
+      nibbleIdx--;
+    }
+  }
+
+  public static BigDecimal getComp3Dec(byte[] buf, int off, int intD, int fracD, boolean signed) {
+    int digits = intD + fracD;
+    int byteLen = (digits / 2) + 1;
+    int signNibble = buf[off + byteLen - 1] & 0x0F;
+    boolean neg = signed && (signNibble == 0x0B || signNibble == 0x0D);
+    char[] cs = new char[digits + 1];
+    cs[0] = neg ? '-' : '+';
+    int totalNibbles = byteLen * 2 - 1;
+    int startNibble = totalNibbles - digits;
+    for (int i = 0; i < digits; i++) {
+      int n = startNibble + i;
+      int b = buf[off + (n / 2)] & 0xFF;
+      int d = (n % 2 == 0) ? (b >>> 4) : (b & 0x0F);
+      cs[i + 1] = (char) ('0' + d);
+    }
+    return new BigDecimal(cs).movePointLeft(fracD);
+  }
+
+  public static void putComp3Dec(
+      byte[] buf, int off, int intD, int fracD, boolean signed, BigDecimal v) {
+    int digits = intD + fracD;
+    int byteLen = (digits / 2) + 1;
+    for (int i = 0; i < byteLen; i++) {
+      buf[off + i] = 0;
+    }
+    BigDecimal scaled = v.setScale(fracD, RoundingMode.DOWN);
+    boolean neg = signed && scaled.signum() < 0;
+    String s = scaled.abs().unscaledValue().toString();
+    int signNibble = !signed ? 0x0F : (neg ? 0x0D : 0x0C);
+    buf[off + byteLen - 1] = (byte) signNibble;
+    int nibbleIdx = byteLen * 2 - 2;
+    int sIdx = s.length() - 1;
+    for (int i = 0; i < digits; i++) {
+      int d = (sIdx >= 0) ? (s.charAt(sIdx--) - '0') : 0;
+      int bytePos = off + (nibbleIdx / 2);
+      if (nibbleIdx % 2 == 0) {
+        buf[bytePos] = (byte) ((buf[bytePos] & 0x0F) | (d << 4));
+      } else {
+        buf[bytePos] = (byte) ((buf[bytePos] & 0xF0) | d);
+      }
+      nibbleIdx--;
+    }
+  }
+
+  public static long getBinLong(byte[] buf, int off, int bytes, boolean signed) {
+    if (bytes == 2) {
+      int v = ((buf[off] & 0xFF) << 8) | (buf[off + 1] & 0xFF);
+      return signed ? (short) v : (v & 0xFFFFL);
+    }
+    if (bytes == 4) {
+      int v =
+          ((buf[off] & 0xFF) << 24)
+              | ((buf[off + 1] & 0xFF) << 16)
+              | ((buf[off + 2] & 0xFF) << 8)
+              | (buf[off + 3] & 0xFF);
+      return signed ? v : (v & 0xFFFFFFFFL);
+    }
+    long v = 0L;
+    for (int i = 0; i < 8; i++) {
+      v = (v << 8) | (buf[off + i] & 0xFFL);
+    }
+    return v;
+  }
+
+  public static void putBinLong(byte[] buf, int off, int bytes, long v) {
+    for (int i = bytes - 1; i >= 0; i--) {
+      buf[off + i] = (byte) (v & 0xFFL);
+      v >>>= 8;
+    }
+  }
+
+  public static void putBinDec(byte[] buf, int off, int bytes, int fracD, BigDecimal v) {
+    long unscaled = v.setScale(fracD, RoundingMode.DOWN).unscaledValue().longValue();
+    for (int i = bytes - 1; i >= 0; i--) {
+      buf[off + i] = (byte) (unscaled & 0xFFL);
+      unscaled >>>= 8;
+    }
+  }
+
+  public static float getComp1(byte[] buf, int off) {
+    int bits =
+        ((buf[off] & 0xFF) << 24)
+            | ((buf[off + 1] & 0xFF) << 16)
+            | ((buf[off + 2] & 0xFF) << 8)
+            | (buf[off + 3] & 0xFF);
+    return Float.intBitsToFloat(bits);
+  }
+
+  public static void putComp1(byte[] buf, int off, float v) {
+    int bits = Float.floatToRawIntBits(v);
+    buf[off] = (byte) (bits >>> 24);
+    buf[off + 1] = (byte) (bits >>> 16);
+    buf[off + 2] = (byte) (bits >>> 8);
+    buf[off + 3] = (byte) bits;
+  }
+
+  public static double getComp2(byte[] buf, int off) {
+    long bits = 0L;
+    for (int i = 0; i < 8; i++) {
+      bits = (bits << 8) | (buf[off + i] & 0xFFL);
+    }
+    return Double.longBitsToDouble(bits);
+  }
+
+  public static void putComp2(byte[] buf, int off, double v) {
+    long bits = Double.doubleToRawLongBits(v);
+    for (int i = 7; i >= 0; i--) {
+      buf[off + i] = (byte) (bits & 0xFFL);
+      bits >>>= 8;
+    }
+  }
+
+  public static boolean isZonedNumeric(byte[] buf, int off, int digits, int signMode) {
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    if (signMode == 3) {
+      byte s = buf[off + digits];
+      if (s != (byte) '+' && s != (byte) '-') {
+        return false;
+      }
+    } else if (signMode == 4) {
+      byte s = buf[off];
+      if (s != (byte) '+' && s != (byte) '-') {
+        return false;
+      }
+    }
+    for (int i = 0; i < digits; i++) {
+      char c = (char) (buf[digitOff + i] & 0xFF);
+      boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
+      if (overpunch) {
+        boolean valid =
+            (c >= '0' && c <= '9')
+                || c == '{'
+                || (c >= 'A' && c <= 'I')
+                || c == '}'
+                || (c >= 'J' && c <= 'R');
+        if (!valid) {
+          return false;
+        }
+      } else if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    return true;
+  }
+}

@@ -11,6 +11,7 @@ public record SubtractStmt(
     List<ArithmeticTarget> givingTargets,
     List<Statement> onSizeError,
     List<Statement> notOnSizeError,
+    boolean corresponding,
     SourceSpan span)
     implements Statement {
   public SubtractStmt {
@@ -35,6 +36,25 @@ public record SubtractStmt(
   public SubtractStmt(
       List<Operand> subtrahends,
       List<Operand> fromOperands,
+      List<Boolean> fromRounded,
+      List<ArithmeticTarget> givingTargets,
+      List<Statement> onSizeError,
+      List<Statement> notOnSizeError,
+      SourceSpan span) {
+    this(
+        subtrahends,
+        fromOperands,
+        fromRounded,
+        givingTargets,
+        onSizeError,
+        notOnSizeError,
+        false,
+        span);
+  }
+
+  public SubtractStmt(
+      List<Operand> subtrahends,
+      List<Operand> fromOperands,
       List<IdentifierRef> givingTargets,
       SourceSpan span) {
     this(
@@ -48,6 +68,7 @@ public record SubtractStmt(
                 .toList(),
         List.of(),
         List.of(),
+        false,
         span);
   }
 

@@ -99,6 +99,85 @@ class CliTest {
     assertThrows(
         NullPointerException.class,
         () -> new CliOptions(CliOptions.Command.BUILD, "a.cbl", Path.of("."), null));
+
+    // Multi-file build, repeatable -I / --copybook-path, and run -- <program-args>...
+    CliOptions multiBuild =
+        CliOptions.parse(
+            new String[] {
+              "build",
+              "-I",
+              "copy1",
+              "a.cbl",
+              "--copybook-path",
+              "copy2",
+              "b.cbl",
+              "--copybook-path=copy3",
+              "-o",
+              "out"
+            });
+    assertEquals(List.of("a.cbl", "b.cbl"), multiBuild.sourceFiles());
+    assertEquals(
+        List.of(Path.of("copy1"), Path.of("copy2"), Path.of("copy3")), multiBuild.copybookPaths());
+    assertEquals(Path.of("out"), multiBuild.outputDir());
+
+    CliOptions runWithArgs =
+        CliOptions.parse(
+            new String[] {"run", "a.cbl", "-I", "inc", "--", "--free", "-o", "out", "--", ""});
+    assertEquals(List.of("a.cbl"), runWithArgs.sourceFiles());
+    assertEquals(List.of(Path.of("inc")), runWithArgs.copybookPaths());
+    assertEquals(List.of("--free", "-o", "out", "--", ""), runWithArgs.programArgs());
+
+    CliOptions runEmptyArgs = CliOptions.parse(new String[] {"run", "a.cbl", "--"});
+    assertEquals(List.of(), runEmptyArgs.programArgs());
+
+    CliOptions runZeroArgWithArgs = CliOptions.parse(new String[] {"run", "--", "arg1"});
+    assertEquals(List.of(), runZeroArgWithArgs.sourceFiles());
+    assertEquals(List.of("arg1"), runZeroArgWithArgs.programArgs());
+  }
+
+  @Test
+  void buildsMultipleFilesAndRejectsDuplicateClassCollisionAtomically() throws Exception {
+    Path srcA =
+        writeCobol(
+            "prog_a.cbl",
+            """
+                   IDENTIFICATION DIVISION.
+                   PROGRAM-ID. MULTI-A.
+                   PROCEDURE DIVISION.
+                       DISPLAY "A".
+                       STOP RUN.
+            """);
+    Path srcB =
+        writeCobol(
+            "prog_b.cbl",
+            """
+                   IDENTIFICATION DIVISION.
+                   PROGRAM-ID. MULTI-B.
+                   PROCEDURE DIVISION.
+                       DISPLAY "B".
+                       STOP RUN.
+            """);
+    Path outDir = tempDir.resolve("multi-out");
+    CliResult ok = runCli("build", srcA.toString(), srcB.toString(), "-o", outDir.toString());
+    assertEquals(0, ok.exitCode(), ok.stderr());
+    assertTrue(Files.isRegularFile(outDir.resolve("MultiA.java")));
+    assertTrue(Files.isRegularFile(outDir.resolve("MultiB.java")));
+
+    Path srcDup =
+        writeCobol(
+            "prog_dup.cbl",
+            """
+                   IDENTIFICATION DIVISION.
+                   PROGRAM-ID. MULTI-A.
+                   PROCEDURE DIVISION.
+                       DISPLAY "DUP".
+                       STOP RUN.
+            """);
+    Path dupOut = tempDir.resolve("dup-out");
+    CliResult dup = runCli("build", srcA.toString(), srcDup.toString(), "-o", dupOut.toString());
+    assertEquals(1, dup.exitCode());
+    assertTrue(dup.stderr().contains("duplicate generated Java class"), dup.stderr());
+    assertFalse(Files.exists(dupOut), "Must not create outputDir on FQCN collision");
   }
 
   @Test
@@ -114,7 +193,6 @@ class CliTest {
             new String[] {"build"},
             new String[] {"run"},
             new String[] {"build", "-o", "out"},
-            new String[] {"build", "a.cbl", "b.cbl"},
             new String[] {"run", "a.cbl", "b.cbl"},
             new String[] {"build", "-o", "d1", "-o", "d2", "a.cbl"},
             new String[] {"build", "a.cbl", "-o"},
@@ -138,7 +216,15 @@ class CliTest {
             new String[] {""},
             new String[] {"build", ""},
             new String[] {"build", "-o", "", "a.cbl"},
-            new String[] {"run", ""});
+            new String[] {"run", ""},
+            new String[] {"build", "-I"},
+            new String[] {"build", "-I", "-o", "a.cbl"},
+            new String[] {"build", "--copybook-path"},
+            new String[] {"build", "--copybook-path=", "a.cbl"},
+            new String[] {"build", "a.cbl", "--", "arg1"},
+            new String[] {"classpath", "--", "arg1"},
+            new String[] {"classpath", "-I", "copybooks"},
+            new String[] {"run", "a.cbl", "-I", "--", "arg1"});
 
     CliResult nullArgsResult = runCli((String[]) null);
     assertCleanCliError(nullArgsResult, "null args");

@@ -15,14 +15,33 @@ public record Diagnostic(Severity severity, SourcePosition position, String mess
           case ERROR -> "error";
           case WARNING -> "warning";
         };
-    return position.sourceName()
-        + ":"
-        + position.line()
-        + ":"
-        + position.column()
-        + ": "
-        + level
-        + ": "
-        + message;
+    StringBuilder sb = new StringBuilder();
+    sb.append(position.sourceName())
+        .append(':')
+        .append(position.line())
+        .append(':')
+        .append(position.column());
+    SourcePosition parent = position.includedFrom();
+    if (parent != null) {
+      sb.append(" (included from ")
+          .append(parent.sourceName())
+          .append(':')
+          .append(parent.line())
+          .append(':')
+          .append(parent.column());
+      parent = parent.includedFrom();
+      while (parent != null) {
+        sb.append(", included from ")
+            .append(parent.sourceName())
+            .append(':')
+            .append(parent.line())
+            .append(':')
+            .append(parent.column());
+        parent = parent.includedFrom();
+      }
+      sb.append(')');
+    }
+    sb.append(": ").append(level).append(": ").append(message);
+    return sb.toString();
   }
 }

@@ -1,0 +1,438 @@
+package dev.cblang.frontend;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Function;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.stream.Stream;
+
+/**
+ * Resolves COBOL {@code COPY <name> [OF|IN <lib>]} targets across the 5-tier Phase 3 search order:
+ *
+ * <ol>
+ *   <li>Explicit CLI {@code -I} / {@code --copybook-path} directories (checking {@code <dir>/<lib>}
+ *       first when {@code OF}/{@code IN} is specified)
+ *   <li>{@code cblang.toml} {@code [copybooks.libraries].<lib>} mapping, then {@code
+ *       [copybooks].paths}
+ *   <li>Environment variables {@code CBLANG_COPYBOOK_PATH}, then {@code SYSLIB}
+ *   <li>Directory of the immediately including source file
+ *   <li>Explicit classpath JARs and directories under {@code META-INF/cblang/copybooks/[<lib>/]}
+ * </ol>
+ */
+public final class CopybookResolver {
+  public static final String CLASSPATH_PREFIX = "META-INF/cblang/copybooks/";
+  private static final List<String> CANDIDATE_EXTENSIONS = List.of("", ".cpy", ".cbl", ".cob");
+
+  public record ResolvedCopybook(
+      String canonicalKey, String sourceName, String content, Path parentDirectory) {
+    public ResolvedCopybook {
+      Objects.requireNonNull(canonicalKey, "canonicalKey");
+      Objects.requireNonNull(sourceName, "sourceName");
+      Objects.requireNonNull(content, "content");
+    }
+  }
+
+  public sealed interface ResolveResult permits Found, NotFound, ReadError {}
+
+  public record Found(ResolvedCopybook copybook) implements ResolveResult {
+    public Found {
+      Objects.requireNonNull(copybook, "copybook");
+    }
+  }
+
+  public record NotFound(String copybookName, String libraryName) implements ResolveResult {
+    public NotFound {
+      Objects.requireNonNull(copybookName, "copybookName");
+    }
+  }
+
+  public record ReadError(String path, String reason) implements ResolveResult {
+    public ReadError {
+      Objects.requireNonNull(path, "path");
+      Objects.requireNonNull(reason, "reason");
+    }
+  }
+
+  private final List<Path> cliPaths;
+  private final Map<String, Path> configLibraries;
+  private final List<Path> configPaths;
+  private final Function<String, String> envLookup;
+  private final List<Path> classpathEntries;
+
+  public CopybookResolver(
+      List<Path> cliPaths,
+      Map<String, Path> configLibraries,
+      List<Path> configPaths,
+      Function<String, String> envLookup,
+      List<Path> classpathEntries) {
+    this.cliPaths = cliPaths != null ? List.copyOf(cliPaths) : List.of();
+    this.configLibraries =
+        configLibraries != null
+            ? Collections.unmodifiableMap(new LinkedHashMap<>(configLibraries))
+            : Map.of();
+    this.configPaths = configPaths != null ? List.copyOf(configPaths) : List.of();
+    this.envLookup = envLookup != null ? envLookup : System::getenv;
+    this.classpathEntries = classpathEntries != null ? List.copyOf(classpathEntries) : List.of();
+  }
+
+  public static CopybookResolver empty() {
+    return new CopybookResolver(List.of(), Map.of(), List.of(), name -> null, List.of());
+  }
+
+  public ResolveResult resolve(String copybookName, String libraryName, Path includingFileDir) {
+    Objects.requireNonNull(copybookName, "copybookName");
+    if (copybookName.isBlank()) {
+      return new NotFound(copybookName, libraryName);
+    }
+
+    // Tier 1: CLI -I / --copybook-path directories.
+    for (Path dir : cliPaths) {
+      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, libraryName);
+      if (res != null) {
+        return res;
+      }
+    }
+
+    // Tier 2: cblang.toml [copybooks.libraries].<lib> then [copybooks].paths.
+    if (libraryName != null) {
+      Path mappedDir = lookupConfigLibrary(libraryName);
+      if (mappedDir != null) {
+        ResolveResult res = probeDirectory(mappedDir, copybookName);
+        if (res != null) {
+          return res;
+        }
+      }
+    }
+    for (Path dir : configPaths) {
+      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, libraryName);
+      if (res != null) {
+        return res;
+      }
+    }
+
+    // Tier 3: Environment CBLANG_COPYBOOK_PATH, then SYSLIB.
+    for (Path dir : parseEnvPaths("CBLANG_COPYBOOK_PATH")) {
+      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, libraryName);
+      if (res != null) {
+        return res;
+      }
+    }
+    for (Path dir : parseEnvPaths("SYSLIB")) {
+      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, libraryName);
+      if (res != null) {
+        return res;
+      }
+    }
+
+    // Tier 4: Immediately including file's directory.
+    if (includingFileDir != null) {
+      ResolveResult res = probeDirectoryWithLibrary(includingFileDir, copybookName, libraryName);
+      if (res != null) {
+        return res;
+      }
+    }
+
+    // Tier 5: Classpath JARs and directories under META-INF/cblang/copybooks/[<lib>/].
+    for (Path entry : classpathEntries) {
+      if (Files.isDirectory(entry)) {
+        Path baseDir = entry.resolve("META-INF").resolve("cblang").resolve("copybooks");
+        ResolveResult res = probeDirectoryWithLibrary(baseDir, copybookName, libraryName);
+        if (res != null) {
+          return res;
+        }
+      } else if (Files.isRegularFile(entry)) {
+        ResolveResult res = probeJar(entry, copybookName, libraryName);
+        if (res != null) {
+          return res;
+        }
+      }
+    }
+
+    return new NotFound(copybookName, libraryName);
+  }
+
+  private Path lookupConfigLibrary(String libraryName) {
+    Path exact = configLibraries.get(libraryName);
+    if (exact != null) {
+      return exact;
+    }
+    for (Map.Entry<String, Path> entry : configLibraries.entrySet()) {
+      if (entry.getKey().equalsIgnoreCase(libraryName)) {
+        return entry.getValue();
+      }
+    }
+    return null;
+  }
+
+  private List<Path> parseEnvPaths(String envVar) {
+    String raw = envLookup.apply(envVar);
+    if (raw == null || raw.isBlank()) {
+      return List.of();
+    }
+    String[] parts = raw.split(java.util.regex.Pattern.quote(File.pathSeparator));
+    List<Path> result = new ArrayList<>();
+    for (String part : parts) {
+      String trimmed = part.trim();
+      if (trimmed.isEmpty()) {
+        continue;
+      }
+      try {
+        result.add(Path.of(trimmed));
+      } catch (InvalidPathException ignored) {
+        // Skip invalid environment path entries.
+      }
+    }
+    return result;
+  }
+
+  private ResolveResult probeDirectoryWithLibrary(
+      Path baseDir, String copybookName, String libraryName) {
+    if (baseDir == null || !Files.isDirectory(baseDir)) {
+      return null;
+    }
+    if (libraryName != null) {
+      Path libDir = resolveSubdir(baseDir, libraryName);
+      if (libDir != null) {
+        ResolveResult libRes = probeDirectory(libDir, copybookName);
+        if (libRes != null) {
+          return libRes;
+        }
+      }
+    }
+    return probeDirectory(baseDir, copybookName);
+  }
+
+  private ResolveResult probeDirectory(Path dir, String copybookName) {
+    if (dir == null || !Files.isDirectory(dir)) {
+      return null;
+    }
+
+    // Handle copybook names with embedded relative path separators (e.g. "sub/rec.cpy").
+    String normalized = copybookName.replace('\\', '/');
+    Path targetDir = dir;
+    String leafName = normalized;
+    int lastSlash = normalized.lastIndexOf('/');
+    if (lastSlash >= 0) {
+      String[] segments = normalized.substring(0, lastSlash).split("/");
+      for (String seg : segments) {
+        if (seg.isEmpty() || seg.equals(".")) {
+          continue;
+        }
+        if (seg.equals("..")) {
+          targetDir = targetDir.resolve("..");
+        } else {
+          targetDir = resolveSubdir(targetDir, seg);
+          if (targetDir == null) {
+            return null;
+          }
+        }
+      }
+      leafName = normalized.substring(lastSlash + 1);
+      if (leafName.isEmpty()) {
+        return null;
+      }
+    }
+
+    if (!Files.isDirectory(targetDir)) {
+      return null;
+    }
+
+    List<String> candidates = candidateNames(leafName);
+
+    // Pass A: Exact filename match in strict candidate extension priority order.
+    for (String candidate : candidates) {
+      try {
+        Path p = targetDir.resolve(candidate);
+        if (Files.isRegularFile(p)) {
+          return readFilesystemCopybook(p);
+        }
+      } catch (InvalidPathException ignored) {
+        // Skip invalid candidate name.
+      }
+    }
+
+    // Pass B: Case-insensitive fallback on case-sensitive filesystems.
+    List<Path> regularFiles;
+    try (Stream<Path> stream = Files.list(targetDir)) {
+      regularFiles =
+          stream
+              .filter(Files::isRegularFile)
+              .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+              .toList();
+    } catch (IOException ignored) {
+      return null;
+    }
+
+    for (String candidate : candidates) {
+      for (Path file : regularFiles) {
+        if (file.getFileName().toString().equalsIgnoreCase(candidate)) {
+          return readFilesystemCopybook(file);
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private static Path resolveSubdir(Path parent, String segment) {
+    try {
+      Path exact = parent.resolve(segment);
+      if (Files.isDirectory(exact)) {
+        return exact;
+      }
+    } catch (InvalidPathException ignored) {
+      return null;
+    }
+    try (Stream<Path> stream = Files.list(parent)) {
+      return stream
+          .filter(Files::isDirectory)
+          .filter(p -> p.getFileName().toString().equalsIgnoreCase(segment))
+          .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+          .findFirst()
+          .orElse(null);
+    } catch (IOException ignored) {
+      return null;
+    }
+  }
+
+  private ResolveResult readFilesystemCopybook(Path file) {
+    String displayPath = file.normalize().toString();
+    try {
+      Path real = file.toRealPath();
+      String content = Files.readString(file, StandardCharsets.UTF_8);
+      content = stripBom(content);
+      return new Found(
+          new ResolvedCopybook(real.toUri().toString(), displayPath, content, real.getParent()));
+    } catch (CharacterCodingException e) {
+      return new ReadError(displayPath, "copybook is not valid UTF-8");
+    } catch (IOException e) {
+      String msg = e.getMessage();
+      return new ReadError(
+          displayPath, (msg != null && !msg.isBlank()) ? msg : e.getClass().getSimpleName());
+    }
+  }
+
+  private ResolveResult probeJar(Path jarPath, String copybookName, String libraryName) {
+    String normalized = copybookName.replace('\\', '/');
+    while (normalized.startsWith("/")) {
+      normalized = normalized.substring(1);
+    }
+    List<String> candidates = candidateNames(normalized);
+
+    try (JarFile jar = new JarFile(jarPath.toFile())) {
+      if (libraryName != null) {
+        String normalizedLib = libraryName.replace('\\', '/');
+        while (normalizedLib.startsWith("/")) {
+          normalizedLib = normalizedLib.substring(1);
+        }
+        while (normalizedLib.endsWith("/")) {
+          normalizedLib = normalizedLib.substring(0, normalizedLib.length() - 1);
+        }
+        if (!normalizedLib.isEmpty()) {
+          String libPrefix = CLASSPATH_PREFIX + normalizedLib + "/";
+          JarEntry matched = findJarEntry(jar, libPrefix, candidates);
+          if (matched != null) {
+            return readJarCopybook(jarPath, jar, matched);
+          }
+        }
+      }
+      JarEntry matched = findJarEntry(jar, CLASSPATH_PREFIX, candidates);
+      if (matched != null) {
+        return readJarCopybook(jarPath, jar, matched);
+      }
+    } catch (IOException ignored) {
+      // Non-JAR or unreadable classpath entry: skip cleanly.
+      return null;
+    }
+    return null;
+  }
+
+  private static JarEntry findJarEntry(JarFile jar, String prefix, List<String> candidates) {
+    // Pass A: Exact entry name lookup in candidate extension priority order.
+    for (String candidate : candidates) {
+      JarEntry entry = jar.getJarEntry(prefix + candidate);
+      if (entry != null && !entry.isDirectory()) {
+        return entry;
+      }
+    }
+
+    // Pass B: Case-insensitive entry match in strict candidate priority order.
+    List<JarEntry> matchingEntries = new ArrayList<>();
+    Enumeration<JarEntry> entries = jar.entries();
+    while (entries.hasMoreElements()) {
+      JarEntry entry = entries.nextElement();
+      if (!entry.isDirectory()
+          && entry.getName().regionMatches(true, 0, prefix, 0, prefix.length())) {
+        matchingEntries.add(entry);
+      }
+    }
+    if (matchingEntries.isEmpty()) {
+      return null;
+    }
+    matchingEntries.sort(Comparator.comparing(JarEntry::getName));
+    for (String candidate : candidates) {
+      String target = prefix + candidate;
+      for (JarEntry entry : matchingEntries) {
+        if (entry.getName().equalsIgnoreCase(target)) {
+          return entry;
+        }
+      }
+    }
+    return null;
+  }
+
+  private static ResolveResult readJarCopybook(Path jarPath, JarFile jar, JarEntry entry) {
+    String displayName = jarPath.getFileName() + "!/" + entry.getName();
+    try (InputStream in = jar.getInputStream(entry)) {
+      byte[] bytes = in.readAllBytes();
+      CharsetDecoder decoder =
+          StandardCharsets.UTF_8
+              .newDecoder()
+              .onMalformedInput(CodingErrorAction.REPORT)
+              .onUnmappableCharacter(CodingErrorAction.REPORT);
+      String content = decoder.decode(ByteBuffer.wrap(bytes)).toString();
+      content = stripBom(content);
+      String canonicalKey = "jar:" + jarPath.toRealPath().toUri() + "!/" + entry.getName();
+      return new Found(new ResolvedCopybook(canonicalKey, displayName, content, null));
+    } catch (CharacterCodingException e) {
+      return new ReadError(displayName, "copybook is not valid UTF-8");
+    } catch (IOException e) {
+      String msg = e.getMessage();
+      return new ReadError(
+          displayName, (msg != null && !msg.isBlank()) ? msg : e.getClass().getSimpleName());
+    }
+  }
+
+  private static List<String> candidateNames(String baseName) {
+    List<String> list = new ArrayList<>(CANDIDATE_EXTENSIONS.size());
+    for (String ext : CANDIDATE_EXTENSIONS) {
+      list.add(baseName + ext);
+    }
+    return list;
+  }
+
+  private static String stripBom(String content) {
+    if (!content.isEmpty() && content.charAt(0) == '\uFEFF') {
+      return content.substring(1);
+    }
+    return content;
+  }
+}

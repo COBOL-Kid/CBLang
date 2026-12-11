@@ -22,12 +22,14 @@ import dev.cblang.ast.Condition;
 import dev.cblang.ast.ContinueStmt;
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
+import dev.cblang.ast.DeleteStmt;
 import dev.cblang.ast.DisplayStmt;
 import dev.cblang.ast.DivideForm;
 import dev.cblang.ast.DivideStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FileAccessMode;
 import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
@@ -42,6 +44,7 @@ import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.ReadStmt;
 import dev.cblang.ast.RewriteStmt;
+import dev.cblang.ast.StartStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
 import dev.cblang.ast.StringLiteral;
@@ -515,9 +518,9 @@ class ParserTest {
                 // Duplicate clauses & missing/invalid PIC
                 areaA("01 WS-DUP PIC 9 PIC X USAGE COMP BINARY VALUE 1 VALUE 2."),
                 areaA("01 WS-EMPTY-PIC PIC ."),
-                areaA("01 WS-BAD-PIC PIC ZZZ9."),
+                areaA("01 WS-BAD-PIC PIC Q99."),
                 // Still-deferred data clause
-                areaA("01 WS-JUST PIC X(4) JUSTIFIED."),
+                areaA("01 WS-SYNC PIC X(4) SYNCHRONIZED."),
                 // REDEFINES not immediately after name
                 areaA("01 WS-RED PIC X(4) REDEFINES WS-DUP."),
                 // Same-line extra numeric token reported as unexpected token (not bogus level)
@@ -540,8 +543,8 @@ class ParserTest {
     assertTrue(hasErrorContaining(bag, "Duplicate USAGE clause"));
     assertTrue(hasErrorContaining(bag, "Duplicate VALUE clause"));
     assertTrue(hasErrorContaining(bag, "Expected PICTURE character-string"));
-    assertTrue(hasErrorContaining(bag, "unsupported symbol 'Z'"));
-    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'JUSTIFIED'"));
+    assertTrue(hasErrorContaining(bag, "unsupported symbol 'Q'"));
+    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'SYNCHRONIZED'"));
     assertTrue(hasErrorContaining(bag, "REDEFINES clause must immediately follow"));
     assertTrue(hasErrorContaining(bag, "Unexpected '20' in data item 'WS-EXTRA'"));
     assertTrue(hasErrorContaining(bag, "Expected numeric literal after '-' in VALUE clause"));
@@ -1997,7 +2000,9 @@ class ParserTest {
             List.of("END-ADD.", "Unexpected 'END-ADD' without matching 'ADD'"),
             List.of("END-DISPLAY.", "Unexpected 'END-DISPLAY' without matching 'DISPLAY'"),
             List.of("ACCEPT 123.", "Target of ACCEPT must be an identifier"),
-            List.of("ACCEPT WS-X FROM BOGUS.", "Expected 'DATE', 'DAY', 'DAY-OF-WEEK', or 'TIME'"));
+            List.of(
+                "ACCEPT WS-X FROM BOGUS.",
+                "Expected 'DATE', 'DAY', 'DAY-OF-WEEK', 'TIME', 'COMMAND-LINE'"));
 
     for (List<String> entry : badCases) {
       DiagnosticBag bag = new DiagnosticBag();
@@ -2332,7 +2337,7 @@ class ParserTest {
     assertInstanceOf(RewriteStmt.class, read.notAtEnd().get(1));
     assertInstanceOf(CloseStmt.class, prog.statements().get(2));
 
-    // Reject unsupported INDEXED organization & stray AT END
+    // Reject invalid organization & stray AT END
     String badSrc =
         String.join(
             "\n",
@@ -2342,7 +2347,7 @@ class ParserTest {
             "ENVIRONMENT DIVISION.",
             "INPUT-OUTPUT SECTION.",
             "FILE-CONTROL.",
-            "    SELECT BAD-F ASSIGN TO \"x.dat\" ORGANIZATION IS INDEXED.",
+            "    SELECT BAD-F ASSIGN TO \"x.dat\" ORGANIZATION IS BOGUS.",
             "PROCEDURE DIVISION.",
             "    AT END DISPLAY \"STRAY\".",
             "    STOP RUN.");
@@ -2352,7 +2357,95 @@ class ParserTest {
             SourcePreprocessor.preprocess("file_bad.cbl", badSrc, SourceFormat.FIXED, badBag),
             badBag),
         badBag);
-    assertTrue(hasErrorContaining(badBag, "Unsupported ORGANIZATION 'INDEXED'"));
+    assertTrue(
+        hasErrorContaining(
+            badBag, "Expected 'SEQUENTIAL', 'LINE SEQUENTIAL', 'RELATIVE', or 'INDEXED'"));
     assertTrue(hasErrorContaining(badBag, "Unexpected 'AT END' without matching 'READ'"));
+  }
+
+  @Test
+  void parsesExtendedFileIoAndContextualVariableNames() {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. EXT-IO-PARSE.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT OPTIONAL REL-F ASSIGN TO \"rel.dat\"",
+            "        ORGANIZATION IS RELATIVE",
+            "        ACCESS MODE IS DYNAMIC",
+            "        RELATIVE KEY IS WS-RKEY",
+            "        FILE STATUS IS WS-ST.",
+            "    SELECT IDX-F ASSIGN TO \"idx.dat\"",
+            "        ORGANIZATION IS INDEXED",
+            "        ACCESS MODE IS DYNAMIC",
+            "        RECORD KEY IS IDX-ID",
+            "        ALTERNATE RECORD KEY IS IDX-DEPT WITH DUPLICATES",
+            "        FILE STATUS IS WS-ST.",
+            "    SELECT VAR-F ASSIGN TO \"var.dat\"",
+            "        ORGANIZATION IS SEQUENTIAL",
+            "        FILE STATUS IS WS-ST.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD REL-F.",
+            "01 REL-REC PIC X(10).",
+            "FD IDX-F.",
+            "01 IDX-REC.",
+            "   05 IDX-ID PIC X(4).",
+            "   05 IDX-DEPT PIC X(2).",
+            "FD VAR-F",
+            "   RECORD IS VARYING IN SIZE FROM 4 TO 20 CHARACTERS",
+            "   DEPENDING ON WS-VLEN.",
+            "01 VAR-REC PIC X(20).",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-ST PIC XX.",
+            "01 WS-RKEY PIC 9(4).",
+            "01 WS-VLEN PIC 9(4).",
+            "01 START PIC 9(4) VALUE 1.",
+            "01 DELETE PIC X(4) VALUE \"OK\".",
+            "01 KEY PIC X(4) VALUE \"K\".",
+            "01 OPTIONAL PIC X(4) VALUE \"OPT\".",
+            "PROCEDURE DIVISION.",
+            "    MOVE 2 TO START.",
+            "    DISPLAY START DELETE KEY OPTIONAL.",
+            "    START IDX-F KEY NOT < IDX-ID",
+            "        INVALID KEY DISPLAY \"BAD\"",
+            "        NOT INVALID KEY DISPLAY \"OK\"",
+            "    END-START.",
+            "    READ IDX-F NEXT RECORD AT END DISPLAY \"EOF\" END-READ.",
+            "    READ IDX-F PREVIOUS RECORD AT END DISPLAY \"BOF\" END-READ.",
+            "    READ IDX-F KEY IS IDX-DEPT INVALID KEY DISPLAY \"NF\" END-READ.",
+            "    WRITE IDX-REC INVALID KEY DISPLAY \"DUP\" END-WRITE.",
+            "    REWRITE IDX-REC INVALID KEY DISPLAY \"RW\" END-REWRITE.",
+            "    DELETE IDX-F RECORD INVALID KEY DISPLAY \"DEL\" END-DELETE.",
+            "    STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("ext_io.cbl", src, SourceFormat.FIXED, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.all());
+    assertEquals(3, prog.fileControls().size());
+    assertTrue(prog.fileControls().get(0).optional());
+    assertEquals(FileOrganization.RELATIVE, prog.fileControls().get(0).organization());
+    assertEquals(FileAccessMode.DYNAMIC, prog.fileControls().get(0).accessMode());
+    assertEquals(FileOrganization.INDEXED, prog.fileControls().get(1).organization());
+    assertEquals(1, prog.fileControls().get(1).alternateKeys().size());
+    assertTrue(prog.fileControls().get(1).alternateKeys().get(0).withDuplicates());
+    assertNotNull(prog.fileDescriptions().get(2).recordVarying());
+    assertEquals(4, prog.fileDescriptions().get(2).recordVarying().minLength());
+    assertEquals(20, prog.fileDescriptions().get(2).recordVarying().maxLength());
+    assertInstanceOf(StartStmt.class, prog.statements().get(2));
+    assertInstanceOf(ReadStmt.class, prog.statements().get(3));
+    assertTrue(((ReadStmt) prog.statements().get(3)).nextRecord());
+    assertTrue(((ReadStmt) prog.statements().get(4)).previousRecord());
+    assertNotNull(((ReadStmt) prog.statements().get(5)).keyRef());
+    assertInstanceOf(WriteStmt.class, prog.statements().get(6));
+    assertInstanceOf(RewriteStmt.class, prog.statements().get(7));
+    assertInstanceOf(DeleteStmt.class, prog.statements().get(8));
   }
 }

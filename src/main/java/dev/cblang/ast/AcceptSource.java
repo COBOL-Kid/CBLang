@@ -7,5 +7,8 @@ public enum AcceptSource {
   DAY,
   DAY_YYYYDDD,
   DAY_OF_WEEK,
-  TIME
+  TIME,
+  COMMAND_LINE,
+  ENVIRONMENT_VALUE,
+  ENVIRONMENT
 }

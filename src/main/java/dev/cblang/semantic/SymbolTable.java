@@ -1,5 +1,11 @@
 package dev.cblang.semantic;
 
+import dev.cblang.ast.DataCategory;
+import dev.cblang.ast.DataItem;
+import dev.cblang.ast.PicClause;
+import dev.cblang.ast.Usage;
+import dev.cblang.diagnostic.SourcePosition;
+import dev.cblang.diagnostic.SourceSpan;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -11,6 +17,53 @@ import java.util.Set;
 
 public final class SymbolTable {
   private static final SymbolTable EMPTY = new SymbolTable(List.of());
+  private static final SourceSpan SYNTHETIC_SPAN =
+      SourceSpan.point(new SourcePosition("<special-register>", 1, 1));
+
+  public static final ResolvedDataItem RETURN_CODE_ITEM =
+      new ResolvedDataItem(
+          new DataItem(
+              77,
+              "RETURN-CODE",
+              new PicClause("S9(9)", DataCategory.NUMERIC, true, 9, 0, SYNTHETIC_SPAN),
+              Usage.COMP_5,
+              null,
+              SYNTHETIC_SPAN),
+          JavaTypeKind.LONG,
+          "_cblReturnCode",
+          9,
+          0,
+          true,
+          9,
+          Usage.COMP_5,
+          StorageKind.PLAIN,
+          false,
+          null,
+          0,
+          4,
+          List.of(),
+          null,
+          null);
+
+  public static final ResolvedDataItem EXCEPTION_OBJECT_ITEM =
+      new ResolvedDataItem(
+          new DataItem(77, "EXCEPTION-OBJECT", null, Usage.OBJECT_REFERENCE, null, SYNTHETIC_SPAN),
+          JavaTypeKind.OBJECT_REF,
+          "_cblExceptionObject",
+          0,
+          0,
+          false,
+          0,
+          Usage.OBJECT_REFERENCE,
+          StorageKind.PLAIN,
+          false,
+          null,
+          0,
+          0,
+          List.of(),
+          null,
+          null,
+          "java.lang.Throwable");
 
   public sealed interface ResolutionResult
       permits ResolutionResult.Found, ResolutionResult.NotFound, ResolutionResult.Ambiguous {
@@ -186,6 +239,12 @@ public final class SymbolTable {
     }
 
     if (matches.isEmpty()) {
+      if (canonQuals.isEmpty() && key.equals("RETURN-CODE")) {
+        return new ResolutionResult.Found(new ResolvedRef.DataItemRef(RETURN_CODE_ITEM));
+      }
+      if (canonQuals.isEmpty() && key.equals("EXCEPTION-OBJECT")) {
+        return new ResolutionResult.Found(new ResolvedRef.DataItemRef(EXCEPTION_OBJECT_ITEM));
+      }
       return new ResolutionResult.NotFound();
     }
     if (matches.size() == 1) {

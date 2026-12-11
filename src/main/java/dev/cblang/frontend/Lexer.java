@@ -41,13 +41,22 @@ public final class Lexer {
           Map.entry("OCCURS", TokenType.OCCURS),
           Map.entry("SIGN", TokenType.SIGN),
           Map.entry("TIMES", TokenType.TIMES),
-          // Figurative (5)
+          // Figurative (14)
           Map.entry("SPACE", TokenType.SPACE),
           Map.entry("SPACES", TokenType.SPACES),
           Map.entry("ZERO", TokenType.ZERO),
           Map.entry("ZEROS", TokenType.ZEROS),
           Map.entry("ZEROES", TokenType.ZEROES),
-          // Statements / Clauses (63)
+          Map.entry("HIGH-VALUE", TokenType.HIGH_VALUE),
+          Map.entry("HIGH-VALUES", TokenType.HIGH_VALUES),
+          Map.entry("LOW-VALUE", TokenType.LOW_VALUE),
+          Map.entry("LOW-VALUES", TokenType.LOW_VALUES),
+          Map.entry("QUOTE", TokenType.QUOTE),
+          Map.entry("QUOTES", TokenType.QUOTES),
+          Map.entry("ALL", TokenType.ALL),
+          Map.entry("NULL", TokenType.NULL),
+          Map.entry("NULLS", TokenType.NULLS),
+          // Statements / Clauses (73)
           Map.entry("WITH", TokenType.WITH),
           Map.entry("NO", TokenType.NO),
           Map.entry("ADVANCING", TokenType.ADVANCING),
@@ -103,6 +112,7 @@ public final class Lexer {
           Map.entry("EXIT", TokenType.EXIT),
           Map.entry("STOP", TokenType.STOP),
           Map.entry("RUN", TokenType.RUN),
+          Map.entry("GOBACK", TokenType.GOBACK),
           Map.entry("OPEN", TokenType.OPEN),
           Map.entry("CLOSE", TokenType.CLOSE),
           Map.entry("READ", TokenType.READ),
@@ -111,6 +121,16 @@ public final class Lexer {
           Map.entry("END-READ", TokenType.END_READ),
           Map.entry("END-WRITE", TokenType.END_WRITE),
           Map.entry("END-REWRITE", TokenType.END_REWRITE),
+          Map.entry("END-START", TokenType.END_START),
+          Map.entry("END-DELETE", TokenType.END_DELETE),
+          Map.entry("UNSTRING", TokenType.UNSTRING),
+          Map.entry("INSPECT", TokenType.INSPECT),
+          Map.entry("END-STRING", TokenType.END_STRING),
+          Map.entry("END-UNSTRING", TokenType.END_UNSTRING),
+          Map.entry("SEARCH", TokenType.SEARCH),
+          Map.entry("END-SEARCH", TokenType.END_SEARCH),
+          Map.entry("INVOKE", TokenType.INVOKE),
+          Map.entry("END-INVOKE", TokenType.END_INVOKE),
           // Relational / Logical (7)
           Map.entry("EQUAL", TokenType.EQUAL),
           Map.entry("GREATER", TokenType.GREATER),
@@ -132,6 +152,8 @@ public final class Lexer {
   private final List<Token> tokens = new ArrayList<>();
   private int pos;
   private PicState picState = PicState.NONE;
+  private boolean pendingComma = false;
+  private boolean inIdentificationDivision = false;
 
   private Lexer(PreprocessedSource source, DiagnosticBag diagnostics) {
     this.source = source;
@@ -177,6 +199,7 @@ public final class Lexer {
   private void scanSeparator() {
     char ch = peek();
     if (isValidSeparatorAt(pos)) {
+      pendingComma = true;
       pos++;
       return;
     }
@@ -197,10 +220,33 @@ public final class Lexer {
           "Invalid identifier '" + raw + "': COBOL words cannot end with '-'");
       return;
     }
-    TokenType type = KEYWORDS.getOrDefault(raw.toUpperCase(Locale.ROOT), TokenType.IDENT);
+    String upper = raw.toUpperCase(Locale.ROOT);
+    TokenType type = KEYWORDS.getOrDefault(upper, TokenType.IDENT);
+    if (type == TokenType.IDENTIFICATION) {
+      inIdentificationDivision = true;
+    } else if (type == TokenType.ENVIRONMENT
+        || type == TokenType.DATA
+        || type == TokenType.PROCEDURE) {
+      inIdentificationDivision = false;
+    }
     emit(type, raw, start, pos);
     if (type == TokenType.PIC || type == TokenType.PICTURE) {
       picState = PicState.AFTER_PIC;
+    } else if (inIdentificationDivision
+        && type == TokenType.IDENT
+        && (upper.equals("AUTHOR")
+            || upper.equals("INSTALLATION")
+            || upper.equals("DATE-WRITTEN")
+            || upper.equals("DATE-COMPILED")
+            || upper.equals("SECURITY"))
+        && !eof()
+        && peek() == '.') {
+      int dotStart = pos;
+      pos++;
+      emit(TokenType.PERIOD, ".", dotStart, pos);
+      while (!eof() && peek() != '\n' && peek() != '\r') {
+        pos++;
+      }
     }
   }
 
@@ -300,7 +346,13 @@ public final class Lexer {
       }
     }
     tokens.add(
-        new Token(TokenType.STRING, value.toString(), source.span(firstStart, lastEnd), isFree));
+        new Token(
+            TokenType.STRING,
+            value.toString(),
+            source.span(firstStart, lastEnd),
+            isFree,
+            pendingComma));
+    pendingComma = false;
   }
 
   private boolean scanQuotedSegment(StringBuilder value) {
@@ -341,6 +393,7 @@ public final class Lexer {
       case '=' -> emitSingle(TokenType.EQ, "=");
       case '(' -> emitSingle(TokenType.LPAREN, "(");
       case ')' -> emitSingle(TokenType.RPAREN, ")");
+      case ':' -> emitSingle(TokenType.COLON, ":");
       case '*' -> {
         if (pos + 1 < length && source.charAt(pos + 1) == '*') {
           pos += 2;
@@ -436,7 +489,10 @@ public final class Lexer {
   }
 
   private void emit(TokenType type, String lexeme, int start, int end) {
-    tokens.add(new Token(type, lexeme, source.span(start, end), source.isFreeFormatAt(start)));
+    tokens.add(
+        new Token(
+            type, lexeme, source.span(start, end), source.isFreeFormatAt(start), pendingComma));
+    pendingComma = false;
   }
 
   private void emitSingle(TokenType type, String lexeme) {

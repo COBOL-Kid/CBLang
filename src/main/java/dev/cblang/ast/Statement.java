@@ -24,6 +24,13 @@ public sealed interface Statement
         CloseStmt,
         ReadStmt,
         WriteStmt,
-        RewriteStmt {
+        RewriteStmt,
+        StartStmt,
+        DeleteStmt,
+        StringStmt,
+        UnstringStmt,
+        InspectStmt,
+        SearchStmt,
+        InvokeStmt {
   SourceSpan span();
 }

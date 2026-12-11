@@ -3,9 +3,14 @@ package dev.cblang.frontend;
 import dev.cblang.diagnostic.SourceSpan;
 import java.util.Objects;
 
-public record Token(TokenType type, String lexeme, SourceSpan span, boolean freeFormat) {
+public record Token(
+    TokenType type, String lexeme, SourceSpan span, boolean freeFormat, boolean precededByComma) {
   public Token(TokenType type, String lexeme, SourceSpan span) {
-    this(type, lexeme, span, false);
+    this(type, lexeme, span, false, false);
+  }
+
+  public Token(TokenType type, String lexeme, SourceSpan span, boolean freeFormat) {
+    this(type, lexeme, span, freeFormat, false);
   }
 
   public Token {

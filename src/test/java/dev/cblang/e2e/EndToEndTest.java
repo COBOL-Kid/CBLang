@@ -6,7 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.cli.Main;
+import dev.cblang.compiler.RuntimeClasspath;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
@@ -36,11 +38,18 @@ class EndToEndTest {
         """;
     Path generatedJava = verifyFixture("hello_world.cbl", "HelloWorld", expected);
     String source = Files.readString(generatedJava, StandardCharsets.UTF_8);
+    assertTrue(
+        source.contains("import dev.cblang.runtime.config.CblRuntimeContext;"),
+        () -> "HelloWorld should import CblRuntimeContext:\n" + source);
     assertFalse(
-        source.contains("import "), () -> "Minimal HelloWorld must emit zero imports:\n" + source);
+        source.contains("import dev.cblang.runtime.data."),
+        () -> "Minimal HelloWorld must not import unused runtime data helpers:\n" + source);
+    assertFalse(
+        source.contains("import java."),
+        () -> "Minimal HelloWorld must not emit unused JDK imports:\n" + source);
     assertFalse(
         source.contains("private static"),
-        () -> "Minimal HelloWorld must emit zero helpers:\n" + source);
+        () -> "Minimal HelloWorld must emit zero inline helpers:\n" + source);
   }
 
   @Test
@@ -99,7 +108,7 @@ class EndToEndTest {
       throws Exception {
     Path cobolFile = copyFixture(fixtureName);
 
-    // Path A: `cblang build` + standalone external `javac` (empty cp) + standalone external `java`.
+    // Path A: `cblang build` + external `javac` (with cblang-runtime) + external `java`.
     Path buildDir = tempDir.resolve("build-" + expectedClassName);
     ExecResult buildRes = runCli("build", cobolFile.toString(), "-o", buildDir.toString());
     assertEquals(0, buildRes.exitCode(), () -> "build failed: " + buildRes.stderr());
@@ -114,9 +123,10 @@ class EndToEndTest {
     String javaSource = Files.readString(javaFile, StandardCharsets.UTF_8);
     assertFalse(javaSource.contains("package "), "Generated Java must be in the unnamed package");
     assertFalse(
-        javaSource.contains("dev.cblang"), "Generated Java must not depend on CBLang classes");
+        javaSource.matches("(?s).*\\bdev\\.cblang\\.(?!runtime\\.).*"),
+        "Generated Java must not depend on CBLang compiler internals");
 
-    Path emptyCpDir = Files.createDirectory(tempDir.resolve("empty-cp-" + expectedClassName));
+    Path runtimeEntry = RuntimeClasspath.runtimeEntry();
     Path classesDir = Files.createDirectory(tempDir.resolve("classes-" + expectedClassName));
 
     ExecResult javacRes =
@@ -124,7 +134,7 @@ class EndToEndTest {
             jdkTool("javac"),
             List.of(
                 "-cp",
-                emptyCpDir.toAbsolutePath().toString(),
+                runtimeEntry.toString(),
                 "-encoding",
                 "UTF-8",
                 "-d",
@@ -140,7 +150,7 @@ class EndToEndTest {
                 "-Dstdout.encoding=UTF-8",
                 "-Dstderr.encoding=UTF-8",
                 "-cp",
-                classesDir.toAbsolutePath().toString(),
+                classesDir.toAbsolutePath() + File.pathSeparator + runtimeEntry,
                 expectedClassName));
     assertEquals(0, javaRes.exitCode(), () -> "External java failed:\n" + javaRes.stderr());
     assertEquals("", javaRes.stderr(), () -> "Unexpected runtime stderr:\n" + javaRes.stderr());

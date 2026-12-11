@@ -3,7 +3,12 @@ package dev.cblang.diagnostic;
 import java.util.Objects;
 
 public record SourceSpan(
-    String sourceName, int startLine, int startColumn, int endLine, int endColumn) {
+    String sourceName,
+    int startLine,
+    int startColumn,
+    int endLine,
+    int endColumn,
+    SourcePosition includedFrom) {
   public SourceSpan {
     Objects.requireNonNull(sourceName, "sourceName");
     if (startLine < 1) {
@@ -33,17 +38,22 @@ public record SourceSpan(
     }
   }
 
+  public SourceSpan(String sourceName, int startLine, int startColumn, int endLine, int endColumn) {
+    this(sourceName, startLine, startColumn, endLine, endColumn, null);
+  }
+
   public SourcePosition start() {
-    return new SourcePosition(sourceName, startLine, startColumn);
+    return new SourcePosition(sourceName, startLine, startColumn, includedFrom);
   }
 
   public SourcePosition end() {
-    return new SourcePosition(sourceName, endLine, endColumn);
+    return new SourcePosition(sourceName, endLine, endColumn, includedFrom);
   }
 
   public static SourceSpan point(SourcePosition pos) {
     Objects.requireNonNull(pos, "pos");
-    return new SourceSpan(pos.sourceName(), pos.line(), pos.column(), pos.line(), pos.column());
+    return new SourceSpan(
+        pos.sourceName(), pos.line(), pos.column(), pos.line(), pos.column(), pos.includedFrom());
   }
 
   public static SourceSpan of(SourcePosition start, SourcePosition end) {
@@ -53,7 +63,21 @@ public record SourceSpan(
       throw new IllegalArgumentException(
           "Mismatched source names: '" + start.sourceName() + "' vs '" + end.sourceName() + "'");
     }
+    if (!Objects.equals(start.includedFrom(), end.includedFrom())) {
+      throw new IllegalArgumentException(
+          "Mismatched include origins for '"
+              + start.sourceName()
+              + "': "
+              + start.includedFrom()
+              + " vs "
+              + end.includedFrom());
+    }
     return new SourceSpan(
-        start.sourceName(), start.line(), start.column(), end.line(), end.column());
+        start.sourceName(),
+        start.line(),
+        start.column(),
+        end.line(),
+        end.column(),
+        start.includedFrom());
   }
 }

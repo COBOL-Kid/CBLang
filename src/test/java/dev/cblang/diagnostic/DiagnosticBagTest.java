@@ -47,6 +47,38 @@ class DiagnosticBagTest {
   }
 
   @Test
+  void formatsNestedIncludeStacksAndPreservesIncludedFromInSourceSpan() {
+    SourcePosition root = new SourcePosition("main.cbl", 10, 8);
+    SourcePosition outer = new SourcePosition("outer.cpy", 7, 12, root);
+    SourcePosition inner = new SourcePosition("inner.cpy", 3, 8).withIncludedFrom(outer);
+
+    Diagnostic singleInclude = new Diagnostic(Severity.ERROR, outer, "Undefined symbol");
+    assertEquals(
+        "outer.cpy:7:12 (included from main.cbl:10:8): error: Undefined symbol",
+        singleInclude.format());
+
+    Diagnostic nestedInclude = new Diagnostic(Severity.WARNING, inner, "Area B expected");
+    assertEquals(
+        "inner.cpy:3:8 (included from outer.cpy:7:12, included from main.cbl:10:8): warning: Area B expected",
+        nestedInclude.format());
+
+    SourceSpan point = SourceSpan.point(inner);
+    assertEquals(inner, point.start());
+    assertEquals(inner, point.end());
+
+    SourcePosition innerEnd = new SourcePosition("inner.cpy", 3, 20, outer);
+    SourceSpan span = SourceSpan.of(inner, innerEnd);
+    assertEquals(outer, span.includedFrom());
+    assertEquals(inner, span.start());
+    assertEquals(innerEnd, span.end());
+
+    // Diamond include: same copybook name but different include origin must not merge.
+    SourcePosition otherOrigin = new SourcePosition("main.cbl", 30, 8);
+    SourcePosition innerOther = new SourcePosition("inner.cpy", 3, 20, otherOrigin);
+    assertThrows(IllegalArgumentException.class, () -> SourceSpan.of(inner, innerOther));
+  }
+
+  @Test
   void separatesWarningsAndErrorsWhilePreservingInsertionOrder() {
     DiagnosticBag bag = new DiagnosticBag();
     assertFalse(bag.hasErrors());

@@ -2,18 +2,20 @@
 
 ## Project
 
-CBLang is a Java 21 transpiler for a hybrid COBOL language (classic COBOL compatibility with modern extensions) that emits standalone Java source and executes it on the JVM, with future z/OS considerations in mind. Built with Gradle Kotlin DSL (`build.gradle.kts`, `settings.gradle.kts`) and `./gradlew` with zero external runtime dependencies. See [README.md](README.md) for usage and roadmap, and [docs/phase-1-design.md](docs/phase-1-design.md) for the Phase 1 specification.
+CBLang is a Java 21 transpiler for a hybrid COBOL language (classic COBOL compatibility with modern extensions) that emits Java 21 source, compiled classes, or executable JARs linked against `:cblang-runtime` and executes on the JVM, with future z/OS considerations in mind. Built as a multi-project Gradle Kotlin DSL build (`settings.gradle.kts`, `build.gradle.kts`, `cblang-runtime/build.gradle.kts`) and `./gradlew` with zero external runtime dependencies. See [README.md](README.md) for usage and roadmap, and [docs/phase-1-design.md](docs/phase-1-design.md), [docs/phase-2-design.md](docs/phase-2-design.md), and [docs/phase-3-design.md](docs/phase-3-design.md) for the implemented specifications.
 
 Module and package layout:
-- `src/main/java/dev/cblang/cli/` — entrypoint (`Main`), CLI argument parsing (`CliOptions`), and `build`/`run` dispatch
-- `src/main/java/dev/cblang/diagnostic/` — diagnostic model (`SourcePosition`, `SourceSpan`, `Severity`, `Diagnostic`, `DiagnosticBag`)
-- `src/main/java/dev/cblang/frontend/` — classic 80-column fixed-format preprocessor (`FixedFormatPreprocessor`) and lexer (`Lexer`, `Token`, `TokenType`)
+- `cblang-runtime/src/main/java/dev/cblang/runtime/` — pure-JDK 21 runtime library (`cblang-runtime.jar`): `config/` (`TomlParser`, `CblangConfig`, `CblRuntimeContext`), `data/` (`CblData`, `CblCodec`, `CblEdit`, `CblStringOps`, `CblFunctions`, `CblStopRun`, `CblExitSection`), `io/` (`CblConsole`, `CblFile`, `CblFileSpec`, `CblOpenMode`, `CblStartOp`, `CblFileBackend`, `CblFileHandle`, `LocalFileBackend`), `interop/` (`CblInterop`, `CblInteropException`)
+- `cblang-runtime/src/test/` — runtime unit tests (`./gradlew :cblang-runtime:test`, included in `./gradlew check`)
+- `src/main/java/dev/cblang/cli/` — entrypoint (`Main`), CLI argument parsing (`CliOptions`), `cblang.toml`/profile/packaging/interop flags, and `build`/`run`/`classpath` dispatch
+- `src/main/java/dev/cblang/diagnostic/` — diagnostic model (`SourcePosition`, `SourceSpan` with include stack, `Severity`, `Diagnostic`, `DiagnosticBag`)
+- `src/main/java/dev/cblang/frontend/` — fixed/free-format preprocessor (`SourcePreprocessor`, `FixedFormatPreprocessor`), copybooks (`CopybookResolver`, `CopybookExpander`), and lexer (`Lexer`, `Token`, `TokenType`)
 - `src/main/java/dev/cblang/ast/` — immutable Java 21 `record`/`sealed interface` AST nodes
 - `src/main/java/dev/cblang/parser/` — `PicParser` and hand-written recursive descent `Parser` (including Area A/B warnings)
-- `src/main/java/dev/cblang/semantic/` — symbol table, `NamingUtil`, `PIC`/`USAGE`/`VALUE` and type validation (`SemanticAnalyzer`)
-- `src/main/java/dev/cblang/codegen/` — standalone unnamed-package Java 21 source emitter (`JavaCodeGenerator`, `GeneratedJava`)
-- `src/main/java/dev/cblang/compiler/` — in-process `javax.tools.JavaCompiler` wrapper (`JavaSourceCompiler`) and child JVM runner (`ProgramRunner`)
-- `src/test/` — JUnit 5 unit tests per package plus focused fixture E2E tests (`./gradlew test`)
+- `src/main/java/dev/cblang/semantic/` — symbol table, `DataLayoutCalculator`, `NamingUtil`, `ClasspathResolver`, `PIC`/`USAGE`/`VALUE`, OO COBOL `REPOSITORY`/`INVOKE`, and extended File I/O validation (`SemanticAnalyzer`)
+- `src/main/java/dev/cblang/codegen/` — Java 21 source emitter (`JavaCodeGenerator`, `GeneratedJava`) with opt-in `--package` and on-demand `dev.cblang.runtime.*` imports
+- `src/main/java/dev/cblang/compiler/` — in-process `javax.tools.JavaCompiler` wrapper (`JavaSourceCompiler`), child JVM runner (`ProgramRunner`), `JarPackager`, and `RuntimeClasspath`
+- `src/test/` — JUnit Jupiter 6.1.3 unit tests per package plus focused fixture tests (`./gradlew test` / `./gradlew check`)
 - `src/e2eTest/` — isolated opaque-box CLI E2E test suite (`./gradlew e2eTest`, runs `installDist` automatically)
 
 ## Implementation style

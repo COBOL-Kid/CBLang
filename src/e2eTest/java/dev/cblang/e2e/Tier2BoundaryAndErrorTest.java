@@ -907,7 +907,7 @@ class Tier2BoundaryAndErrorTest {
         Arguments.of("zero_repeat", "01 WS-X PIC 9(0)."),
         Arguments.of("sign_not_leading", "01 WS-X PIC 9S9."),
         Arguments.of("multiple_v", "01 WS-X PIC 9V9V9."),
-        Arguments.of("edited_mask_z", "01 WS-X PIC Z(5)."),
+        Arguments.of("invalid_edited_mix", "01 WS-X PIC ZZ*9."),
         Arguments.of("sign_on_alphanum", "01 WS-X PIC SX(5)."),
         Arguments.of("v_on_alphanum", "01 WS-X PIC XV9."));
   }

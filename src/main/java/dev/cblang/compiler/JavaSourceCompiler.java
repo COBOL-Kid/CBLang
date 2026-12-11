@@ -89,26 +89,64 @@ public final class JavaSourceCompiler {
   private JavaSourceCompiler() {}
 
   public static CompileResult compile(GeneratedJava source, Path outputDir) {
-    return compile(source, outputDir, ToolProvider.getSystemJavaCompiler());
+    Objects.requireNonNull(source, "source");
+    return compile(List.of(source), outputDir, List.of());
+  }
+
+  public static CompileResult compile(
+      List<GeneratedJava> sources, Path outputDir, List<Path> extraClasspath) {
+    return compile(sources, outputDir, extraClasspath, ToolProvider.getSystemJavaCompiler());
   }
 
   // Package-private overload enables deterministic unit testing of compiler == null and synthetic
   // tasks.
   static CompileResult compile(GeneratedJava source, Path outputDir, JavaCompiler compiler) {
     Objects.requireNonNull(source, "source");
-    Objects.requireNonNull(outputDir, "outputDir");
+    return compile(List.of(source), outputDir, List.of(), compiler);
+  }
 
-    String className = source.className();
-    String fallbackFileName = className + JavaFileObject.Kind.SOURCE.extension;
-    if (!isValidSimpleClassName(className)) {
-      return failedResult(
-          outputDir, fallbackFileName, "Invalid Java class name: '" + className + "'");
+  static CompileResult compile(
+      List<GeneratedJava> sources,
+      Path outputDir,
+      List<Path> extraClasspath,
+      JavaCompiler compiler) {
+    Objects.requireNonNull(sources, "sources");
+    Objects.requireNonNull(outputDir, "outputDir");
+    Objects.requireNonNull(extraClasspath, "extraClasspath");
+    if (sources.isEmpty()) {
+      return failedResult(outputDir, "unknown.java", "No Java sources provided for compilation");
     }
+
+    for (GeneratedJava source : sources) {
+      Objects.requireNonNull(source, "source");
+      String packageName = source.packageName();
+      if (!packageName.isEmpty() && !isValidPackageName(packageName)) {
+        return failedResult(
+            outputDir,
+            source.relativeJavaPath(),
+            "Invalid Java package name: '" + packageName + "'");
+      }
+      String className = source.className();
+      if (!isValidSimpleClassName(className)) {
+        return failedResult(
+            outputDir, source.relativeJavaPath(), "Invalid Java class name: '" + className + "'");
+      }
+    }
+
+    String fallbackFileName = sources.get(0).relativeJavaPath();
     if (compiler == null) {
       return failedResult(
           outputDir,
           fallbackFileName,
           "No system Java compiler is available (a JDK is required to run COBOL programs)");
+    }
+
+    List<Path> classPath = new ArrayList<>(1 + extraClasspath.size());
+    classPath.add(RuntimeClasspath.runtimeEntry());
+    for (Path cp : extraClasspath) {
+      if (cp != null) {
+        classPath.add(cp.toAbsolutePath().normalize());
+      }
     }
 
     DiagnosticCollector<JavaFileObject> collector = new DiagnosticCollector<>();
@@ -118,16 +156,19 @@ public final class JavaSourceCompiler {
       Files.createDirectories(outputDir);
       try (StandardJavaFileManager fileManager =
           compiler.getStandardFileManager(collector, Locale.ROOT, StandardCharsets.UTF_8)) {
-        // Set explicit empty CLASS_PATH and SOURCE_PATH via StandardLocation rather than
-        // -classpath "", which javac resolves to the current working directory.
+        // Bind CLASS_PATH strictly to :cblang-runtime + explicit user entries (never host
+        // java.class.path and never outputDir) so transpiler internals stay isolated.
         fileManager.setLocationFromPaths(StandardLocation.CLASS_OUTPUT, List.of(outputDir));
-        fileManager.setLocationFromPaths(StandardLocation.CLASS_PATH, List.of());
+        fileManager.setLocationFromPaths(StandardLocation.CLASS_PATH, classPath);
         fileManager.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
 
         List<String> options = List.of("-encoding", "UTF-8", "-proc:none", "-implicit:none");
-        JavaFileObject unit = new InMemoryJavaSource(className, source.sourceCode());
+        List<JavaFileObject> units = new ArrayList<>(sources.size());
+        for (GeneratedJava source : sources) {
+          units.add(new InMemoryJavaSource(source.relativeJavaPath(), source.sourceCode()));
+        }
         JavaCompiler.CompilationTask task =
-            compiler.getTask(compilerOutput, fileManager, collector, options, null, List.of(unit));
+            compiler.getTask(compilerOutput, fileManager, collector, options, null, units);
         ok = Boolean.TRUE.equals(task.call());
       }
     } catch (IOException e) {
@@ -146,7 +187,9 @@ public final class JavaSourceCompiler {
     if (!ok && !hasError) {
       String rawOutput = compilerOutput.toString().trim();
       String message =
-          rawOutput.isEmpty() ? "Java compilation failed for '" + className + "'" : rawOutput;
+          rawOutput.isEmpty()
+              ? "Java compilation failed for '" + sources.get(0).fqcn() + "'"
+              : rawOutput;
       translated.add(
           new Diagnostic(Severity.ERROR, new SourcePosition(fallbackFileName, 1, 1), message));
       hasError = true;
@@ -160,6 +203,25 @@ public final class JavaSourceCompiler {
     return name != null
         && isValidIdentifierSegment(name, 0, name.length())
         && !RESTRICTED_TYPE_NAMES.contains(name);
+  }
+
+  public static boolean isValidPackageName(String packageName) {
+    if (packageName == null || packageName.isEmpty()) {
+      return false;
+    }
+    int start = 0;
+    while (true) {
+      int dot = packageName.indexOf('.', start);
+      int end = (dot == -1) ? packageName.length() : dot;
+      if (!isValidIdentifierSegment(packageName, start, end)
+          || RESTRICTED_TYPE_NAMES.contains(packageName.substring(start, end))) {
+        return false;
+      }
+      if (dot == -1) {
+        return true;
+      }
+      start = dot + 1;
+    }
   }
 
   static boolean isValidIdentifierSegment(String s, int start, int end) {
@@ -246,9 +308,9 @@ public final class JavaSourceCompiler {
     private final String displayName;
     private final String sourceCode;
 
-    InMemoryJavaSource(String className, String sourceCode) {
-      super(URI.create("string:///" + className + Kind.SOURCE.extension), Kind.SOURCE);
-      this.displayName = className + Kind.SOURCE.extension;
+    InMemoryJavaSource(String relativeJavaPath, String sourceCode) {
+      super(URI.create("string:///" + relativeJavaPath), Kind.SOURCE);
+      this.displayName = relativeJavaPath;
       this.sourceCode = sourceCode;
     }
 

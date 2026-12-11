@@ -1,6 +1,7 @@
 package dev.cblang.compiler;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
@@ -9,7 +10,12 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -19,10 +25,28 @@ public final class ProgramRunner {
   private static final long TERMINATION_WAIT_SECONDS = 5L;
   private static final long READER_JOIN_TIMEOUT_MILLIS = 1_000L;
 
+  public record RunOptions(
+      List<Path> extraClasspath, Map<String, String> systemProperties, List<String> programArgs) {
+    public static final RunOptions DEFAULT = new RunOptions(List.of(), Map.of(), List.of());
+
+    public RunOptions {
+      extraClasspath = extraClasspath != null ? List.copyOf(extraClasspath) : List.of();
+      systemProperties =
+          systemProperties != null
+              ? Collections.unmodifiableMap(new LinkedHashMap<>(systemProperties))
+              : Map.of();
+      programArgs = programArgs != null ? List.copyOf(programArgs) : List.of();
+    }
+  }
+
   private ProgramRunner() {}
 
   public static int run(Path classesDir, String className) throws IOException {
-    ProcessBuilder pb = createProcessBuilder(classesDir, className);
+    return run(classesDir, className, RunOptions.DEFAULT);
+  }
+
+  public static int run(Path classesDir, String className, RunOptions options) throws IOException {
+    ProcessBuilder pb = createProcessBuilder(classesDir, className, options);
     pb.inheritIO();
     Process process = pb.start();
     try {
@@ -39,24 +63,46 @@ public final class ProgramRunner {
 
   public static int run(Path classesDir, String className, PrintStream out, PrintStream err)
       throws IOException {
+    return run(classesDir, className, RunOptions.DEFAULT, out, err);
+  }
+
+  public static int run(
+      Path classesDir, String className, RunOptions options, PrintStream out, PrintStream err)
+      throws IOException {
     Objects.requireNonNull(out, "out");
     Objects.requireNonNull(err, "err");
-    return runStreaming(classesDir, className, null, out, err);
+    return runStreaming(classesDir, className, options, null, out, err);
   }
 
   public static int run(
       Path classesDir, String className, String stdin, OutputStream out, OutputStream err)
       throws IOException {
+    return run(classesDir, className, RunOptions.DEFAULT, stdin, out, err);
+  }
+
+  public static int run(
+      Path classesDir,
+      String className,
+      RunOptions options,
+      String stdin,
+      OutputStream out,
+      OutputStream err)
+      throws IOException {
     Objects.requireNonNull(stdin, "stdin");
     Objects.requireNonNull(out, "out");
     Objects.requireNonNull(err, "err");
-    return runStreaming(classesDir, className, stdin, out, err);
+    return runStreaming(classesDir, className, options, stdin, out, err);
   }
 
   public static RunResult runCapturing(Path classesDir, String className) throws IOException {
+    return runCapturing(classesDir, className, RunOptions.DEFAULT);
+  }
+
+  public static RunResult runCapturing(Path classesDir, String className, RunOptions options)
+      throws IOException {
     ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
     ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
-    int exitCode = runStreaming(classesDir, className, null, stdoutBuf, stderrBuf);
+    int exitCode = runStreaming(classesDir, className, options, null, stdoutBuf, stderrBuf);
     return new RunResult(
         exitCode,
         stdoutBuf.toString(StandardCharsets.UTF_8),
@@ -65,10 +111,15 @@ public final class ProgramRunner {
 
   public static RunResult runCapturing(Path classesDir, String className, String stdin)
       throws IOException {
+    return runCapturing(classesDir, className, RunOptions.DEFAULT, stdin);
+  }
+
+  public static RunResult runCapturing(
+      Path classesDir, String className, RunOptions options, String stdin) throws IOException {
     Objects.requireNonNull(stdin, "stdin");
     ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
     ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
-    int exitCode = runStreaming(classesDir, className, stdin, stdoutBuf, stderrBuf);
+    int exitCode = runStreaming(classesDir, className, options, stdin, stdoutBuf, stderrBuf);
     return new RunResult(
         exitCode,
         stdoutBuf.toString(StandardCharsets.UTF_8),
@@ -107,9 +158,11 @@ public final class ProgramRunner {
     }
   }
 
-  private static ProcessBuilder createProcessBuilder(Path classesDir, String className) {
+  private static ProcessBuilder createProcessBuilder(
+      Path classesDir, String className, RunOptions options) {
     Objects.requireNonNull(classesDir, "classesDir");
     validateClassName(className);
+    RunOptions opts = options != null ? options : RunOptions.DEFAULT;
 
     Path normalizedDir = classesDir.toAbsolutePath().normalize();
     if (!Files.isDirectory(normalizedDir)) {
@@ -117,16 +170,30 @@ public final class ProgramRunner {
           "classesDir does not exist or is not a directory: " + classesDir);
     }
 
+    StringBuilder cp = new StringBuilder();
+    cp.append(normalizedDir);
+    cp.append(File.pathSeparator).append(RuntimeClasspath.runtimeEntry());
+    for (Path extra : opts.extraClasspath()) {
+      if (extra != null) {
+        cp.append(File.pathSeparator).append(extra.toAbsolutePath().normalize());
+      }
+    }
+
     Path javaBin =
         resolveJavaExecutable(System.getProperty("java.home"), System.getProperty("os.name", ""));
-    ProcessBuilder pb =
-        new ProcessBuilder(
-            javaBin.toString(),
-            "-Dstdout.encoding=UTF-8",
-            "-Dstderr.encoding=UTF-8",
-            "-cp",
-            normalizedDir.toString(),
-            className);
+    List<String> cmd = new ArrayList<>();
+    cmd.add(javaBin.toString());
+    cmd.add("-Dstdout.encoding=UTF-8");
+    cmd.add("-Dstderr.encoding=UTF-8");
+    for (Map.Entry<String, String> prop : opts.systemProperties().entrySet()) {
+      cmd.add("-D" + prop.getKey() + "=" + prop.getValue());
+    }
+    cmd.add("-cp");
+    cmd.add(cp.toString());
+    cmd.add(className);
+    cmd.addAll(opts.programArgs());
+
+    ProcessBuilder pb = new ProcessBuilder(cmd);
     pb.environment().remove("CLASSPATH");
     return pb;
   }
@@ -134,11 +201,12 @@ public final class ProgramRunner {
   private static int runStreaming(
       Path classesDir,
       String className,
+      RunOptions options,
       String stdin,
       OutputStream stdoutTarget,
       OutputStream stderrTarget)
       throws IOException {
-    ProcessBuilder pb = createProcessBuilder(classesDir, className);
+    ProcessBuilder pb = createProcessBuilder(classesDir, className, options);
     Process process = pb.start();
     Thread stdoutThread = null;
     Thread stderrThread = null;

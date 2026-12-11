@@ -679,18 +679,6 @@ class Tier5AdversarialHardeningTest {
         Arguments.of(
             "deferred_CLOSE", minimalProgram("T5-V4", areaB("CLOSE F1."), areaB("STOP RUN."))),
         Arguments.of(
-            "deferred_STRING",
-            programWithData(
-                "T5-V5",
-                List.of(areaA("01 S PIC X(4).")),
-                List.of(areaB("STRING \"A\" DELIMITED BY SIZE INTO S."), areaB("STOP RUN.")))),
-        Arguments.of(
-            "deferred_INSPECT",
-            programWithData(
-                "T5-V6",
-                List.of(areaA("01 S PIC X(4).")),
-                List.of(areaB("INSPECT S REPLACING ALL \"A\" BY \"B\"."), areaB("STOP RUN.")))),
-        Arguments.of(
             "deferred_CALL",
             minimalProgram("T5-V7", areaB("CALL \"SUBPROG\"."), areaB("STOP RUN."))),
         Arguments.of(
@@ -902,21 +890,21 @@ class Tier5AdversarialHardeningTest {
     assertNoUnusedImports(res.javaSource());
     for (String helper :
         List.of(
-            "_cblFixAlpha",
-            "_cblFixLong",
-            "_cblDecToLong",
-            "_cblFixDec",
-            "_cblFmtLong",
-            "_cblFmtDec",
-            "_cblCmpAlpha",
-            "_cblIntToAlpha",
-            "_cblDecIntToAlpha",
-            "_cblFloatToDec",
-            "_cblDoubleToDec",
-            "_cblDivDouble",
-            "_cblPow",
-            "_cblPowDouble")) {
-      assertTrue(res.javaSource().contains(helper), "Expected emitted helper " + helper);
+            "CblData.fixAlpha",
+            "CblData.fixLong",
+            "CblData.decToLong",
+            "CblData.fixDec",
+            "CblData.fmtLong",
+            "CblData.fmtDec",
+            "CblData.cmpAlpha",
+            "CblData.intToAlpha",
+            "CblData.decIntToAlpha",
+            "CblData.floatToDec",
+            "CblData.doubleToDec",
+            "CblData.divDouble",
+            "CblData.pow",
+            "CblData.powDouble")) {
+      assertTrue(res.javaSource().contains(helper), "Expected emitted runtime call " + helper);
     }
 
     // Specialized programs must emit zero unused imports.
@@ -930,7 +918,9 @@ class Tier5AdversarialHardeningTest {
                 List.of(areaB("IF A = 9 DISPLAY A END-IF."), areaB("STOP RUN."))));
     StrictStandaloneResult longRes =
         verifyRunAndStrictStandalone(pureLongSrc, "T5PureLong", "0009\n", false);
-    assertFalse(longRes.javaSource().contains("import "), "Pure-long program must have 0 imports");
+    assertFalse(
+        longRes.javaSource().contains("import java."), "Pure-long program must have 0 JDK imports");
+    assertNoUnusedImports(longRes.javaSource());
 
     Path pureComp2Src =
         writeCobol(
@@ -943,7 +933,12 @@ class Tier5AdversarialHardeningTest {
     StrictStandaloneResult comp2Res =
         verifyRunAndStrictStandalone(pureComp2Src, "T5PureComp2", "4.0\n", false);
     assertFalse(
-        comp2Res.javaSource().contains("import "), "Pure-COMP-2 program must have 0 imports");
+        comp2Res.javaSource().contains("import java."),
+        "Pure-COMP-2 program must have 0 JDK imports");
+    assertFalse(
+        comp2Res.javaSource().contains("import dev.cblang.runtime.data."),
+        "Pure-COMP-2 program must not import CblData");
+    assertNoUnusedImports(comp2Res.javaSource());
   }
 
   // -------------------------------------------------------------------------
@@ -1642,7 +1637,7 @@ class Tier5AdversarialHardeningTest {
             "-encoding",
             "UTF-8",
             "-cp",
-            "",
+            CblangCliHarness.resolveRuntimeClasspath(),
             "-Xlint:all",
             "-Werror",
             javaFile.getFileName().toString());

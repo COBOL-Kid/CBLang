@@ -69,7 +69,8 @@ public final class NamingUtil {
           "permits");
 
   // Generated class member/parameter names that instance fields must not shadow.
-  private static final Set<String> RESERVED_CLASS_MEMBERS = Set.of("run", "main", "args");
+  private static final Set<String> RESERVED_CLASS_MEMBERS =
+      Set.of("run", "main", "args", "getReturnCode");
 
   // java.lang.Object methods that generated private procedure methods must not clash with.
   private static final Set<String> OBJECT_METHODS =
@@ -84,8 +85,7 @@ public final class NamingUtil {
           "clone",
           "finalize");
 
-  // Core JDK types referenced unqualified in standalone generated classes that PROGRAM-ID must not
-  // shadow.
+  // Core JDK types referenced unqualified in generated classes that PROGRAM-ID must not shadow.
   private static final Set<String> JDK_SHADOWED_TYPES =
       Set.of(
           "BigDecimal",
@@ -117,6 +117,27 @@ public final class NamingUtil {
           "RandomAccessFile",
           "StandardOpenOption");
 
+  // cblang-runtime types imported unqualified in generated classes that PROGRAM-ID must not shadow.
+  private static final Set<String> RUNTIME_SHADOWED_TYPES =
+      Set.of(
+          "CblRuntimeContext",
+          "CblData",
+          "CblCodec",
+          "CblConsole",
+          "CblStopRun",
+          "CblExitSection",
+          "CblFile",
+          "CblFileSpec",
+          "CblOpenMode",
+          "CblStartOp",
+          "CblFileBackend",
+          "CblFileHandle",
+          "CblInteropException",
+          "CblEdit",
+          "CblStringOps",
+          "CblFunctions",
+          "CblInterop");
+
   private NamingUtil() {}
 
   public static String toPascalCaseClassName(String programId) {
@@ -140,7 +161,8 @@ public final class NamingUtil {
     }
     String candidate = sb.toString();
     if (JAVA_KEYWORDS_AND_RESTRICTED.contains(toAsciiLowerString(candidate))
-        || JDK_SHADOWED_TYPES.contains(candidate)) {
+        || JDK_SHADOWED_TYPES.contains(candidate)
+        || RUNTIME_SHADOWED_TYPES.contains(candidate)) {
       return candidate + "Program";
     }
     return candidate;
@@ -250,7 +272,9 @@ public final class NamingUtil {
 
   private static boolean isReservedFieldName(String candidate) {
     return JAVA_KEYWORDS_AND_RESTRICTED.contains(candidate)
-        || RESERVED_CLASS_MEMBERS.contains(candidate);
+        || RESERVED_CLASS_MEMBERS.contains(candidate)
+        || candidate.startsWith("_cbl")
+        || candidate.startsWith("_buf_");
   }
 
   private static boolean isReservedMethodName(String candidate) {

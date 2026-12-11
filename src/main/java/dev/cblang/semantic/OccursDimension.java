@@ -1,14 +1,22 @@
 package dev.cblang.semantic;
 
 import dev.cblang.ast.IdentifierRef;
+import java.util.List;
 import java.util.Objects;
 
 public final class OccursDimension {
+  public record ResolvedOccursKey(boolean ascending, ResolvedDataItem keyItem) {
+    public ResolvedOccursKey {
+      Objects.requireNonNull(keyItem, "keyItem");
+    }
+  }
+
   private final int elementStride;
   private final int minTimes;
   private final int maxTimes;
   private final IdentifierRef dependingOnRef;
   private ResolvedDataItem dependingOnItem;
+  private List<ResolvedOccursKey> keys = List.of();
 
   public OccursDimension(
       int elementStride, int minTimes, int maxTimes, IdentifierRef dependingOnRef) {
@@ -51,5 +59,13 @@ public final class OccursDimension {
 
   void setDependingOnItem(ResolvedDataItem dependingOnItem) {
     this.dependingOnItem = Objects.requireNonNull(dependingOnItem, "dependingOnItem");
+  }
+
+  public List<ResolvedOccursKey> keys() {
+    return keys;
+  }
+
+  void setKeys(List<ResolvedOccursKey> keys) {
+    this.keys = List.copyOf(keys);
   }
 }

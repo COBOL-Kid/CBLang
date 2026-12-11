@@ -1,0 +1,57 @@
+package dev.cblang.runtime.data;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.math.BigDecimal;
+import org.junit.jupiter.api.Test;
+
+class CblFunctionsTest {
+
+  @Test
+  void stringFunctions() {
+    assertEquals(5L, CblFunctions.length("HELLO"));
+    assertEquals("HI", CblFunctions.trim("   HI   "));
+    assertEquals("HI   ", CblFunctions.trimLeading("   HI   "));
+    assertEquals("   HI", CblFunctions.trimTrailing("   HI   "));
+    assertEquals("HELLO", CblFunctions.upperCase("Hello"));
+    assertEquals("hello", CblFunctions.lowerCase("Hello"));
+    assertEquals("DCBA", CblFunctions.reverse("ABCD"));
+  }
+
+  @Test
+  void numvalAndNumvalC() {
+    assertEquals(new BigDecimal("123.45"), CblFunctions.numval("  +123.45 "));
+    assertEquals(new BigDecimal("-98.5"), CblFunctions.numval(" 98.5- "));
+    assertEquals(new BigDecimal("-1234.56"), CblFunctions.numvalC(" $1,234.56CR ", "$"));
+    assertEquals(new BigDecimal("500.00"), CblFunctions.numvalC(" EUR 500.00 ", "EUR"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("   "));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("12A3"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("+-12"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("--12"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("+$-12", "$"));
+  }
+
+  @Test
+  void integerFloorModMaxMinCurrentDate() {
+    assertEquals(3L, CblFunctions.integer(new BigDecimal("3.7")));
+    assertEquals(-4L, CblFunctions.integer(new BigDecimal("-3.2")));
+    assertEquals(-4L, CblFunctions.integer(-3.2d));
+
+    assertEquals(2L, CblFunctions.mod(11L, 3L));
+    assertEquals(1L, CblFunctions.mod(-11L, 3L));
+    assertEquals(-1L, CblFunctions.mod(11L, -3L));
+    assertEquals(-2L, CblFunctions.mod(-11L, -3L));
+    assertEquals(new BigDecimal("1"), CblFunctions.mod(new BigDecimal("-11"), new BigDecimal("3")));
+
+    assertEquals(9L, CblFunctions.max(3L, 9L, 1L));
+    assertEquals(1L, CblFunctions.min(3L, 9L, 1L));
+    assertEquals("ZEBRA", CblFunctions.maxAlpha("APPLE", "ZEBRA", "MANGO"));
+    assertEquals("APPLE", CblFunctions.minAlpha("APPLE", "ZEBRA", "MANGO"));
+
+    String dt = CblFunctions.currentDate();
+    assertEquals(21, dt.length());
+    assertTrue(dt.matches("\\d{16}[+-]\\d{4}"));
+  }
+}

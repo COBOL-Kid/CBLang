@@ -113,7 +113,7 @@ class Phase2Milestone5E2eTest {
         buildCompileAndRunStandaloneWithEnv(cbl, tmp.resolve("out"), runDir, "LineSeqIo", env);
     assertEquals(0, standalone.javaResult().exitCode(), standalone.javaResult().stderr());
     assertEquals(expectedStdout, standalone.javaResult().normalizedStdout());
-    assertTrue(standalone.javaSource().contains("class _CblFile"));
+    assertTrue(standalone.javaSource().contains("private final CblFile "));
     assertTrue(standalone.javaSource().contains("_cblCloseAll()"));
     assertEquals("ALPHA\n\nBETA\nGAMMA\n", Files.readString(litFile, StandardCharsets.UTF_8));
 

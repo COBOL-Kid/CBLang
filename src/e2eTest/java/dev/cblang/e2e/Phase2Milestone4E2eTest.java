@@ -77,7 +77,7 @@ class Phase2Milestone4E2eTest {
     StandaloneResult res =
         buildCompileAndRunStandalone(cbl, outDir, workDir, "M24Mode0E2e", false, false);
     assertFalse(res.javaSource().contains("_cblExec"));
-    assertFalse(res.javaSource().contains("_CblStopRun"));
+    assertFalse(res.javaSource().contains("CblStopRun"));
     assertEquals(
         "TIMES=03\nVARY=02|03|0004\nMATCH-BC\n88-OK\n", res.javaResult().normalizedStdout());
     runAndAssertExactStdout(cbl, workDir, "TIMES=03\nVARY=02|03|0004\nMATCH-BC\n88-OK\n");
@@ -143,8 +143,8 @@ class Phase2Milestone4E2eTest {
     StandaloneResult res =
         buildCompileAndRunStandalone(cbl, outDir, workDir, "M24Mode1E2e", false, false);
     assertFalse(res.javaSource().contains("_cblExec"));
-    assertTrue(res.javaSource().contains("_CblStopRun"));
-    assertTrue(res.javaSource().contains("_CblExitSection"));
+    assertTrue(res.javaSource().contains("CblStopRun"));
+    assertTrue(res.javaSource().contains("CblExitSection"));
     assertEquals("SUM=060\nSEC2\nSEC1\nA\nB\nSTOP-IN-SE\n", res.javaResult().normalizedStdout());
     runAndAssertExactStdout(cbl, workDir, "SUM=060\nSEC2\nSEC1\nA\nB\nSTOP-IN-SE\n");
   }
