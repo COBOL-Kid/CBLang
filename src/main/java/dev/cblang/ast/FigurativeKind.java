@@ -2,5 +2,9 @@ package dev.cblang.ast;
 
 public enum FigurativeKind {
   SPACE,
-  ZERO
+  ZERO,
+  HIGH_VALUE,
+  LOW_VALUE,
+  QUOTE,
+  ALL
 }

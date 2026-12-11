@@ -198,22 +198,18 @@ class PicParserTest {
             "X(1500000000)X(1500000000)",
             "A(2147483647)A",
             "9(1)V9(2147483647)",
-            // Phase 2 edited and invalid symbols / whitespace
-            "Z",
-            "ZZ9",
-            "$ZZ,ZZ9.99",
-            "99.99",
-            "9(3).",
-            ",999",
-            "+99",
-            "-99",
-            "*99",
-            "9B9",
-            "909",
-            "9/9",
-            "99P",
-            "99CR",
-            "99DB",
+            // Invalid edited/P-scaled and unsupported symbols / whitespace
+            "9P9",
+            "P9P",
+            "PPP",
+            "SZZ9",
+            "ZZ*9",
+            "99.9.9",
+            "99V9.9",
+            "+99-",
+            "99CRDB",
+            "CR99",
+            "99Z9",
             "9E9",
             "IS",
             "IS(5)",
@@ -224,6 +220,40 @@ class PicParserTest {
     for (String raw : invalid) {
       assertInvalidPic(raw);
     }
+  }
+
+  @Test
+  void parsesEditedAndPScaledPics() {
+    DiagnosticBag bag = new DiagnosticBag();
+    PicClause ne = PicParser.parse("$ZZ,ZZ9.99CR", SPAN, bag);
+    assertFalse(bag.hasErrors());
+    assertEquals(DataCategory.NUMERIC_EDITED, ne.category());
+    assertEquals(5, ne.integerDigits());
+    assertEquals(2, ne.fractionalDigits());
+    assertEquals(12, ne.displayLength());
+    assertEquals("$ZZ,ZZ9.99CR", ne.normalizedMask());
+
+    PicClause ae = PicParser.parse("XXB99/990", SPAN, bag);
+    assertFalse(bag.hasErrors());
+    assertEquals(DataCategory.ALPHANUMERIC_EDITED, ae.category());
+    assertEquals(9, ae.displayLength());
+    assertEquals("XXB99/990", ae.normalizedMask());
+
+    PicClause trailP = PicParser.parse("99PPP", SPAN, bag);
+    assertFalse(bag.hasErrors());
+    assertEquals(DataCategory.NUMERIC, trailP.category());
+    assertEquals(5, trailP.integerDigits());
+    assertEquals(0, trailP.fractionalDigits());
+    assertEquals(3, trailP.scalingPositions());
+    assertEquals(2, trailP.storageDigits());
+
+    PicClause leadP = PicParser.parse("SVPPP99", SPAN, bag);
+    assertFalse(bag.hasErrors());
+    assertEquals(DataCategory.NUMERIC, leadP.category());
+    assertEquals(0, leadP.integerDigits());
+    assertEquals(5, leadP.fractionalDigits());
+    assertEquals(-3, leadP.scalingPositions());
+    assertEquals(2, leadP.storageDigits());
   }
 
   @Test

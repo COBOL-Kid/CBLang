@@ -5,8 +5,15 @@ import java.util.List;
 import java.util.Objects;
 
 public record IdentifierRef(
-    String name, List<String> qualifiers, List<Expr> subscripts, SourceSpan span)
+    String name, List<String> qualifiers, List<Expr> subscripts, RefMod refMod, SourceSpan span)
     implements Operand {
+  public record RefMod(Expr start, Expr length, SourceSpan span) {
+    public RefMod {
+      Objects.requireNonNull(start, "start");
+      Objects.requireNonNull(span, "span");
+    }
+  }
+
   public IdentifierRef {
     Objects.requireNonNull(name, "name");
     if (name.isBlank()) {
@@ -25,7 +32,12 @@ public record IdentifierRef(
   }
 
   public IdentifierRef(String name, SourceSpan span) {
-    this(name, List.of(), List.of(), span);
+    this(name, List.of(), List.of(), null, span);
+  }
+
+  public IdentifierRef(
+      String name, List<String> qualifiers, List<Expr> subscripts, SourceSpan span) {
+    this(name, qualifiers, subscripts, null, span);
   }
 
   public boolean isQualified() {
@@ -34,5 +46,9 @@ public record IdentifierRef(
 
   public boolean isSubscripted() {
     return !subscripts.isEmpty();
+  }
+
+  public boolean hasRefMod() {
+    return refMod != null;
   }
 }

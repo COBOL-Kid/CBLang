@@ -11,6 +11,7 @@ public record AddStmt(
     List<ArithmeticTarget> givingTargets,
     List<Statement> onSizeError,
     List<Statement> notOnSizeError,
+    boolean corresponding,
     SourceSpan span)
     implements Statement {
   public AddStmt {
@@ -35,6 +36,17 @@ public record AddStmt(
   public AddStmt(
       List<Operand> addends,
       List<Operand> toOperands,
+      List<Boolean> toRounded,
+      List<ArithmeticTarget> givingTargets,
+      List<Statement> onSizeError,
+      List<Statement> notOnSizeError,
+      SourceSpan span) {
+    this(addends, toOperands, toRounded, givingTargets, onSizeError, notOnSizeError, false, span);
+  }
+
+  public AddStmt(
+      List<Operand> addends,
+      List<Operand> toOperands,
       List<IdentifierRef> givingTargets,
       SourceSpan span) {
     this(
@@ -48,6 +60,7 @@ public record AddStmt(
                 .toList(),
         List.of(),
         List.of(),
+        false,
         span);
   }
 

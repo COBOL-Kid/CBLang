@@ -17,6 +17,8 @@ public record DataItem(
     SourceSpan redefinesTargetSpan,
     OccursClause occurs,
     List<ConditionValue> conditionValues,
+    boolean justifiedRight,
+    boolean blankWhenZero,
     SourceSpan span) {
   public DataItem {
     if (!filler) {
@@ -27,12 +29,44 @@ public record DataItem(
     } else if (name != null && name.isBlank()) {
       throw new IllegalArgumentException("name must not be blank");
     }
-    // pic may be null (group items, COMP-1/COMP-2, level 88, or omitted/invalid PIC)
+    // pic may be null (group items, COMP-1/COMP-2, USAGE INDEX, level 88, or omitted/invalid PIC)
     Objects.requireNonNull(usage, "usage");
     // initialValue, sign, redefinesTarget, redefinesTargetSpan, occurs may be null
     Objects.requireNonNull(conditionValues, "conditionValues");
     conditionValues = List.copyOf(conditionValues);
     Objects.requireNonNull(span, "span");
+  }
+
+  public DataItem(
+      int level,
+      String name,
+      boolean filler,
+      PicClause pic,
+      Usage usage,
+      boolean usageExplicit,
+      Literal initialValue,
+      SignClause sign,
+      String redefinesTarget,
+      SourceSpan redefinesTargetSpan,
+      OccursClause occurs,
+      List<ConditionValue> conditionValues,
+      SourceSpan span) {
+    this(
+        level,
+        name,
+        filler,
+        pic,
+        usage,
+        usageExplicit,
+        initialValue,
+        sign,
+        redefinesTarget,
+        redefinesTargetSpan,
+        occurs,
+        conditionValues,
+        false,
+        false,
+        span);
   }
 
   public DataItem(
@@ -50,6 +84,8 @@ public record DataItem(
         null,
         null,
         List.of(),
+        false,
+        false,
         span);
   }
 

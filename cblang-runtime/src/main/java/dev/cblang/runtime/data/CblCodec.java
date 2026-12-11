@@ -289,4 +289,37 @@ public final class CblCodec {
       bits >>>= 8;
     }
   }
+
+  public static boolean isZonedNumeric(byte[] buf, int off, int digits, int signMode) {
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    if (signMode == 3) {
+      byte s = buf[off + digits];
+      if (s != (byte) '+' && s != (byte) '-') {
+        return false;
+      }
+    } else if (signMode == 4) {
+      byte s = buf[off];
+      if (s != (byte) '+' && s != (byte) '-') {
+        return false;
+      }
+    }
+    for (int i = 0; i < digits; i++) {
+      char c = (char) (buf[digitOff + i] & 0xFF);
+      boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
+      if (overpunch) {
+        boolean valid =
+            (c >= '0' && c <= '9')
+                || c == '{'
+                || (c >= 'A' && c <= 'I')
+                || c == '}'
+                || (c >= 'J' && c <= 'R');
+        if (!valid) {
+          return false;
+        }
+      } else if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    return true;
+  }
 }

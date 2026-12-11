@@ -15,6 +15,7 @@ import java.time.LocalTime;
 public final class CblConsole {
   private final InputStream inOverride;
   private BufferedReader stdinReader;
+  private String environmentName = "";
 
   public CblConsole() {
     this(null);
@@ -22,6 +23,14 @@ public final class CblConsole {
 
   public CblConsole(InputStream in) {
     this.inOverride = in;
+  }
+
+  public void setEnvironmentName(String name) {
+    this.environmentName = name == null ? "" : name.trim();
+  }
+
+  public String environmentName() {
+    return environmentName;
   }
 
   /**

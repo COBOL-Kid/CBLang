@@ -659,6 +659,7 @@ public final class CblangCliHarness {
         String params = methodMatcher.group(2).trim();
         boolean allowed =
             ("run".equals(methodName) && params.isEmpty())
+                || ("getReturnCode".equals(methodName) && params.isEmpty())
                 || ("main".equals(methodName)
                     && ALLOWED_MAIN_PARAMS_PATTERN.matcher(params).matches());
         if (!allowed) {

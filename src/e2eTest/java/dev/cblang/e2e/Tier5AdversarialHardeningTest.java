@@ -679,18 +679,6 @@ class Tier5AdversarialHardeningTest {
         Arguments.of(
             "deferred_CLOSE", minimalProgram("T5-V4", areaB("CLOSE F1."), areaB("STOP RUN."))),
         Arguments.of(
-            "deferred_STRING",
-            programWithData(
-                "T5-V5",
-                List.of(areaA("01 S PIC X(4).")),
-                List.of(areaB("STRING \"A\" DELIMITED BY SIZE INTO S."), areaB("STOP RUN.")))),
-        Arguments.of(
-            "deferred_INSPECT",
-            programWithData(
-                "T5-V6",
-                List.of(areaA("01 S PIC X(4).")),
-                List.of(areaB("INSPECT S REPLACING ALL \"A\" BY \"B\"."), areaB("STOP RUN.")))),
-        Arguments.of(
             "deferred_CALL",
             minimalProgram("T5-V7", areaB("CALL \"SUBPROG\"."), areaB("STOP RUN."))),
         Arguments.of(

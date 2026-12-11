@@ -27,6 +27,30 @@ final class CodegenHelpers {
     return count == 1 ? single : single + ".repeat(" + count + ")";
   }
 
+  static String repeatedStringExpr(String pattern, int width) {
+    if (width <= 0 || pattern.isEmpty()) {
+      return "\"\"";
+    }
+    if (pattern.length() == 1) {
+      return repeatedCharExpr(pattern.charAt(0), width);
+    }
+    if (width <= 64) {
+      StringBuilder sb = new StringBuilder(width);
+      while (sb.length() < width) {
+        int rem = width - sb.length();
+        sb.append(rem >= pattern.length() ? pattern : pattern.substring(0, rem));
+      }
+      return escapeJavaString(sb.toString());
+    }
+    int fullRepeats = width / pattern.length();
+    int rem = width % pattern.length();
+    String base =
+        fullRepeats == 1
+            ? escapeJavaString(pattern)
+            : escapeJavaString(pattern) + ".repeat(" + fullRepeats + ")";
+    return rem == 0 ? base : base + " + " + escapeJavaString(pattern.substring(0, rem));
+  }
+
   static String fitStringLiteralExpr(String value, int width) {
     String prefix = value.length() > width ? value.substring(0, width) : value;
     int pad = width - prefix.length();
@@ -40,6 +64,39 @@ final class CodegenHelpers {
       return escapeJavaString(prefix + " ".repeat(pad));
     }
     return escapeJavaString(prefix) + " + " + repeatedCharExpr(' ', pad);
+  }
+
+  static String fitStringLiteralRightExpr(String value, int width) {
+    String suffix = value.length() > width ? value.substring(value.length() - width) : value;
+    int pad = width - suffix.length();
+    if (suffix.isEmpty()) {
+      return repeatedCharExpr(' ', width);
+    }
+    if (pad == 0) {
+      return escapeJavaString(suffix);
+    }
+    if (width <= 64) {
+      return escapeJavaString(" ".repeat(pad) + suffix);
+    }
+    return repeatedCharExpr(' ', pad) + " + " + escapeJavaString(suffix);
+  }
+
+  static String fitComp5LongLiteralExpr(BigDecimal value, int bytes, boolean signed) {
+    if (value.signum() == 0) {
+      return "0L";
+    }
+    BigDecimal scaled = value.setScale(0, RoundingMode.DOWN);
+    if (!signed && scaled.signum() < 0) {
+      scaled = scaled.abs();
+    }
+    long v = scaled.longValue();
+    long fitted =
+        switch (bytes) {
+          case 2 -> signed ? (short) v : (v & 0xFFFFL);
+          case 4 -> signed ? (int) v : (v & 0xFFFFFFFFL);
+          default -> v;
+        };
+    return fitted + "L";
   }
 
   static String fitLongLiteralExpr(BigDecimal value, int integerDigits, boolean signed) {

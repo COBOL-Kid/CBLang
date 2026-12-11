@@ -515,9 +515,9 @@ class ParserTest {
                 // Duplicate clauses & missing/invalid PIC
                 areaA("01 WS-DUP PIC 9 PIC X USAGE COMP BINARY VALUE 1 VALUE 2."),
                 areaA("01 WS-EMPTY-PIC PIC ."),
-                areaA("01 WS-BAD-PIC PIC ZZZ9."),
+                areaA("01 WS-BAD-PIC PIC Q99."),
                 // Still-deferred data clause
-                areaA("01 WS-JUST PIC X(4) JUSTIFIED."),
+                areaA("01 WS-SYNC PIC X(4) SYNCHRONIZED."),
                 // REDEFINES not immediately after name
                 areaA("01 WS-RED PIC X(4) REDEFINES WS-DUP."),
                 // Same-line extra numeric token reported as unexpected token (not bogus level)
@@ -540,8 +540,8 @@ class ParserTest {
     assertTrue(hasErrorContaining(bag, "Duplicate USAGE clause"));
     assertTrue(hasErrorContaining(bag, "Duplicate VALUE clause"));
     assertTrue(hasErrorContaining(bag, "Expected PICTURE character-string"));
-    assertTrue(hasErrorContaining(bag, "unsupported symbol 'Z'"));
-    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'JUSTIFIED'"));
+    assertTrue(hasErrorContaining(bag, "unsupported symbol 'Q'"));
+    assertTrue(hasErrorContaining(bag, "Unsupported data clause 'SYNCHRONIZED'"));
     assertTrue(hasErrorContaining(bag, "REDEFINES clause must immediately follow"));
     assertTrue(hasErrorContaining(bag, "Unexpected '20' in data item 'WS-EXTRA'"));
     assertTrue(hasErrorContaining(bag, "Expected numeric literal after '-' in VALUE clause"));
@@ -1997,7 +1997,9 @@ class ParserTest {
             List.of("END-ADD.", "Unexpected 'END-ADD' without matching 'ADD'"),
             List.of("END-DISPLAY.", "Unexpected 'END-DISPLAY' without matching 'DISPLAY'"),
             List.of("ACCEPT 123.", "Target of ACCEPT must be an identifier"),
-            List.of("ACCEPT WS-X FROM BOGUS.", "Expected 'DATE', 'DAY', 'DAY-OF-WEEK', or 'TIME'"));
+            List.of(
+                "ACCEPT WS-X FROM BOGUS.",
+                "Expected 'DATE', 'DAY', 'DAY-OF-WEEK', 'TIME', 'COMMAND-LINE'"));
 
     for (List<String> entry : badCases) {
       DiagnosticBag bag = new DiagnosticBag();

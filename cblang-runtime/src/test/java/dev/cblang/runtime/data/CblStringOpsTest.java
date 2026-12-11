@@ -1,0 +1,130 @@
+package dev.cblang.runtime.data;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.junit.jupiter.api.Test;
+
+class CblStringOpsTest {
+
+  @Test
+  void refModStringAndBufferGetSet() {
+    assertEquals("CDE", CblStringOps.refModGet("ABCDEF", 3, 3));
+    assertEquals("CDEF", CblStringOps.refModGet("ABCDEF", 3));
+    assertEquals("ABXYEF", CblStringOps.refModSet("ABCDEF", 3, 2, "XYZ"));
+    assertEquals("ABX EF", CblStringOps.refModSet("ABCDEF", 3, 2, "X"));
+    assertEquals("AB12  ", CblStringOps.refModSet("ABCDEF", 3, "12"));
+
+    byte[] buf = new byte[10];
+    CblCodec.putAlpha(buf, 2, 6, "ABCDEF");
+    assertEquals("CDE", CblStringOps.refModGet(buf, 2, 6, 3, 3));
+    assertEquals("DEF", CblStringOps.refModGet(buf, 2, 6, 4));
+    CblStringOps.refModSet(buf, 2, 6, 2, 3, "99");
+    assertEquals("A99 EF", CblCodec.getAlpha(buf, 2, 6));
+
+    assertThrows(IndexOutOfBoundsException.class, () -> CblStringOps.refModGet("ABC", 0, 1));
+    assertThrows(IndexOutOfBoundsException.class, () -> CblStringOps.refModGet("ABC", 4, 1));
+    assertThrows(IndexOutOfBoundsException.class, () -> CblStringOps.refModGet("ABC", 2, 3));
+    assertThrows(IndexOutOfBoundsException.class, () -> CblStringOps.refModGet("ABC", 2, -1));
+  }
+
+  @Test
+  void stringAndOverflow() {
+    CblStringOps.StringResult res =
+        CblStringOps.string(
+            "          ",
+            1,
+            new String[] {"HELLO   ", "-", "WORLD   "},
+            new String[] {" ", null, " "});
+    assertEquals("HELLO-WORL", res.value());
+    assertEquals(11, res.pointer());
+    assertTrue(res.overflow());
+
+    CblStringOps.StringResult ok =
+        CblStringOps.string("..........", 3, new String[] {"AB ", "CD"}, new String[] {" ", null});
+    assertEquals("..ABCD....", ok.value());
+    assertEquals(7, ok.pointer());
+    assertFalse(ok.overflow());
+  }
+
+  @Test
+  void unstringWithDelimitersAndAll() {
+    CblStringOps.UnstringResult res =
+        CblStringOps.unstring(
+            "ALPHA,,BETA;GAMMA",
+            1,
+            new String[] {",", ";"},
+            new boolean[] {true, false},
+            new int[] {10, 10, 10});
+    assertFalse(res.overflow());
+    assertEquals(3, res.receivingCount());
+    assertEquals("ALPHA", res.values()[0]);
+    assertEquals(",", res.delimiters()[0]);
+    assertEquals(5, res.counts()[0]);
+    assertEquals("BETA", res.values()[1]);
+    assertEquals(";", res.delimiters()[1]);
+    assertEquals("GAMMA", res.values()[2]);
+    assertEquals("", res.delimiters()[2]);
+  }
+
+  @Test
+  void inspectTallyReplaceConvert() {
+    assertEquals(
+        3L, CblStringOps.inspectTally("AABAABAA", CblStringOps.MODE_ALL, "AA", null, null));
+    assertEquals(
+        3L, CblStringOps.inspectTally("0001200", CblStringOps.MODE_LEADING, "0", null, null));
+    assertEquals(
+        2L, CblStringOps.inspectTally("XX(AB)YY", CblStringOps.MODE_CHARACTERS, null, ")", "("));
+
+    assertEquals(
+        "XXBXXBXX",
+        CblStringOps.inspectReplace("AABAABAA", CblStringOps.MODE_ALL, "AA", "XX", null, null));
+    assertEquals(
+        "XXBAABAA",
+        CblStringOps.inspectReplace("AABAABAA", CblStringOps.MODE_FIRST, "AA", "XX", null, null));
+    assertEquals(
+        "   1200",
+        CblStringOps.inspectReplace("0001200", CblStringOps.MODE_LEADING, "0", " ", null, null));
+    assertEquals(
+        "HELLO_WORLD",
+        CblStringOps.inspectConvert("hello-world", "abcdehlorw-", "ABCDEHLORW_", null, null));
+  }
+
+  @Test
+  void multiPhraseInspectSinglePassAndWindowEdgeCases() {
+    assertEquals(
+        "BABA",
+        CblStringOps.inspectReplace(
+            "ABAB",
+            new int[] {CblStringOps.MODE_ALL, CblStringOps.MODE_ALL},
+            new String[] {"A", "B"},
+            new String[] {"B", "A"},
+            new String[] {null, null},
+            new String[] {null, null}));
+    assertEquals(
+        "BCBCBC",
+        CblStringOps.inspectReplace(
+            "ABABAB",
+            new int[] {CblStringOps.MODE_ALL, CblStringOps.MODE_ALL},
+            new String[] {"A", "B"},
+            new String[] {"B", "C"},
+            new String[] {null, null},
+            new String[] {null, null}));
+    long[] counts =
+        CblStringOps.inspectTally(
+            "AAA",
+            new int[] {CblStringOps.MODE_ALL, CblStringOps.MODE_ALL},
+            new String[] {"AA", "A"},
+            new String[] {null, null},
+            new String[] {null, null});
+    assertEquals(1L, counts[0]);
+    assertEquals(1L, counts[1]);
+    // BEFORE delimiter appearing prior to AFTER delimiter yields an empty window.
+    assertEquals(
+        0L, CblStringOps.inspectTally("XABYX", CblStringOps.MODE_CHARACTERS, null, "X", "Y"));
+    assertEquals(
+        "XABYX", CblStringOps.inspectReplace("XABYX", CblStringOps.MODE_ALL, "A", "Z", "X", "Y"));
+  }
+}

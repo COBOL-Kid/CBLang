@@ -272,4 +272,210 @@ public final class CblData {
     }
     return (int) (idx - 1L);
   }
+
+  public static String fixAlphaRight(String s, int n) {
+    if (s.length() >= n) {
+      return s.substring(s.length() - n);
+    }
+    return " ".repeat(n - s.length()) + s;
+  }
+
+  public static long fixComp5Long(long v, int bytes, boolean signed) {
+    if (!signed && v < 0L) {
+      v = -v;
+    }
+    return switch (bytes) {
+      case 2 -> signed ? (short) v : (v & 0xFFFFL);
+      case 4 -> signed ? (int) v : (v & 0xFFFFFFFFL);
+      default -> v;
+    };
+  }
+
+  public static long decToComp5Long(BigDecimal v, int bytes, boolean signed, boolean rounded) {
+    if (v.signum() == 0) {
+      return 0L;
+    }
+    BigDecimal scaled = v.setScale(0, rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN);
+    if (!signed && scaled.signum() < 0) {
+      scaled = scaled.abs();
+    }
+    return fixComp5Long(scaled.longValue(), bytes, signed);
+  }
+
+  public static long checkDecToComp5Long(BigDecimal v, int bytes, boolean signed, boolean rounded) {
+    if (v.signum() == 0) {
+      return 0L;
+    }
+    BigDecimal scaled = v.setScale(0, rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN);
+    if (!signed) {
+      BigDecimal abs = scaled.abs();
+      BigDecimal max =
+          switch (bytes) {
+            case 2 -> BigDecimal.valueOf(0xFFFFL);
+            case 4 -> BigDecimal.valueOf(0xFFFFFFFFL);
+            default -> BigDecimal.valueOf(Long.MAX_VALUE);
+          };
+      if (abs.compareTo(max) > 0) {
+        throw new ArithmeticException("Size error");
+      }
+      return abs.longValue();
+    }
+    BigDecimal min =
+        switch (bytes) {
+          case 2 -> BigDecimal.valueOf(Short.MIN_VALUE);
+          case 4 -> BigDecimal.valueOf(Integer.MIN_VALUE);
+          default -> BigDecimal.valueOf(Long.MIN_VALUE);
+        };
+    BigDecimal max =
+        switch (bytes) {
+          case 2 -> BigDecimal.valueOf(Short.MAX_VALUE);
+          case 4 -> BigDecimal.valueOf(Integer.MAX_VALUE);
+          default -> BigDecimal.valueOf(Long.MAX_VALUE);
+        };
+    if (scaled.compareTo(min) < 0 || scaled.compareTo(max) > 0) {
+      throw new ArithmeticException("Size error");
+    }
+    return scaled.longValueExact();
+  }
+
+  public static long fixScaledLong(long v, int storageDigits, int trailingP, boolean signed) {
+    long scale = pow10(trailingP);
+    long mod = pow10(storageDigits);
+    long q = (v / scale) % mod;
+    if (!signed && q < 0L) {
+      q = -q;
+    }
+    return q * scale;
+  }
+
+  public static BigDecimal fixScaledDec(
+      BigDecimal v, int storageDigits, int pScale, boolean signed, boolean rounded) {
+    RoundingMode mode = rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN;
+    if (pScale > 0) {
+      BigDecimal shifted = v.movePointLeft(pScale).setScale(0, mode);
+      if (shifted.signum() != 0 && (long) shifted.precision() - shifted.scale() > storageDigits) {
+        shifted = shifted.remainder(BigDecimal.ONE.scaleByPowerOfTen(storageDigits));
+      }
+      if (!signed && shifted.signum() < 0) {
+        shifted = shifted.abs();
+      }
+      BigDecimal result = shifted.movePointRight(pScale).setScale(0, RoundingMode.DOWN);
+      return result.signum() == 0 ? BigDecimal.ZERO : result;
+    }
+    int totalFrac = (-pScale) + storageDigits;
+    BigDecimal scaled = v.setScale(totalFrac, mode);
+    BigDecimal limit = BigDecimal.ONE.scaleByPowerOfTen(pScale);
+    if (scaled.abs().compareTo(limit) >= 0) {
+      scaled = scaled.remainder(limit).setScale(totalFrac, RoundingMode.DOWN);
+    }
+    if (!signed && scaled.signum() < 0) {
+      scaled = scaled.abs();
+    }
+    return scaled.signum() == 0 ? BigDecimal.ZERO.setScale(totalFrac) : scaled;
+  }
+
+  public static BigDecimal checkFixScaledDec(
+      BigDecimal v, int storageDigits, int pScale, boolean signed, boolean rounded) {
+    RoundingMode mode = rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN;
+    if (pScale > 0) {
+      BigDecimal shifted = v.movePointLeft(pScale).setScale(0, mode);
+      if (shifted.signum() != 0 && (long) shifted.precision() - shifted.scale() > storageDigits) {
+        throw new ArithmeticException("Size error");
+      }
+      if (!signed && shifted.signum() < 0) {
+        shifted = shifted.abs();
+      }
+      BigDecimal result = shifted.movePointRight(pScale).setScale(0, RoundingMode.DOWN);
+      return result.signum() == 0 ? BigDecimal.ZERO : result;
+    }
+    int totalFrac = (-pScale) + storageDigits;
+    BigDecimal scaled = v.setScale(totalFrac, mode);
+    BigDecimal limit = BigDecimal.ONE.scaleByPowerOfTen(pScale);
+    if (scaled.abs().compareTo(limit) >= 0) {
+      throw new ArithmeticException("Size error");
+    }
+    if (!signed && scaled.signum() < 0) {
+      scaled = scaled.abs();
+    }
+    return scaled.signum() == 0 ? BigDecimal.ZERO.setScale(totalFrac) : scaled;
+  }
+
+  public static String repeatToLength(String pattern, int width) {
+    if (width <= 0 || pattern == null || pattern.isEmpty()) {
+      return "";
+    }
+    if (pattern.length() == 1) {
+      return pattern.repeat(width);
+    }
+    StringBuilder sb = new StringBuilder(width);
+    while (sb.length() < width) {
+      int rem = width - sb.length();
+      if (rem >= pattern.length()) {
+        sb.append(pattern);
+      } else {
+        sb.append(pattern, 0, rem);
+      }
+    }
+    return sb.toString();
+  }
+
+  public static boolean isNumeric(String s) {
+    if (s == null || s.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public static boolean isAlphabetic(String s) {
+    if (s == null || s.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == ' ')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public static boolean isAlphabeticLower(String s) {
+    if (s == null || s.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (!((c >= 'a' && c <= 'z') || c == ' ')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public static boolean isAlphabeticUpper(String s) {
+    if (s == null || s.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (!((c >= 'A' && c <= 'Z') || c == ' ')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static long pow10(int exp) {
+    long r = 1L;
+    for (int i = 0; i < exp; i++) {
+      r *= 10L;
+    }
+    return r;
+  }
 }

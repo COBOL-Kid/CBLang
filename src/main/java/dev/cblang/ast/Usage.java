@@ -7,6 +7,8 @@ public enum Usage {
   COMP_2,
   COMP_3,
   COMP_4,
+  COMP_5,
   BINARY,
-  PACKED_DECIMAL
+  PACKED_DECIMAL,
+  INDEX
 }

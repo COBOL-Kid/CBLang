@@ -343,6 +343,10 @@ class AstModelTest {
                           + switch (f.kind()) {
                             case SPACE -> "SPACE";
                             case ZERO -> "ZERO";
+                            case HIGH_VALUE -> "HIGH_VALUE";
+                            case LOW_VALUE -> "LOW_VALUE";
+                            case QUOTE -> "QUOTE";
+                            case ALL -> "ALL";
                           };
                 })
             .toList();
@@ -358,6 +362,7 @@ class AstModelTest {
           switch (op) {
             case IdentifierRef id -> "ID:" + id.name();
             case Literal l -> "LIT";
+            case FunctionCall fn -> "FN:" + fn.name();
           };
       String flat =
           switch (op) {
@@ -365,6 +370,7 @@ class AstModelTest {
             case NumericLiteral n -> "NUM:" + n.raw();
             case StringLiteral s -> "STR:" + s.value();
             case FigurativeLiteral f -> "FIG:" + f.kind();
+            case FunctionCall fn -> "FN:" + fn.name();
           };
       assertFalse(coarse.isEmpty());
       assertFalse(flat.isEmpty());
@@ -416,6 +422,8 @@ class AstModelTest {
             case NotCondition n -> "NOT";
             case LogicalCondition l -> "LOG:" + l.op();
             case ConditionNameCondition cn -> "COND88:" + cn.conditionName().name();
+            case ClassCondition cc -> "CLASS:" + cc.kind();
+            case SignCondition sc -> "SIGN:" + sc.kind();
           };
       assertFalse(tag.isEmpty());
     }
@@ -438,11 +446,11 @@ class AstModelTest {
                 new DataItem(
                     77,
                     "WS-" + u.name(),
-                    (u == Usage.COMP_1 || u == Usage.COMP_2)
+                    (u == Usage.COMP_1 || u == Usage.COMP_2 || u == Usage.INDEX)
                         ? null
                         : new PicClause("9(4)", DataCategory.NUMERIC, false, 4, 0, SPAN),
                     u,
-                    NumericLiteral.of("0", SPAN),
+                    u == Usage.INDEX ? null : NumericLiteral.of("0", SPAN),
                     SPAN))
             .toList();
 
@@ -520,6 +528,10 @@ class AstModelTest {
                 case ReadStmt rd -> "READ";
                 case WriteStmt wr -> "WRITE";
                 case RewriteStmt rw -> "REWRITE";
+                case StringStmt st -> "STRING";
+                case UnstringStmt un -> "UNSTRING";
+                case InspectStmt ins -> "INSPECT";
+                case SearchStmt sr -> "SEARCH";
                 case StopRunStmt s -> "STOP_RUN";
               };
             })

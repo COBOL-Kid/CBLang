@@ -154,6 +154,10 @@ public final class CblRuntimeContext {
     return commandLineArgs;
   }
 
+  public String commandLine() {
+    return String.join(" ", commandLineArgs);
+  }
+
   public CblConsole console() {
     return console;
   }
@@ -166,6 +170,22 @@ public final class CblRuntimeContext {
       return envOverrides.get(name);
     }
     return System.getenv(name);
+  }
+
+  public String getEnvironmentValue() {
+    return getEnvironmentValue(console.environmentName());
+  }
+
+  public String getEnvironmentValue(String name) {
+    if (name == null) {
+      return "";
+    }
+    String key = name.trim();
+    if (key.isEmpty()) {
+      return "";
+    }
+    String val = getEnv(key);
+    return val == null ? "" : val;
   }
 
   /**

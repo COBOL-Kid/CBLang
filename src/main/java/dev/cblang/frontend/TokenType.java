@@ -33,14 +33,21 @@ public enum TokenType {
   SIGN,
   TIMES,
 
-  // Figurative constants (5)
+  // Figurative constants (12)
   SPACE,
   SPACES,
   ZERO,
   ZEROS,
   ZEROES,
+  HIGH_VALUE,
+  HIGH_VALUES,
+  LOW_VALUE,
+  LOW_VALUES,
+  QUOTE,
+  QUOTES,
+  ALL,
 
-  // Statements and clauses (63)
+  // Statements and clauses (71)
   WITH,
   NO,
   ADVANCING,
@@ -96,6 +103,7 @@ public enum TokenType {
   EXIT,
   STOP,
   RUN,
+  GOBACK,
   OPEN,
   CLOSE,
   READ,
@@ -104,6 +112,12 @@ public enum TokenType {
   END_READ,
   END_WRITE,
   END_REWRITE,
+  UNSTRING,
+  INSPECT,
+  END_STRING,
+  END_UNSTRING,
+  SEARCH,
+  END_SEARCH,
 
   // Relational and logical keywords (7)
   EQUAL,
@@ -120,7 +134,7 @@ public enum TokenType {
   STRING,
   PIC_STRING,
 
-  // Operators and punctuation (13)
+  // Operators and punctuation (14)
   PLUS,
   MINUS,
   STAR,
@@ -134,6 +148,7 @@ public enum TokenType {
   LPAREN,
   RPAREN,
   PERIOD,
+  COLON,
 
   // End of input (1)
   EOF

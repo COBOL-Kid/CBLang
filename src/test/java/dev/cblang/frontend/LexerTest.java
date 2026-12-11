@@ -49,7 +49,7 @@ class LexerTest {
 
   @Test
   void lexesAllKeywordsCaseInsensitivelyAndKeepsNonReservedIdentifiers() {
-    assertEquals(121, TokenType.values().length);
+    assertEquals(136, TokenType.values().length);
 
     Map<String, TokenType> allKeywords =
         Map.ofEntries(
@@ -155,8 +155,22 @@ class LexerTest {
             Map.entry("LESS", TokenType.LESS),
             Map.entry("OR", TokenType.OR),
             Map.entry("AND", TokenType.AND),
-            Map.entry("NOT", TokenType.NOT));
-    assertEquals(103, allKeywords.size());
+            Map.entry("NOT", TokenType.NOT),
+            Map.entry("HIGH-VALUE", TokenType.HIGH_VALUE),
+            Map.entry("HIGH-VALUES", TokenType.HIGH_VALUES),
+            Map.entry("LOW-VALUE", TokenType.LOW_VALUE),
+            Map.entry("LOW-VALUES", TokenType.LOW_VALUES),
+            Map.entry("QUOTE", TokenType.QUOTE),
+            Map.entry("QUOTES", TokenType.QUOTES),
+            Map.entry("ALL", TokenType.ALL),
+            Map.entry("GOBACK", TokenType.GOBACK),
+            Map.entry("UNSTRING", TokenType.UNSTRING),
+            Map.entry("INSPECT", TokenType.INSPECT),
+            Map.entry("END-STRING", TokenType.END_STRING),
+            Map.entry("END-UNSTRING", TokenType.END_UNSTRING),
+            Map.entry("SEARCH", TokenType.SEARCH),
+            Map.entry("END-SEARCH", TokenType.END_SEARCH));
+    assertEquals(117, allKeywords.size());
 
     // Verify Locale.ROOT case folding even under Turkish default locale ('i' -> 'I').
     Locale originalLocale = Locale.getDefault();

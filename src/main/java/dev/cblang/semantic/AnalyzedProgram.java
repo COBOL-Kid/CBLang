@@ -1,10 +1,14 @@
 package dev.cblang.semantic;
 
+import dev.cblang.ast.Expr;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.Program;
+import dev.cblang.ast.SearchStmt;
+import dev.cblang.ast.Statement;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -15,7 +19,43 @@ public record AnalyzedProgram(
     Map<IdentifierRef, ResolvedRef> resolvedRefs,
     ProcedureTable procedures,
     Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures,
-    FileTable files) {
+    FileTable files,
+    Map<Statement, List<CorrespondingPair>> correspondingPairs,
+    Map<SearchStmt, ResolvedSearch> resolvedSearches) {
+
+  public record CorrespondingPair(
+      ResolvedDataItem source, ResolvedDataItem target, IdentifierRef targetRef) {
+    public CorrespondingPair(ResolvedDataItem source, ResolvedDataItem target) {
+      this(source, target, null);
+    }
+
+    public CorrespondingPair {
+      Objects.requireNonNull(source, "source");
+      Objects.requireNonNull(target, "target");
+    }
+  }
+
+  public record SearchKeyMatch(OccursDimension.ResolvedOccursKey key, Expr valueExpr) {
+    public SearchKeyMatch {
+      Objects.requireNonNull(key, "key");
+      Objects.requireNonNull(valueExpr, "valueExpr");
+    }
+  }
+
+  public record ResolvedSearch(
+      ResolvedDataItem tableItem,
+      OccursDimension dimension,
+      ResolvedIndexName primaryIndex,
+      List<SearchKeyMatch> keyMatches) {
+    public ResolvedSearch {
+      Objects.requireNonNull(tableItem, "tableItem");
+      Objects.requireNonNull(dimension, "dimension");
+      Objects.requireNonNull(primaryIndex, "primaryIndex");
+      Objects.requireNonNull(keyMatches, "keyMatches");
+      keyMatches = List.copyOf(keyMatches);
+    }
+  }
+
   public AnalyzedProgram {
     Objects.requireNonNull(ast, "ast");
     Objects.requireNonNull(javaClassName, "javaClassName");
@@ -27,11 +67,19 @@ public record AnalyzedProgram(
     Objects.requireNonNull(procedures, "procedures");
     Objects.requireNonNull(resolvedProcedures, "resolvedProcedures");
     Objects.requireNonNull(files, "files");
+    Objects.requireNonNull(correspondingPairs, "correspondingPairs");
+    Objects.requireNonNull(resolvedSearches, "resolvedSearches");
     IdentityHashMap<IdentifierRef, ResolvedRef> copy = new IdentityHashMap<>(resolvedRefs);
     resolvedRefs = Collections.unmodifiableMap(copy);
     IdentityHashMap<ProcedureRef, ProcedureTable.ResolvedProcedure> procCopy =
         new IdentityHashMap<>(resolvedProcedures);
     resolvedProcedures = Collections.unmodifiableMap(procCopy);
+    IdentityHashMap<Statement, List<CorrespondingPair>> corrCopy =
+        new IdentityHashMap<>(correspondingPairs);
+    correspondingPairs = Collections.unmodifiableMap(corrCopy);
+    IdentityHashMap<SearchStmt, ResolvedSearch> searchCopy =
+        new IdentityHashMap<>(resolvedSearches);
+    resolvedSearches = Collections.unmodifiableMap(searchCopy);
   }
 
   public AnalyzedProgram(Program ast, String javaClassName, SymbolTable symbols) {
@@ -42,7 +90,9 @@ public record AnalyzedProgram(
         new IdentityHashMap<>(),
         ProcedureTable.empty(),
         new IdentityHashMap<>(),
-        FileTable.empty());
+        FileTable.empty(),
+        new IdentityHashMap<>(),
+        new IdentityHashMap<>());
   }
 
   public AnalyzedProgram(
@@ -57,7 +107,9 @@ public record AnalyzedProgram(
         resolvedRefs,
         ProcedureTable.empty(),
         new IdentityHashMap<>(),
-        FileTable.empty());
+        FileTable.empty(),
+        new IdentityHashMap<>(),
+        new IdentityHashMap<>());
   }
 
   public AnalyzedProgram(
@@ -74,7 +126,29 @@ public record AnalyzedProgram(
         resolvedRefs,
         procedures,
         resolvedProcedures,
-        FileTable.empty());
+        FileTable.empty(),
+        new IdentityHashMap<>(),
+        new IdentityHashMap<>());
+  }
+
+  public AnalyzedProgram(
+      Program ast,
+      String javaClassName,
+      SymbolTable symbols,
+      Map<IdentifierRef, ResolvedRef> resolvedRefs,
+      ProcedureTable procedures,
+      Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures,
+      FileTable files) {
+    this(
+        ast,
+        javaClassName,
+        symbols,
+        resolvedRefs,
+        procedures,
+        resolvedProcedures,
+        files,
+        new IdentityHashMap<>(),
+        new IdentityHashMap<>());
   }
 
   public ResolvedRef resolve(IdentifierRef ref) {
@@ -92,6 +166,14 @@ public record AnalyzedProgram(
 
   public ProcedureTable.ResolvedProcedure resolveProcedure(ProcedureRef ref) {
     return resolvedProcedures.get(ref);
+  }
+
+  public List<CorrespondingPair> correspondingPairs(Statement stmt) {
+    return correspondingPairs.getOrDefault(stmt, List.of());
+  }
+
+  public ResolvedSearch resolvedSearch(SearchStmt stmt) {
+    return resolvedSearches.get(stmt);
   }
 
   public ControlFlowMode controlFlowMode() {

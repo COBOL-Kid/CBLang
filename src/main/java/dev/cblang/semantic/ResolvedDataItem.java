@@ -141,9 +141,9 @@ public final class ResolvedDataItem {
       case STRING -> {
         if (usage != Usage.DISPLAY
             || ast.pic() == null
-            || ast.pic().category() == DataCategory.NUMERIC) {
+            || (ast.pic().category() == DataCategory.NUMERIC && !ast.blankWhenZero())) {
           throw new IllegalArgumentException(
-              "STRING item requires USAGE DISPLAY and an ALPHANUMERIC or ALPHABETIC PIC");
+              "STRING item requires USAGE DISPLAY and an ALPHANUMERIC, ALPHABETIC, or edited PIC");
         }
         if (integerDigits != 0
             || fractionalDigits != 0
@@ -155,13 +155,23 @@ public final class ResolvedDataItem {
                   + "and length equal to ast.pic().length()");
         }
       }
+      case INT -> {
+        if (usage != Usage.INDEX || ast.pic() != null) {
+          throw new IllegalArgumentException("INT item requires USAGE INDEX and no PIC clause");
+        }
+        if (integerDigits != 0 || fractionalDigits != 0 || !signed || length != 0) {
+          throw new IllegalArgumentException(
+              "INT item must have integerDigits=0, fractionalDigits=0, signed=true, length=0");
+        }
+      }
       case LONG -> {
         if (usage != Usage.DISPLAY
             && usage != Usage.COMP
             && usage != Usage.COMP_4
+            && usage != Usage.COMP_5
             && usage != Usage.BINARY) {
           throw new IllegalArgumentException(
-              "LONG item requires USAGE DISPLAY, COMP, COMP-4, or BINARY");
+              "LONG item requires USAGE DISPLAY, COMP, COMP-4, COMP-5, or BINARY");
         }
         if (ast.pic() == null || ast.pic().category() != DataCategory.NUMERIC) {
           throw new IllegalArgumentException("LONG item requires a NUMERIC PIC");
@@ -181,8 +191,9 @@ public final class ResolvedDataItem {
         }
       }
       case BIG_DECIMAL -> {
-        if (usage == Usage.COMP_1 || usage == Usage.COMP_2) {
-          throw new IllegalArgumentException("BIG_DECIMAL item cannot have USAGE COMP-1 or COMP-2");
+        if (usage == Usage.COMP_1 || usage == Usage.COMP_2 || usage == Usage.INDEX) {
+          throw new IllegalArgumentException(
+              "BIG_DECIMAL item cannot have USAGE COMP-1, COMP-2, or INDEX");
         }
         if (ast.pic() == null || ast.pic().category() != DataCategory.NUMERIC) {
           throw new IllegalArgumentException("BIG_DECIMAL item requires a NUMERIC PIC");
@@ -344,11 +355,17 @@ public final class ResolvedDataItem {
     if (group) {
       return DataCategory.ALPHANUMERIC;
     }
+    if (isNumericEdited()) {
+      return DataCategory.NUMERIC_EDITED;
+    }
+    if (isUsageIndex()) {
+      return DataCategory.NUMERIC;
+    }
     return javaType.isNumeric() ? DataCategory.NUMERIC : ast.pic().category();
   }
 
   public boolean isNumeric() {
-    return !group && javaType.isNumeric();
+    return !group && javaType.isNumeric() && !isUsageIndex() && !isNumericEdited();
   }
 
   public boolean isFloatingPoint() {
@@ -361,13 +378,104 @@ public final class ResolvedDataItem {
 
   public boolean isAlphanumeric() {
     return group
-        || (javaType == JavaTypeKind.STRING && ast.pic().category() == DataCategory.ALPHANUMERIC);
+        || (javaType == JavaTypeKind.STRING
+            && !isNumericEdited()
+            && !isAlphanumericEdited()
+            && ast.pic().category() == DataCategory.ALPHANUMERIC);
   }
 
   public boolean isAlphabetic() {
     return !group
         && javaType == JavaTypeKind.STRING
         && ast.pic().category() == DataCategory.ALPHABETIC;
+  }
+
+  public boolean isNumericEdited() {
+    return !group
+        && ast.pic() != null
+        && (ast.pic().category() == DataCategory.NUMERIC_EDITED
+            || (ast.blankWhenZero()
+                && ast.pic().category() == DataCategory.NUMERIC
+                && effectiveUsage == Usage.DISPLAY));
+  }
+
+  public boolean isAlphanumericEdited() {
+    return !group && ast.pic() != null && ast.pic().category() == DataCategory.ALPHANUMERIC_EDITED;
+  }
+
+  public boolean isEdited() {
+    return isNumericEdited() || isAlphanumericEdited();
+  }
+
+  public String effectiveEditMask() {
+    if (ast.pic() == null) {
+      return null;
+    }
+    if (ast.pic().normalizedMask() != null) {
+      return ast.pic().normalizedMask();
+    }
+    if (ast.blankWhenZero() && ast.pic().category() == DataCategory.NUMERIC) {
+      String intPart = "9".repeat(ast.pic().integerDigits());
+      String fracPart =
+          ast.pic().fractionalDigits() > 0 ? "V" + "9".repeat(ast.pic().fractionalDigits()) : "";
+      return intPart + fracPart;
+    }
+    return null;
+  }
+
+  public boolean isJustifiedRight() {
+    return !group && ast.justifiedRight();
+  }
+
+  public boolean isBlankWhenZero() {
+    return !group && ast.blankWhenZero();
+  }
+
+  public boolean isComp5() {
+    return !group && effectiveUsage == Usage.COMP_5;
+  }
+
+  public boolean isUsageIndex() {
+    return !group && effectiveUsage == Usage.INDEX;
+  }
+
+  public int scalingPositions() {
+    return (!group && ast.pic() != null) ? ast.pic().scalingPositions() : 0;
+  }
+
+  public int storageDigits() {
+    return (!group && ast.pic() != null) ? ast.pic().storageDigits() : length;
+  }
+
+  public int comp5ByteWidth() {
+    int d = storageDigits();
+    if (d <= 4) {
+      return 2;
+    }
+    if (d <= 9) {
+      return 4;
+    }
+    return 8;
+  }
+
+  public int storageByteLength() {
+    if (isBufferBacked()) {
+      return byteLength;
+    }
+    if (group || isString()) {
+      return length;
+    }
+    return switch (effectiveUsage) {
+      case DISPLAY -> {
+        boolean separateSign = ast.sign() != null && ast.sign().separate();
+        yield storageDigits() + (separateSign ? 1 : 0);
+      }
+      case COMP_3, PACKED_DECIMAL -> (storageDigits() / 2) + 1;
+      case COMP, COMP_4, COMP_5, BINARY -> comp5ByteWidth();
+      case COMP_1 -> 4;
+      case COMP_2 -> 8;
+      case INDEX -> 4;
+    };
   }
 
   @Override

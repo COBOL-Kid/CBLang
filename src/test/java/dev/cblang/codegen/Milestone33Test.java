@@ -1,0 +1,725 @@
+package dev.cblang.codegen;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import dev.cblang.ast.Program;
+import dev.cblang.compiler.JavaSourceCompiler;
+import dev.cblang.diagnostic.Diagnostic;
+import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.frontend.FixedFormatPreprocessor;
+import dev.cblang.frontend.Lexer;
+import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.Token;
+import dev.cblang.parser.Parser;
+import dev.cblang.runtime.config.CblRuntimeContext;
+import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.SemanticAnalyzer;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class Milestone33Test {
+  @TempDir Path tempDir;
+
+  private record RunResult(String stdout, String stderr, int returnCode) {}
+
+  private DiagnosticBag analyzeOnly(String cobol) {
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre = FixedFormatPreprocessor.preprocess("m33.cbl", cobol, bag);
+    List<Token> tokens = Lexer.tokenize(pre, bag);
+    Program program = Parser.parse(tokens, bag);
+    SemanticAnalyzer.analyze(program, bag);
+    return bag;
+  }
+
+  private RunResult compileAndRun(String cobol, CblRuntimeContext ctx) throws Exception {
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre = FixedFormatPreprocessor.preprocess("m33.cbl", cobol, bag);
+    List<Token> tokens = Lexer.tokenize(pre, bag);
+    Program program = Parser.parse(tokens, bag);
+    AnalyzedProgram analyzed = SemanticAnalyzer.analyze(program, bag);
+    if (bag.hasErrors()) {
+      StringBuilder sb = new StringBuilder("Unexpected COBOL errors:\n");
+      for (Diagnostic d : bag.errors()) {
+        sb.append("  ").append(d.format()).append('\n');
+      }
+      fail(sb.toString());
+    }
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    Path outDir = tempDir.resolve(gen.className() + "_" + System.nanoTime());
+    var compiled = JavaSourceCompiler.compile(gen, outDir);
+    assertTrue(
+        compiled.success(),
+        () -> "javac failed:\n" + compiled.diagnostics() + "\n--- SOURCE ---\n" + gen.sourceCode());
+
+    PrintStream origOut = System.out;
+    PrintStream origErr = System.err;
+    ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+      Class<?> cls = loader.loadClass(gen.className());
+      Object instance =
+          ctx != null
+              ? cls.getConstructor(CblRuntimeContext.class).newInstance(ctx)
+              : cls.getConstructor().newInstance();
+      System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+      System.setErr(new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+      Method run = cls.getMethod("run");
+      run.invoke(instance);
+      int rc = (int) cls.getMethod("getReturnCode").invoke(instance);
+      return new RunResult(
+          outBuf.toString(StandardCharsets.UTF_8), errBuf.toString(StandardCharsets.UTF_8), rc);
+    } finally {
+      System.setOut(origOut);
+      System.setErr(origErr);
+    }
+  }
+
+  private RunResult compileAndRun(String cobol) throws Exception {
+    return compileAndRun(cobol, null);
+  }
+
+  @Test
+  void editedPicsDeeditingJustifiedBlankWhenZeroComp5AndPScaling() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-DATA.
+        AUTHOR. CBLANG-TEST.
+        DATE-WRITTEN. 2026-12-10.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-AMT      PIC S9(5)V99 VALUE 1234.56.
+        01 WS-NEG      PIC S9(5)V99 VALUE -123.45.
+        01 WS-ED1      PIC $ZZ,ZZ9.99.
+        01 WS-ED2      PIC $$$,$$9.99-.
+        01 WS-ED3      PIC ZZ,ZZ9.99CR.
+        01 WS-ED4      PIC **,**9.99.
+        01 WS-AE       PIC XXB99/990.
+        01 WS-DEEDIT   PIC S9(5)V99.
+        01 WS-BWZ      PIC ZZ,ZZ9.99 BLANK WHEN ZERO.
+        01 WS-BWZ-NUM  PIC 9(4) BLANK WHEN ZERO.
+        01 WS-RIGHT    PIC X(6) JUSTIFIED RIGHT.
+        01 WS-C5       PIC 9(4) COMP-5 VALUE 65535.
+        01 WS-TP       PIC 99PPP VALUE 42000.
+        01 WS-LP       PIC VPPP99 VALUE 0.00075.
+        01 WS-RES      PIC 9(6).
+        01 WS-DEC-RES  PIC 9V9(5).
+        PROCEDURE DIVISION.
+            MOVE WS-AMT TO WS-ED1.
+            MOVE WS-NEG TO WS-ED2.
+            MOVE WS-NEG TO WS-ED3.
+            MOVE 7.50 TO WS-ED4.
+            MOVE "AB1234" TO WS-AE.
+            MOVE WS-ED3 TO WS-DEEDIT.
+            MOVE 0 TO WS-BWZ.
+            MOVE 0 TO WS-BWZ-NUM.
+            MOVE "HI" TO WS-RIGHT.
+            COMPUTE WS-RES = WS-TP + 500.
+            COMPUTE WS-DEC-RES = WS-LP * 2.
+            DISPLAY "[" WS-ED1 "][" WS-ED2 "][" WS-ED3 "][" WS-ED4 "]".
+            DISPLAY "[" WS-AE "][" WS-DEEDIT "]".
+            DISPLAY "[" WS-BWZ "][" WS-BWZ-NUM "][" WS-RIGHT "]".
+            DISPLAY WS-C5 "|" WS-RES "|" WS-DEC-RES.
+            STOP RUN.
+        END PROGRAM M33-DATA.
+        """;
+
+    RunResult res = compileAndRun(cobol);
+    assertEquals(
+        "[$ 1,234.56][   $123.45-][   123.45CR][*****7.50]\n"
+            + "[AB 12/340][-00123.45]\n"
+            + "[         ][    ][    HI]\n"
+            + "65535|042500|0.00150\n",
+        res.stdout());
+  }
+
+  @Test
+  void refModStringUnstringAndInspect() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-STR.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TEXT    PIC X(10) VALUE "ABCDEFGHIJ".
+        01 WS-SLICE   PIC X(4).
+        01 WS-OUT     PIC X(15) VALUE SPACES.
+        01 WS-PTR     PIC 9(2) VALUE 1.
+        01 WS-OVF     PIC 9 VALUE 0.
+        01 WS-CSV     PIC X(20) VALUE "ONE,,TWO;THREE      ".
+        01 WS-P1      PIC X(6).
+        01 WS-P2      PIC X(6).
+        01 WS-P3      PIC X(6).
+        01 WS-D1      PIC X(1).
+        01 WS-C1      PIC 9(2).
+        01 WS-TAL     PIC 9(2) VALUE 0.
+        01 WS-INS     PIC X(12) VALUE "000abaaba   ".
+        01 WS-CNT1    PIC 9(2) VALUE 0.
+        01 WS-CNT2    PIC 9(2) VALUE 0.
+        PROCEDURE DIVISION.
+            MOVE WS-TEXT(3:4) TO WS-SLICE.
+            MOVE "XY" TO WS-TEXT(2:2).
+            DISPLAY WS-SLICE "|" WS-TEXT(1:6).
+
+            STRING "HELLO   " DELIMITED BY SPACE
+                   "-" DELIMITED BY SIZE
+                   "WORLD   " DELIMITED BY SPACE
+                INTO WS-OUT
+                WITH POINTER WS-PTR
+                ON OVERFLOW MOVE 1 TO WS-OVF
+                NOT ON OVERFLOW MOVE 2 TO WS-OVF
+            END-STRING.
+            DISPLAY "[" WS-OUT "]|" WS-PTR "|" WS-OVF.
+
+            UNSTRING WS-CSV DELIMITED BY ALL "," OR ";"
+                INTO WS-P1 DELIMITER IN WS-D1 COUNT IN WS-C1
+                     WS-P2
+                     WS-P3
+                TALLYING IN WS-TAL
+            END-UNSTRING.
+            DISPLAY "[" WS-P1 "][" WS-P2 "][" WS-P3 "]|" WS-D1 "|" WS-C1 "|" WS-TAL.
+
+            INSPECT WS-INS TALLYING
+                WS-CNT1 FOR LEADING "0"
+                WS-CNT2 FOR ALL "a".
+            INSPECT WS-INS REPLACING FIRST "aba" BY "XYZ".
+            INSPECT WS-INS CONVERTING "ab" TO "AB".
+            DISPLAY WS-CNT1 "|" WS-CNT2 "|[" WS-INS "]".
+            STOP RUN.
+        """;
+
+    RunResult res = compileAndRun(cobol);
+    assertEquals(
+        "CDEF|AXYDEF\n"
+            + "[HELLO-WORLD    ]|12|2\n"
+            + "[ONE   ][TWO   ][THREE ]|,|03|03\n"
+            + "03|04|[000XYZABA   ]\n",
+        res.stdout());
+  }
+
+  @Test
+  void intrinsicFunctionsClassSignAndAbbreviatedConditions() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-FN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-STR     PIC X(10) VALUE "  Hello   ".
+        01 WS-NUMSTR  PIC X(12) VALUE " $1,234.50- ".
+        01 WS-LEN     PIC 9(2).
+        01 WS-NV      PIC S9(6)V99.
+        01 WS-MOD     PIC S9(3).
+        01 WS-INT     PIC S9(3).
+        01 WS-MAX     PIC 9(3).
+        01 WS-MIN     PIC 9(3).
+        01 WS-A       PIC S9(3) VALUE 7.
+        01 WS-DIGITS  PIC X(4) VALUE "1234".
+        01 WS-ALPHA   PIC X(4) VALUE "AbC ".
+        01 WS-DT      PIC X(8).
+        PROCEDURE DIVISION.
+            COMPUTE WS-LEN = FUNCTION LENGTH(WS-STR).
+            COMPUTE WS-NV = FUNCTION NUMVAL-C(WS-NUMSTR "$").
+            COMPUTE WS-MOD = FUNCTION MOD(-11 3).
+            COMPUTE WS-INT = FUNCTION INTEGER(-3.2).
+            COMPUTE WS-MAX = FUNCTION MAX(4 19 8).
+            COMPUTE WS-MIN = FUNCTION MIN(4 19 8).
+            MOVE FUNCTION CURRENT-DATE(1:8) TO WS-DT.
+            DISPLAY WS-LEN "|" WS-NV "|" WS-MOD "|" WS-INT "|" WS-MAX "|" WS-MIN.
+            DISPLAY "[" FUNCTION TRIM(WS-STR) "][" FUNCTION UPPER-CASE(FUNCTION TRIM(WS-STR)) "]["
+                    FUNCTION LOWER-CASE(FUNCTION TRIM(WS-STR)) "][" FUNCTION REVERSE("ABCD") "]".
+            IF WS-DIGITS IS NUMERIC AND WS-ALPHA IS ALPHABETIC AND WS-A IS POSITIVE
+                DISPLAY "CLS-OK"
+            END-IF.
+            IF WS-A = 1 OR 7
+                DISPLAY "ABB-OR"
+            END-IF.
+            IF WS-A > 5 AND < 10
+                DISPLAY "ABB-RANGE"
+            END-IF.
+            IF WS-A NOT = 1 AND 2
+                DISPLAY "ABB-NOT"
+            END-IF.
+            IF WS-DT IS NUMERIC
+                DISPLAY "DT-OK"
+            END-IF.
+            STOP RUN.
+        """;
+
+    RunResult res = compileAndRun(cobol);
+    assertEquals(
+        "10|-001234.50|001|-004|019|004\n"
+            + "[Hello][HELLO][hello][DCBA]\n"
+            + "CLS-OK\n"
+            + "ABB-OR\n"
+            + "ABB-RANGE\n"
+            + "ABB-NOT\n"
+            + "DT-OK\n",
+        res.stdout());
+  }
+
+  @Test
+  void searchSearchAllUsageIndexCorrespondingFigurativesAndEnv() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-TBL.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TBL.
+           05 WS-ROW OCCURS 4 TIMES
+                     ASCENDING KEY IS WS-KEY
+                     INDEXED BY WS-IX.
+              10 WS-KEY PIC 9(3).
+              10 WS-VAL PIC X(3).
+        01 WS-SAVED-IX USAGE IS INDEX.
+        01 WS-G1.
+           05 WS-X PIC 9(3) VALUE 10.
+           05 WS-Y PIC 9(3) VALUE 20.
+           05 WS-S PIC X(3) VALUE "ABC".
+        01 WS-G2.
+           05 WS-Y PIC 9(3) VALUE 5.
+           05 WS-X PIC 9(3) VALUE 3.
+           05 WS-S PIC X(3) VALUE "ZZZ".
+           05 WS-EXTRA PIC 9(3) VALUE 99.
+        01 WS-FIG     PIC X(5) VALUE ALL "AB".
+        01 WS-QT      PIC X(3) VALUE QUOTES.
+        01 WS-CMD     PIC X(12).
+        01 WS-ENV1    PIC X(8).
+        01 WS-ENV2    PIC X(8).
+        PROCEDURE DIVISION.
+            MOVE 100 TO WS-KEY(1). MOVE "AAA" TO WS-VAL(1).
+            MOVE 200 TO WS-KEY(2). MOVE "BBB" TO WS-VAL(2).
+            MOVE 300 TO WS-KEY(3). MOVE "CCC" TO WS-VAL(3).
+            MOVE 400 TO WS-KEY(4). MOVE "DDD" TO WS-VAL(4).
+
+            SET WS-IX TO 1.
+            SEARCH WS-ROW
+                AT END DISPLAY "LIN-MISS"
+                WHEN WS-VAL(WS-IX) = "CCC"
+                    SET WS-SAVED-IX TO WS-IX
+                    DISPLAY "LIN=" WS-KEY(WS-IX)
+            END-SEARCH.
+
+            SEARCH ALL WS-ROW
+                AT END DISPLAY "BIN-MISS"
+                WHEN WS-KEY(WS-IX) = 200
+                    DISPLAY "BIN=" WS-VAL(WS-IX)
+            END-SEARCH.
+
+            SEARCH ALL WS-ROW
+                AT END DISPLAY "BIN-404"
+                WHEN WS-KEY(WS-IX) = 999
+                    DISPLAY "NOPE"
+            END-SEARCH.
+
+            ADD CORR WS-G1 TO WS-G2.
+            DISPLAY WS-X OF WS-G2 "|" WS-Y OF WS-G2 "|" WS-S OF WS-G2 "|" WS-EXTRA.
+            SUBTRACT CORR WS-G1 FROM WS-G2.
+            MOVE CORR WS-G1 TO WS-G2.
+            DISPLAY WS-X OF WS-G2 "|" WS-Y OF WS-G2 "|" WS-S OF WS-G2.
+            DISPLAY "[" WS-FIG "][" WS-QT "]".
+
+            ACCEPT WS-CMD FROM COMMAND-LINE.
+            DISPLAY "MY_ENV" UPON ENVIRONMENT-NAME.
+            ACCEPT WS-ENV1 FROM ENVIRONMENT-VALUE.
+            ACCEPT WS-ENV2 FROM ENVIRONMENT "MY_ENV".
+            DISPLAY "[" WS-CMD "][" WS-ENV1 "][" WS-ENV2 "]".
+            DISPLAY "ERR-LINE" UPON SYSERR.
+            GOBACK RETURNING 9.
+        """;
+
+    CblRuntimeContext ctx =
+        CblRuntimeContext.builder()
+            .commandLineArgs(List.of("foo", "bar"))
+            .env(Map.of("MY_ENV", "HELLO"))
+            .build();
+    RunResult res = compileAndRun(cobol, ctx);
+    assertEquals(
+        "LIN=300\n"
+            + "BIN=BBB\n"
+            + "BIN-404\n"
+            + "013|025|ZZZ|099\n"
+            + "010|020|ABC\n"
+            + "[ABABA][\"\"\"]\n"
+            + "[foo bar     ][HELLO   ][HELLO   ]\n",
+        res.stdout());
+    assertEquals("ERR-LINE\n", res.stderr());
+    assertEquals(9, res.returnCode());
+  }
+
+  @Test
+  void refModOutOfBoundsThrowsIndexOutOfBoundsException() {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-OOB.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC X(4) VALUE "ABCD".
+        01 WS-I PIC 9(2) VALUE 5.
+        PROCEDURE DIVISION.
+            DISPLAY WS-X(WS-I:1).
+            STOP RUN.
+        """;
+
+    InvocationTargetException ex =
+        assertThrows(InvocationTargetException.class, () -> compileAndRun(cobol));
+    assertInstanceOf(IndexOutOfBoundsException.class, ex.getCause());
+  }
+
+  @Test
+  void rejectsInvalidM33ConstructsCleanly() {
+    DiagnosticBag badEndProg =
+        analyzeOnly(
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. FOO.
+            PROCEDURE DIVISION.
+                STOP RUN.
+            END PROGRAM BAR.
+            """);
+    assertTrue(badEndProg.hasErrors());
+    assertTrue(badEndProg.errors().stream().anyMatch(d -> d.message().contains("does not match")));
+
+    DiagnosticBag badSearchAll =
+        analyzeOnly(
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-SEARCH.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-T.
+               05 WS-R PIC X(2) OCCURS 3 TIMES INDEXED BY WS-I.
+            PROCEDURE DIVISION.
+                SEARCH ALL WS-R
+                    WHEN WS-R(WS-I) = "AB"
+                        CONTINUE
+                END-SEARCH.
+                STOP RUN.
+            """);
+    assertTrue(badSearchAll.hasErrors());
+    assertTrue(
+        badSearchAll.errors().stream().anyMatch(d -> d.message().contains("ASCENDING/DESCENDING")));
+
+    DiagnosticBag badJustified =
+        analyzeOnly(
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-JUST.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-N PIC 9(4) JUSTIFIED RIGHT.
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """);
+    assertTrue(badJustified.hasErrors());
+
+    DiagnosticBag badRefModNum =
+        analyzeOnly(
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-RM.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-N PIC 9(4) VALUE 1234.
+            PROCEDURE DIVISION.
+                DISPLAY WS-N(1:2).
+                STOP RUN.
+            """);
+    assertTrue(badRefModNum.hasErrors());
+    assertFalse(badRefModNum.errors().isEmpty());
+
+    DiagnosticBag badSearchAllNonKey =
+        analyzeOnly(
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-SA1.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-TBL.
+               05 WS-ROW OCCURS 3 TIMES ASCENDING KEY IS WS-K1 WS-K2 INDEXED BY WS-I.
+                  10 WS-K1 PIC 9(2).
+                  10 WS-K2 PIC 9(2).
+                  10 WS-VAL PIC X(2).
+            PROCEDURE DIVISION.
+                SEARCH ALL WS-ROW
+                    WHEN WS-K1(WS-I) = 1 AND WS-VAL(WS-I) = "AB"
+                        CONTINUE
+                END-SEARCH.
+                STOP RUN.
+            """);
+    assertTrue(badSearchAllNonKey.hasErrors());
+    assertTrue(
+        badSearchAllNonKey.errors().stream()
+            .anyMatch(d -> d.message().contains("not a declared OCCURS KEY")));
+
+    DiagnosticBag badSearchAllSkippedKey =
+        analyzeOnly(
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-SA2.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-TBL.
+               05 WS-ROW OCCURS 3 TIMES ASCENDING KEY IS WS-K1 WS-K2 WS-K3 INDEXED BY WS-I.
+                  10 WS-K1 PIC 9(2).
+                  10 WS-K2 PIC 9(2).
+                  10 WS-K3 PIC 9(2).
+            PROCEDURE DIVISION.
+                SEARCH ALL WS-ROW
+                    WHEN WS-K1(WS-I) = 1 AND WS-K3(WS-I) = 3
+                        CONTINUE
+                END-SEARCH.
+                STOP RUN.
+            """);
+    assertTrue(badSearchAllSkippedKey.hasErrors());
+    assertTrue(
+        badSearchAllSkippedKey.errors().stream()
+            .anyMatch(d -> d.message().contains("contiguous prefix")));
+
+    DiagnosticBag badSearchAllDupKey =
+        analyzeOnly(
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-SA3.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-TBL.
+               05 WS-ROW OCCURS 3 TIMES ASCENDING KEY IS WS-K1 INDEXED BY WS-I.
+                  10 WS-K1 PIC 9(2).
+            PROCEDURE DIVISION.
+                SEARCH ALL WS-ROW
+                    WHEN WS-K1(WS-I) = 1 AND WS-K1(WS-I) = 2
+                        CONTINUE
+                END-SEARCH.
+                STOP RUN.
+            """);
+    assertTrue(badSearchAllDupKey.hasErrors());
+    assertTrue(
+        badSearchAllDupKey.errors().stream().anyMatch(d -> d.message().contains("Duplicate")));
+  }
+
+  @Test
+  void functionSignedLiteralArgumentsAndPlainLength() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-FN-FIX.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-R1     PIC S9(4).
+        01 WS-R2     PIC S9(4).
+        01 WS-R3     PIC S9(4).
+        01 WS-R4     PIC S9(4).
+        01 WS-R5     PIC S9(4).
+        01 WS-R6     PIC S9(4).
+        01 WS-R7     PIC S9(4).
+        01 WS-C1     COMP-1.
+        01 WS-C2     COMP-2.
+        01 WS-IDX    USAGE INDEX.
+        01 WS-C3     PIC S9(5) COMP-3.
+        01 WS-BIN    PIC S9(4) BINARY.
+        01 WS-C5     PIC S9(4) COMP-5.
+        01 WS-L      PIC 9(2).
+        PROCEDURE DIVISION.
+            COMPUTE WS-R1 = FUNCTION MOD(7, -3).
+            COMPUTE WS-R2 = FUNCTION MOD(-7, -3).
+            COMPUTE WS-R3 = FUNCTION MAX(10, -5).
+            COMPUTE WS-R4 = FUNCTION MIN(10, -5).
+            COMPUTE WS-R5 = FUNCTION MAX(10, +5).
+            COMPUTE WS-R6 = FUNCTION MAX(10 -5).
+            COMPUTE WS-R7 = FUNCTION MAX(10 - 5, 2).
+            DISPLAY WS-R1 "|" WS-R2 "|" WS-R3 "|" WS-R4 "|" WS-R5 "|" WS-R6 "|" WS-R7.
+            DISPLAY FUNCTION LENGTH(WS-C1) "|" FUNCTION LENGTH(WS-C2) "|"
+                    FUNCTION LENGTH(WS-IDX) "|" FUNCTION LENGTH(WS-C3) "|"
+                    FUNCTION LENGTH(WS-BIN) "|" FUNCTION LENGTH(WS-C5).
+            STOP RUN.
+        """;
+    RunResult res = compileAndRun(cobol);
+    assertEquals("-0002|-0001|0010|-0005|0010|0010|0005\n4|8|4|3|2|2\n", res.stdout());
+  }
+
+  @Test
+  void abbreviatedConditionsWithLevel88AndSearchAllFiguratives() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-L88-SA.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A     PIC 9(2) VALUE 1.
+        01 WS-STAT  PIC X(1) VALUE "Y".
+           88 FLAG-OK VALUE "Y".
+        01 WS-TBL.
+           05 WS-ROW OCCURS 3 TIMES ASCENDING KEY IS WS-KEY INDEXED BY WS-I.
+              10 WS-KEY PIC X(3).
+              10 WS-VAL PIC X(2).
+        PROCEDURE DIVISION.
+            IF WS-A = 1 AND FLAG-OK
+               DISPLAY "C1:T"
+            END-IF.
+            IF WS-A = 2 OR FLAG-OK
+               DISPLAY "C2:T"
+            END-IF.
+            MOVE "N" TO WS-STAT.
+            IF WS-A = 1 AND NOT FLAG-OK
+               DISPLAY "C3:T"
+            END-IF.
+            IF WS-A NOT = 2 AND NOT FLAG-OK
+               DISPLAY "C4:T"
+            END-IF.
+            MOVE "Y" TO WS-STAT.
+            IF WS-A NOT = 2 AND FLAG-OK
+               DISPLAY "C5:T"
+            END-IF.
+            MOVE LOW-VALUES TO WS-KEY(1).
+            MOVE "LO" TO WS-VAL(1).
+            MOVE "ZZZ" TO WS-KEY(2).
+            MOVE "ZZ" TO WS-VAL(2).
+            MOVE HIGH-VALUES TO WS-KEY(3).
+            MOVE "HI" TO WS-VAL(3).
+            SEARCH ALL WS-ROW
+                AT END DISPLAY "SA1:MISS"
+                WHEN WS-KEY(WS-I) = HIGH-VALUE
+                    DISPLAY "SA1:" WS-VAL(WS-I)
+            END-SEARCH.
+            SEARCH ALL WS-ROW
+                AT END DISPLAY "SA2:MISS"
+                WHEN WS-KEY(WS-I) = ALL "Z"
+                    DISPLAY "SA2:" WS-VAL(WS-I)
+            END-SEARCH.
+            STOP RUN.
+        """;
+    RunResult res = compileAndRun(cobol);
+    assertEquals("C1:T\nC2:T\nC3:T\nC4:T\nC5:T\nSA1:HI\nSA2:ZZ\n", res.stdout());
+  }
+
+  @Test
+  void inspectMultiPhraseFigurativeUnstringRefModAndExitPerform() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-INS-EX.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-SWAP   PIC X(4) VALUE "ABAB".
+        01 WS-CHAIN  PIC X(6) VALUE "ABABAB".
+        01 WS-AAA    PIC X(3) VALUE "AAA".
+        01 WS-C1     PIC 9(2) VALUE 0.
+        01 WS-C2     PIC 9(2) VALUE 0.
+        01 WS-FIG    PIC X(6) VALUE "AB12AB".
+        01 WS-DST    PIC X(6) VALUE "......".
+        01 WS-SRC    PIC X(6) VALUE "ABCDEF".
+        01 WS-OUT    PIC X(2) VALUE SPACES.
+        01 WS-TBL.
+           05 WS-ROW OCCURS 3 TIMES INDEXED BY WS-I.
+              10 WS-K PIC 9(1).
+        01 WS-HIT    PIC 9(1) VALUE 0.
+        PROCEDURE DIVISION.
+            INSPECT WS-SWAP REPLACING ALL "A" BY "B" ALL "B" BY "A".
+            INSPECT WS-CHAIN REPLACING ALL "A" BY "B" ALL "B" BY "C".
+            INSPECT WS-AAA TALLYING WS-C1 FOR ALL "AA" WS-C2 FOR ALL "A".
+            INSPECT WS-FIG REPLACING ALL "AB" BY SPACES.
+            DISPLAY WS-SWAP "|" WS-CHAIN "|" WS-C1 "," WS-C2 "|[" WS-FIG "]".
+            UNSTRING WS-SRC INTO WS-DST(2:3) END-UNSTRING.
+            DISPLAY "[" WS-DST "]".
+            MOVE 1 TO WS-K(1).
+            MOVE 2 TO WS-K(2).
+            MOVE 3 TO WS-K(3).
+            PERFORM
+                SET WS-I TO 1
+                SEARCH WS-ROW
+                    WHEN WS-K(WS-I) = 2
+                        MOVE 1 TO WS-HIT
+                        EXIT PERFORM
+                END-SEARCH
+                MOVE 9 TO WS-HIT
+            END-PERFORM.
+            PERFORM
+                STRING "ABCDE" DELIMITED BY SIZE INTO WS-OUT
+                    ON OVERFLOW
+                        ADD 1 TO WS-HIT
+                        EXIT PERFORM
+                END-STRING
+                MOVE 9 TO WS-HIT
+            END-PERFORM.
+            DISPLAY "HIT=" WS-HIT.
+            STOP RUN.
+        """;
+    RunResult res = compileAndRun(cobol);
+    assertEquals("BABA|BCBCBC|01,01|[  12  ]\n[.ABC..]\nHIT=2\n", res.stdout());
+  }
+
+  @Test
+  void correspondingUsageIndexMultiTargetAndContextualKeywords() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-CORR-CTX.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 AUTHOR    PIC X(4) VALUE SPACES.
+        01 BLANK     PIC X(4) VALUE "BLNK".
+        01 JUSTIFIED PIC X(4) VALUE "JUST".
+        01 INDEX     PIC X(4) VALUE "INDX".
+        01 STRING    PIC X(4) VALUE "STRV".
+        01 WS-DST    PIC X(4) VALUE SPACES.
+        01 WS-SRC.
+           05 WS-V   PIC 9(2) VALUE 42.
+           05 WS-IX  USAGE INDEX.
+        01 WS-B-TBL.
+           05 WS-B OCCURS 2 TIMES.
+              10 WS-V  PIC 9(2) VALUE 0.
+              10 WS-IX USAGE INDEX.
+        01 WS-C-TBL.
+           05 WS-C OCCURS 2 TIMES.
+              10 WS-V  PIC 9(2) VALUE 0.
+        PROCEDURE DIVISION.
+            MOVE "AUTH" TO AUTHOR. DISPLAY AUTHOR.
+            DISPLAY BLANK "|" JUSTIFIED "|" INDEX.
+            DISPLAY STRING
+            STRING "AB" DELIMITED BY SIZE INTO WS-DST
+            END-STRING.
+            DISPLAY "[" WS-DST "]".
+            MOVE CORRESPONDING WS-SRC TO WS-B(1) WS-C(2).
+            DISPLAY WS-V OF WS-B(1) "|" WS-V OF WS-B(2) "|"
+                    WS-V OF WS-C(1) "|" WS-V OF WS-C(2).
+            STOP RUN.
+        """;
+    RunResult res = compileAndRun(cobol);
+    assertEquals("AUTH\nBLNK|JUST|INDX\nSTRV\n[AB  ]\n42|00|00|42\n", res.stdout());
+  }
+}

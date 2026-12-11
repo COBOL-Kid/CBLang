@@ -9,6 +9,7 @@ public record OccursClause(
     int maxTimes,
     IdentifierRef dependingOn,
     List<String> indexedBy,
+    List<OccursKey> keys,
     SourceSpan span) {
   public OccursClause {
     Objects.requireNonNull(indexedBy, "indexedBy");
@@ -18,7 +19,18 @@ public record OccursClause(
         throw new IllegalArgumentException("indexedBy entry must not be blank");
       }
     }
+    Objects.requireNonNull(keys, "keys");
+    keys = List.copyOf(keys);
     Objects.requireNonNull(span, "span");
+  }
+
+  public OccursClause(
+      int minTimes,
+      int maxTimes,
+      IdentifierRef dependingOn,
+      List<String> indexedBy,
+      SourceSpan span) {
+    this(minTimes, maxTimes, dependingOn, indexedBy, List.of(), span);
   }
 
   public boolean isVariable() {

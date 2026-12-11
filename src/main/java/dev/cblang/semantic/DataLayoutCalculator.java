@@ -196,7 +196,7 @@ final class DataLayoutCalculator {
     DataItem ast = node.ast;
     Usage usage = node.effectiveUsage;
     PicClause pic = ast.pic();
-    JavaTypeKind javaType = resolveJavaType(usage, pic, false);
+    JavaTypeKind javaType = resolveJavaType(usage, pic, ast.blankWhenZero());
     String baseName = ast.filler() || ast.name() == null ? "filler" : ast.name();
     String javaFieldName = NamingUtil.resolveUniqueFieldName(baseName, usedJavaFieldNames);
     usedJavaFieldNames.add(javaFieldName);
@@ -207,6 +207,7 @@ final class DataLayoutCalculator {
     int length = 0;
     switch (javaType) {
       case STRING -> length = pic.length();
+      case INT -> signed = true;
       case LONG, BIG_DECIMAL -> {
         intDigits = pic.integerDigits();
         fracDigits = pic.fractionalDigits();
@@ -491,11 +492,11 @@ final class DataLayoutCalculator {
           yield pic.length();
         }
         boolean separateSign = node.ast.sign() != null && node.ast.sign().separate();
-        yield pic.totalDigits() + (separateSign ? 1 : 0);
+        yield pic.storageDigits() + (separateSign ? 1 : 0);
       }
-      case COMP_3, PACKED_DECIMAL -> (pic.totalDigits() / 2) + 1;
-      case COMP, COMP_4, BINARY -> {
-        int digits = pic.totalDigits();
+      case COMP_3, PACKED_DECIMAL -> (pic.storageDigits() / 2) + 1;
+      case COMP, COMP_4, COMP_5, BINARY -> {
+        int digits = pic.storageDigits();
         if (digits <= 4) {
           yield 2;
         }
@@ -507,7 +508,7 @@ final class DataLayoutCalculator {
         }
         diagnostics.error(
             pic.span(),
-            "Binary (COMP/COMP-4/BINARY) item '"
+            "Binary (COMP/COMP-4/COMP-5/BINARY) item '"
                 + node.ast.displayName()
                 + "' in record buffer cannot exceed 18 digits");
         node.valid = false;
@@ -516,6 +517,7 @@ final class DataLayoutCalculator {
       }
       case COMP_1 -> 4;
       case COMP_2 -> 8;
+      case INDEX -> 4;
     };
   }
 
@@ -537,7 +539,8 @@ final class DataLayoutCalculator {
     boolean isGroup = node.isGroup();
     Usage usage = node.effectiveUsage;
     PicClause pic = node.ast.pic();
-    JavaTypeKind javaType = isGroup ? JavaTypeKind.STRING : resolveJavaType(usage, pic, true);
+    JavaTypeKind javaType =
+        isGroup ? JavaTypeKind.STRING : resolveJavaType(usage, pic, node.ast.blankWhenZero());
     String fieldName =
         node.ast.filler() || node.ast.name() == null
             ? "_filler"
@@ -552,6 +555,7 @@ final class DataLayoutCalculator {
     } else {
       switch (javaType) {
         case STRING -> length = pic.length();
+        case INT -> signed = true;
         case LONG, BIG_DECIMAL -> {
           intDigits = pic.integerDigits();
           fracDigits = pic.fractionalDigits();
@@ -656,13 +660,17 @@ final class DataLayoutCalculator {
     }
   }
 
-  static JavaTypeKind resolveJavaType(Usage usage, PicClause pic, boolean inBuffer) {
+  static JavaTypeKind resolveJavaType(Usage usage, PicClause pic, boolean blankWhenZero) {
     return switch (usage) {
       case COMP_1 -> JavaTypeKind.FLOAT;
       case COMP_2 -> JavaTypeKind.DOUBLE;
+      case INDEX -> JavaTypeKind.INT;
       case COMP_3, PACKED_DECIMAL -> JavaTypeKind.BIG_DECIMAL;
-      case DISPLAY, COMP, COMP_4, BINARY -> {
+      case DISPLAY, COMP, COMP_4, COMP_5, BINARY -> {
         if (pic.category() != DataCategory.NUMERIC) {
+          yield JavaTypeKind.STRING;
+        }
+        if (usage == Usage.DISPLAY && blankWhenZero) {
           yield JavaTypeKind.STRING;
         }
         if (pic.fractionalDigits() > 0 || pic.totalDigits() > 18) {
