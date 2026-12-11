@@ -45,8 +45,6 @@ public final class CblangCliHarness {
       Pattern.compile(
           "\\bpublic\\s+static\\s+void\\s+main\\s*\\(\\s*(?:final\\s+)?String(?:\\s*\\[\\s*\\]|\\s*\\.\\.\\.)\\s+\\w+\\s*\\)"
               + "|\\bpublic\\s+static\\s+void\\s+main\\s*\\(\\s*(?:final\\s+)?String\\s+\\w+\\s*\\[\\s*\\]\\s*\\)");
-  private static final Pattern DEV_CBLANG_REF_PATTERN =
-      Pattern.compile("\\bdev\\s*\\.\\s*cblang\\b");
   private static final Pattern METHOD_DECL_PATTERN =
       Pattern.compile(
           "(?:^|[{};])\\s*+"
@@ -466,6 +464,21 @@ public final class CblangCliHarness {
   // Standalone javac / java & Emitted Java Contract Assertions
   // -------------------------------------------------------------------------
 
+  private static volatile String cachedRuntimeClasspath;
+
+  public static String resolveRuntimeClasspath() {
+    String cached = cachedRuntimeClasspath;
+    if (cached != null) {
+      return cached;
+    }
+    ProcessResult res = runRawCli(Path.of("."), "classpath");
+    assertEquals(0, res.exitCode(), () -> "cblang classpath failed: " + res.stderr());
+    String cp = res.normalizedStdout().trim();
+    assertFalse(cp.isEmpty(), "cblang classpath returned empty path");
+    cachedRuntimeClasspath = cp;
+    return cp;
+  }
+
   public static ProcessResult javacStandalone(Path javaFile, Path outDir) {
     List<String> command =
         List.of(
@@ -473,7 +486,7 @@ public final class CblangCliHarness {
             "-encoding",
             "UTF-8",
             "-cp",
-            "",
+            resolveRuntimeClasspath(),
             javaFile.getFileName().toString());
     return exec(command, outDir, Map.of(), true, DEFAULT_TIMEOUT);
   }
@@ -484,23 +497,21 @@ public final class CblangCliHarness {
 
   public static ProcessResult javaStandaloneWithStdin(
       String className, Path classesDir, String stdin) {
-    List<String> command =
-        List.of(
-            resolveJdkTool("java").toString(),
-            "-cp",
-            classesDir.toAbsolutePath().normalize().toString(),
-            className);
+    String cp =
+        classesDir.toAbsolutePath().normalize()
+            + java.io.File.pathSeparator
+            + resolveRuntimeClasspath();
+    List<String> command = List.of(resolveJdkTool("java").toString(), "-cp", cp, className);
     return exec(command, classesDir, Map.of(), true, DEFAULT_TIMEOUT, stdin);
   }
 
   public static ProcessResult javaStandaloneWithEnv(
       String className, Path classesDir, Path workingDir, Map<String, String> extraEnv) {
-    List<String> command =
-        List.of(
-            resolveJdkTool("java").toString(),
-            "-cp",
-            classesDir.toAbsolutePath().normalize().toString(),
-            className);
+    String cp =
+        classesDir.toAbsolutePath().normalize()
+            + java.io.File.pathSeparator
+            + resolveRuntimeClasspath();
+    List<String> command = List.of(resolveJdkTool("java").toString(), "-cp", cp, className);
     return exec(
         command, workingDir, extraEnv != null ? extraEnv : Map.of(), true, DEFAULT_TIMEOUT, null);
   }
@@ -571,13 +582,24 @@ public final class CblangCliHarness {
     return out.toString();
   }
 
+  private static final Pattern COMPILER_INTERNAL_REF_PATTERN =
+      Pattern.compile("\\bdev\\s*\\.\\s*cblang\\s*\\.\\s*(?!runtime\\b)");
+
+  private static final Pattern INLINE_HELPER_METHOD_PATTERN =
+      Pattern.compile(
+          "(?m)^\\s*private\\s+static\\s+[^;\\n]*\\b_cbl(?!SecEnd\\b)[A-Za-z0-9_]*\\s*\\(");
+
   public static void assertStandaloneJavaContract(
       String javaSource, String expectedClassName, boolean requireZeroHelpersAndImports) {
     String stripped = stripJavaLiteralsAndComments(javaSource);
 
     assertFalse(
-        stripped.contains("dev.cblang") || DEV_CBLANG_REF_PATTERN.matcher(stripped).find(),
-        () -> "Standalone Java must not reference dev.cblang:\n" + javaSource);
+        COMPILER_INTERNAL_REF_PATTERN.matcher(stripped).find(),
+        () -> "Generated Java must not reference compiler internals:\n" + javaSource);
+
+    assertFalse(
+        INLINE_HELPER_METHOD_PATTERN.matcher(stripped).find(),
+        () -> "Generated Java must not emit migrated inline _cbl* helper methods:\n" + javaSource);
 
     assertFalse(
         PACKAGE_DECL_PATTERN.matcher(stripped).find(),
@@ -591,8 +613,10 @@ public final class CblangCliHarness {
       String target = importMatcher.group(1).replaceAll("\\s+", "");
       imports.add(target);
       assertTrue(
-          target.startsWith("java."),
-          () -> "Generated Java may only import standard java.* classes, found: " + target);
+          target.startsWith("java.") || target.startsWith("dev.cblang.runtime."),
+          () ->
+              "Generated Java may only import java.* or dev.cblang.runtime.* classes, found: "
+                  + target);
     }
 
     Pattern classDecl =
@@ -609,10 +633,11 @@ public final class CblangCliHarness {
         () -> "Generated Java missing public static void main(String[] args):\n" + javaSource);
 
     if (requireZeroHelpersAndImports) {
-      assertTrue(
-          imports.isEmpty(),
+      assertEquals(
+          List.of("dev.cblang.runtime.config.CblRuntimeContext"),
+          imports,
           () ->
-              "Minimal generated Java must contain zero imports, found: "
+              "Minimal generated Java must only import CblRuntimeContext, found: "
                   + imports
                   + "\n"
                   + javaSource);
@@ -635,7 +660,7 @@ public final class CblangCliHarness {
       assertTrue(
           unexpectedMethods.isEmpty(),
           () ->
-              "Minimal generated Java must only declare run() and main(), found unexpected methods "
+              "Minimal generated Java must only declare constructors, run(), and main(), found unexpected methods "
                   + unexpectedMethods
                   + ":\n"
                   + javaSource);
@@ -861,12 +886,15 @@ public final class CblangCliHarness {
     }
   }
 
+  private static final Pattern COMPILER_INTERNAL_STACK_FRAME_PATTERN =
+      Pattern.compile("(?m)^\\s*at\\s+dev\\.cblang\\.(?!runtime\\.)");
+
   public static void assertRuntimeDivideByZeroStderr(String stderr, String context) {
     assertFalse(
         stderr.isBlank(),
         () -> "Expected runtime divide-by-zero error on stderr (" + context + ")");
     for (String marker : UNHANDLED_JAVA_CRASH_MARKERS) {
-      if (EXCEPTION_IN_THREAD_MARKER.equals(marker)) {
+      if (EXCEPTION_IN_THREAD_MARKER.equals(marker) || "\tat dev.cblang.".equals(marker)) {
         continue;
       }
       assertFalse(
@@ -880,6 +908,13 @@ public final class CblangCliHarness {
                   + stderr);
     }
     String normalized = stderr.replace("\r\n", "\n");
+    assertFalse(
+        COMPILER_INTERNAL_STACK_FRAME_PATTERN.matcher(normalized).find(),
+        () ->
+            "Unexpected compiler-internal stack frame instead of runtime divide-by-zero ("
+                + context
+                + "):\n"
+                + stderr);
     assertFalse(
         NON_ARITHMETIC_THREAD_CRASH_PATTERN.matcher(normalized).find(),
         () ->

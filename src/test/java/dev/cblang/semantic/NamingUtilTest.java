@@ -264,4 +264,19 @@ class NamingUtilTest {
     assertEquals(
         "StandardOpenOptionProgram", NamingUtil.toPascalCaseClassName("STANDARD-OPEN-OPTION"));
   }
+
+  @Test
+  void protectsRuntimeTypesAndReservedMembersFromShadowing() {
+    assertEquals(
+        "CblRuntimeContextProgram", NamingUtil.toPascalCaseClassName("CBL-RUNTIME-CONTEXT"));
+    assertEquals("CblDataProgram", NamingUtil.toPascalCaseClassName("CBL-DATA"));
+    assertEquals("CblCodecProgram", NamingUtil.toPascalCaseClassName("CBL-CODEC"));
+    assertEquals("CblConsoleProgram", NamingUtil.toPascalCaseClassName("CBL-CONSOLE"));
+    assertEquals("CblFileProgram", NamingUtil.toPascalCaseClassName("CBL-FILE"));
+    assertEquals("CblStopRunProgram", NamingUtil.toPascalCaseClassName("CBL-STOP-RUN"));
+    assertEquals("CblExitSectionProgram", NamingUtil.toPascalCaseClassName("CBL-EXIT-SECTION"));
+    assertEquals("CblInteropProgram", NamingUtil.toPascalCaseClassName("CBL-INTEROP"));
+    assertEquals("getReturnCode_", NamingUtil.toCamelCaseFieldName("GET-RETURN-CODE"));
+    assertEquals("getReturnCode_", NamingUtil.resolveUniqueMethodName("GET-RETURN-CODE", Set.of()));
+  }
 }

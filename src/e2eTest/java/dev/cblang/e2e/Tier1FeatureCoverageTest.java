@@ -167,7 +167,7 @@ class Tier1FeatureCoverageTest {
                 "-encoding",
                 "UTF-8",
                 "-cp",
-                "",
+                resolveRuntimeClasspath(),
                 "CounterDemo.java",
                 "Driver.java"),
             outDir,

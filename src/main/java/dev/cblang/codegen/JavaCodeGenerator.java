@@ -48,7 +48,6 @@ import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.WriteStmt;
-import dev.cblang.codegen.CodegenHelpers.Helper;
 import dev.cblang.semantic.AnalyzedProgram;
 import dev.cblang.semantic.ControlFlowMode;
 import dev.cblang.semantic.FileTable;
@@ -69,7 +68,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.EnumMap;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -81,6 +79,15 @@ public final class JavaCodeGenerator {
   private static final String IMPORT_BIG_DECIMAL = "java.math.BigDecimal";
   private static final String IMPORT_MATH_CONTEXT = "java.math.MathContext";
   private static final String IMPORT_ROUNDING_MODE = "java.math.RoundingMode";
+  private static final String IMPORT_CBL_RUNTIME_CONTEXT =
+      "dev.cblang.runtime.config.CblRuntimeContext";
+  private static final String IMPORT_CBL_DATA = "dev.cblang.runtime.data.CblData";
+  private static final String IMPORT_CBL_CODEC = "dev.cblang.runtime.data.CblCodec";
+  private static final String IMPORT_CBL_STOP_RUN = "dev.cblang.runtime.data.CblStopRun";
+  private static final String IMPORT_CBL_EXIT_SECTION = "dev.cblang.runtime.data.CblExitSection";
+  private static final String IMPORT_CBL_CONSOLE = "dev.cblang.runtime.io.CblConsole";
+  private static final String IMPORT_CBL_FILE = "dev.cblang.runtime.io.CblFile";
+  private static final String IMPORT_CBL_OPEN_MODE = "dev.cblang.runtime.io.CblOpenMode";
   private static final int DISPLAY_STRING_BUILDER_THRESHOLD = 32;
   private static final int SUM_ACCUMULATOR_THRESHOLD = 32;
 
@@ -98,7 +105,8 @@ public final class JavaCodeGenerator {
     private final FileTable files;
     private final ControlFlowMode mode;
     private final Set<String> imports = new TreeSet<>();
-    private final EnumSet<Helper> helpers = EnumSet.noneOf(Helper.class);
+    private boolean emittedStopRun = false;
+    private boolean emittedExitSection = false;
     private final StringBuilder fieldsBuf = new StringBuilder();
     private final StringBuilder bodyBuf = new StringBuilder();
     private final StringBuilder methodsBuf = new StringBuilder();
@@ -129,6 +137,8 @@ public final class JavaCodeGenerator {
     }
 
     GeneratedJava emit() {
+      useImport(IMPORT_CBL_RUNTIME_CONTEXT);
+      fieldsBuf.append("    private final CblRuntimeContext _cblCtx;\n");
       emitFields();
       if (mode == ControlFlowMode.DISPATCHER) {
         fieldsBuf.append("    private static final int _NEXT = -1;\n");
@@ -165,10 +175,6 @@ public final class JavaCodeGenerator {
         emitCloseAllMethod();
       }
 
-      for (Helper helper : helpers) {
-        imports.addAll(helper.requiredImports);
-      }
-
       String className = program.javaClassName();
       StringBuilder out =
           new StringBuilder(
@@ -187,6 +193,27 @@ public final class JavaCodeGenerator {
       if (!fieldsBuf.isEmpty()) {
         out.append(fieldsBuf).append('\n');
       }
+      out.append("    public ").append(className).append("() {\n");
+      out.append("        this(CblRuntimeContext.resolveDefault());\n");
+      out.append("    }\n\n");
+      out.append("    public ").append(className).append("(CblRuntimeContext context) {\n");
+      out.append(
+          "        this._cblCtx = context != null ? context : CblRuntimeContext.resolveDefault();\n");
+      if (hasFiles) {
+        for (ResolvedFile file : files.files()) {
+          boolean lineSeq = file.organization() == FileOrganization.LINE_SEQUENTIAL;
+          out.append("        this.")
+              .append(file.javaFieldName())
+              .append(" = new CblFile(this._cblCtx, ")
+              .append(lineSeq)
+              .append(", ")
+              .append(file.recordBuffer().javaFieldName())
+              .append(", ")
+              .append(file.recordLength())
+              .append(");\n");
+        }
+      }
+      out.append("    }\n\n");
       out.append("    public void run() {\n");
       out.append(bodyBuf);
       out.append("    }\n");
@@ -199,11 +226,10 @@ public final class JavaCodeGenerator {
       }
       out.append('\n');
       out.append("    public static void main(String[] args) {\n");
-      out.append("        new ").append(className).append("().run();\n");
+      out.append("        new ")
+          .append(className)
+          .append("(CblRuntimeContext.fromMainArgs(args)).run();\n");
       out.append("    }\n");
-      for (Helper helper : helpers) {
-        out.append('\n').append(helper.source);
-      }
       out.append("}\n");
       return new GeneratedJava(className, out.toString());
     }
@@ -221,7 +247,7 @@ public final class JavaCodeGenerator {
     }
 
     private void emitStructuredProcedures(boolean hasFiles) {
-      // Emit all procedure unit methods first so we know whether STOP_RUN_EXC / EXIT_SECTION_EXC
+      // Emit all procedure unit methods first so we know whether CblStopRun / CblExitSection
       // are actually reachable before emitting run().
       currentBuf = methodsBuf;
       for (ProcedureTable.ProcedureUnit unit : procedures.units()) {
@@ -232,7 +258,7 @@ public final class JavaCodeGenerator {
       }
       currentBuf = bodyBuf;
 
-      boolean catchStop = helpers.contains(Helper.STOP_RUN_EXC);
+      boolean catchStop = emittedStopRun;
       boolean wrapTry = catchStop || hasFiles;
       int baseIndent = wrapTry ? 3 : 2;
       if (wrapTry) {
@@ -240,13 +266,13 @@ public final class JavaCodeGenerator {
       }
       emitStructuredCallRange(0, procedures.units().size() - 1, baseIndent);
       if (catchStop && hasFiles) {
-        line(2, "} catch (_CblStopRun _stop) {");
+        line(2, "} catch (CblStopRun _stop) {");
         line(3, "return;");
         line(2, "} finally {");
         line(3, "_cblCloseAll();");
         line(2, "}");
       } else if (catchStop) {
-        line(2, "} catch (_CblStopRun _stop) {");
+        line(2, "} catch (CblStopRun _stop) {");
         line(3, "return;");
         line(2, "}");
       } else if (hasFiles) {
@@ -259,20 +285,20 @@ public final class JavaCodeGenerator {
     private void emitStructuredCallRange(int startPc, int endPc, int indent) {
       List<ProcedureTable.ProcedureUnit> units = procedures.units();
       boolean wrapSections =
-          procedures.hasExitSection()
-              && (currentBuf != bodyBuf || helpers.contains(Helper.EXIT_SECTION_EXC));
+          procedures.hasExitSection() && (currentBuf != bodyBuf || emittedExitSection);
       int pc = startPc;
       while (pc <= endPc) {
         ProcedureTable.ProcedureUnit unit = units.get(pc);
         int secIdx = unit.sectionIndex();
         if (wrapSections && secIdx >= 0) {
-          useHelper(Helper.EXIT_SECTION_EXC);
+          useImport(IMPORT_CBL_EXIT_SECTION);
+          emittedExitSection = true;
           line(indent, "try {");
           while (pc <= endPc && units.get(pc).sectionIndex() == secIdx) {
             line(indent + 1, units.get(pc).javaMethodName() + "();");
             pc++;
           }
-          line(indent, "} catch (_CblExitSection _ex) {}");
+          line(indent, "} catch (CblExitSection _ex) {}");
         } else {
           line(indent, unit.javaMethodName() + "();");
           pc++;
@@ -364,10 +390,6 @@ public final class JavaCodeGenerator {
 
     private void useImport(String fqn) {
       imports.add(fqn);
-    }
-
-    private void useHelper(Helper helper) {
-      helpers.add(helper);
     }
 
     private String nextTemp() {
@@ -477,10 +499,10 @@ public final class JavaCodeGenerator {
       List<OccursDimension> dims = item.dimensions();
       for (int i = 0; i < dims.size(); i++) {
         OccursDimension dim = dims.get(i);
-        useHelper(Helper.IDX_CHECK);
+        useImport(IMPORT_CBL_DATA);
         String subLong = emitSubscriptLongExpr(subscripts.get(i));
         String maxExpr = emitOccursLimitExpr(dim);
-        String idxExpr = "_cblIdxCheck(" + subLong + ", " + maxExpr + ")";
+        String idxExpr = "CblData.idxCheck(" + subLong + ", " + maxExpr + ")";
         String term =
             dim.elementStride() == 1 ? idxExpr : "(" + idxExpr + " * " + dim.elementStride() + ")";
         expr = addOffsetExpr(expr, term);
@@ -530,14 +552,14 @@ public final class JavaCodeGenerator {
       }
       String buf = item.recordBuffer().javaFieldName();
       if (item.isGroup() || item.isString()) {
-        useHelper(Helper.GET_ALPHA);
-        return "_cblGetAlpha(" + buf + ", " + offExpr + ", " + item.byteLength() + ")";
+        useImport(IMPORT_CBL_CODEC);
+        return "CblCodec.getAlpha(" + buf + ", " + offExpr + ", " + item.byteLength() + ")";
       }
       return switch (item.effectiveUsage()) {
         case DISPLAY -> {
           if (item.javaType() == JavaTypeKind.LONG) {
-            useHelper(Helper.GET_ZONED_LONG);
-            yield "_cblGetZonedLong("
+            useImport(IMPORT_CBL_CODEC);
+            yield "CblCodec.getZonedLong("
                 + buf
                 + ", "
                 + offExpr
@@ -547,8 +569,8 @@ public final class JavaCodeGenerator {
                 + item.signMode()
                 + ")";
           }
-          useHelper(Helper.GET_ZONED_DEC);
-          yield "_cblGetZonedDec("
+          useImport(IMPORT_CBL_CODEC);
+          yield "CblCodec.getZonedDec("
               + buf
               + ", "
               + offExpr
@@ -562,8 +584,8 @@ public final class JavaCodeGenerator {
         }
         case COMP_3, PACKED_DECIMAL -> {
           if (item.javaType() == JavaTypeKind.LONG) {
-            useHelper(Helper.GET_COMP3_LONG);
-            yield "_cblGetComp3Long("
+            useImport(IMPORT_CBL_CODEC);
+            yield "CblCodec.getComp3Long("
                 + buf
                 + ", "
                 + offExpr
@@ -573,8 +595,8 @@ public final class JavaCodeGenerator {
                 + item.signed()
                 + ")";
           }
-          useHelper(Helper.GET_COMP3_DEC);
-          yield "_cblGetComp3Dec("
+          useImport(IMPORT_CBL_CODEC);
+          yield "CblCodec.getComp3Dec("
               + buf
               + ", "
               + offExpr
@@ -587,9 +609,9 @@ public final class JavaCodeGenerator {
               + ")";
         }
         case COMP, COMP_4, BINARY -> {
-          useHelper(Helper.GET_BIN_LONG);
+          useImport(IMPORT_CBL_CODEC);
           String binCall =
-              "_cblGetBinLong("
+              "CblCodec.getBinLong("
                   + buf
                   + ", "
                   + offExpr
@@ -605,12 +627,12 @@ public final class JavaCodeGenerator {
           yield "BigDecimal.valueOf(" + binCall + ", " + item.fractionalDigits() + ")";
         }
         case COMP_1 -> {
-          useHelper(Helper.GET_COMP1);
-          yield "_cblGetComp1(" + buf + ", " + offExpr + ")";
+          useImport(IMPORT_CBL_CODEC);
+          yield "CblCodec.getComp1(" + buf + ", " + offExpr + ")";
         }
         case COMP_2 -> {
-          useHelper(Helper.GET_COMP2);
-          yield "_cblGetComp2(" + buf + ", " + offExpr + ")";
+          useImport(IMPORT_CBL_CODEC);
+          yield "CblCodec.getComp2(" + buf + ", " + offExpr + ")";
         }
       };
     }
@@ -626,8 +648,8 @@ public final class JavaCodeGenerator {
       }
       String buf = item.recordBuffer().javaFieldName();
       if (item.isGroup() || item.isString()) {
-        useHelper(Helper.PUT_ALPHA);
-        return "_cblPutAlpha("
+        useImport(IMPORT_CBL_CODEC);
+        return "CblCodec.putAlpha("
             + buf
             + ", "
             + offExpr
@@ -640,8 +662,8 @@ public final class JavaCodeGenerator {
       return switch (item.effectiveUsage()) {
         case DISPLAY -> {
           if (item.javaType() == JavaTypeKind.LONG) {
-            useHelper(Helper.PUT_ZONED_LONG);
-            yield "_cblPutZonedLong("
+            useImport(IMPORT_CBL_CODEC);
+            yield "CblCodec.putZonedLong("
                 + buf
                 + ", "
                 + offExpr
@@ -653,8 +675,8 @@ public final class JavaCodeGenerator {
                 + valExpr
                 + ");";
           }
-          useHelper(Helper.PUT_ZONED_DEC);
-          yield "_cblPutZonedDec("
+          useImport(IMPORT_CBL_CODEC);
+          yield "CblCodec.putZonedDec("
               + buf
               + ", "
               + offExpr
@@ -670,8 +692,8 @@ public final class JavaCodeGenerator {
         }
         case COMP_3, PACKED_DECIMAL -> {
           if (item.javaType() == JavaTypeKind.LONG) {
-            useHelper(Helper.PUT_COMP3_LONG);
-            yield "_cblPutComp3Long("
+            useImport(IMPORT_CBL_CODEC);
+            yield "CblCodec.putComp3Long("
                 + buf
                 + ", "
                 + offExpr
@@ -683,8 +705,8 @@ public final class JavaCodeGenerator {
                 + valExpr
                 + ");";
           }
-          useHelper(Helper.PUT_COMP3_DEC);
-          yield "_cblPutComp3Dec("
+          useImport(IMPORT_CBL_CODEC);
+          yield "CblCodec.putComp3Dec("
               + buf
               + ", "
               + offExpr
@@ -700,8 +722,8 @@ public final class JavaCodeGenerator {
         }
         case COMP, COMP_4, BINARY -> {
           if (item.javaType() == JavaTypeKind.LONG) {
-            useHelper(Helper.PUT_BIN_LONG);
-            yield "_cblPutBinLong("
+            useImport(IMPORT_CBL_CODEC);
+            yield "CblCodec.putBinLong("
                 + buf
                 + ", "
                 + offExpr
@@ -711,8 +733,8 @@ public final class JavaCodeGenerator {
                 + valExpr
                 + ");";
           }
-          useHelper(Helper.PUT_BIN_DEC);
-          yield "_cblPutBinDec("
+          useImport(IMPORT_CBL_CODEC);
+          yield "CblCodec.putBinDec("
               + buf
               + ", "
               + offExpr
@@ -725,12 +747,12 @@ public final class JavaCodeGenerator {
               + ");";
         }
         case COMP_1 -> {
-          useHelper(Helper.PUT_COMP1);
-          yield "_cblPutComp1(" + buf + ", " + offExpr + ", " + valExpr + ");";
+          useImport(IMPORT_CBL_CODEC);
+          yield "CblCodec.putComp1(" + buf + ", " + offExpr + ", " + valExpr + ");";
         }
         case COMP_2 -> {
-          useHelper(Helper.PUT_COMP2);
-          yield "_cblPutComp2(" + buf + ", " + offExpr + ", " + valExpr + ");";
+          useImport(IMPORT_CBL_CODEC);
+          yield "CblCodec.putComp2(" + buf + ", " + offExpr + ", " + valExpr + ");";
         }
       };
     }
@@ -765,19 +787,9 @@ public final class JavaCodeGenerator {
         fieldsBuf.append("    private int ").append(idx.javaFieldName()).append(" = 1;\n");
       }
       if (!files.isEmpty()) {
-        useHelper(Helper.FILE_IO);
+        useImport(IMPORT_CBL_FILE);
         for (ResolvedFile file : files.files()) {
-          boolean lineSeq = file.organization() == FileOrganization.LINE_SEQUENTIAL;
-          fieldsBuf
-              .append("    private final _CblFile ")
-              .append(file.javaFieldName())
-              .append(" = new _CblFile(")
-              .append(lineSeq)
-              .append(", ")
-              .append(file.recordBuffer().javaFieldName())
-              .append(", ")
-              .append(file.recordLength())
-              .append(");\n");
+          fieldsBuf.append("    private final CblFile ").append(file.javaFieldName()).append(";\n");
         }
       }
     }
@@ -1022,14 +1034,15 @@ public final class JavaCodeGenerator {
     }
 
     private void emitOpen(OpenStmt stmt, int indent) {
+      useImport(IMPORT_CBL_OPEN_MODE);
       for (OpenStmt.OpenEntry entry : stmt.entries()) {
         ResolvedFile file = files.lookupFile(entry.fileName());
         String modeConst =
             switch (entry.mode()) {
-              case INPUT -> "_CblFile.INPUT";
-              case OUTPUT -> "_CblFile.OUTPUT";
-              case EXTEND -> "_CblFile.EXTEND";
-              case I_O -> "_CblFile.IO";
+              case INPUT -> "CblOpenMode.INPUT";
+              case OUTPUT -> "CblOpenMode.OUTPUT";
+              case EXTEND -> "CblOpenMode.EXTEND";
+              case I_O -> "CblOpenMode.IO";
             };
         String targetExpr;
         boolean ddName;
@@ -1127,16 +1140,16 @@ public final class JavaCodeGenerator {
       ResolvedDataItem target = resolve(intoRef);
       if (target.isGroup() || target.isString()) {
         String offExpr = emitOffsetExpr(target, intoRef.subscripts());
-        useHelper(Helper.GET_ALPHA);
+        useImport(IMPORT_CBL_CODEC);
         String alphaExpr =
-            "_cblGetAlpha("
+            "CblCodec.getAlpha("
                 + file.recordBuffer().javaFieldName()
                 + ", 0, "
                 + file.recordLength()
                 + ")";
         if (!target.isBufferBacked()) {
-          useHelper(Helper.FIX_ALPHA);
-          alphaExpr = "_cblFixAlpha(" + alphaExpr + ", " + target.length() + ")";
+          useImport(IMPORT_CBL_DATA);
+          alphaExpr = "CblData.fixAlpha(" + alphaExpr + ", " + target.length() + ")";
         }
         line(indent, emitWriteStmtAtOffset(target, offExpr, alphaExpr));
       } else {
@@ -1145,16 +1158,16 @@ public final class JavaCodeGenerator {
           String offExpr = emitOffsetExpr(target, intoRef.subscripts());
           emitMoveFromItem(firstRec, emitReadAtOffset(firstRec, "0"), target, offExpr, indent);
         } else {
-          useHelper(Helper.GET_ALPHA);
-          useHelper(Helper.PARSE_DEC);
+          useImport(IMPORT_CBL_CODEC);
+          useImport(IMPORT_CBL_DATA);
           String alphaExpr =
-              "_cblGetAlpha("
+              "CblCodec.getAlpha("
                   + file.recordBuffer().javaFieldName()
                   + ", 0, "
                   + file.recordLength()
                   + ")";
           assignFromBigDecimal(
-              intoRef, target, "_cblParseDec(" + alphaExpr + ")", false, null, false, indent);
+              intoRef, target, "CblData.parseDec(" + alphaExpr + ")", false, null, false, indent);
         }
       }
     }
@@ -1222,8 +1235,9 @@ public final class JavaCodeGenerator {
       switch (mode) {
         case FLAT -> line(indent, "return;");
         case STRUCTURED -> {
-          useHelper(Helper.STOP_RUN_EXC);
-          line(indent, "throw _CblStopRun.INSTANCE;");
+          useImport(IMPORT_CBL_STOP_RUN);
+          emittedStopRun = true;
+          line(indent, "throw CblStopRun.INSTANCE;");
         }
         case DISPATCHER -> line(indent, "return _STOP;");
       }
@@ -1255,8 +1269,9 @@ public final class JavaCodeGenerator {
           if (mode == ControlFlowMode.DISPATCHER) {
             line(indent, "return _EXIT_SEC;");
           } else {
-            useHelper(Helper.EXIT_SECTION_EXC);
-            line(indent, "throw _CblExitSection.INSTANCE;");
+            useImport(IMPORT_CBL_EXIT_SECTION);
+            emittedExitSection = true;
+            line(indent, "throw CblExitSection.INSTANCE;");
           }
           yield true;
         }
@@ -1837,10 +1852,10 @@ public final class JavaCodeGenerator {
             yield emitBoolExprMatch(snap, condExpr);
           }
           if (snap instanceof EvalSnap.StringVar(String varName, int width)) {
-            useHelper(Helper.CMP_ALPHA);
+            useImport(IMPORT_CBL_DATA);
             String lowStr = emitAlphaEvalOperand(low, width);
             if (high == null) {
-              yield "(_cblCmpAlpha("
+              yield "(CblData.cmpAlpha("
                   + varName
                   + ", "
                   + lowStr
@@ -1849,11 +1864,11 @@ public final class JavaCodeGenerator {
             }
             String highStr = emitAlphaEvalOperand(high, width);
             String inRange =
-                "(_cblCmpAlpha("
+                "(CblData.cmpAlpha("
                     + varName
                     + ", "
                     + lowStr
-                    + ") >= 0 && _cblCmpAlpha("
+                    + ") >= 0 && CblData.cmpAlpha("
                     + varName
                     + ", "
                     + highStr
@@ -1872,12 +1887,12 @@ public final class JavaCodeGenerator {
               String inRange = "(" + ge + " && " + le + ")";
               yield negated ? "(!" + inRange + ")" : inRange;
             }
-            useHelper(Helper.CMP_ALPHA);
+            useImport(IMPORT_CBL_DATA);
             int lowWidth = inferAlphaSubjectWidth(low);
             String zeroLow = CodegenHelpers.repeatedCharExpr('0', lowWidth);
             String lowStr = emitAlphaEvalOperand(low, lowWidth);
             if (high == null) {
-              yield "(_cblCmpAlpha("
+              yield "(CblData.cmpAlpha("
                   + zeroLow
                   + ", "
                   + lowStr
@@ -1888,11 +1903,11 @@ public final class JavaCodeGenerator {
             String zeroHigh = CodegenHelpers.repeatedCharExpr('0', highWidth);
             String highStr = emitAlphaEvalOperand(high, highWidth);
             String inRange =
-                "(_cblCmpAlpha("
+                "(CblData.cmpAlpha("
                     + zeroLow
                     + ", "
                     + lowStr
-                    + ") >= 0 && _cblCmpAlpha("
+                    + ") >= 0 && CblData.cmpAlpha("
                     + zeroHigh
                     + ", "
                     + highStr
@@ -2030,12 +2045,12 @@ public final class JavaCodeGenerator {
           yield switch (item.javaType()) {
             case STRING -> readExpr;
             case LONG -> {
-              useHelper(Helper.FMT_LONG);
-              yield "_cblFmtLong(" + readExpr + ", " + item.integerDigits() + ")";
+              useImport(IMPORT_CBL_DATA);
+              yield "CblData.fmtLong(" + readExpr + ", " + item.integerDigits() + ")";
             }
             case BIG_DECIMAL -> {
-              useHelper(Helper.FMT_DEC);
-              yield "_cblFmtDec("
+              useImport(IMPORT_CBL_DATA);
+              yield "CblData.fmtDec("
                   + readExpr
                   + ", "
                   + item.integerDigits()
@@ -2092,9 +2107,9 @@ public final class JavaCodeGenerator {
             !src.isGroup() && anyGroupTarget && src.isBufferBacked() && !src.isString();
         String srcRawAlphaExpr = null;
         if (needRawAlphaSrc) {
-          useHelper(Helper.GET_ALPHA);
+          useImport(IMPORT_CBL_CODEC);
           String rawExpr =
-              "_cblGetAlpha("
+              "CblCodec.getAlpha("
                   + src.recordBuffer().javaFieldName()
                   + ", "
                   + emitOffsetExpr(src, srcRef.subscripts())
@@ -2124,8 +2139,8 @@ public final class JavaCodeGenerator {
                   switch (src.javaType()) {
                     case STRING -> srcNativeExpr;
                     case LONG -> {
-                      useHelper(Helper.INT_TO_ALPHA);
-                      yield "_cblIntToAlpha("
+                      useImport(IMPORT_CBL_DATA);
+                      yield "CblData.intToAlpha("
                           + srcNativeExpr
                           + ", "
                           + src.integerDigits()
@@ -2134,8 +2149,8 @@ public final class JavaCodeGenerator {
                           + ")";
                     }
                     case BIG_DECIMAL -> {
-                      useHelper(Helper.DEC_INT_TO_ALPHA);
-                      yield "_cblDecIntToAlpha("
+                      useImport(IMPORT_CBL_DATA);
+                      yield "CblData.decIntToAlpha("
                           + srcNativeExpr
                           + ", "
                           + src.integerDigits()
@@ -2147,10 +2162,10 @@ public final class JavaCodeGenerator {
                   };
             }
             if (dst.isBufferBacked()) {
-              useHelper(Helper.PUT_ALPHA);
+              useImport(IMPORT_CBL_CODEC);
               line(
                   indent,
-                  "_cblPutAlpha("
+                  "CblCodec.putAlpha("
                       + dst.recordBuffer().javaFieldName()
                       + ", "
                       + emitOffsetExpr(dst, dstRef.subscripts())
@@ -2160,14 +2175,19 @@ public final class JavaCodeGenerator {
                       + srcStr
                       + ");");
             } else if (dst.isString()) {
-              useHelper(Helper.FIX_ALPHA);
+              useImport(IMPORT_CBL_DATA);
               line(
                   indent,
-                  dst.javaFieldName() + " = _cblFixAlpha(" + srcStr + ", " + dst.length() + ");");
+                  dst.javaFieldName()
+                      + " = CblData.fixAlpha("
+                      + srcStr
+                      + ", "
+                      + dst.length()
+                      + ");");
             } else {
-              useHelper(Helper.PARSE_DEC);
+              useImport(IMPORT_CBL_DATA);
               assignFromBigDecimal(
-                  dstRef, dst, "_cblParseDec(" + srcStr + ")", false, null, false, indent);
+                  dstRef, dst, "CblData.parseDec(" + srcStr + ")", false, null, false, indent);
             }
           } else {
             String dstOff = emitOffsetExpr(dst, dstRef.subscripts());
@@ -2193,11 +2213,11 @@ public final class JavaCodeGenerator {
               if (dst.isBufferBacked() || src.length() == dst.length()) {
                 line(indent, emitWriteStmtAtOffset(dst, dstOff, srcExpr));
               } else {
-                useHelper(Helper.FIX_ALPHA);
+                useImport(IMPORT_CBL_DATA);
                 line(
                     indent,
                     emitWriteStmtAtOffset(
-                        dst, dstOff, "_cblFixAlpha(" + srcExpr + ", " + dst.length() + ")"));
+                        dst, dstOff, "CblData.fixAlpha(" + srcExpr + ", " + dst.length() + ")"));
               }
             }
             case LONG -> {
@@ -2205,13 +2225,13 @@ public final class JavaCodeGenerator {
                 throw new IllegalArgumentException(
                     "Cannot MOVE numeric item to PIC A: " + dst.cobolName());
               }
-              useHelper(Helper.INT_TO_ALPHA);
+              useImport(IMPORT_CBL_DATA);
               line(
                   indent,
                   emitWriteStmtAtOffset(
                       dst,
                       dstOff,
-                      "_cblIntToAlpha("
+                      "CblData.intToAlpha("
                           + srcExpr
                           + ", "
                           + src.integerDigits()
@@ -2224,13 +2244,13 @@ public final class JavaCodeGenerator {
                 throw new IllegalArgumentException(
                     "Cannot MOVE fractional/incompatible item to " + dst.cobolName());
               }
-              useHelper(Helper.DEC_INT_TO_ALPHA);
+              useImport(IMPORT_CBL_DATA);
               line(
                   indent,
                   emitWriteStmtAtOffset(
                       dst,
                       dstOff,
-                      "_cblDecIntToAlpha("
+                      "CblData.decIntToAlpha("
                           + srcExpr
                           + ", "
                           + src.integerDigits()
@@ -2250,33 +2270,33 @@ public final class JavaCodeGenerator {
               if (src.integerDigits() <= dst.integerDigits() && (!src.signed() || dst.signed())) {
                 line(indent, emitWriteStmtAtOffset(dst, dstOff, srcExpr));
               } else {
-                useHelper(Helper.FIX_LONG);
+                useImport(IMPORT_CBL_DATA);
                 line(
                     indent,
                     emitWriteStmtAtOffset(
                         dst,
                         dstOff,
-                        "_cblFixLong(" + srcExpr + ", " + mod + "L, " + dst.signed() + ")"));
+                        "CblData.fixLong(" + srcExpr + ", " + mod + "L, " + dst.signed() + ")"));
               }
             }
             case BIG_DECIMAL -> {
-              useHelper(Helper.DEC_TO_LONG);
+              useImport(IMPORT_CBL_DATA);
               line(
                   indent,
                   emitWriteStmtAtOffset(
                       dst,
                       dstOff,
-                      "_cblDecToLong(" + srcExpr + ", " + mod + "L, " + dst.signed() + ")"));
+                      "CblData.decToLong(" + srcExpr + ", " + mod + "L, " + dst.signed() + ")"));
             }
             case FLOAT -> {
-              useHelper(Helper.DEC_TO_LONG);
-              useHelper(Helper.FLOAT_TO_DEC);
+              useImport(IMPORT_CBL_DATA);
+              useImport(IMPORT_CBL_DATA);
               line(
                   indent,
                   emitWriteStmtAtOffset(
                       dst,
                       dstOff,
-                      "_cblDecToLong(_cblFloatToDec("
+                      "CblData.decToLong(CblData.floatToDec("
                           + srcExpr
                           + "), "
                           + mod
@@ -2285,14 +2305,14 @@ public final class JavaCodeGenerator {
                           + ")"));
             }
             case DOUBLE -> {
-              useHelper(Helper.DEC_TO_LONG);
-              useHelper(Helper.DOUBLE_TO_DEC);
+              useImport(IMPORT_CBL_DATA);
+              useImport(IMPORT_CBL_DATA);
               line(
                   indent,
                   emitWriteStmtAtOffset(
                       dst,
                       dstOff,
-                      "_cblDecToLong(_cblDoubleToDec("
+                      "CblData.decToLong(CblData.doubleToDec("
                           + srcExpr
                           + "), "
                           + mod
@@ -2316,13 +2336,13 @@ public final class JavaCodeGenerator {
                     indent,
                     emitWriteStmtAtOffset(dst, dstOff, "BigDecimal.valueOf(" + srcExpr + ")"));
               } else {
-                useHelper(Helper.FIX_DEC);
+                useImport(IMPORT_CBL_DATA);
                 line(
                     indent,
                     emitWriteStmtAtOffset(
                         dst,
                         dstOff,
-                        "_cblFixDec(BigDecimal.valueOf("
+                        "CblData.fixDec(BigDecimal.valueOf("
                             + srcExpr
                             + "), "
                             + dst.integerDigits()
@@ -2339,13 +2359,13 @@ public final class JavaCodeGenerator {
                   && (!src.signed() || dst.signed())) {
                 line(indent, emitWriteStmtAtOffset(dst, dstOff, srcExpr));
               } else {
-                useHelper(Helper.FIX_DEC);
+                useImport(IMPORT_CBL_DATA);
                 line(
                     indent,
                     emitWriteStmtAtOffset(
                         dst,
                         dstOff,
-                        "_cblFixDec("
+                        "CblData.fixDec("
                             + srcExpr
                             + ", "
                             + dst.integerDigits()
@@ -2357,14 +2377,14 @@ public final class JavaCodeGenerator {
               }
             }
             case FLOAT -> {
-              useHelper(Helper.FIX_DEC);
-              useHelper(Helper.FLOAT_TO_DEC);
+              useImport(IMPORT_CBL_DATA);
+              useImport(IMPORT_CBL_DATA);
               line(
                   indent,
                   emitWriteStmtAtOffset(
                       dst,
                       dstOff,
-                      "_cblFixDec(_cblFloatToDec("
+                      "CblData.fixDec(CblData.floatToDec("
                           + srcExpr
                           + "), "
                           + dst.integerDigits()
@@ -2375,14 +2395,14 @@ public final class JavaCodeGenerator {
                           + ")"));
             }
             case DOUBLE -> {
-              useHelper(Helper.FIX_DEC);
-              useHelper(Helper.DOUBLE_TO_DEC);
+              useImport(IMPORT_CBL_DATA);
+              useImport(IMPORT_CBL_DATA);
               line(
                   indent,
                   emitWriteStmtAtOffset(
                       dst,
                       dstOff,
-                      "_cblFixDec(_cblDoubleToDec("
+                      "CblData.fixDec(CblData.doubleToDec("
                           + srcExpr
                           + "), "
                           + dst.integerDigits()
@@ -2910,11 +2930,11 @@ public final class JavaCodeGenerator {
         boolean srcDouble = isFloatingPoint(stmt.first());
         if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
           ResolvedTarget target = targets.get(0);
-          useHelper(Helper.DIV_DOUBLE);
+          useImport(IMPORT_CBL_DATA);
           assignFromDouble(
               target.ref(),
               target.item(),
-              "_cblDivDouble("
+              "CblData.divDouble("
                   + toDoubleRef(target.ref())
                   + ", "
                   + toDoubleExpr(stmt.first())
@@ -2935,21 +2955,25 @@ public final class JavaCodeGenerator {
         for (ResolvedTarget target : targets) {
           ResolvedDataItem item = target.item();
           if (srcDouble) {
-            useHelper(Helper.DIV_DOUBLE);
+            useImport(IMPORT_CBL_DATA);
             assignFromDouble(
                 target.ref(),
                 item,
-                "_cblDivDouble(" + toDoubleRef(target.ref()) + ", " + divExpr + ")",
+                "CblData.divDouble(" + toDoubleRef(target.ref()) + ", " + divExpr + ")",
                 target.rounded(),
                 seVar,
                 wrapEach,
                 indent);
           } else if (item.isFloatingPoint()) {
-            useHelper(Helper.DIV_DOUBLE);
+            useImport(IMPORT_CBL_DATA);
             assignFromDouble(
                 target.ref(),
                 item,
-                "_cblDivDouble(" + toDoubleRef(target.ref()) + ", " + divExpr + ".doubleValue())",
+                "CblData.divDouble("
+                    + toDoubleRef(target.ref())
+                    + ", "
+                    + divExpr
+                    + ".doubleValue())",
                 target.rounded(),
                 seVar,
                 wrapEach,
@@ -3011,9 +3035,9 @@ public final class JavaCodeGenerator {
 
       List<ResolvedTarget> targets = resolveArithmeticTargets(stmt.givingTargets());
       if (useDouble) {
-        useHelper(Helper.DIV_DOUBLE);
+        useImport(IMPORT_CBL_DATA);
         assignDoubleToTargets(
-            "_cblDivDouble(" + toDoubleExpr(dividend) + ", " + toDoubleExpr(divisor) + ")",
+            "CblData.divDouble(" + toDoubleExpr(dividend) + ", " + toDoubleExpr(divisor) + ")",
             targets,
             seVar,
             indent);
@@ -3123,11 +3147,11 @@ public final class JavaCodeGenerator {
         String divrVar = nextTemp();
         line(indent, "double " + divdVar + " = " + toDoubleExpr(dividend) + ";");
         line(indent, "double " + divrVar + " = " + toDoubleExpr(divisor) + ";");
-        useHelper(Helper.DIV_DOUBLE);
+        useImport(IMPORT_CBL_DATA);
         if (!qTarget.isFloatingPoint()) {
           useImport(IMPORT_BIG_DECIMAL);
           useImport(IMPORT_ROUNDING_MODE);
-          useHelper(Helper.DOUBLE_TO_DEC);
+          useImport(IMPORT_CBL_DATA);
           String qIntVar;
           String qFitSource;
           if (qRounded) {
@@ -3136,7 +3160,7 @@ public final class JavaCodeGenerator {
                 indent,
                 "BigDecimal "
                     + qFullVar
-                    + " = _cblDoubleToDec(_cblDivDouble("
+                    + " = CblData.doubleToDec(CblData.divDouble("
                     + divdVar
                     + ", "
                     + divrVar
@@ -3158,7 +3182,7 @@ public final class JavaCodeGenerator {
                 indent,
                 "BigDecimal "
                     + qIntVar
-                    + " = _cblDoubleToDec(_cblDivDouble("
+                    + " = CblData.doubleToDec(CblData.divDouble("
                     + divdVar
                     + ", "
                     + divrVar
@@ -3178,11 +3202,11 @@ public final class JavaCodeGenerator {
                   + ";");
           if (!rTarget.isFloatingPoint()) {
             String remBd =
-                "_cblDoubleToDec("
+                "CblData.doubleToDec("
                     + divdVar
                     + ").subtract("
                     + qIntVar
-                    + ".multiply(_cblDoubleToDec("
+                    + ".multiply(CblData.doubleToDec("
                     + divrVar
                     + ")))";
             rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
@@ -3200,25 +3224,25 @@ public final class JavaCodeGenerator {
                   + " = "
                   + fitFromDouble(
                       qTarget,
-                      "_cblDivDouble(" + divdVar + ", " + divrVar + ")",
+                      "CblData.divDouble(" + divdVar + ", " + divrVar + ")",
                       qRounded,
                       checkOverflow)
                   + ";");
           if (!rTarget.isFloatingPoint()) {
-            useHelper(Helper.DOUBLE_TO_DEC);
+            useImport(IMPORT_CBL_DATA);
             String qAsBd;
             if (qTarget.javaType() == JavaTypeKind.FLOAT) {
-              useHelper(Helper.FLOAT_TO_DEC);
-              qAsBd = "_cblFloatToDec(" + qValVar + ")";
+              useImport(IMPORT_CBL_DATA);
+              qAsBd = "CblData.floatToDec(" + qValVar + ")";
             } else {
-              qAsBd = "_cblDoubleToDec(" + qValVar + ")";
+              qAsBd = "CblData.doubleToDec(" + qValVar + ")";
             }
             String remBd =
-                "_cblDoubleToDec("
+                "CblData.doubleToDec("
                     + divdVar
                     + ").subtract("
                     + qAsBd
-                    + ".multiply(_cblDoubleToDec("
+                    + ".multiply(CblData.doubleToDec("
                     + divrVar
                     + ")))";
             rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
@@ -3307,11 +3331,11 @@ public final class JavaCodeGenerator {
           if (!rTarget.isFloatingPoint()) {
             String qAsBd;
             if (qTarget.javaType() == JavaTypeKind.FLOAT) {
-              useHelper(Helper.FLOAT_TO_DEC);
-              qAsBd = "_cblFloatToDec(" + qValVar + ")";
+              useImport(IMPORT_CBL_DATA);
+              qAsBd = "CblData.floatToDec(" + qValVar + ")";
             } else {
-              useHelper(Helper.DOUBLE_TO_DEC);
-              qAsBd = "_cblDoubleToDec(" + qValVar + ")";
+              useImport(IMPORT_CBL_DATA);
+              qAsBd = "CblData.doubleToDec(" + qValVar + ")";
             }
             String remBd = divdVar + ".subtract(" + qAsBd + ".multiply(" + divrVar + "))";
             rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
@@ -3398,8 +3422,8 @@ public final class JavaCodeGenerator {
       if (checkOverflow) {
         return switch (target.javaType()) {
           case LONG -> {
-            useHelper(Helper.CHECK_DEC_TO_LONG);
-            yield "_cblCheckDecToLong("
+            useImport(IMPORT_CBL_DATA);
+            yield "CblData.checkDecToLong("
                 + bdExpr
                 + ", "
                 + target.integerDigits()
@@ -3410,8 +3434,8 @@ public final class JavaCodeGenerator {
                 + ")";
           }
           case BIG_DECIMAL -> {
-            useHelper(Helper.CHECK_FIX_DEC);
-            yield "_cblCheckFixDec("
+            useImport(IMPORT_CBL_DATA);
+            yield "CblData.checkFixDec("
                 + bdExpr
                 + ", "
                 + target.integerDigits()
@@ -3424,12 +3448,12 @@ public final class JavaCodeGenerator {
                 + ")";
           }
           case FLOAT -> {
-            useHelper(Helper.CHECK_FLOAT);
-            yield "_cblCheckFloat((" + bdExpr + ").floatValue())";
+            useImport(IMPORT_CBL_DATA);
+            yield "CblData.checkFloat((" + bdExpr + ").floatValue())";
           }
           case DOUBLE -> {
-            useHelper(Helper.CHECK_DOUBLE);
-            yield "_cblCheckDouble((" + bdExpr + ").doubleValue())";
+            useImport(IMPORT_CBL_DATA);
+            yield "CblData.checkDouble((" + bdExpr + ").doubleValue())";
           }
           case STRING ->
               throw new IllegalArgumentException(
@@ -3438,14 +3462,14 @@ public final class JavaCodeGenerator {
       }
       return switch (target.javaType()) {
         case LONG -> {
-          useHelper(rounded ? Helper.DEC_TO_LONG_ROUND : Helper.DEC_TO_LONG);
+          useImport(IMPORT_CBL_DATA);
           long mod = CodegenHelpers.pow10Long(target.integerDigits());
-          String fn = rounded ? "_cblDecToLongRound" : "_cblDecToLong";
+          String fn = rounded ? "CblData.decToLongRound" : "CblData.decToLong";
           yield fn + "(" + bdExpr + ", " + mod + "L, " + target.signed() + ")";
         }
         case BIG_DECIMAL -> {
-          useHelper(rounded ? Helper.FIX_DEC_ROUND : Helper.FIX_DEC);
-          String fn = rounded ? "_cblFixDecRound" : "_cblFixDec";
+          useImport(IMPORT_CBL_DATA);
+          String fn = rounded ? "CblData.fixDecRound" : "CblData.fixDec";
           yield fn
               + "("
               + bdExpr
@@ -3470,9 +3494,9 @@ public final class JavaCodeGenerator {
       if (checkOverflow) {
         return switch (target.javaType()) {
           case LONG -> {
-            useHelper(Helper.CHECK_DEC_TO_LONG);
-            useHelper(Helper.DOUBLE_TO_DEC);
-            yield "_cblCheckDecToLong(_cblDoubleToDec("
+            useImport(IMPORT_CBL_DATA);
+            useImport(IMPORT_CBL_DATA);
+            yield "CblData.checkDecToLong(CblData.doubleToDec("
                 + dblExpr
                 + "), "
                 + target.integerDigits()
@@ -3483,9 +3507,9 @@ public final class JavaCodeGenerator {
                 + ")";
           }
           case BIG_DECIMAL -> {
-            useHelper(Helper.CHECK_FIX_DEC);
-            useHelper(Helper.DOUBLE_TO_DEC);
-            yield "_cblCheckFixDec(_cblDoubleToDec("
+            useImport(IMPORT_CBL_DATA);
+            useImport(IMPORT_CBL_DATA);
+            yield "CblData.checkFixDec(CblData.doubleToDec("
                 + dblExpr
                 + "), "
                 + target.integerDigits()
@@ -3498,12 +3522,12 @@ public final class JavaCodeGenerator {
                 + ")";
           }
           case FLOAT -> {
-            useHelper(Helper.CHECK_FLOAT);
-            yield "_cblCheckFloat((float) (" + dblExpr + "))";
+            useImport(IMPORT_CBL_DATA);
+            yield "CblData.checkFloat((float) (" + dblExpr + "))";
           }
           case DOUBLE -> {
-            useHelper(Helper.CHECK_DOUBLE);
-            yield "_cblCheckDouble(" + dblExpr + ")";
+            useImport(IMPORT_CBL_DATA);
+            yield "CblData.checkDouble(" + dblExpr + ")";
           }
           case STRING ->
               throw new IllegalArgumentException(
@@ -3512,18 +3536,25 @@ public final class JavaCodeGenerator {
       }
       return switch (target.javaType()) {
         case LONG -> {
-          useHelper(rounded ? Helper.DEC_TO_LONG_ROUND : Helper.DEC_TO_LONG);
-          useHelper(Helper.DOUBLE_TO_DEC);
+          useImport(IMPORT_CBL_DATA);
+          useImport(IMPORT_CBL_DATA);
           long mod = CodegenHelpers.pow10Long(target.integerDigits());
-          String fn = rounded ? "_cblDecToLongRound" : "_cblDecToLong";
-          yield fn + "(_cblDoubleToDec(" + dblExpr + "), " + mod + "L, " + target.signed() + ")";
+          String fn = rounded ? "CblData.decToLongRound" : "CblData.decToLong";
+          yield fn
+              + "(CblData.doubleToDec("
+              + dblExpr
+              + "), "
+              + mod
+              + "L, "
+              + target.signed()
+              + ")";
         }
         case BIG_DECIMAL -> {
-          useHelper(rounded ? Helper.FIX_DEC_ROUND : Helper.FIX_DEC);
-          useHelper(Helper.DOUBLE_TO_DEC);
-          String fn = rounded ? "_cblFixDecRound" : "_cblFixDec";
+          useImport(IMPORT_CBL_DATA);
+          useImport(IMPORT_CBL_DATA);
+          String fn = rounded ? "CblData.fixDecRound" : "CblData.fixDec";
           yield fn
-              + "(_cblDoubleToDec("
+              + "(CblData.doubleToDec("
               + dblExpr
               + "), "
               + target.integerDigits()
@@ -3571,50 +3602,40 @@ public final class JavaCodeGenerator {
       IdentifierRef targetRef = stmt.target();
       ResolvedDataItem target = resolve(targetRef);
       if (stmt.source() == AcceptSource.STDIN) {
-        useHelper(Helper.ACCEPT_STDIN);
         if (target.isString()) {
           if (target.isBufferBacked()) {
-            line(indent, emitWriteStmt(targetRef, "_cblReadLine()"));
+            line(indent, emitWriteStmt(targetRef, "_cblCtx.console().readLine()"));
           } else {
-            useHelper(Helper.FIX_ALPHA);
+            useImport(IMPORT_CBL_DATA);
             line(
                 indent,
-                emitWriteStmt(targetRef, "_cblFixAlpha(_cblReadLine(), " + target.length() + ")"));
+                emitWriteStmt(
+                    targetRef,
+                    "CblData.fixAlpha(_cblCtx.console().readLine(), " + target.length() + ")"));
           }
         } else {
-          useHelper(Helper.PARSE_DEC);
+          useImport(IMPORT_CBL_DATA);
           assignFromBigDecimal(
-              targetRef, target, "_cblParseDec(_cblReadLine())", false, null, false, indent);
+              targetRef,
+              target,
+              "CblData.parseDec(_cblCtx.console().readLine())",
+              false,
+              null,
+              false,
+              indent);
         }
         return;
       }
 
+      useImport(IMPORT_CBL_CONSOLE);
       String callExpr =
           switch (stmt.source()) {
-            case DATE -> {
-              useHelper(Helper.ACCEPT_DATE);
-              yield "_cblAcceptDate()";
-            }
-            case DATE_YYYYMMDD -> {
-              useHelper(Helper.ACCEPT_DATE_YYYYMMDD);
-              yield "_cblAcceptDateYyyymmdd()";
-            }
-            case DAY -> {
-              useHelper(Helper.ACCEPT_DAY);
-              yield "_cblAcceptDay()";
-            }
-            case DAY_YYYYDDD -> {
-              useHelper(Helper.ACCEPT_DAY_YYYYDDD);
-              yield "_cblAcceptDayYyyyddd()";
-            }
-            case DAY_OF_WEEK -> {
-              useHelper(Helper.ACCEPT_DAY_OF_WEEK);
-              yield "_cblAcceptDayOfWeek()";
-            }
-            case TIME -> {
-              useHelper(Helper.ACCEPT_TIME);
-              yield "_cblAcceptTime()";
-            }
+            case DATE -> "CblConsole.acceptDate()";
+            case DATE_YYYYMMDD -> "CblConsole.acceptDateYyyymmdd()";
+            case DAY -> "CblConsole.acceptDay()";
+            case DAY_YYYYDDD -> "CblConsole.acceptDayYyyyddd()";
+            case DAY_OF_WEEK -> "CblConsole.acceptDayOfWeek()";
+            case TIME -> "CblConsole.acceptTime()";
             case STDIN -> throw new IllegalStateException("Unreachable");
           };
       int conceptualWidth =
@@ -3629,12 +3650,12 @@ public final class JavaCodeGenerator {
 
       switch (target.javaType()) {
         case STRING -> {
-          useHelper(Helper.INT_TO_ALPHA);
+          useImport(IMPORT_CBL_DATA);
           line(
               indent,
               emitWriteStmt(
                   targetRef,
-                  "_cblIntToAlpha("
+                  "CblData.intToAlpha("
                       + callExpr
                       + ", "
                       + conceptualWidth
@@ -3646,13 +3667,13 @@ public final class JavaCodeGenerator {
           if (conceptualWidth <= target.integerDigits()) {
             line(indent, emitWriteStmt(targetRef, callExpr));
           } else {
-            useHelper(Helper.FIX_LONG);
+            useImport(IMPORT_CBL_DATA);
             long mod = CodegenHelpers.pow10Long(target.integerDigits());
             line(
                 indent,
                 emitWriteStmt(
                     targetRef,
-                    "_cblFixLong(" + callExpr + ", " + mod + "L, " + target.signed() + ")"));
+                    "CblData.fixLong(" + callExpr + ", " + mod + "L, " + target.signed() + ")"));
           }
         }
         case BIG_DECIMAL -> {
@@ -3660,12 +3681,12 @@ public final class JavaCodeGenerator {
           if (conceptualWidth <= target.integerDigits() && target.fractionalDigits() == 0) {
             line(indent, emitWriteStmt(targetRef, "BigDecimal.valueOf(" + callExpr + ")"));
           } else {
-            useHelper(Helper.FIX_DEC);
+            useImport(IMPORT_CBL_DATA);
             line(
                 indent,
                 emitWriteStmt(
                     targetRef,
-                    "_cblFixDec(BigDecimal.valueOf("
+                    "CblData.fixDec(BigDecimal.valueOf("
                         + callExpr
                         + "), "
                         + target.integerDigits()
@@ -3707,13 +3728,13 @@ public final class JavaCodeGenerator {
               line(indent, idx.javaFieldName() + " = (int) (" + srcLong + ");");
             } else if (tRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
               if (item.javaType() == JavaTypeKind.LONG) {
-                useHelper(Helper.FIX_LONG);
+                useImport(IMPORT_CBL_DATA);
                 long mod = CodegenHelpers.pow10Long(item.integerDigits());
                 line(
                     indent,
                     emitWriteStmt(
                         target,
-                        "_cblFixLong(" + srcLong + ", " + mod + "L, " + item.signed() + ")"));
+                        "CblData.fixLong(" + srcLong + ", " + mod + "L, " + item.signed() + ")"));
               } else {
                 useImport(IMPORT_BIG_DECIMAL);
                 assignFromBigDecimal(
@@ -4002,8 +4023,8 @@ public final class JavaCodeGenerator {
               yield left + ".divide(" + right + ", MathContext.DECIMAL128)";
             }
             case POW -> {
-              useHelper(Helper.POW);
-              yield "_cblPow(" + left + ", " + right + ")";
+              useImport(IMPORT_CBL_DATA);
+              yield "CblData.pow(" + left + ", " + right + ")";
             }
           };
         }
@@ -4027,12 +4048,12 @@ public final class JavaCodeGenerator {
             case SUB -> "(" + left + " - " + right + ")";
             case MUL -> "(" + left + " * " + right + ")";
             case DIV -> {
-              useHelper(Helper.DIV_DOUBLE);
-              yield "_cblDivDouble(" + left + ", " + right + ")";
+              useImport(IMPORT_CBL_DATA);
+              yield "CblData.divDouble(" + left + ", " + right + ")";
             }
             case POW -> {
-              useHelper(Helper.POW_DOUBLE);
-              yield "_cblPowDouble(" + left + ", " + right + ")";
+              useImport(IMPORT_CBL_DATA);
+              yield "CblData.powDouble(" + left + ", " + right + ")";
             }
           };
         }
@@ -4139,8 +4160,8 @@ public final class JavaCodeGenerator {
         throw new IllegalArgumentException(
             "Incompatible level-88 literal for non-numeric parent: " + parent.cobolName());
       }
-      useHelper(Helper.CMP_ALPHA);
-      return "(_cblCmpAlpha(" + parentRead + ", " + rightStr + ") " + opSym + " 0)";
+      useImport(IMPORT_CBL_DATA);
+      return "(CblData.cmpAlpha(" + parentRead + ", " + rightStr + ") " + opSym + " 0)";
     }
 
     private String emitComparison(ComparisonCondition cmp) {
@@ -4175,8 +4196,8 @@ public final class JavaCodeGenerator {
         }
         String leftStr = emitAlphaCompareOperand(leftOp.operand(), rightOp.operand());
         String rightStr = emitAlphaCompareOperand(rightOp.operand(), leftOp.operand());
-        useHelper(Helper.CMP_ALPHA);
-        result = "(_cblCmpAlpha(" + leftStr + ", " + rightStr + ") " + opSym + " 0)";
+        useImport(IMPORT_CBL_DATA);
+        result = "(CblData.cmpAlpha(" + leftStr + ", " + rightStr + ") " + opSym + " 0)";
       }
 
       return cmp.negated() ? "!" + result : result;
@@ -4247,7 +4268,7 @@ public final class JavaCodeGenerator {
         case StringLiteral str -> CodegenHelpers.escapeJavaString(str.value());
         case FigurativeLiteral fig -> {
           if (fig.kind() == FigurativeKind.SPACE) {
-            // _cblCmpAlpha pads the shorter string with ' ', so "" equals any run of spaces.
+            // CblData.cmpAlpha pads the shorter string with ' ', so "" equals any run of spaces.
             yield "\"\"";
           }
           if (other instanceof IdentifierRef otherRef) {

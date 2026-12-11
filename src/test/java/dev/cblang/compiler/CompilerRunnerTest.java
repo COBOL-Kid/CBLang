@@ -930,9 +930,34 @@ class CompilerRunnerTest {
     // 4. Null stdin rejected cleanly
     assertThrows(
         NullPointerException.class,
-        () -> ProgramRunner.runCapturing(echoDir, "StdinLineEcho", null));
+        () -> ProgramRunner.runCapturing(echoDir, "StdinLineEcho", (String) null));
     assertThrows(
         NullPointerException.class,
         () -> ProgramRunner.run(echoDir, "StdinLineEcho", null, outBuf, errBuf));
+  }
+
+  @Test
+  void runtimeModuleIsVisibleWhileCompilerInternalsStayIsolated() throws Exception {
+    Path dir =
+        compileClass(
+            "RuntimeProbe",
+            """
+            import dev.cblang.runtime.config.CblRuntimeContext;
+            public class RuntimeProbe {
+                public static void main(String[] args) {
+                    CblRuntimeContext ctx = CblRuntimeContext.fromMainArgs(args);
+                    System.out.println("BACKEND=" + ctx.fileBackend());
+                    try {
+                        Class.forName("dev.cblang.diagnostic.Severity");
+                        System.out.println("LEAKED");
+                    } catch (ClassNotFoundException e) {
+                        System.out.println("ISOLATED");
+                    }
+                }
+            }
+            """);
+    RunResult res = ProgramRunner.runCapturing(dir, "RuntimeProbe");
+    assertEquals(0, res.exitCode(), res.stderr());
+    assertEquals("BACKEND=local\nISOLATED\n", res.stdout().replace("\r\n", "\n"));
   }
 }

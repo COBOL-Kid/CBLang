@@ -30,6 +30,8 @@ val e2eTestImplementation by configurations.getting
 val e2eTestRuntimeOnly by configurations.getting
 
 dependencies {
+    implementation(project(":cblang-runtime"))
+
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
