@@ -3,12 +3,14 @@ package dev.cblang.cli;
 import dev.cblang.frontend.SourceFormat;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 
 public record CliOptions(
     Command command,
-    String sourceFile,
+    List<String> sourceFiles,
     Path outputDir,
     SourceFormat sourceFormat,
     boolean explicitOutputDir,
@@ -18,7 +20,9 @@ public record CliOptions(
     String profile,
     boolean compile,
     Path jarFile,
-    boolean copyRuntime) {
+    boolean copyRuntime,
+    List<Path> copybookPaths,
+    List<String> programArgs) {
   public enum Command {
     BUILD,
     RUN,
@@ -40,7 +44,7 @@ public record CliOptions(
   public CliOptions(Command command, String sourceFile, Path outputDir, SourceFormat sourceFormat) {
     this(
         command,
-        Objects.requireNonNull(sourceFile, "sourceFile"),
+        List.of(Objects.requireNonNull(sourceFile, "sourceFile")),
         outputDir,
         Objects.requireNonNull(sourceFormat, "sourceFormat"),
         outputDir != null,
@@ -50,20 +54,41 @@ public record CliOptions(
         null,
         false,
         null,
-        false);
+        false,
+        List.of(),
+        List.of());
   }
 
   public CliOptions {
     Objects.requireNonNull(command, "command");
     Objects.requireNonNull(sourceFormat, "sourceFormat");
-    if (sourceFile != null && sourceFile.isEmpty()) {
-      throw new IllegalArgumentException("sourceFile must not be empty");
+    sourceFiles = sourceFiles != null ? List.copyOf(sourceFiles) : List.of();
+    for (String file : sourceFiles) {
+      if (file.isEmpty()) {
+        throw new IllegalArgumentException("sourceFile must not be empty");
+      }
     }
+    copybookPaths = copybookPaths != null ? List.copyOf(copybookPaths) : List.of();
+    programArgs = programArgs != null ? List.copyOf(programArgs) : List.of();
     if (command == Command.BUILD) {
       Objects.requireNonNull(outputDir, "outputDir");
     } else if (outputDir != null) {
       throw new IllegalArgumentException("outputDir must be null for " + command + " command");
     }
+    if (command == Command.RUN && sourceFiles.size() > 1) {
+      throw new IllegalArgumentException("RUN command accepts at most one source file");
+    }
+    if (command != Command.RUN && !programArgs.isEmpty()) {
+      throw new IllegalArgumentException("programArgs are only supported for RUN command");
+    }
+    if (command == Command.CLASSPATH && (!sourceFiles.isEmpty() || !copybookPaths.isEmpty())) {
+      throw new IllegalArgumentException(
+          "CLASSPATH command does not accept source or copybook paths");
+    }
+  }
+
+  public String sourceFile() {
+    return sourceFiles.isEmpty() ? null : sourceFiles.get(0);
   }
 
   public static CliOptions parse(String[] args) throws ParseException {
@@ -101,7 +126,7 @@ public record CliOptions(
       }
       return new CliOptions(
           Command.CLASSPATH,
-          null,
+          List.of(),
           null,
           SourceFormat.FIXED,
           false,
@@ -111,10 +136,12 @@ public record CliOptions(
           null,
           false,
           null,
-          false);
+          false,
+          List.of(),
+          List.of());
     }
 
-    String sourceFile = null;
+    List<String> sourceFiles = new ArrayList<>();
     Path outputDir = null;
     boolean seenOutputDir = false;
     SourceFormat sourceFormat = SourceFormat.FIXED;
@@ -125,10 +152,21 @@ public record CliOptions(
     boolean compile = false;
     Path jarFile = null;
     boolean copyRuntime = false;
+    List<Path> copybookPaths = new ArrayList<>();
+    List<String> programArgs = new ArrayList<>();
 
     for (int i = 1; i < args.length; i++) {
       String arg = args[i];
-      if (arg.equals("-o")) {
+      if (arg.equals("--")) {
+        if (command != Command.RUN) {
+          throw new ParseException(
+              "Option '--' (program arguments) is only supported for the 'run' command.");
+        }
+        for (int j = i + 1; j < args.length; j++) {
+          programArgs.add(args[j]);
+        }
+        break;
+      } else if (arg.equals("-o")) {
         if (command == Command.RUN) {
           throw new ParseException("Option '-o' is only supported for the 'build' command.");
         }
@@ -150,6 +188,15 @@ public record CliOptions(
         }
         outputDir = parsePathArg(dirArg, "output directory");
         seenOutputDir = true;
+      } else if (arg.equals("-I")
+          || arg.equals("--copybook-path")
+          || arg.startsWith("--copybook-path=")) {
+        String flag = arg.equals("-I") ? "-I" : "--copybook-path";
+        String val = extractFlagValue(arg, flag, args, i);
+        if (arg.equals(flag)) {
+          i++;
+        }
+        copybookPaths.add(parsePathArg(val, "copybook path"));
       } else if (arg.equals("--free")) {
         if (seenFormat) {
           throw new ParseException("Duplicate or conflicting source format option '" + arg + "'.");
@@ -248,10 +295,10 @@ public record CliOptions(
         if (arg.isEmpty()) {
           throw new ParseException("Source file path must not be empty.");
         }
-        if (sourceFile != null) {
+        if (command == Command.RUN && !sourceFiles.isEmpty()) {
           throw new ParseException("Unexpected extra argument '" + arg + "'.");
         }
-        sourceFile = arg;
+        sourceFiles.add(arg);
       }
     }
 
@@ -260,7 +307,7 @@ public record CliOptions(
     }
     return new CliOptions(
         command,
-        sourceFile,
+        sourceFiles,
         outputDir,
         sourceFormat,
         seenOutputDir,
@@ -270,7 +317,9 @@ public record CliOptions(
         profile,
         compile,
         jarFile,
-        copyRuntime);
+        copyRuntime,
+        copybookPaths,
+        programArgs);
   }
 
   private static String extractFlagValue(String arg, String flag, String[] args, int index)
@@ -319,8 +368,8 @@ public record CliOptions(
   public static String usage() {
     return """
     Usage:
-      cblang build [<file.cbl>] [-o <output-dir>] [--free | --fixed | --format <fixed|free>] [--config <file> | --no-config] [--profile <name>] [--compile | --jar <out.jar>] [--copy-runtime]
-      cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>] [--config <file> | --no-config] [--profile <name>]
+      cblang build [<file.cbl>...] [-o <output-dir>] [--free | --fixed | --format <fixed|free>] [-I <dir>]... [--config <file> | --no-config] [--profile <name>] [--compile | --jar <out.jar>] [--copy-runtime]
+      cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>] [-I <dir>]... [--config <file> | --no-config] [--profile <name>] [-- <program-args>...]
       cblang classpath\
     """;
   }

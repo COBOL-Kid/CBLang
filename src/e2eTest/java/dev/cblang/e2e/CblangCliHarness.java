@@ -73,10 +73,13 @@ public final class CblangCliHarness {
       Pattern.compile(
           "(?m)^\\s*Exception in thread \"[^\"]+\"\\s+(?!(?:java\\.lang\\.)?ArithmeticException\\b)");
 
+  private static final String OPTIONAL_INCLUDE_STACK =
+      "(?: \\(included from .+?:\\d+:\\d+(?:, included from .+?:\\d+:\\d+)*\\))?";
+
   private static final Pattern FORMATTED_ERROR_PATTERN =
-      Pattern.compile("(?m)^.*:\\d+:\\d+:\\s+error:\\s+.+$");
+      Pattern.compile("(?m)^.*:\\d+:\\d+" + OPTIONAL_INCLUDE_STACK + ":\\s+error:\\s+.+$");
   private static final Pattern FORMATTED_WARNING_PATTERN =
-      Pattern.compile("(?m)^.*:\\d+:\\d+:\\s+warning:\\s+.+$");
+      Pattern.compile("(?m)^.*:\\d+:\\d+" + OPTIONAL_INCLUDE_STACK + ":\\s+warning:\\s+.+$");
 
   private static final String EXCEPTION_IN_THREAD_MARKER = "Exception in thread \"";
 
@@ -289,10 +292,15 @@ public final class CblangCliHarness {
   // -------------------------------------------------------------------------
 
   public static ProcessResult runRawCli(Path workingDir, String... args) {
+    return runRawCliWithEnv(workingDir, Map.of(), args);
+  }
+
+  public static ProcessResult runRawCliWithEnv(
+      Path workingDir, Map<String, String> extraEnv, String... args) {
     List<String> command = new ArrayList<>(args.length + 1);
     command.add(resolveCblangBin().toString());
     command.addAll(List.of(args));
-    return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT);
+    return exec(command, workingDir, extraEnv, false, DEFAULT_TIMEOUT);
   }
 
   public static ProcessResult runRawCliWithStdin(Path workingDir, String stdin, String... args) {
@@ -838,6 +846,7 @@ public final class CblangCliHarness {
                 + line
                 + ":"
                 + col
+                + OPTIONAL_INCLUDE_STACK
                 + ":\\s+"
                 + Pattern.quote(severity)
                 + ":\\s+.+$");

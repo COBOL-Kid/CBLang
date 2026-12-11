@@ -11,6 +11,8 @@ import dev.cblang.compiler.RuntimeClasspath;
 import dev.cblang.compiler.TempDirectories;
 import dev.cblang.diagnostic.Diagnostic;
 import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.frontend.CopybookExpander;
+import dev.cblang.frontend.CopybookResolver;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
 import dev.cblang.frontend.SourceFormat;
@@ -31,6 +33,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,6 +41,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Stream;
 
 public final class Main {
   private static final int EXIT_OK = 0;
@@ -158,11 +162,25 @@ public final class Main {
       effectiveFormat = SourceFormat.FIXED;
     }
 
-    // Resolve effective source file(s).
+    // Resolve extra classpath (cblang.toml [libraries].classpath + sorted *.jar in lib-dirs).
+    List<Path> extraClasspath = resolveExtraClasspath(config, List.of(), err);
+    if (extraClasspath == null) {
+      return EXIT_ERROR;
+    }
+
+    // Build 5-tier CopybookResolver.
+    CopybookResolver copybookResolver =
+        buildCopybookResolver(options.copybookPaths(), config, extraClasspath, err);
+    if (copybookResolver == null) {
+      return EXIT_ERROR;
+    }
+
+    // Resolve effective source file(s) and entrypoint.
     List<String> sourceFiles;
+    String runEntrySource = null;
     if (options.command() == CliOptions.Command.BUILD) {
-      if (options.sourceFile() != null) {
-        sourceFiles = List.of(options.sourceFile());
+      if (!options.sourceFiles().isEmpty()) {
+        sourceFiles = options.sourceFiles();
       } else if (!config.project().sources().isEmpty()) {
         sourceFiles = config.project().sources();
       } else if (config.project().entrypoint() != null
@@ -174,36 +192,50 @@ public final class Main {
         return EXIT_ERROR;
       }
     } else {
-      String runSource = options.sourceFile();
-      if (runSource == null) {
+      if (!options.sourceFiles().isEmpty()) {
+        runEntrySource = options.sourceFiles().get(0);
+        sourceFiles = List.of(runEntrySource);
+      } else {
         if (config.project().entrypoint() != null && !config.project().entrypoint().isBlank()) {
-          runSource = config.project().entrypoint();
+          runEntrySource = config.project().entrypoint();
         } else if (config.project().sources().size() == 1) {
-          runSource = config.project().sources().get(0);
+          runEntrySource = config.project().sources().get(0);
         } else {
           err.println("error: Missing required COBOL source file.");
           err.println(CliOptions.usage());
           return EXIT_ERROR;
         }
+        if (!config.project().sources().isEmpty()) {
+          sourceFiles = deduplicateSources(config.project().sources(), runEntrySource);
+        } else {
+          sourceFiles = List.of(runEntrySource);
+        }
       }
-      sourceFiles = List.of(runSource);
     }
 
-    // Transpile all resolved source files.
+    // Transpile all resolved source files before creating output dirs or writing any files.
     List<GeneratedJava> generatedUnits = new ArrayList<>(sourceFiles.size());
     Map<Path, String> sourceToClass = new LinkedHashMap<>();
-    Set<String> seenClassNames = new LinkedHashSet<>();
+    Map<String, String> seenClassToSource = new LinkedHashMap<>();
     for (String sourceFile : sourceFiles) {
-      GeneratedJava generated = transpileSource(sourceFile, effectiveFormat, err);
+      GeneratedJava generated = transpileSource(sourceFile, effectiveFormat, copybookResolver, err);
       if (generated == null) {
         return EXIT_ERROR;
       }
-      if (!seenClassNames.add(generated.className())) {
-        err.println("error: duplicate generated Java class name: " + generated.className());
+      String prevSource = seenClassToSource.putIfAbsent(generated.className(), sourceFile);
+      if (prevSource != null) {
+        err.println(
+            "error: duplicate generated Java class '"
+                + generated.className()
+                + "' produced by '"
+                + prevSource
+                + "' and '"
+                + sourceFile
+                + "'");
         return EXIT_ERROR;
       }
       generatedUnits.add(generated);
-      sourceToClass.put(Path.of(sourceFile).normalize(), generated.className());
+      sourceToClass.put(Path.of(sourceFile).toAbsolutePath().normalize(), generated.className());
     }
 
     if (options.command() == CliOptions.Command.BUILD) {
@@ -232,13 +264,26 @@ public final class Main {
       } else if (config.project().entrypoint() != null
           && !config.project().entrypoint().isBlank()) {
         try {
-          mainClass = sourceToClass.get(Path.of(config.project().entrypoint()).normalize());
+          mainClass =
+              sourceToClass.get(
+                  Path.of(config.project().entrypoint()).toAbsolutePath().normalize());
         } catch (InvalidPathException ignored) {
           mainClass = null;
         }
       }
 
-      return executeBuild(options, generatedUnits, effectiveOutputDir, mainClass, err);
+      return executeBuild(
+          options, generatedUnits, effectiveOutputDir, mainClass, extraClasspath, err);
+    }
+
+    String entryClassName;
+    try {
+      entryClassName =
+          sourceToClass.getOrDefault(
+              Path.of(runEntrySource).toAbsolutePath().normalize(),
+              generatedUnits.get(0).className());
+    } catch (InvalidPathException ignored) {
+      entryClassName = generatedUnits.get(0).className();
     }
 
     Map<String, String> forwardedProps = new LinkedHashMap<>();
@@ -252,13 +297,111 @@ public final class Main {
       forwardedProps.put("cblang.profile", options.profile());
     }
     ProgramRunner.RunOptions runOptions =
-        new ProgramRunner.RunOptions(List.of(), forwardedProps, List.of());
+        new ProgramRunner.RunOptions(extraClasspath, forwardedProps, options.programArgs());
 
-    return executeRun(generatedUnits.get(0), runOptions, out, err, inheritStdIo);
+    return executeRun(generatedUnits, entryClassName, runOptions, out, err, inheritStdIo);
+  }
+
+  private static List<String> deduplicateSources(List<String> configSources, String entrySource) {
+    List<String> combined = new ArrayList<>(configSources.size() + 1);
+    Set<Path> seenNormalized = new LinkedHashSet<>();
+    for (String src : configSources) {
+      addUniqueSource(src, combined, seenNormalized);
+    }
+    addUniqueSource(entrySource, combined, seenNormalized);
+    return combined;
+  }
+
+  private static void addUniqueSource(String source, List<String> out, Set<Path> seenNormalized) {
+    try {
+      Path norm = Path.of(source).toAbsolutePath().normalize();
+      if (seenNormalized.add(norm)) {
+        out.add(source);
+      }
+    } catch (InvalidPathException e) {
+      out.add(source);
+    }
+  }
+
+  private static List<Path> resolveExtraClasspath(
+      CblangConfig config, List<Path> cliClasspath, PrintStream err) {
+    Set<Path> entries = new LinkedHashSet<>();
+    for (Path p : cliClasspath) {
+      entries.add(p.toAbsolutePath().normalize());
+    }
+    for (String raw : config.libraries().classpath()) {
+      try {
+        entries.add(Path.of(raw).toAbsolutePath().normalize());
+      } catch (InvalidPathException e) {
+        err.println("error: invalid libraries.classpath entry '" + raw + "': " + e.getMessage());
+        return null;
+      }
+    }
+    for (String rawDir : config.libraries().libDirs()) {
+      Path dir;
+      try {
+        dir = Path.of(rawDir);
+      } catch (InvalidPathException e) {
+        err.println("error: invalid libraries.lib-dirs entry '" + rawDir + "': " + e.getMessage());
+        return null;
+      }
+      if (!Files.isDirectory(dir)) {
+        continue;
+      }
+      try (Stream<Path> stream = Files.list(dir)) {
+        List<Path> jars =
+            stream
+                .filter(Files::isRegularFile)
+                .filter(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar"))
+                .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                .toList();
+        for (Path jar : jars) {
+          entries.add(jar.toAbsolutePath().normalize());
+        }
+      } catch (IOException e) {
+        err.println(
+            "error: failed to scan libraries.lib-dirs '" + rawDir + "': " + describeIoError(e));
+        return null;
+      }
+    }
+    return new ArrayList<>(entries);
+  }
+
+  private static CopybookResolver buildCopybookResolver(
+      List<Path> cliCopybookPaths,
+      CblangConfig config,
+      List<Path> extraClasspath,
+      PrintStream err) {
+    Map<String, Path> configLibraries = new LinkedHashMap<>();
+    for (Map.Entry<String, String> entry : config.copybooks().libraries().entrySet()) {
+      try {
+        configLibraries.put(entry.getKey(), Path.of(entry.getValue()));
+      } catch (InvalidPathException e) {
+        err.println(
+            "error: invalid copybooks.libraries path '"
+                + entry.getValue()
+                + "' for '"
+                + entry.getKey()
+                + "': "
+                + e.getMessage());
+        return null;
+      }
+    }
+    List<Path> configPaths = new ArrayList<>(config.copybooks().paths().size());
+    for (String raw : config.copybooks().paths()) {
+      try {
+        configPaths.add(Path.of(raw));
+      } catch (InvalidPathException e) {
+        err.println("error: invalid copybooks.paths entry '" + raw + "': " + e.getMessage());
+        return null;
+      }
+    }
+    return new CopybookResolver(
+        cliCopybookPaths, configLibraries, configPaths, System::getenv, extraClasspath);
   }
 
   private static GeneratedJava transpileSource(
-      String sourceFile, SourceFormat format, PrintStream err) {
+      String sourceFile, SourceFormat format, CopybookResolver copybookResolver, PrintStream err) {
     Path sourcePath;
     try {
       sourcePath = Path.of(sourceFile);
@@ -302,6 +445,9 @@ public final class Main {
     DiagnosticBag diagnostics = new DiagnosticBag();
     PreprocessedSource preprocessed =
         SourcePreprocessor.preprocess(sourceFile, rawSource, format, diagnostics);
+    preprocessed =
+        CopybookExpander.expand(
+            preprocessed, sourcePath.toAbsolutePath().normalize(), copybookResolver, diagnostics);
     List<Token> tokens = Lexer.tokenize(preprocessed, diagnostics);
     Program ast = Parser.parse(tokens, diagnostics);
 
@@ -323,10 +469,11 @@ public final class Main {
       List<GeneratedJava> generatedUnits,
       Path outputDir,
       String mainClass,
+      List<Path> extraClasspath,
       PrintStream err) {
     if (options.compile()) {
       CompileResult compileResult =
-          JavaSourceCompiler.compile(generatedUnits, outputDir, List.of());
+          JavaSourceCompiler.compile(generatedUnits, outputDir, extraClasspath);
       for (Diagnostic diagnostic : compileResult.diagnostics()) {
         err.println(diagnostic.format());
       }
@@ -368,7 +515,7 @@ public final class Main {
       try {
         tempDir = Files.createTempDirectory("cblang-jar-");
         CompileResult compileResult =
-            JavaSourceCompiler.compile(generatedUnits, tempDir, List.of());
+            JavaSourceCompiler.compile(generatedUnits, tempDir, extraClasspath);
         for (Diagnostic diagnostic : compileResult.diagnostics()) {
           err.println(diagnostic.format());
         }
@@ -441,7 +588,8 @@ public final class Main {
   }
 
   private static int executeRun(
-      GeneratedJava generated,
+      List<GeneratedJava> generatedUnits,
+      String entryClassName,
       ProgramRunner.RunOptions runOptions,
       PrintStream out,
       PrintStream err,
@@ -449,13 +597,14 @@ public final class Main {
     Path tempDir = null;
     try {
       tempDir = Files.createTempDirectory("cblang-run-");
-      CompileResult compileResult = JavaSourceCompiler.compile(generated, tempDir);
+      CompileResult compileResult =
+          JavaSourceCompiler.compile(generatedUnits, tempDir, runOptions.extraClasspath());
       for (Diagnostic diagnostic : compileResult.diagnostics()) {
         err.println(diagnostic.format());
       }
       if (!compileResult.success()) {
         if (compileResult.diagnostics().isEmpty()) {
-          err.println("error: Java compilation failed for " + generated.className());
+          err.println("error: Java compilation failed for " + entryClassName);
         }
         return EXIT_ERROR;
       }
@@ -465,9 +614,9 @@ public final class Main {
       out.flush();
 
       if (inheritStdIo) {
-        return ProgramRunner.run(tempDir, generated.className(), runOptions);
+        return ProgramRunner.run(tempDir, entryClassName, runOptions);
       }
-      return ProgramRunner.run(tempDir, generated.className(), runOptions, out, err);
+      return ProgramRunner.run(tempDir, entryClassName, runOptions, out, err);
     } catch (InterruptedIOException e) {
       err.println("error: program execution interrupted");
       return EXIT_ERROR;

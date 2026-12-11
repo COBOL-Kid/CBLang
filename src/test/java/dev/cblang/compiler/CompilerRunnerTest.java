@@ -960,4 +960,31 @@ class CompilerRunnerTest {
     assertEquals(0, res.exitCode(), res.stderr());
     assertEquals("BACKEND=local\nISOLATED\n", res.stdout().replace("\r\n", "\n"));
   }
+
+  @Test
+  void forwardsProgramArgsVerbatimToRuntimeContext() throws Exception {
+    Path dir =
+        compileClass(
+            "ArgsProbe",
+            """
+            import dev.cblang.runtime.config.CblRuntimeContext;
+            public class ArgsProbe {
+                public static void main(String[] args) {
+                    CblRuntimeContext ctx = CblRuntimeContext.fromMainArgs(args);
+                    System.out.println("COUNT=" + ctx.commandLineArgs().size());
+                    for (int i = 0; i < ctx.commandLineArgs().size(); i++) {
+                        System.out.println(i + ":" + ctx.commandLineArgs().get(i));
+                    }
+                }
+            }
+            """);
+    ProgramRunner.RunOptions opts =
+        new ProgramRunner.RunOptions(
+            List.of(), java.util.Map.of(), List.of("--free", "hello world", "-o", "--", "tail"));
+    RunResult res = ProgramRunner.runCapturing(dir, "ArgsProbe", opts);
+    assertEquals(0, res.exitCode(), res.stderr());
+    assertEquals(
+        "COUNT=5\n0:--free\n1:hello world\n2:-o\n3:--\n4:tail\n",
+        res.stdout().replace("\r\n", "\n"));
+  }
 }

@@ -252,17 +252,22 @@ public final class Parser {
   }
 
   private SourceSpan computeProgramSpan() {
-    if (tokens.get(0).type() == TokenType.EOF) {
-      return tokens.get(0).span();
+    Token first = tokens.get(0);
+    if (first.type() == TokenType.EOF) {
+      return first.span();
     }
-    Token lastNonEof = tokens.get(0);
+    SourceSpan firstSpan = first.span();
+    Token lastMatching = first;
     for (int i = tokens.size() - 1; i >= 0; i--) {
-      if (tokens.get(i).type() != TokenType.EOF) {
-        lastNonEof = tokens.get(i);
+      Token tok = tokens.get(i);
+      if (tok.type() != TokenType.EOF
+          && tok.span().sourceName().equals(firstSpan.sourceName())
+          && Objects.equals(tok.span().includedFrom(), firstSpan.includedFrom())) {
+        lastMatching = tok;
         break;
       }
     }
-    return span(tokens.get(0).span(), lastNonEof.span());
+    return span(firstSpan, lastMatching.span());
   }
 
   private void parseDivisionHeader(String divisionName) {
@@ -4602,9 +4607,13 @@ public final class Parser {
     if (tokenIndex <= 0) {
       return true;
     }
-    Token prev = tokens.get(tokenIndex - 1);
-    Token curr = tokens.get(tokenIndex);
-    return curr.span().startLine() > prev.span().endLine();
+    SourceSpan prev = tokens.get(tokenIndex - 1).span();
+    SourceSpan curr = tokens.get(tokenIndex).span();
+    if (!curr.sourceName().equals(prev.sourceName())
+        || !Objects.equals(curr.includedFrom(), prev.includedFrom())) {
+      return true;
+    }
+    return curr.startLine() > prev.endLine();
   }
 
   private Token consumeAreaB() {
@@ -4677,12 +4686,21 @@ public final class Parser {
   }
 
   private static SourceSpan span(SourceSpan start, SourceSpan end) {
+    if (!start.sourceName().equals(end.sourceName())
+        || !Objects.equals(start.includedFrom(), end.includedFrom())) {
+      return start;
+    }
     if (end.endLine() < start.startLine()
         || (end.endLine() == start.startLine() && end.endColumn() < start.startColumn())) {
       return start;
     }
     return new SourceSpan(
-        start.sourceName(), start.startLine(), start.startColumn(), end.endLine(), end.endColumn());
+        start.sourceName(),
+        start.startLine(),
+        start.startColumn(),
+        end.endLine(),
+        end.endColumn(),
+        start.includedFrom());
   }
 
   private static boolean isIntegerLexeme(String raw) {
