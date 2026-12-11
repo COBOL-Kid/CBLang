@@ -2,7 +2,7 @@
 
 **A modern approach to COBOL — transpiled to Java.**
 
-> **Status:** Phase 1 & Phase 2 implemented — fixed-format and free-format COBOL-to-Java transpiler and runner with hierarchical `byte[]` records, procedure control flow, and sequential file I/O. See [docs/phase-1-design.md](docs/phase-1-design.md) and [docs/phase-2-design.md](docs/phase-2-design.md) for the implemented specifications, and [docs/phase-3-design.md](docs/phase-3-design.md) for the Phase 3 design specification.
+> **Status:** Phase 1, Phase 2 & Phase 3 implemented — fixed-format and free-format COBOL-to-Java transpiler and runner with `:cblang-runtime`, `cblang.toml` configuration & profiles, `COPY`/`REPLACE` copybooks, enterprise COBOL (edited `PIC`, `STRING`/`UNSTRING`/`INSPECT`, `SEARCH ALL`, intrinsic `FUNCTION`s), Java interop (`REPOSITORY`/`INVOKE`, `--package`, `-cp`), and unified `SEQUENTIAL`/`RELATIVE`/`INDEXED` file I/O. See [docs/phase-1-design.md](docs/phase-1-design.md), [docs/phase-2-design.md](docs/phase-2-design.md), and [docs/phase-3-design.md](docs/phase-3-design.md) for the implemented specifications.
 
 ## Overview
 
@@ -20,22 +20,22 @@ Rather than building a full standalone compiler and runtime from scratch, CBLang
 ## High-Level Pipeline
 
 ```text
-COBOL Source (.cbl, 80-column fixed-format or free-format)
+COBOL Source (.cbl) + Copybooks (.cpy / JAR) + cblang.toml
         │
         ▼
-Source Preprocessor & Lexer (>>SOURCE FORMAT, *> comments, continuations)
+Source Preprocessor & Copybook Expander (>>SOURCE FORMAT, COPY/REPLACE, include stack)
         │
         ▼
-Recursive Descent Parser ──▶ Typed AST
+Lexer & Recursive Descent Parser ──▶ Typed AST
         │
         ▼
-Semantic Analyzer (Hierarchical Symbol Table, Byte Layout, File & Type Checks)
+Semantic Analyzer & Classpath Resolver (Symbol Table, Byte Layout, File I/O, REPOSITORY/INVOKE)
         │
         ▼
-Java Code Generator (Hybrid Storage, 3-Mode Control Flow, On-Demand Helpers)
+Java Code Generator (Hybrid Storage, 3-Mode Control Flow, --package, cblang-runtime imports)
         │
         ▼
-javac (in-process or standalone) ──▶ JVM Execution
+Multi-Unit javac / --compile / --jar ──▶ JVM Execution (with cblang-runtime.jar)
 ```
 
 ## Build, Usage & Testing
@@ -48,35 +48,51 @@ javac (in-process or standalone) ──▶ JVM Execution
 ./gradlew installDist
 ```
 
-This installs the executable CLI distribution at `build/install/cblang/bin/cblang`.
+This installs the executable CLI distribution at `build/install/cblang/bin/cblang` (alongside `cblang-runtime.jar` in `build/install/cblang/lib/`).
 
 ### CLI Commands
 
 ```bash
-# Transpile a COBOL file and emit standalone <ClassName>.java
-# Writes into the current directory by default, or <output-dir> (created if needed)
-./build/install/cblang/bin/cblang build <file.cbl> [-o <output-dir>] [--free | --fixed | --format <fixed|free>]
+# Transpile (and optionally compile or package as a JAR) one or more COBOL programs
+./build/install/cblang/bin/cblang build [<file.cbl>...] [-o <output-dir>] [--free | --fixed | --format <fixed|free>] \
+    [-I <dir> | --copybook-path <dir>]... [--package <java.pkg>] \
+    [-cp <classpath> | --classpath <classpath>]... \
+    [--config <file> | --no-config] [--profile <name>] \
+    [--compile | --jar <out.jar>] [--copy-runtime]
 
-# Transpile in memory, compile via javac to a temp directory, execute, and clean up
-./build/install/cblang/bin/cblang run <file.cbl> [--free | --fixed | --format <fixed|free>]
+# Transpile in memory, compile via javac, and execute (with optional program arguments)
+./build/install/cblang/bin/cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>] \
+    [-I <dir> | --copybook-path <dir>]... [--package <java.pkg>] \
+    [-cp <classpath> | --classpath <classpath>]... \
+    [--config <file> | --no-config] [--profile <name>] [-- <program-args>...]
+
+# Print the absolute path to the bundled cblang-runtime.jar (for external javac/java)
+./build/install/cblang/bin/cblang classpath
 ```
 
-Source format defaults to classic 80-column fixed-format COBOL. Pass `--free` / `--format free` (or use `>>SOURCE FORMAT FREE` / `>>SOURCE FORMAT FIXED` directives inside a `.cbl` file) to enable free-format mode with `*>` inline comments and `&` string literal concatenation. See [docs/phase-2-design.md](docs/phase-2-design.md) for the Phase 2 design specification.
+Source format defaults to classic 80-column fixed-format COBOL. Pass `--free` / `--format free` (or use `>>SOURCE FORMAT FREE` / `>>SOURCE FORMAT FIXED` directives inside a `.cbl` file) to enable free-format mode with `*>` inline comments and `&` string literal concatenation. When `./cblang.toml` is present in the working directory (unless `--no-config` is passed), `cblang build` and `cblang run` auto-discover project sources, entrypoint, copybook libraries, external JAR dependencies, and `[profile.<name>]` runtime overlays.
 
-Generated `.java` files have no `package` declaration and use standard JDK 21 classes only, so they can be compiled and executed directly with no CBLang runtime jar on the classpath:
+Generated `.java` files link against the pure-JDK `cblang-runtime.jar` (unnamed package by default, or opt-in `--package <java.pkg>`):
 
 ```bash
-javac HelloWorld.java && java HelloWorld
-# or when emitted into an output directory:
-javac out/HelloWorld.java && java -cp out HelloWorld
+# Compile and run emitted Java directly against cblang-runtime.jar
+CP=$(./build/install/cblang/bin/cblang classpath)
+javac -cp "$CP" out/HelloWorld.java && java -cp "out:$CP" HelloWorld
+
+# Or package a runnable JAR alongside cblang-runtime.jar
+./build/install/cblang/bin/cblang build HelloWorld.cbl --jar dist/app.jar --copy-runtime
+java -jar dist/app.jar
 ```
 
-**Diagnostics:** Area A/B placement warnings print to `stderr` (`<file>:<line>:<col>: warning: ...`) without aborting execution. Lex, parse, semantic, and Java compilation errors print to `stderr` and exit with a non-zero status code without emitting broken `.java` files.
+**Diagnostics:** Area A/B placement warnings print to `stderr` (`<file>:<line>:<col>: warning: ...`) without aborting execution. Diagnostics originating inside copybooks include the full include chain (`<copybook>:<line>:<col> (included from <parent>:<line>:<col>): <level>: ...`). Lex, parse, semantic, and Java compilation errors print to `stderr` and exit with a non-zero status code without emitting broken `.java` files.
 
 ### Running Tests
 
 ```bash
-# Unit tests and focused fixture E2E tests
+# Spotless format verification + all unit tests across :cblang and :cblang-runtime
+./gradlew check
+
+# Unit tests and focused fixture tests
 ./gradlew test
 
 # Full opaque-box CLI E2E test suite (runs installDist automatically)
@@ -103,18 +119,18 @@ javac out/HelloWorld.java && java -cp out HelloWorld
   - Program divisions (`IDENTIFICATION`, optional `ENVIRONMENT`, optional `DATA` / `WORKING-STORAGE`, `PROCEDURE`)
   - Elementary `01`/`77` data items with `PIC`/`PICTURE`, `USAGE` (`DISPLAY`, `COMP`, `COMP-1`, `COMP-2`, `COMP-3`, `COMP-4`, `BINARY`, `PACKED-DECIMAL`), and `VALUE` (literals & `SPACE`/`ZERO` figuratives)
   - `DISPLAY` (including `WITH NO ADVANCING`), fixed-width `MOVE`, `ADD`/`SUBTRACT`/`MULTIPLY`/`DIVIDE` (`GIVING`/`REMAINDER`), `COMPUTE`, `IF`/`ELSE` (`END-IF` and period-terminated), and `STOP RUN`
-  - Standalone unnamed-package Java 21 output and `cblang build` / `cblang run` CLI
+  - Unnamed-package Java 21 output and `cblang build` / `cblang run` CLI
 - **Phase 2 — Core COBOL Features & Free-Format Mode *(Implemented)***
   - Free-format source mode (`--free`/`--fixed`/`--format`, mid-file `>>SOURCE FORMAT` toggling, `*>` inline comments in both modes, free-format continuations, and `&` literal concatenation)
   - Per-target `ROUNDED`, `[NOT] [ON] SIZE ERROR`, explicit `END-*` scope terminators, `CONTINUE`, and `ACCEPT` (`stdin`, `DATE`, `DAY`, `DAY-OF-WEEK`, `TIME`)
   - Hierarchical `01`–`49`/`77`/`88` records, `FILLER`, hybrid plain/`byte[]` storage with `COMP-3` BCD / IBM-zoned + `SIGN` / big-endian binary / IEEE-754 codecs, `REDEFINES`, `OCCURS` (multi-dimensional, `DEPENDING ON`, `INDEXED BY`), `OF`/`IN` qualification, level-88 + `SET`, and `INITIALIZE`
   - Paragraphs, sections, inline and out-of-line `PERFORM` (`THRU`, `TIMES`, `UNTIL`, `VARYING`/`AFTER`), `GO TO` (+ `DEPENDING ON`), `EXIT` (`PERFORM [CYCLE]`, `PARAGRAPH`, `SECTION`), full `EVALUATE`, and adaptive 3-mode code generation
-  - Sequential File I/O (`FILE-CONTROL`/`SELECT`/`ASSIGN TO`, `FILE SECTION`/`FD`, `LINE SEQUENTIAL` & fixed-length `SEQUENTIAL`, `OPEN`/`READ`/`WRITE`/`REWRITE`/`CLOSE`, 2-char `FILE STATUS`, and on-demand `_CblFile` with `try/finally` close hygiene)
-- **Phase 3 — Enterprise COBOL, Configuration & Runtime Interoperability *(Planned — [design spec](docs/phase-3-design.md))***
-  - First-class zero-dependency `cblang-runtime` module (migrating Phase 1–2 inline helpers and unifying all File I/O behind `CblFileBackend` SPI) plus standardized `cblang.toml` project/runtime configuration with profiles (`local`/`zos`), optional `--compile`/`--jar`, and `cblang classpath`
+  - Sequential File I/O (`FILE-CONTROL`/`SELECT`/`ASSIGN TO`, `FILE SECTION`/`FD`, `LINE SEQUENTIAL` & fixed-length `SEQUENTIAL`, `OPEN`/`READ`/`WRITE`/`REWRITE`/`CLOSE`, 2-char `FILE STATUS`, and `try/finally` close hygiene)
+- **Phase 3 — Enterprise COBOL, Configuration & Runtime Interoperability *(Implemented — [design spec](docs/phase-3-design.md))***
+  - First-class zero-dependency `:cblang-runtime` module (migrating Phase 1–2 inline helpers and unifying all File I/O behind `CblFileBackend` SPI) plus standardized `cblang.toml` project/runtime configuration with profiles, optional `--compile`/`--jar`/`--copy-runtime`, and `cblang classpath`
   - Copybooks & multi-file builds (`COPY`/`REPLACE`, `-I`/`--copybook-path`, `cblang.toml` library mappings, JAR-bundled copybooks under `META-INF/cblang/copybooks/`, include-stack diagnostics)
   - Enterprise COBOL completion & batch ergonomics (edited `PIC` masks, `STRING`/`UNSTRING`/`INSPECT`, reference modification, `CORRESPONDING`, `SEARCH`/`SEARCH ALL`, core intrinsic `FUNCTION`s, remaining figuratives/conditions/clauses, `RETURN-CODE`, `STOP RUN [RETURNING]`, single-program `GOBACK`, `DISPLAY UPON SYSERR`, `ACCEPT FROM COMMAND-LINE`/`ENVIRONMENT-VALUE`)
-  - Java library interoperability & unified File I/O (`--package`, `-cp`/`--classpath`, standard OO COBOL `REPOSITORY`/`INVOKE`, compile-time classpath type checking, `CblRuntimeContext`, standard JAR package convention with `ServiceLoader` SPI, and `RELATIVE`/`INDEXED` VSAM-style File I/O)
+  - Java library interoperability & unified File I/O (`--package`, `-cp`/`--classpath`, standard OO COBOL `REPOSITORY`/`INVOKE`, compile-time classpath type checking, `CblRuntimeContext`, standard JAR package convention with `ServiceLoader` SPI, and `RELATIVE`/`INDEXED`/`VARYING`/`OPTIONAL` File I/O)
 - **Phase 4 — Subprograms, Modern Hybrid Syntax & z/OS Integration *(Planned)***
   - Subprograms & modular linkage (`CALL`, `CANCEL`, `EXIT PROGRAM`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, `PROCEDURE DIVISION USING`/`RETURNING`, plain-field `BY REFERENCE` bridging, and typed Java record views)
   - Modern hybrid CBLang syntax extensions layered alongside classic fixed-format and free-format COBOL compatibility (including ergonomic shorthand over Phase 3's `REPOSITORY`/`INVOKE` interop backend)
@@ -124,10 +140,8 @@ javac out/HelloWorld.java && java -cp out HelloWorld
 
 ## Key Design Hurdles Ahead
 
-Core challenges to address in Phases 3 and 4:
+Core challenges to address in Phase 4:
 
-- **First-class runtime & configuration resolution:** Migrating Phase 1–2 inline helpers into a pure JDK 21 `cblang-runtime` module and resolving `cblang.toml` / profiles / `DD_*` mappings cleanly at runtime ("build once, run anywhere") without baking local paths into generated Java.
-- **OO COBOL Java interop & JAR package model:** Supporting opt-in `--package` and `-cp`/`--classpath`, compile-time classpath overload/type checking for `REPOSITORY`/`INVOKE`, COBOL ↔ Java `byte[]`/type marshaling, and JAR-bundled copybooks + `ServiceLoader` backends.
 - **Multi-program linkage & `BY REFERENCE` aliasing (Phase 4):** Binding `LINKAGE SECTION` buffer slices cleanly across `CALL` boundaries, including promoting or bridging Phase 2's plain-field `01`/`77` items when passed `BY REFERENCE` and generating typed Java record views.
 - **Modern hybrid syntax (Phase 4):** Layering ergonomic modern extensions cleanly alongside classic fixed-format and free-format COBOL compatibility.
 - **z/OS & EBCDIC integration (Phase 4):** Supporting runtime EBCDIC codepages, EBCDIC zoned decimal/collating semantics, and concrete JZOS/JCICS modules atop Phase 2's `byte[]` buffers and Phase 3's `CblFileBackend` SPI and JAR package convention.
@@ -135,11 +149,11 @@ Core challenges to address in Phases 3 and 4:
 ## Tech Stack
 
 - **Transpiler Language:** Java 21 (`record` types, `sealed interface`s, pattern-matching `switch`)
-- **Build Tool:** Gradle 9.9.3 with Kotlin DSL (`build.gradle.kts`) and bundled wrapper (`./gradlew`)
-- **Frontend & Parser:** Hand-written fixed/free-format preprocessor, lexer, and recursive descent parser
+- **Build Tool:** Gradle 9.9.3 with Kotlin DSL (`build.gradle.kts`, `cblang-runtime/build.gradle.kts`) and bundled wrapper (`./gradlew`)
+- **Frontend & Parser:** Hand-written fixed/free-format preprocessor, `COPY`/`REPLACE` expander, lexer, and recursive descent parser
 - **Runtime Dependencies:** Zero external dependencies (standard JDK 21 only, including `javax.tools.JavaCompiler` and a hand-written CLI argument parser)
-- **Testing:** JUnit Jupiter (`6.1.3`) across unit/fixture tests (`src/test/`) and an isolated opaque-box CLI E2E suite (`src/e2eTest/`)
-- **Target Output:** Standalone Java 21 source (`<ClassName>.java`) running directly on the JVM with no runtime jar
+- **Testing:** JUnit Jupiter (`6.1.3`) across unit/fixture tests (`cblang-runtime/src/test/`, `src/test/`) and an isolated opaque-box CLI E2E suite (`src/e2eTest/`)
+- **Target Output:** Java 21 source (`<ClassName>.java`), compiled classes (`--compile`), or executable JARs (`--jar`) linked against the pure-JDK `cblang-runtime.jar` (zero external runtime dependencies)
 
 ## License
 

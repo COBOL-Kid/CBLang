@@ -519,20 +519,45 @@ public final class Main {
           options.copyRuntime()
               ? (options.explicitOutputDir() ? outputDir.toAbsolutePath().normalize() : jarParent)
               : null;
-      String jarClassPath = JarPackager.DEFAULT_RUNTIME_CLASS_PATH;
+      String runtimeCpEntry = JarPackager.DEFAULT_RUNTIME_CLASS_PATH;
       if (jarParent != null && runtimeTargetDir != null) {
         Path runtimeJarTarget = runtimeTargetDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
         try {
-          jarClassPath =
+          runtimeCpEntry =
               jarParent
                   .relativize(runtimeJarTarget)
                   .toString()
                   .replace('\\', '/')
                   .replace(" ", "%20");
         } catch (IllegalArgumentException ignored) {
-          jarClassPath = JarPackager.DEFAULT_RUNTIME_CLASS_PATH;
+          runtimeCpEntry = JarPackager.DEFAULT_RUNTIME_CLASS_PATH;
         }
       }
+      List<String> jarClassPathEntries = new ArrayList<>();
+      jarClassPathEntries.add(runtimeCpEntry);
+      for (Path cpEntry : extraClasspath) {
+        Path absEntry = cpEntry.toAbsolutePath().normalize();
+        String formatted;
+        if (jarParent != null) {
+          try {
+            formatted =
+                jarParent.relativize(absEntry).toString().replace('\\', '/').replace(" ", "%20");
+          } catch (IllegalArgumentException ignored) {
+            formatted = absEntry.toUri().toString();
+          }
+        } else {
+          formatted = absEntry.toUri().toString();
+        }
+        if (formatted.isEmpty()) {
+          formatted = "./";
+        } else if (Files.isDirectory(absEntry) && !formatted.endsWith("/")) {
+          formatted = formatted + "/";
+        }
+        if (!jarClassPathEntries.contains(formatted)) {
+          jarClassPathEntries.add(formatted);
+        }
+      }
+      String jarClassPath = String.join(" ", jarClassPathEntries);
 
       Path tempDir = null;
       try {

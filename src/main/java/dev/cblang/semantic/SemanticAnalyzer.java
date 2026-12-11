@@ -3,6 +3,7 @@ package dev.cblang.semantic;
 import dev.cblang.ast.AcceptSource;
 import dev.cblang.ast.AcceptStmt;
 import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.AlternateKeySpec;
 import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.ClassCondition;
@@ -16,6 +17,7 @@ import dev.cblang.ast.ConditionValue;
 import dev.cblang.ast.ContinueStmt;
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
+import dev.cblang.ast.DeleteStmt;
 import dev.cblang.ast.DisplayStmt;
 import dev.cblang.ast.DivideForm;
 import dev.cblang.ast.DivideStmt;
@@ -24,6 +26,7 @@ import dev.cblang.ast.ExitStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FileAccessMode;
 import dev.cblang.ast.FileControlEntry;
 import dev.cblang.ast.FileDescription;
 import dev.cblang.ast.FileOrganization;
@@ -53,11 +56,13 @@ import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.ProcedureSection;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.ReadStmt;
+import dev.cblang.ast.RecordVaryingClause;
 import dev.cblang.ast.RepositoryEntry;
 import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.SearchStmt;
 import dev.cblang.ast.SetStmt;
 import dev.cblang.ast.SignCondition;
+import dev.cblang.ast.StartStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
 import dev.cblang.ast.StringLiteral;
@@ -370,7 +375,8 @@ public final class SemanticAnalyzer {
               diagnostics);
       analyzer.resolveOdoDimensions(layout.allItems());
       analyzer.resolveOccursKeys(layout.allItems());
-      FileTable fileTable = analyzer.buildFileTable(selectsByKey, layout, usedJavaFieldNames);
+      FileTable fileTable =
+          analyzer.buildFileTable(selectsByKey, fdsByKey, layout, usedJavaFieldNames);
       analyzer.files = fileTable;
 
       // Stage 4: Build procedure table (if paragraphs/sections exist) and analyze statements.
@@ -974,6 +980,7 @@ public final class SemanticAnalyzer {
 
   private FileTable buildFileTable(
       Map<String, FileControlEntry> selectsByKey,
+      Map<String, FileDescription> fdsByKey,
       DataLayoutCalculator.LayoutResult layout,
       Set<String> usedJavaFieldNames) {
     if (selectsByKey.isEmpty()) {
@@ -988,6 +995,7 @@ public final class SemanticAnalyzer {
         invalidFiles.add(key);
         continue;
       }
+      FileDescription fd = fdsByKey.get(key);
 
       ResolvedAssign assign;
       if (select.assignIsLiteral()) {
@@ -1050,13 +1058,32 @@ public final class SemanticAnalyzer {
         }
       }
 
+      // Access mode vs organization validation.
+      FileOrganization org = select.organization();
+      FileAccessMode accessMode = select.accessMode();
+      if ((org == FileOrganization.SEQUENTIAL || org == FileOrganization.LINE_SEQUENTIAL)
+          && accessMode != FileAccessMode.SEQUENTIAL) {
+        diagnostics.error(
+            select.span(),
+            "ACCESS MODE "
+                + accessMode.name()
+                + " is not valid for "
+                + org.name().replace('_', ' ')
+                + " file '"
+                + select.fileName()
+                + "'; only SEQUENTIAL is allowed");
+      }
+
+      // FILE STATUS validation.
       ResolvedDataItem statusItem = null;
       if (select.fileStatus() != null) {
         IdentifierRef statusRef = select.fileStatus();
-        if (statusRef.isSubscripted()) {
+        if (statusRef.isSubscripted() || statusRef.refMod() != null) {
           diagnostics.error(
               statusRef.span(),
-              "FILE STATUS item '" + statusRef.name() + "' cannot be subscripted");
+              "FILE STATUS item '"
+                  + statusRef.name()
+                  + "' cannot be subscripted or reference-modified");
         } else {
           ResolvedRef foundStatus = resolveRefInternal(statusRef, false);
           if (foundStatus instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
@@ -1090,20 +1117,283 @@ public final class SemanticAnalyzer {
         }
       }
 
+      // RELATIVE KEY validation.
+      ResolvedDataItem relativeKeyItem = null;
+      if (select.relativeKey() != null) {
+        IdentifierRef relRef = select.relativeKey();
+        if (org != FileOrganization.RELATIVE) {
+          diagnostics.error(
+              relRef.span(),
+              "RELATIVE KEY clause is only valid for ORGANIZATION IS RELATIVE files");
+        } else if (relRef.isSubscripted() || relRef.refMod() != null) {
+          diagnostics.error(
+              relRef.span(),
+              "RELATIVE KEY item '"
+                  + relRef.name()
+                  + "' cannot be subscripted or reference-modified");
+        } else {
+          ResolvedRef foundRel = resolveRefInternal(relRef, false);
+          if (foundRel instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+            if (isFileSectionItem(item, layout.fdBuffers())) {
+              diagnostics.error(
+                  relRef.span(),
+                  "RELATIVE KEY item '"
+                      + item.cobolName()
+                      + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+            } else if (!item.dimensions().isEmpty()) {
+              diagnostics.error(
+                  relRef.span(),
+                  "RELATIVE KEY item '" + item.cobolName() + "' cannot be an OCCURS item");
+            } else if (!item.isNumeric()
+                || item.isFloatingPoint()
+                || item.fractionalDigits() != 0
+                || item.signed()) {
+              diagnostics.error(
+                  relRef.span(),
+                  "RELATIVE KEY item '"
+                      + item.cobolName()
+                      + "' must be an unsigned integer numeric item");
+            } else {
+              relativeKeyItem = item;
+            }
+          } else if (foundRel != null) {
+            diagnostics.error(
+                relRef.span(),
+                "RELATIVE KEY item '"
+                    + relRef.name()
+                    + "' must be a data item, not a condition or index name");
+          }
+        }
+      } else if (org == FileOrganization.RELATIVE
+          && (accessMode == FileAccessMode.RANDOM || accessMode == FileAccessMode.DYNAMIC)) {
+        diagnostics.error(
+            select.span(),
+            "RELATIVE KEY clause is required for ORGANIZATION IS RELATIVE file '"
+                + select.fileName()
+                + "' with ACCESS MODE "
+                + accessMode.name());
+      }
+
+      // RECORD KEY validation.
+      ResolvedFile.ResolvedFileKey primaryKey = null;
+      Set<String> seenKeyNames = new HashSet<>();
+      if (select.recordKey() != null) {
+        IdentifierRef recKeyRef = select.recordKey();
+        if (org != FileOrganization.INDEXED) {
+          diagnostics.error(
+              recKeyRef.span(),
+              "RECORD KEY clause is only valid for ORGANIZATION IS INDEXED files");
+        } else {
+          primaryKey =
+              validateIndexedKey(
+                  recKeyRef, "RECORD KEY", false, fdLayout.buffer(), select.fileName());
+          if (primaryKey != null) {
+            seenKeyNames.add(primaryKey.canonicalName());
+          }
+        }
+      } else if (org == FileOrganization.INDEXED) {
+        diagnostics.error(
+            select.span(),
+            "RECORD KEY clause is required for ORGANIZATION IS INDEXED file '"
+                + select.fileName()
+                + "'");
+      }
+
+      // ALTERNATE RECORD KEY validation.
+      List<ResolvedFile.ResolvedFileKey> alternateKeys = new ArrayList<>();
+      for (AlternateKeySpec altSpec : select.alternateKeys()) {
+        if (org != FileOrganization.INDEXED) {
+          diagnostics.error(
+              altSpec.span(),
+              "ALTERNATE RECORD KEY clause is only valid for ORGANIZATION IS INDEXED files");
+          continue;
+        }
+        ResolvedFile.ResolvedFileKey resolvedAlt =
+            validateIndexedKey(
+                altSpec.keyRef(),
+                "ALTERNATE RECORD KEY",
+                altSpec.withDuplicates(),
+                fdLayout.buffer(),
+                select.fileName());
+        if (resolvedAlt != null) {
+          if (!seenKeyNames.add(resolvedAlt.canonicalName())) {
+            diagnostics.error(
+                altSpec.span(),
+                "Duplicate key '"
+                    + resolvedAlt.item().cobolName()
+                    + "' in SELECT for file '"
+                    + select.fileName()
+                    + "'");
+          } else {
+            alternateKeys.add(resolvedAlt);
+          }
+        }
+      }
+
+      // RECORD IS VARYING validation.
+      int minRecordLength = 0;
+      int maxRecordLength = 0;
+      ResolvedDataItem varyingDependingOn = null;
+      if (fd != null && fd.recordVarying() != null) {
+        RecordVaryingClause varying = fd.recordVarying();
+        if (org != FileOrganization.SEQUENTIAL) {
+          diagnostics.error(
+              varying.span(),
+              "RECORD IS VARYING is only supported for ORGANIZATION IS SEQUENTIAL files");
+        } else {
+          int recordLen = fdLayout.buffer().byteLength();
+          int min01Len = recordLen;
+          for (ResolvedDataItem rec : fdLayout.records()) {
+            min01Len = Math.min(min01Len, rec.byteLength());
+          }
+          int maxLen = varying.maxLength() != null ? varying.maxLength() : recordLen;
+          int minLen =
+              varying.minLength() != null ? varying.minLength() : Math.min(min01Len, maxLen);
+          if (minLen < 0 || maxLen <= 0 || minLen > maxLen || maxLen > recordLen) {
+            diagnostics.error(
+                varying.span(),
+                "Invalid RECORD IS VARYING bounds (min="
+                    + minLen
+                    + ", max="
+                    + maxLen
+                    + ") for FD '"
+                    + select.fileName()
+                    + "' with record length "
+                    + recordLen);
+          } else {
+            minRecordLength = minLen;
+            maxRecordLength = maxLen;
+          }
+          if (varying.dependingOn() != null) {
+            IdentifierRef depRef = varying.dependingOn();
+            if (depRef.isSubscripted() || depRef.refMod() != null) {
+              diagnostics.error(
+                  depRef.span(),
+                  "RECORD VARYING DEPENDING ON item '"
+                      + depRef.name()
+                      + "' cannot be subscripted or reference-modified");
+            } else {
+              ResolvedRef foundDep = resolveRefInternal(depRef, false);
+              if (foundDep instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+                if (isFileSectionItem(item, layout.fdBuffers())) {
+                  diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item '"
+                          + item.cobolName()
+                          + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+                } else if (!item.dimensions().isEmpty()) {
+                  diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item '"
+                          + item.cobolName()
+                          + "' cannot be an OCCURS item");
+                } else if (!item.isNumeric()
+                    || item.isFloatingPoint()
+                    || item.fractionalDigits() != 0) {
+                  diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item '"
+                          + item.cobolName()
+                          + "' must be an integer numeric item");
+                } else {
+                  varyingDependingOn = item;
+                }
+              } else if (foundDep != null) {
+                diagnostics.error(
+                    depRef.span(),
+                    "RECORD VARYING DEPENDING ON item '"
+                        + depRef.name()
+                        + "' must be a data item, not a condition or index name");
+              }
+            }
+          }
+        }
+      }
+
       String javaFieldName = "_cblFile" + resolvedFiles.size();
       usedJavaFieldNames.add(javaFieldName);
       resolvedFiles.add(
           new ResolvedFile(
               select.fileName(),
               javaFieldName,
-              select.organization(),
+              org,
+              accessMode,
+              select.optional(),
               assign,
               fdLayout.buffer(),
               fdLayout.records(),
               statusItem,
+              relativeKeyItem,
+              primaryKey,
+              alternateKeys,
+              minRecordLength,
+              maxRecordLength,
+              varyingDependingOn,
               select.span()));
     }
     return resolvedFiles.isEmpty() ? FileTable.empty() : new FileTable(resolvedFiles);
+  }
+
+  private ResolvedFile.ResolvedFileKey validateIndexedKey(
+      IdentifierRef keyRef,
+      String clauseName,
+      boolean withDuplicates,
+      RecordBuffer fdBuffer,
+      String fileName) {
+    if (keyRef.isSubscripted() || keyRef.refMod() != null) {
+      diagnostics.error(
+          keyRef.span(),
+          clauseName + " item '" + keyRef.name() + "' cannot be subscripted or reference-modified");
+      return null;
+    }
+    ResolvedRef found = resolveRefInternal(keyRef, false);
+    if (!(found instanceof ResolvedRef.DataItemRef(ResolvedDataItem item))) {
+      if (found != null) {
+        diagnostics.error(
+            keyRef.span(),
+            clauseName
+                + " item '"
+                + keyRef.name()
+                + "' must be a data item, not a condition or index name");
+      }
+      return null;
+    }
+    if (item.recordBuffer() != fdBuffer) {
+      diagnostics.error(
+          keyRef.span(),
+          clauseName
+              + " item '"
+              + item.cobolName()
+              + "' must be defined within FD '"
+              + fileName
+              + "'");
+      return null;
+    }
+    if (!item.dimensions().isEmpty()) {
+      diagnostics.error(
+          keyRef.span(), clauseName + " item '" + item.cobolName() + "' cannot be an OCCURS item");
+      return null;
+    }
+    if (item.isObjectRef() || item.isUsageIndex()) {
+      diagnostics.error(
+          keyRef.span(),
+          clauseName
+              + " item '"
+              + item.cobolName()
+              + "' cannot be USAGE OBJECT REFERENCE or USAGE INDEX");
+      return null;
+    }
+    if (item.byteLength() <= 0 || item.byteOffset() + item.byteLength() > fdBuffer.byteLength()) {
+      diagnostics.error(
+          keyRef.span(), clauseName + " item '" + item.cobolName() + "' exceeds FD record bounds");
+      return null;
+    }
+    return new ResolvedFile.ResolvedFileKey(
+        item,
+        NamingUtil.canonicalCobolKey(item.cobolName()),
+        item.byteOffset(),
+        item.byteLength(),
+        withDuplicates);
   }
 
   private static boolean isInsideRedefines(ResolvedDataItem item) {
@@ -1552,6 +1842,8 @@ public final class SemanticAnalyzer {
       case ReadStmt readStmt -> analyzeRead(readStmt);
       case WriteStmt writeStmt -> analyzeWrite(writeStmt);
       case RewriteStmt rewriteStmt -> analyzeRewrite(rewriteStmt);
+      case StartStmt startStmt -> analyzeStart(startStmt);
+      case DeleteStmt deleteStmt -> analyzeDelete(deleteStmt);
       case StringStmt stringStmt -> analyzeString(stringStmt);
       case UnstringStmt unstringStmt -> analyzeUnstring(unstringStmt);
       case InspectStmt inspectStmt -> analyzeInspect(inspectStmt);
@@ -2074,6 +2366,18 @@ public final class SemanticAnalyzer {
                 + file.cobolName()
                 + "'; use ORGANIZATION IS SEQUENTIAL");
       }
+      if (file != null
+          && entry.mode() == OpenMode.EXTEND
+          && (file.organization() == FileOrganization.RELATIVE
+              || file.organization() == FileOrganization.INDEXED)) {
+        diagnostics.error(
+            entry.span(),
+            "OPEN EXTEND is not supported for "
+                + file.organization().name()
+                + " file '"
+                + file.cobolName()
+                + "'");
+      }
     }
   }
 
@@ -2107,8 +2411,86 @@ public final class SemanticAnalyzer {
                 + "'");
       }
     }
+
+    if (file != null) {
+      FileOrganization org = file.organization();
+      FileAccessMode acc = file.accessMode();
+      boolean isSeqOrg =
+          org == FileOrganization.SEQUENTIAL || org == FileOrganization.LINE_SEQUENTIAL;
+      if (stmt.nextRecord() && acc == FileAccessMode.RANDOM) {
+        diagnostics.error(
+            stmt.span(),
+            "READ NEXT is not valid for file '" + file.cobolName() + "' with ACCESS MODE RANDOM");
+      }
+      if (stmt.previousRecord() && (isSeqOrg || acc == FileAccessMode.RANDOM)) {
+        diagnostics.error(
+            stmt.span(),
+            "READ PREVIOUS is only valid for RELATIVE or INDEXED files with ACCESS MODE SEQUENTIAL"
+                + " or DYNAMIC");
+      }
+      if (stmt.keyRef() != null) {
+        if (org != FileOrganization.INDEXED || acc == FileAccessMode.SEQUENTIAL) {
+          diagnostics.error(
+              stmt.keyRef().span(),
+              "READ KEY IS is only valid for INDEXED files with ACCESS MODE RANDOM or DYNAMIC");
+        } else if (stmt.nextRecord() || stmt.previousRecord()) {
+          diagnostics.error(
+              stmt.keyRef().span(), "READ KEY IS cannot be combined with NEXT or PREVIOUS");
+        } else if (stmt.keyRef().isSubscripted() || stmt.keyRef().refMod() != null) {
+          diagnostics.error(
+              stmt.keyRef().span(),
+              "READ KEY IS item '"
+                  + stmt.keyRef().name()
+                  + "' cannot be subscripted or reference-modified");
+        } else {
+          ResolvedRef foundKey = resolveRefInternal(stmt.keyRef(), true);
+          if (foundKey instanceof ResolvedRef.DataItemRef(ResolvedDataItem keyItem)) {
+            if (file.findKey(keyItem) == null) {
+              diagnostics.error(
+                  stmt.keyRef().span(),
+                  "READ KEY IS item '"
+                      + keyItem.cobolName()
+                      + "' is not a RECORD KEY or ALTERNATE RECORD KEY of file '"
+                      + file.cobolName()
+                      + "'");
+            }
+          } else if (foundKey != null) {
+            diagnostics.error(
+                stmt.keyRef().span(),
+                "READ KEY IS item '"
+                    + stmt.keyRef().name()
+                    + "' must be a data item, not a condition or index name");
+          }
+        }
+      }
+      if (stmt.hasAtEnd() && stmt.hasInvalidKey()) {
+        diagnostics.error(
+            stmt.span(), "READ statement cannot specify both AT END and INVALID KEY clauses");
+      }
+      if (stmt.hasInvalidKey()
+          && (isSeqOrg
+              || acc == FileAccessMode.SEQUENTIAL
+              || stmt.nextRecord()
+              || stmt.previousRecord())) {
+        diagnostics.error(
+            stmt.span(),
+            "INVALID KEY on READ is only valid for random READ on RELATIVE or INDEXED files");
+      }
+      boolean isRandomRead =
+          !isSeqOrg
+              && acc != FileAccessMode.SEQUENTIAL
+              && !stmt.nextRecord()
+              && !stmt.previousRecord();
+      if (stmt.hasAtEnd() && (isRandomRead || stmt.keyRef() != null)) {
+        diagnostics.error(
+            stmt.span(), "AT END on READ is not valid for random READ; use INVALID KEY");
+      }
+    }
+
     analyzeStatements(stmt.atEnd());
     analyzeStatements(stmt.notAtEnd());
+    analyzeStatements(stmt.invalidKey());
+    analyzeStatements(stmt.notInvalidKey());
   }
 
   private void analyzeWrite(WriteStmt stmt) {
@@ -2142,9 +2524,31 @@ public final class SemanticAnalyzer {
         validateMoveCompatibility(stmt.fromSource(), fromItem, recItem, stmt.fromSource().span());
       }
     }
-    if (stmt.advancing() != null && !stmt.advancing().page()) {
-      validateIntegerOrIndexOperand(stmt.advancing().lines(), "WRITE ADVANCING", false);
+    if (stmt.advancing() != null) {
+      if (file != null
+          && (file.organization() == FileOrganization.RELATIVE
+              || file.organization() == FileOrganization.INDEXED)) {
+        diagnostics.error(
+            stmt.advancing().span(),
+            "WRITE ADVANCING is not supported for "
+                + file.organization().name()
+                + " file '"
+                + file.cobolName()
+                + "'");
+      }
+      if (!stmt.advancing().page()) {
+        validateIntegerOrIndexOperand(stmt.advancing().lines(), "WRITE ADVANCING", false);
+      }
     }
+    if (file != null
+        && stmt.hasInvalidKey()
+        && (file.organization() == FileOrganization.SEQUENTIAL
+            || file.organization() == FileOrganization.LINE_SEQUENTIAL)) {
+      diagnostics.error(
+          stmt.span(), "INVALID KEY on WRITE is only valid for RELATIVE or INDEXED files");
+    }
+    analyzeStatements(stmt.invalidKey());
+    analyzeStatements(stmt.notInvalidKey());
   }
 
   private void analyzeRewrite(RewriteStmt stmt) {
@@ -2184,6 +2588,119 @@ public final class SemanticAnalyzer {
         validateMoveCompatibility(stmt.fromSource(), fromItem, recItem, stmt.fromSource().span());
       }
     }
+    if (file != null
+        && stmt.hasInvalidKey()
+        && (file.organization() == FileOrganization.SEQUENTIAL
+            || file.organization() == FileOrganization.LINE_SEQUENTIAL)) {
+      diagnostics.error(
+          stmt.span(), "INVALID KEY on REWRITE is only valid for RELATIVE or INDEXED files");
+    }
+    analyzeStatements(stmt.invalidKey());
+    analyzeStatements(stmt.notInvalidKey());
+  }
+
+  private void analyzeStart(StartStmt stmt) {
+    ResolvedFile file = resolveFile(stmt.fileName(), stmt.fileNameSpan());
+    if (file != null) {
+      FileOrganization org = file.organization();
+      if (org != FileOrganization.RELATIVE && org != FileOrganization.INDEXED) {
+        diagnostics.error(
+            stmt.span(),
+            "START is only valid for RELATIVE or INDEXED files, not '" + file.cobolName() + "'");
+      } else if (file.accessMode() == FileAccessMode.RANDOM) {
+        diagnostics.error(
+            stmt.span(),
+            "START is not valid for file '" + file.cobolName() + "' with ACCESS MODE RANDOM");
+      }
+      if (stmt.negated() && stmt.op() != ComparisonOp.LT) {
+        diagnostics.error(stmt.span(), "START KEY only supports NOT LESS THAN (NOT <)");
+      }
+      if (org == FileOrganization.RELATIVE) {
+        if (file.relativeKey() == null) {
+          diagnostics.error(
+              stmt.span(),
+              "START on RELATIVE file '" + file.cobolName() + "' requires a RELATIVE KEY clause");
+        } else if (stmt.keyRef() != null) {
+          if (stmt.keyRef().isSubscripted() || stmt.keyRef().refMod() != null) {
+            diagnostics.error(
+                stmt.keyRef().span(),
+                "START KEY item '"
+                    + stmt.keyRef().name()
+                    + "' cannot be subscripted or reference-modified");
+          } else {
+            ResolvedRef foundKey = resolveRefInternal(stmt.keyRef(), true);
+            if (foundKey instanceof ResolvedRef.DataItemRef(ResolvedDataItem keyItem)) {
+              if (keyItem != file.relativeKey()) {
+                diagnostics.error(
+                    stmt.keyRef().span(),
+                    "START KEY item '"
+                        + keyItem.cobolName()
+                        + "' must match RELATIVE KEY '"
+                        + file.relativeKey().cobolName()
+                        + "' of file '"
+                        + file.cobolName()
+                        + "'");
+              }
+            } else if (foundKey != null) {
+              diagnostics.error(
+                  stmt.keyRef().span(),
+                  "START KEY item '"
+                      + stmt.keyRef().name()
+                      + "' must be a data item, not a condition or index name");
+            }
+          }
+        }
+      } else if (org == FileOrganization.INDEXED && stmt.keyRef() != null) {
+        if (stmt.keyRef().isSubscripted() || stmt.keyRef().refMod() != null) {
+          diagnostics.error(
+              stmt.keyRef().span(),
+              "START KEY item '"
+                  + stmt.keyRef().name()
+                  + "' cannot be subscripted or reference-modified");
+        } else {
+          ResolvedRef foundKey = resolveRefInternal(stmt.keyRef(), true);
+          if (foundKey instanceof ResolvedRef.DataItemRef(ResolvedDataItem keyItem)) {
+            if (file.findKey(keyItem) == null) {
+              diagnostics.error(
+                  stmt.keyRef().span(),
+                  "START KEY item '"
+                      + keyItem.cobolName()
+                      + "' is not a RECORD KEY or ALTERNATE RECORD KEY of file '"
+                      + file.cobolName()
+                      + "'");
+            }
+          } else if (foundKey != null) {
+            diagnostics.error(
+                stmt.keyRef().span(),
+                "START KEY item '"
+                    + stmt.keyRef().name()
+                    + "' must be a data item, not a condition or index name");
+          }
+        }
+      }
+    }
+    analyzeStatements(stmt.invalidKey());
+    analyzeStatements(stmt.notInvalidKey());
+  }
+
+  private void analyzeDelete(DeleteStmt stmt) {
+    ResolvedFile file = resolveFile(stmt.fileName(), stmt.fileNameSpan());
+    if (file != null) {
+      if (file.organization() != FileOrganization.RELATIVE
+          && file.organization() != FileOrganization.INDEXED) {
+        diagnostics.error(
+            stmt.span(),
+            "DELETE is only valid for RELATIVE or INDEXED files, not '" + file.cobolName() + "'");
+      } else if (stmt.hasInvalidKey() && file.accessMode() == FileAccessMode.SEQUENTIAL) {
+        diagnostics.error(
+            stmt.span(),
+            "INVALID KEY on DELETE is not valid for file '"
+                + file.cobolName()
+                + "' with ACCESS MODE SEQUENTIAL");
+      }
+    }
+    analyzeStatements(stmt.invalidKey());
+    analyzeStatements(stmt.notInvalidKey());
   }
 
   private ProcedureTable.ResolvedProcedure resolveProcedureRef(ProcedureRef ref) {

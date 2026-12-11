@@ -121,6 +121,8 @@ public final class Lexer {
           Map.entry("END-READ", TokenType.END_READ),
           Map.entry("END-WRITE", TokenType.END_WRITE),
           Map.entry("END-REWRITE", TokenType.END_REWRITE),
+          Map.entry("END-START", TokenType.END_START),
+          Map.entry("END-DELETE", TokenType.END_DELETE),
           Map.entry("UNSTRING", TokenType.UNSTRING),
           Map.entry("INSPECT", TokenType.INSPECT),
           Map.entry("END-STRING", TokenType.END_STRING),

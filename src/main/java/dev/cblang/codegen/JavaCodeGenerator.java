@@ -15,6 +15,7 @@ import dev.cblang.ast.ConditionNameCondition;
 import dev.cblang.ast.ConditionValue;
 import dev.cblang.ast.ContinueStmt;
 import dev.cblang.ast.DataCategory;
+import dev.cblang.ast.DeleteStmt;
 import dev.cblang.ast.DisplayStmt;
 import dev.cblang.ast.DisplayTarget;
 import dev.cblang.ast.DivideForm;
@@ -25,6 +26,7 @@ import dev.cblang.ast.ExitStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FileAccessMode;
 import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.GoToStmt;
@@ -49,6 +51,7 @@ import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.SearchStmt;
 import dev.cblang.ast.SetStmt;
 import dev.cblang.ast.SignCondition;
+import dev.cblang.ast.StartStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
 import dev.cblang.ast.StringLiteral;
@@ -102,7 +105,9 @@ public final class JavaCodeGenerator {
   private static final String IMPORT_CBL_EXIT_SECTION = "dev.cblang.runtime.data.CblExitSection";
   private static final String IMPORT_CBL_CONSOLE = "dev.cblang.runtime.io.CblConsole";
   private static final String IMPORT_CBL_FILE = "dev.cblang.runtime.io.CblFile";
+  private static final String IMPORT_CBL_FILE_SPEC = "dev.cblang.runtime.io.CblFileSpec";
   private static final String IMPORT_CBL_OPEN_MODE = "dev.cblang.runtime.io.CblOpenMode";
+  private static final String IMPORT_CBL_START_OP = "dev.cblang.runtime.io.CblStartOp";
   private static final String IMPORT_CBL_INTEROP = "dev.cblang.runtime.interop.CblInterop";
   private static final String IMPORT_CBL_INTEROP_EXCEPTION =
       "dev.cblang.runtime.interop.CblInteropException";
@@ -199,6 +204,7 @@ public final class JavaCodeGenerator {
       }
 
       if (hasFiles) {
+        useImport(IMPORT_CBL_FILE_SPEC);
         emitCloseAllMethod();
       }
 
@@ -234,15 +240,12 @@ public final class JavaCodeGenerator {
           "        this._cblCtx = context != null ? context : CblRuntimeContext.resolveDefault();\n");
       if (hasFiles) {
         for (ResolvedFile file : files.files()) {
-          boolean lineSeq = file.organization() == FileOrganization.LINE_SEQUENTIAL;
           out.append("        this.")
               .append(file.javaFieldName())
               .append(" = new CblFile(this._cblCtx, ")
-              .append(lineSeq)
+              .append(emitCblFileSpecExpr(file))
               .append(", ")
               .append(file.recordBuffer().javaFieldName())
-              .append(", ")
-              .append(file.recordLength())
               .append(");\n");
         }
       }
@@ -1302,14 +1305,10 @@ public final class JavaCodeGenerator {
           yield false;
         }
         case ReadStmt readStmt -> emitReadStmt(readStmt, indent);
-        case WriteStmt writeStmt -> {
-          emitWrite(writeStmt, indent);
-          yield false;
-        }
-        case RewriteStmt rewriteStmt -> {
-          emitRewrite(rewriteStmt, indent);
-          yield false;
-        }
+        case WriteStmt writeStmt -> emitWrite(writeStmt, indent);
+        case RewriteStmt rewriteStmt -> emitRewrite(rewriteStmt, indent);
+        case StartStmt startStmt -> emitStart(startStmt, indent);
+        case DeleteStmt deleteStmt -> emitDelete(deleteStmt, indent);
         case StringStmt stringStmt -> emitString(stringStmt, indent);
         case UnstringStmt unstringStmt -> emitUnstring(unstringStmt, indent);
         case InspectStmt inspectStmt -> {
@@ -1788,57 +1787,252 @@ public final class JavaCodeGenerator {
       }
     }
 
+    private static String emitCblFileSpecExpr(ResolvedFile file) {
+      StringBuilder sb = new StringBuilder();
+      sb.append("new CblFileSpec(CblFileSpec.Organization.")
+          .append(file.organization().name())
+          .append(", CblFileSpec.AccessMode.")
+          .append(file.accessMode().name())
+          .append(", ")
+          .append(file.optional())
+          .append(", ")
+          .append(file.recordLength())
+          .append(", ")
+          .append(file.minRecordLength())
+          .append(", ")
+          .append(file.maxRecordLength())
+          .append(", ");
+      if (file.primaryKey() != null) {
+        sb.append(emitKeySpecExpr(file.primaryKey()));
+      } else {
+        sb.append("null");
+      }
+      sb.append(", CblFileSpec.keys(");
+      List<ResolvedFile.ResolvedFileKey> alts = file.alternateKeys();
+      for (int i = 0; i < alts.size(); i++) {
+        if (i > 0) {
+          sb.append(", ");
+        }
+        sb.append(emitKeySpecExpr(alts.get(i)));
+      }
+      sb.append("))");
+      return sb.toString();
+    }
+
+    private static String emitKeySpecExpr(ResolvedFile.ResolvedFileKey key) {
+      return "new CblFileSpec.KeySpec("
+          + CodegenHelpers.escapeJavaString(key.canonicalName())
+          + ", "
+          + key.byteOffset()
+          + ", "
+          + key.byteLength()
+          + ", "
+          + key.withDuplicates()
+          + ")";
+    }
+
+    private String emitReadDataItemAsLong(ResolvedDataItem item) {
+      String offExpr = item.isBufferBacked() ? emitOffsetExpr(item, List.of()) : null;
+      return emitReadAsLong(item, offExpr);
+    }
+
+    private void emitWriteLongToDataItem(ResolvedDataItem item, String longExpr, int indent) {
+      String offExpr = item.isBufferBacked() ? emitOffsetExpr(item, List.of()) : null;
+      if (item.javaType() == JavaTypeKind.LONG) {
+        useImport(IMPORT_CBL_DATA);
+        if (item.isComp5()) {
+          line(
+              indent,
+              emitWriteStmtAtOffset(
+                  item,
+                  offExpr,
+                  "CblData.fixComp5Long("
+                      + longExpr
+                      + ", "
+                      + item.comp5ByteWidth()
+                      + ", "
+                      + item.signed()
+                      + ")"));
+        } else {
+          long mod = CodegenHelpers.pow10Long(item.integerDigits());
+          line(
+              indent,
+              emitWriteStmtAtOffset(
+                  item,
+                  offExpr,
+                  "CblData.fixLong(" + longExpr + ", " + mod + "L, " + item.signed() + ")"));
+        }
+      } else {
+        useImport(IMPORT_BIG_DECIMAL);
+        useImport(IMPORT_CBL_DATA);
+        line(
+            indent,
+            emitWriteStmtAtOffset(
+                item,
+                offExpr,
+                "CblData.fixDec(BigDecimal.valueOf("
+                    + longExpr
+                    + "), "
+                    + item.integerDigits()
+                    + ", "
+                    + item.fractionalDigits()
+                    + ", "
+                    + item.signed()
+                    + ")"));
+      }
+    }
+
+    private String emitIndexedKeyNameArg(ResolvedFile file, IdentifierRef keyRef) {
+      if (keyRef == null) {
+        return "null";
+      }
+      ResolvedDataItem keyItem = resolve(keyRef);
+      ResolvedFile.ResolvedFileKey fk = file.findKey(keyItem);
+      if (fk == null || fk == file.primaryKey()) {
+        return "null";
+      }
+      return CodegenHelpers.escapeJavaString(fk.canonicalName());
+    }
+
+    private void emitInvalidKeyBlocks(
+        String tmp, List<Statement> invalidKey, List<Statement> notInvalidKey, int indent) {
+      boolean hasIk = !invalidKey.isEmpty();
+      boolean hasNotIk = !notInvalidKey.isEmpty();
+      if (hasIk && hasNotIk) {
+        line(indent, "if (" + tmp + ".startsWith(\"2\")) {");
+        emitStatements(invalidKey, indent + 1);
+        line(indent, "} else if (" + tmp + ".startsWith(\"0\")) {");
+        emitStatements(notInvalidKey, indent + 1);
+        line(indent, "}");
+      } else if (hasIk) {
+        line(indent, "if (" + tmp + ".startsWith(\"2\")) {");
+        emitStatements(invalidKey, indent + 1);
+        line(indent, "}");
+      } else if (hasNotIk) {
+        line(indent, "if (" + tmp + ".startsWith(\"0\")) {");
+        emitStatements(notInvalidKey, indent + 1);
+        line(indent, "}");
+      }
+    }
+
     private boolean emitReadStmt(ReadStmt stmt, int indent) {
       ResolvedFile file = files.lookupFile(stmt.fileName());
-      boolean needTmp = file.fileStatus() != null || stmt.intoTarget() != null || stmt.hasAtEnd();
+      boolean isSequentialRead =
+          stmt.nextRecord()
+              || stmt.previousRecord()
+              || file.accessMode() == FileAccessMode.SEQUENTIAL;
+
+      String call;
+      if (stmt.previousRecord()) {
+        call = file.javaFieldName() + ".readPrevious()";
+      } else if (isSequentialRead) {
+        call = file.javaFieldName() + ".read()";
+      } else if (file.organization() == FileOrganization.RELATIVE) {
+        call =
+            file.javaFieldName()
+                + ".readRelative("
+                + emitReadDataItemAsLong(file.relativeKey())
+                + ")";
+      } else {
+        call =
+            file.javaFieldName() + ".readByKey(" + emitIndexedKeyNameArg(file, stmt.keyRef()) + ")";
+      }
+
+      boolean syncVarying = file.varyingDependingOn() != null;
+      boolean syncRelKey =
+          isSequentialRead
+              && file.organization() == FileOrganization.RELATIVE
+              && file.relativeKey() != null;
+      IdentifierRef intoRef = stmt.intoTarget();
+      boolean hasSuccessActions = syncVarying || syncRelKey || intoRef != null;
+      boolean needTmp =
+          file.fileStatus() != null || hasSuccessActions || stmt.hasAtEnd() || stmt.hasInvalidKey();
+
       if (!needTmp) {
-        line(indent, file.javaFieldName() + ".read();");
+        line(indent, call + ";");
         return false;
       }
       String tmp = nextTemp();
-      line(indent, "String " + tmp + " = " + file.javaFieldName() + ".read();");
+      line(indent, "String " + tmp + " = " + call + ";");
       emitSetFileStatus(file, tmp, indent);
 
       boolean hasAtEnd = !stmt.atEnd().isEmpty();
       boolean hasNotAtEnd = !stmt.notAtEnd().isEmpty();
-      IdentifierRef intoRef = stmt.intoTarget();
+      boolean hasIk = !stmt.invalidKey().isEmpty();
+      boolean hasNotIk = !stmt.notInvalidKey().isEmpty();
 
-      if (hasAtEnd && hasNotAtEnd) {
+      if (hasIk || hasNotIk) {
+        if (hasIk && (hasNotIk || hasSuccessActions)) {
+          line(indent, "if (" + tmp + ".startsWith(\"2\")) {");
+          emitStatements(stmt.invalidKey(), indent + 1);
+          line(indent, "} else if (" + tmp + ".startsWith(\"0\")) {");
+          emitReadSuccessActions(file, syncVarying, syncRelKey, intoRef, indent + 1);
+          if (hasNotIk) {
+            emitStatements(stmt.notInvalidKey(), indent + 1);
+          }
+          line(indent, "}");
+        } else if (hasIk) {
+          line(indent, "if (" + tmp + ".startsWith(\"2\")) {");
+          emitStatements(stmt.invalidKey(), indent + 1);
+          line(indent, "}");
+        } else {
+          line(indent, "if (" + tmp + ".startsWith(\"0\")) {");
+          emitReadSuccessActions(file, syncVarying, syncRelKey, intoRef, indent + 1);
+          emitStatements(stmt.notInvalidKey(), indent + 1);
+          line(indent, "}");
+        }
+        return false;
+      }
+
+      if (hasAtEnd && (hasNotAtEnd || hasSuccessActions)) {
         line(indent, "if (\"10\".equals(" + tmp + ")) {");
         emitStatements(stmt.atEnd(), indent + 1);
-        line(indent, "} else if (\"00\".equals(" + tmp + ")) {");
-        if (intoRef != null) {
-          emitReadIntoTransfer(file, intoRef, indent + 1);
+        line(indent, "} else if (" + tmp + ".startsWith(\"0\")) {");
+        emitReadSuccessActions(file, syncVarying, syncRelKey, intoRef, indent + 1);
+        if (hasNotAtEnd) {
+          emitStatements(stmt.notAtEnd(), indent + 1);
         }
-        emitStatements(stmt.notAtEnd(), indent + 1);
         line(indent, "}");
         return false;
       }
       if (hasAtEnd) {
         line(indent, "if (\"10\".equals(" + tmp + ")) {");
         emitStatements(stmt.atEnd(), indent + 1);
-        if (intoRef != null) {
-          line(indent, "} else if (\"00\".equals(" + tmp + ")) {");
-          emitReadIntoTransfer(file, intoRef, indent + 1);
-        }
         line(indent, "}");
         return false;
       }
       if (hasNotAtEnd) {
-        line(indent, "if (\"00\".equals(" + tmp + ")) {");
-        if (intoRef != null) {
-          emitReadIntoTransfer(file, intoRef, indent + 1);
-        }
+        line(indent, "if (" + tmp + ".startsWith(\"0\")) {");
+        emitReadSuccessActions(file, syncVarying, syncRelKey, intoRef, indent + 1);
         emitStatements(stmt.notAtEnd(), indent + 1);
         line(indent, "}");
         return false;
       }
-      if (intoRef != null) {
-        line(indent, "if (\"00\".equals(" + tmp + ")) {");
-        emitReadIntoTransfer(file, intoRef, indent + 1);
+      if (hasSuccessActions) {
+        line(indent, "if (" + tmp + ".startsWith(\"0\")) {");
+        emitReadSuccessActions(file, syncVarying, syncRelKey, intoRef, indent + 1);
         line(indent, "}");
       }
       return false;
+    }
+
+    private void emitReadSuccessActions(
+        ResolvedFile file,
+        boolean syncVarying,
+        boolean syncRelKey,
+        IdentifierRef intoRef,
+        int indent) {
+      if (syncVarying) {
+        emitWriteLongToDataItem(
+            file.varyingDependingOn(), file.javaFieldName() + ".lastReadLength()", indent);
+      }
+      if (syncRelKey) {
+        emitWriteLongToDataItem(
+            file.relativeKey(), file.javaFieldName() + ".lastRelativeKey()", indent);
+      }
+      if (intoRef != null) {
+        emitReadIntoTransfer(file, intoRef, indent);
+      }
     }
 
     private void emitReadIntoTransfer(ResolvedFile file, IdentifierRef intoRef, int indent) {
@@ -1891,63 +2085,204 @@ public final class JavaCodeGenerator {
       }
     }
 
-    private void emitWrite(WriteStmt stmt, int indent) {
+    private boolean emitWrite(WriteStmt stmt, int indent) {
       ResolvedDataItem rec = resolve(stmt.recordName());
       ResolvedFile file = files.fileForRecord(rec);
       if (stmt.fromSource() != null) {
         emitMove(new MoveStmt(stmt.fromSource(), List.of(stmt.recordName()), stmt.span()), indent);
       }
-      String beforeExpr = "0";
-      String afterExpr = "1";
-      if (stmt.advancing() != null) {
-        WriteStmt.AdvancingClause adv = stmt.advancing();
-        if (adv.page()) {
-          if (adv.position() == WriteStmt.AdvancingPosition.BEFORE) {
-            beforeExpr = "0";
-            afterExpr = "-1";
+      String writeLenExpr =
+          file.varyingDependingOn() != null
+              ? "(int) (" + emitReadDataItemAsLong(file.varyingDependingOn()) + ")"
+              : String.valueOf(rec.byteLength());
+
+      String call;
+      boolean syncSeqRelKey = false;
+      if (file.organization() == FileOrganization.RELATIVE
+          && file.accessMode() != FileAccessMode.SEQUENTIAL) {
+        call =
+            file.javaFieldName()
+                + ".writeRelative("
+                + writeLenExpr
+                + ", "
+                + emitReadDataItemAsLong(file.relativeKey())
+                + ")";
+      } else {
+        String beforeExpr = "0";
+        String afterExpr = "1";
+        if (stmt.advancing() != null) {
+          WriteStmt.AdvancingClause adv = stmt.advancing();
+          if (adv.page()) {
+            if (adv.position() == WriteStmt.AdvancingPosition.BEFORE) {
+              beforeExpr = "0";
+              afterExpr = "-1";
+            } else {
+              beforeExpr = "-1";
+              afterExpr = "1";
+            }
           } else {
-            beforeExpr = "-1";
-            afterExpr = "1";
-          }
-        } else {
-          String linesExpr = emitIntegerOperandAsLong(adv.lines());
-          if (adv.position() == WriteStmt.AdvancingPosition.BEFORE) {
-            beforeExpr = "0";
-            afterExpr = "(int) Math.max(0L, " + linesExpr + ")";
-          } else {
-            beforeExpr = "(int) Math.max(0L, (" + linesExpr + ") - 1L)";
-            afterExpr = "1";
+            String linesExpr = emitIntegerOperandAsLong(adv.lines());
+            if (adv.position() == WriteStmt.AdvancingPosition.BEFORE) {
+              beforeExpr = "0";
+              afterExpr = "(int) Math.max(0L, " + linesExpr + ")";
+            } else {
+              beforeExpr = "(int) Math.max(0L, (" + linesExpr + ") - 1L)";
+              afterExpr = "1";
+            }
           }
         }
+        call =
+            file.javaFieldName()
+                + ".write("
+                + writeLenExpr
+                + ", "
+                + beforeExpr
+                + ", "
+                + afterExpr
+                + ")";
+        syncSeqRelKey =
+            file.organization() == FileOrganization.RELATIVE && file.relativeKey() != null;
       }
-      String call =
-          file.javaFieldName()
-              + ".write("
-              + rec.byteLength()
-              + ", "
-              + beforeExpr
-              + ", "
-              + afterExpr
-              + ")";
-      if (file.fileStatus() != null) {
-        emitSetFileStatus(file, call, indent);
-      } else {
+
+      boolean needTmp = file.fileStatus() != null || stmt.hasInvalidKey() || syncSeqRelKey;
+      if (!needTmp) {
         line(indent, call + ";");
+        return false;
       }
+      if (!stmt.hasInvalidKey() && !syncSeqRelKey) {
+        emitSetFileStatus(file, call, indent);
+        return false;
+      }
+      String tmp = nextTemp();
+      line(indent, "String " + tmp + " = " + call + ";");
+      emitSetFileStatus(file, tmp, indent);
+      if (syncSeqRelKey) {
+        line(indent, "if (" + tmp + ".startsWith(\"0\")) {");
+        emitWriteLongToDataItem(
+            file.relativeKey(), file.javaFieldName() + ".lastRelativeKey()", indent + 1);
+        line(indent, "}");
+      }
+      emitInvalidKeyBlocks(tmp, stmt.invalidKey(), stmt.notInvalidKey(), indent);
+      return false;
     }
 
-    private void emitRewrite(RewriteStmt stmt, int indent) {
+    private boolean emitRewrite(RewriteStmt stmt, int indent) {
       ResolvedDataItem rec = resolve(stmt.recordName());
       ResolvedFile file = files.fileForRecord(rec);
       if (stmt.fromSource() != null) {
         emitMove(new MoveStmt(stmt.fromSource(), List.of(stmt.recordName()), stmt.span()), indent);
       }
-      String call = file.javaFieldName() + ".rewrite()";
-      if (file.fileStatus() != null) {
-        emitSetFileStatus(file, call, indent);
+      String writeLenExpr =
+          file.varyingDependingOn() != null
+              ? "(int) (" + emitReadDataItemAsLong(file.varyingDependingOn()) + ")"
+              : String.valueOf(rec.byteLength());
+
+      String call;
+      if (file.organization() == FileOrganization.RELATIVE
+          && file.accessMode() != FileAccessMode.SEQUENTIAL) {
+        call =
+            file.javaFieldName()
+                + ".rewriteRelative("
+                + writeLenExpr
+                + ", "
+                + emitReadDataItemAsLong(file.relativeKey())
+                + ")";
+      } else if (file.isVariableLength()) {
+        call = file.javaFieldName() + ".rewrite(" + writeLenExpr + ")";
       } else {
-        line(indent, call + ";");
+        call = file.javaFieldName() + ".rewrite()";
       }
+
+      if (!stmt.hasInvalidKey()) {
+        if (file.fileStatus() != null) {
+          emitSetFileStatus(file, call, indent);
+        } else {
+          line(indent, call + ";");
+        }
+        return false;
+      }
+      String tmp = nextTemp();
+      line(indent, "String " + tmp + " = " + call + ";");
+      emitSetFileStatus(file, tmp, indent);
+      emitInvalidKeyBlocks(tmp, stmt.invalidKey(), stmt.notInvalidKey(), indent);
+      return false;
+    }
+
+    private boolean emitStart(StartStmt stmt, int indent) {
+      ResolvedFile file = files.lookupFile(stmt.fileName());
+      useImport(IMPORT_CBL_START_OP);
+      String opExpr;
+      if (stmt.negated() && stmt.op() == ComparisonOp.LT) {
+        opExpr = "CblStartOp.GREATER_EQUAL";
+      } else {
+        opExpr =
+            switch (stmt.op()) {
+              case EQ -> "CblStartOp.EQUAL";
+              case GT -> "CblStartOp.GREATER";
+              case GE -> "CblStartOp.GREATER_EQUAL";
+              case LT -> "CblStartOp.LESS";
+              case LE -> "CblStartOp.LESS_EQUAL";
+            };
+      }
+      String call;
+      if (file.organization() == FileOrganization.RELATIVE) {
+        call =
+            file.javaFieldName()
+                + ".startRelative("
+                + emitReadDataItemAsLong(file.relativeKey())
+                + ", "
+                + opExpr
+                + ")";
+      } else {
+        call =
+            file.javaFieldName()
+                + ".startIndexed("
+                + emitIndexedKeyNameArg(file, stmt.keyRef())
+                + ", "
+                + opExpr
+                + ")";
+      }
+      if (!stmt.hasInvalidKey()) {
+        if (file.fileStatus() != null) {
+          emitSetFileStatus(file, call, indent);
+        } else {
+          line(indent, call + ";");
+        }
+        return false;
+      }
+      String tmp = nextTemp();
+      line(indent, "String " + tmp + " = " + call + ";");
+      emitSetFileStatus(file, tmp, indent);
+      emitInvalidKeyBlocks(tmp, stmt.invalidKey(), stmt.notInvalidKey(), indent);
+      return false;
+    }
+
+    private boolean emitDelete(DeleteStmt stmt, int indent) {
+      ResolvedFile file = files.lookupFile(stmt.fileName());
+      String call;
+      if (file.organization() == FileOrganization.RELATIVE
+          && file.accessMode() != FileAccessMode.SEQUENTIAL) {
+        call =
+            file.javaFieldName()
+                + ".deleteRelative("
+                + emitReadDataItemAsLong(file.relativeKey())
+                + ")";
+      } else {
+        call = file.javaFieldName() + ".delete()";
+      }
+      if (!stmt.hasInvalidKey()) {
+        if (file.fileStatus() != null) {
+          emitSetFileStatus(file, call, indent);
+        } else {
+          line(indent, call + ";");
+        }
+        return false;
+      }
+      String tmp = nextTemp();
+      line(indent, "String " + tmp + " = " + call + ";");
+      emitSetFileStatus(file, tmp, indent);
+      emitInvalidKeyBlocks(tmp, stmt.invalidKey(), stmt.notInvalidKey(), indent);
+      return false;
     }
 
     private boolean emitStopRun(StopRunStmt stmt, int indent) {
@@ -2704,6 +3039,24 @@ public final class JavaCodeGenerator {
           case ReadStmt read -> {
             scanStatementsForExitPerform(read.atEnd(), flags);
             scanStatementsForExitPerform(read.notAtEnd(), flags);
+            scanStatementsForExitPerform(read.invalidKey(), flags);
+            scanStatementsForExitPerform(read.notInvalidKey(), flags);
+          }
+          case WriteStmt write -> {
+            scanStatementsForExitPerform(write.invalidKey(), flags);
+            scanStatementsForExitPerform(write.notInvalidKey(), flags);
+          }
+          case RewriteStmt rewrite -> {
+            scanStatementsForExitPerform(rewrite.invalidKey(), flags);
+            scanStatementsForExitPerform(rewrite.notInvalidKey(), flags);
+          }
+          case StartStmt start -> {
+            scanStatementsForExitPerform(start.invalidKey(), flags);
+            scanStatementsForExitPerform(start.notInvalidKey(), flags);
+          }
+          case DeleteStmt del -> {
+            scanStatementsForExitPerform(del.invalidKey(), flags);
+            scanStatementsForExitPerform(del.notInvalidKey(), flags);
           }
           case SearchStmt search -> {
             scanStatementsForExitPerform(search.atEnd(), flags);

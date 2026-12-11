@@ -54,7 +54,7 @@ public record CblFileSpec(
   }
 
   public boolean isVariableLength() {
-    return minRecordLength > 0 && maxRecordLength >= minRecordLength;
+    return maxRecordLength > 0 && minRecordLength >= 0 && maxRecordLength >= minRecordLength;
   }
 
   public static CblFileSpec of(boolean lineSequential, int recordLength) {
@@ -76,5 +76,9 @@ public record CblFileSpec(
   public static CblFileSpec sequential(int recordLength) {
     return new CblFileSpec(
         Organization.SEQUENTIAL, AccessMode.SEQUENTIAL, false, recordLength, 0, 0, null, List.of());
+  }
+
+  public static List<KeySpec> keys(KeySpec... keys) {
+    return List.of(keys);
   }
 }

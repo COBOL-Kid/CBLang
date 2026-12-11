@@ -1438,4 +1438,74 @@ class SemanticAnalyzerTest {
     assertTrue(hasErrorContaining(errBag, "WRITE target 'WS-PLAIN' must be a level 01 record"));
     assertTrue(hasErrorContaining(errBag, "EXIT PERFORM can only appear inside an inline PERFORM"));
   }
+
+  @Test
+  void rejectsInvalidExtendedFileIoClausesAndStatements() {
+    String errSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. EXT-IO-ERR.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT SEQ-BAD ASSIGN TO \"s.dat\" ORGANIZATION IS SEQUENTIAL ACCESS MODE IS RANDOM.",
+            "    SELECT REL-BAD ASSIGN TO \"r.dat\" ORGANIZATION IS RELATIVE ACCESS MODE IS DYNAMIC RELATIVE KEY IS WS-SIGNED.",
+            "    SELECT IDX-NOKEY ASSIGN TO \"i1.dat\" ORGANIZATION IS INDEXED.",
+            "    SELECT IDX-BADKEY ASSIGN TO \"i2.dat\" ORGANIZATION IS INDEXED ACCESS MODE IS RANDOM RECORD KEY IS WS-SIGNED.",
+            "    SELECT VAR-BAD ASSIGN TO \"v.dat\" ORGANIZATION IS SEQUENTIAL.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD SEQ-BAD.",
+            "01 SEQ-REC PIC X(8).",
+            "FD REL-BAD.",
+            "01 REL-REC PIC X(8).",
+            "FD IDX-NOKEY.",
+            "01 IDX1-REC PIC X(8).",
+            "FD IDX-BADKEY.",
+            "01 IDX2-REC PIC X(8).",
+            "FD VAR-BAD RECORD IS VARYING IN SIZE FROM 10 TO 4 CHARACTERS DEPENDING ON SEQ-REC.",
+            "01 VAR-REC PIC X(8).",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-SIGNED PIC S9(4).",
+            "PROCEDURE DIVISION.",
+            "    OPEN EXTEND REL-BAD.",
+            "    OPEN EXTEND IDX-NOKEY.",
+            "    START SEQ-BAD INVALID KEY CONTINUE END-START.",
+            "    START IDX-BADKEY KEY NOT = WS-SIGNED INVALID KEY CONTINUE END-START.",
+            "    DELETE SEQ-BAD.",
+            "    READ SEQ-BAD PREVIOUS RECORD AT END CONTINUE END-READ.",
+            "    READ IDX-BADKEY NEXT RECORD AT END CONTINUE END-READ.",
+            "    READ REL-BAD AT END CONTINUE END-READ.",
+            "    STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("ext_err.cbl", errSrc, SourceFormat.FIXED, bag), bag),
+            bag),
+        bag);
+    assertTrue(hasErrorContaining(bag, "ACCESS MODE RANDOM is not valid for SEQUENTIAL"));
+    assertTrue(
+        hasErrorContaining(bag, "RELATIVE KEY item 'WS-SIGNED' must be an unsigned integer"));
+    assertTrue(
+        hasErrorContaining(bag, "RECORD KEY clause is required for ORGANIZATION IS INDEXED"));
+    assertTrue(hasErrorContaining(bag, "RECORD KEY item 'WS-SIGNED' must be defined within FD"));
+    assertTrue(hasErrorContaining(bag, "Invalid RECORD IS VARYING bounds"));
+    assertTrue(
+        hasErrorContaining(
+            bag, "RECORD VARYING DEPENDING ON item 'SEQ-REC' must be defined in WORKING-STORAGE"));
+    assertTrue(hasErrorContaining(bag, "OPEN EXTEND is not supported for RELATIVE"));
+    assertTrue(hasErrorContaining(bag, "OPEN EXTEND is not supported for INDEXED"));
+    assertTrue(hasErrorContaining(bag, "START is only valid for RELATIVE or INDEXED"));
+    assertTrue(hasErrorContaining(bag, "START KEY only supports NOT LESS THAN"));
+    assertTrue(hasErrorContaining(bag, "DELETE is only valid for RELATIVE or INDEXED"));
+    assertTrue(hasErrorContaining(bag, "READ PREVIOUS is only valid for RELATIVE or INDEXED"));
+    assertTrue(
+        hasErrorContaining(
+            bag, "READ NEXT is not valid for file 'IDX-BADKEY' with ACCESS MODE RANDOM"));
+    assertTrue(
+        hasErrorContaining(bag, "AT END on READ is not valid for random READ; use INVALID KEY"));
+  }
 }

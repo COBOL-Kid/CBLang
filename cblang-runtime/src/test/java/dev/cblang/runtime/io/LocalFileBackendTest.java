@@ -1,11 +1,15 @@
 package dev.cblang.runtime.io;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
 import dev.cblang.runtime.data.CblCodec;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -18,6 +22,23 @@ class LocalFileBackendTest {
     CblFileBackend backend = CblFile.resolveBackend("local");
     assertEquals("local", backend.name());
     assertThrows(IllegalStateException.class, () -> CblFile.resolveBackend("nonexistent-backend"));
+  }
+
+  @Test
+  void fileSpecVariableLengthHandlesZeroMin() {
+    CblFileSpec fixed = CblFileSpec.sequential(20);
+    assertFalse(fixed.isVariableLength());
+    CblFileSpec zeroMin =
+        new CblFileSpec(
+            CblFileSpec.Organization.SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            20,
+            0,
+            20,
+            null,
+            List.of());
+    assertTrue(zeroMin.isVariableLength());
   }
 
   @Test
@@ -74,5 +95,339 @@ class LocalFileBackendTest {
     assertEquals("00", seq.read());
     assertEquals("UPD001", CblCodec.getAlpha(rec, 0, 6));
     assertEquals("00", seq.close());
+  }
+
+  @Test
+  void selectOptionalStatus05AcrossModes() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path missingInput = tempDir.resolve("opt-in.dat");
+    byte[] buf = new byte[8];
+    CblFileSpec optSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            true,
+            8,
+            0,
+            0,
+            null,
+            List.of());
+
+    CblFile fIn = new CblFile(ctx, optSpec, buf);
+    assertEquals("05", fIn.open(CblOpenMode.INPUT, missingInput.toString(), false));
+    assertFalse(Files.exists(missingInput));
+    assertEquals("10", fIn.read());
+    assertEquals("46", fIn.read());
+    assertEquals("48", fIn.write(8));
+    assertEquals("49", fIn.rewrite());
+    assertEquals("00", fIn.close());
+
+    Path missingIo = tempDir.resolve("opt-io.dat");
+    CblFile fIo = new CblFile(ctx, optSpec, buf);
+    assertEquals("05", fIo.open(CblOpenMode.IO, missingIo.toString(), false));
+    assertTrue(Files.exists(missingIo));
+    assertEquals("00", fIo.close());
+
+    Path missingExt = tempDir.resolve("opt-ext.dat");
+    CblFile fExt = new CblFile(ctx, optSpec, buf);
+    assertEquals("05", fExt.open(CblOpenMode.EXTEND, missingExt.toString(), false));
+    assertTrue(Files.exists(missingExt));
+    assertEquals("00", fExt.close());
+  }
+
+  @Test
+  void variableLengthSequentialRecordsAndBounds() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path varFile = tempDir.resolve("varying.dat");
+    byte[] buf = new byte[20];
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            20,
+            4,
+            16,
+            null,
+            List.of());
+
+    CblFile f = new CblFile(ctx, spec, buf);
+    assertEquals("00", f.open(CblOpenMode.OUTPUT, varFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 20, "AB");
+    assertEquals("44", f.write(2));
+    assertEquals("44", f.write(18));
+    CblCodec.putAlpha(buf, 0, 20, "FOUR");
+    assertEquals("00", f.write(4));
+    CblCodec.putAlpha(buf, 0, 20, "TENCHARS01");
+    assertEquals("00", f.write(10));
+    assertEquals("00", f.close());
+
+    assertEquals("00", f.open(CblOpenMode.IO, varFile.toString(), false));
+    assertEquals("00", f.read());
+    assertEquals(4, f.lastReadLength());
+    assertEquals("FOUR", CblCodec.getAlpha(buf, 0, 4));
+    CblCodec.putAlpha(buf, 0, 20, "NEW4");
+    assertEquals("44", f.rewrite(6));
+    assertEquals("00", f.rewrite(4));
+    assertEquals("00", f.read());
+    assertEquals(10, f.lastReadLength());
+    assertEquals("TENCHARS01", CblCodec.getAlpha(buf, 0, 10));
+    assertEquals("10", f.read());
+    assertEquals("00", f.close());
+  }
+
+  @Test
+  void relativeFileRrdsDynamicOperationsAndStatusCodes() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path relFile = tempDir.resolve("rrds.dat");
+    byte[] buf = new byte[10];
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            10,
+            0,
+            0,
+            null,
+            List.of());
+
+    CblFile f = new CblFile(ctx, spec, buf);
+    assertEquals("00", f.open(CblOpenMode.OUTPUT, relFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 10, "SLOT1");
+    assertEquals("24", f.writeRelative(10, 0));
+    assertEquals("00", f.writeRelative(10, 1));
+    CblCodec.putAlpha(buf, 0, 10, "SLOT3");
+    assertEquals("00", f.writeRelative(10, 3));
+    assertEquals("22", f.writeRelative(10, 3));
+    CblCodec.putAlpha(buf, 0, 10, "SLOT5");
+    assertEquals("00", f.writeRelative(10, 5));
+    assertEquals("00", f.close());
+
+    assertEquals("00", f.open(CblOpenMode.IO, relFile.toString(), false));
+    assertEquals("23", f.readRelative(2));
+    assertEquals("00", f.readRelative(3));
+    assertEquals("SLOT3     ", CblCodec.getAlpha(buf, 0, 10));
+    assertEquals(3L, f.lastRelativeKey());
+
+    assertEquals("00", f.startRelative(2, CblStartOp.GREATER_EQUAL));
+    assertEquals("00", f.read());
+    assertEquals("SLOT3     ", CblCodec.getAlpha(buf, 0, 10));
+    assertEquals(3L, f.lastRelativeKey());
+    assertEquals("00", f.read());
+    assertEquals("SLOT5     ", CblCodec.getAlpha(buf, 0, 10));
+    assertEquals(5L, f.lastRelativeKey());
+    assertEquals("10", f.read());
+
+    assertEquals("00", f.startRelative(5, CblStartOp.LESS_EQUAL));
+    assertEquals("00", f.readPrevious());
+    assertEquals("SLOT5     ", CblCodec.getAlpha(buf, 0, 10));
+    assertEquals("00", f.readPrevious());
+    assertEquals("SLOT3     ", CblCodec.getAlpha(buf, 0, 10));
+    assertEquals("00", f.readPrevious());
+    assertEquals("SLOT1     ", CblCodec.getAlpha(buf, 0, 10));
+    assertEquals("10", f.readPrevious());
+
+    CblCodec.putAlpha(buf, 0, 10, "UPD3");
+    assertEquals("00", f.rewriteRelative(10, 3));
+    assertEquals("23", f.rewriteRelative(10, 2));
+    assertEquals("00", f.deleteRelative(3));
+    assertEquals("23", f.deleteRelative(3));
+    assertEquals("23", f.readRelative(3));
+    assertEquals("00", f.close());
+  }
+
+  @Test
+  void indexedFileKsdsPrimaryAlternateKeysDuplicatesAndPersistence() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path idxFile = tempDir.resolve("ksds.idx");
+    // Layout: [0..4] REC-ID (primary), [4..6] REC-DEPT (alt dup), [6..10] REC-CODE (alt unique),
+    // [10..16] REC-DATA
+    byte[] buf = new byte[16];
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("REC-ID", 0, 4, false);
+    CblFileSpec.KeySpec deptKey = new CblFileSpec.KeySpec("REC-DEPT", 4, 2, true);
+    CblFileSpec.KeySpec codeKey = new CblFileSpec.KeySpec("REC-CODE", 6, 4, false);
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            16,
+            0,
+            0,
+            pk,
+            List.of(deptKey, codeKey));
+
+    CblFile f = new CblFile(ctx, spec, buf);
+    assertEquals("00", f.open(CblOpenMode.OUTPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 16, "0100D1C001ALPHA ");
+    assertEquals("00", f.write(16));
+    CblCodec.putAlpha(buf, 0, 16, "0200D2C002BETA  ");
+    assertEquals("00", f.write(16));
+    // Duplicate primary key -> 22.
+    assertEquals("22", f.write(16));
+    // Duplicate unique alt key C002 -> 22.
+    CblCodec.putAlpha(buf, 0, 16, "0250D3C002DUPCD ");
+    assertEquals("22", f.write(16));
+    // Duplicate WITH DUPLICATES alt key D2 -> 02.
+    CblCodec.putAlpha(buf, 0, 16, "0300D2C003GAMMA ");
+    assertEquals("02", f.write(16));
+    assertEquals("00", f.close());
+
+    // Reopen I-O from disk to verify persistence and index rebuild.
+    assertEquals("00", f.open(CblOpenMode.IO, idxFile.toString(), false));
+    CblCodec.putAlpha(buf, 4, 2, "D2");
+    assertEquals("02", f.readByKey("REC-DEPT"));
+    assertEquals("0200D2C002BETA  ", CblCodec.getAlpha(buf, 0, 16));
+    assertEquals("00", f.read());
+    assertEquals("0300D2C003GAMMA ", CblCodec.getAlpha(buf, 0, 16));
+    assertEquals("10", f.read());
+
+    // START on primary key + DELETE + READ NEXT.
+    CblCodec.putAlpha(buf, 0, 4, "0100");
+    assertEquals("00", f.startIndexed(null, CblStartOp.GREATER_EQUAL));
+    assertEquals("00", f.read());
+    assertEquals("0100", CblCodec.getAlpha(buf, 0, 4));
+    // Delete 0200 and confirm READ NEXT skips cleanly to 0300.
+    CblCodec.putAlpha(buf, 0, 4, "0200");
+    assertEquals("00", f.delete());
+    assertEquals("00", f.read());
+    assertEquals("0300", CblCodec.getAlpha(buf, 0, 4));
+
+    // REWRITE 0300 changing dept to D9.
+    CblCodec.putAlpha(buf, 0, 16, "0300D9C003GAMMA2");
+    assertEquals("00", f.rewrite());
+    CblCodec.putAlpha(buf, 4, 2, "D2");
+    assertEquals("23", f.readByKey("REC-DEPT"));
+    CblCodec.putAlpha(buf, 4, 2, "D9");
+    assertEquals("00", f.readByKey("REC-DEPT"));
+    assertEquals("0300D9C003GAMMA2", CblCodec.getAlpha(buf, 0, 16));
+    assertEquals("00", f.close());
+  }
+
+  @Test
+  void minimalM31CblFileHandleRemainsCompatible() {
+    CblFileHandle legacyHandle =
+        new CblFileHandle() {
+          @Override
+          public String read(byte[] buf) {
+            return "10";
+          }
+
+          @Override
+          public String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv) {
+            return "00";
+          }
+
+          @Override
+          public String rewrite(byte[] buf) {
+            return "00";
+          }
+
+          @Override
+          public String close() {
+            return "00";
+          }
+
+          @Override
+          public void closeQuietly() {}
+        };
+    assertEquals("30", legacyHandle.readPrevious(new byte[4]));
+    assertEquals("30", legacyHandle.readRelative(new byte[4], 1));
+    assertEquals("30", legacyHandle.readByKey(new byte[4], "K"));
+    assertEquals("30", legacyHandle.startRelative(1, CblStartOp.EQUAL));
+    assertEquals("30", legacyHandle.delete(new byte[4]));
+    assertEquals("00", legacyHandle.rewrite(new byte[4], 4));
+    assertEquals(-1, legacyHandle.lastReadLength());
+    assertEquals(-1L, legacyHandle.lastRelativeKey());
+  }
+
+  @Test
+  void failedRandomReadInvalidatesSequentialPositionWithoutNpe() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path idxFile = tempDir.resolve("ksds_miss.idx");
+    byte[] buf = new byte[12];
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("REC-ID", 0, 4, false);
+    CblFileSpec.KeySpec deptKey = new CblFileSpec.KeySpec("REC-DEPT", 4, 2, true);
+    CblFileSpec idxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            12,
+            0,
+            0,
+            pk,
+            List.of(deptKey));
+
+    CblFile idx = new CblFile(ctx, idxSpec, buf);
+    assertEquals("00", idx.open(CblOpenMode.OUTPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 12, "0100D1ALPHA ");
+    assertEquals("00", idx.write(12));
+    assertEquals("00", idx.close());
+
+    // Primary-key miss on freshly opened INDEXED DYNAMIC file -> READ NEXT / READ PREVIOUS return
+    // "46" without NPE.
+    assertEquals("00", idx.open(CblOpenMode.INPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 4, "9999");
+    assertEquals("23", idx.readByKey(null));
+    assertEquals("46", idx.read());
+    assertEquals("46", idx.readPrevious());
+    assertEquals("00", idx.close());
+
+    // Alternate-key miss on freshly opened INDEXED DYNAMIC file -> READ NEXT / READ PREVIOUS return
+    // "46" without NPE.
+    assertEquals("00", idx.open(CblOpenMode.INPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(buf, 4, 2, "ZZ");
+    assertEquals("23", idx.readByKey("REC-DEPT"));
+    assertEquals("46", idx.read());
+    assertEquals("46", idx.readPrevious());
+    assertEquals("00", idx.close());
+
+    // Failed START (primary and alternate) also invalidates sequential position -> "46".
+    assertEquals("00", idx.open(CblOpenMode.INPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 4, "9999");
+    assertEquals("23", idx.startIndexed(null, CblStartOp.GREATER_EQUAL));
+    assertEquals("46", idx.read());
+    assertEquals("46", idx.readPrevious());
+    assertEquals("00", idx.close());
+
+    assertEquals("00", idx.open(CblOpenMode.INPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(buf, 4, 2, "ZZ");
+    assertEquals("23", idx.startIndexed("REC-DEPT", CblStartOp.EQUAL));
+    assertEquals("46", idx.read());
+    assertEquals("46", idx.readPrevious());
+    assertEquals("00", idx.close());
+
+    // RELATIVE failed readRelative and startRelative -> READ NEXT / READ PREVIOUS return "46".
+    Path relFile = tempDir.resolve("rrds_miss.rel");
+    byte[] relBuf = new byte[8];
+    CblFileSpec relSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            8,
+            0,
+            0,
+            null,
+            List.of());
+    CblFile rel = new CblFile(ctx, relSpec, relBuf);
+    assertEquals("00", rel.open(CblOpenMode.OUTPUT, relFile.toString(), false));
+    CblCodec.putAlpha(relBuf, 0, 8, "SLOT1   ");
+    assertEquals("00", rel.writeRelative(8, 1));
+    assertEquals("00", rel.close());
+
+    assertEquals("00", rel.open(CblOpenMode.INPUT, relFile.toString(), false));
+    assertEquals("23", rel.readRelative(9));
+    assertEquals("46", rel.read());
+    assertEquals("46", rel.readPrevious());
+    assertEquals("00", rel.close());
+
+    assertEquals("00", rel.open(CblOpenMode.INPUT, relFile.toString(), false));
+    assertEquals("23", rel.startRelative(9, CblStartOp.GREATER_EQUAL));
+    assertEquals("46", rel.read());
+    assertEquals("46", rel.readPrevious());
+    assertEquals("00", rel.close());
   }
 }

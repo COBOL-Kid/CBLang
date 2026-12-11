@@ -1,6 +1,6 @@
 # CBLang — Phase 3 Design Specification
 
-> **Status:** Agreed specification (pre-implementation).
+> **Status:** Implemented (Milestones 3.1–3.5).
 
 This document records the agreed architecture, scope, and design decisions for **Phase 3 (Enterprise COBOL, Standardized Configuration & Runtime Interoperability)**, building on [docs/phase-1-design.md](phase-1-design.md) and [docs/phase-2-design.md](phase-2-design.md) while preserving 100% Phase 1 and Phase 2 COBOL source compatibility.
 
@@ -215,16 +215,19 @@ With `LINKAGE SECTION` deferred to Phase 4, Phase 3 keeps the Java-calls-CBLang 
 ```bash
 # Transpile (and optionally compile/package) COBOL program(s)
 cblang build [<file.cbl>...] [-o <output-dir>] [--free | --fixed | --format <fixed|free>]
-                             [-I <copybook-dir>]... [--package <java.pkg>]
-                             [-cp <classpath>] [--config <file> | --no-config]
-                             [--profile <name>] [--compile | --jar <out.jar>]
-                             [--copy-runtime]
+                             [-I <copybook-dir> | --copybook-path <copybook-dir>]...
+                             [--package <java.pkg>]
+                             [-cp <classpath> | --classpath <classpath>]...
+                             [--config <file> | --no-config] [--profile <name>]
+                             [--compile | --jar <out.jar>] [--copy-runtime]
 
 # Transpile, compile, and run the entrypoint program (with optional runtime args)
 cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>]
-                        [-I <copybook-dir>]... [--package <java.pkg>]
-                        [-cp <classpath>] [--config <file> | --no-config]
-                        [--profile <name>] [-- <program-args>...]
+                        [-I <copybook-dir> | --copybook-path <copybook-dir>]...
+                        [--package <java.pkg>]
+                        [-cp <classpath> | --classpath <classpath>]...
+                        [--config <file> | --no-config] [--profile <name>]
+                        [-- <program-args>...]
 
 # Print the classpath string for the bundled cblang-runtime.jar (for external javac/java)
 cblang classpath

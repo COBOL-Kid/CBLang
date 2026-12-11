@@ -76,6 +76,31 @@ public final class CblFile {
     return handle.read(buf);
   }
 
+  public String readPrevious() {
+    if (handle == null) {
+      return "47";
+    }
+    return handle.readPrevious(buf);
+  }
+
+  public String readRelative(long relKey) {
+    if (handle == null) {
+      return "47";
+    }
+    return handle.readRelative(buf, relKey);
+  }
+
+  public String readByKey(String keyName) {
+    if (handle == null) {
+      return "47";
+    }
+    return handle.readByKey(buf, keyName);
+  }
+
+  public String write(int writeLen) {
+    return write(writeLen, 0, 0);
+  }
+
   public String write(int writeLen, int beforeAdv, int afterAdv) {
     if (handle == null) {
       return "48";
@@ -83,11 +108,74 @@ public final class CblFile {
     return handle.write(buf, writeLen, beforeAdv, afterAdv);
   }
 
+  public String writeRelative(int writeLen, long relKey) {
+    if (handle == null) {
+      return "48";
+    }
+    return handle.writeRelative(buf, writeLen, relKey);
+  }
+
   public String rewrite() {
     if (handle == null) {
       return "49";
     }
     return handle.rewrite(buf);
+  }
+
+  public String rewrite(int writeLen) {
+    if (handle == null) {
+      return "49";
+    }
+    return handle.rewrite(buf, writeLen);
+  }
+
+  public String rewriteRelative(int writeLen, long relKey) {
+    if (handle == null) {
+      return "49";
+    }
+    return handle.rewriteRelative(buf, writeLen, relKey);
+  }
+
+  public String delete() {
+    if (handle == null) {
+      return "49";
+    }
+    return handle.delete(buf);
+  }
+
+  public String deleteRelative(long relKey) {
+    if (handle == null) {
+      return "49";
+    }
+    return handle.deleteRelative(relKey);
+  }
+
+  public String startRelative(long relKey, CblStartOp op) {
+    if (handle == null) {
+      return "47";
+    }
+    return handle.startRelative(relKey, op);
+  }
+
+  public String startIndexed(String keyName, CblStartOp op) {
+    if (handle == null) {
+      return "47";
+    }
+    return handle.startIndexed(buf, keyName, op);
+  }
+
+  public int lastReadLength() {
+    if (handle == null) {
+      return -1;
+    }
+    return handle.lastReadLength();
+  }
+
+  public long lastRelativeKey() {
+    if (handle == null) {
+      return -1L;
+    }
+    return handle.lastRelativeKey();
   }
 
   public String close() {

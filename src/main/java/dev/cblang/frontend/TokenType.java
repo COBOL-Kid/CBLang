@@ -114,6 +114,8 @@ public enum TokenType {
   END_READ,
   END_WRITE,
   END_REWRITE,
+  END_START,
+  END_DELETE,
   UNSTRING,
   INSPECT,
   END_STRING,

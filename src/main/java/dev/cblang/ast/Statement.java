@@ -25,6 +25,8 @@ public sealed interface Statement
         ReadStmt,
         WriteStmt,
         RewriteStmt,
+        StartStmt,
+        DeleteStmt,
         StringStmt,
         UnstringStmt,
         InspectStmt,

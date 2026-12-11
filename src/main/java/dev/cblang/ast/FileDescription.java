@@ -5,7 +5,11 @@ import java.util.List;
 import java.util.Objects;
 
 public record FileDescription(
-    String fileName, SourceSpan fileNameSpan, List<DataItem> records, SourceSpan span) {
+    String fileName,
+    SourceSpan fileNameSpan,
+    List<DataItem> records,
+    RecordVaryingClause recordVarying,
+    SourceSpan span) {
   public FileDescription {
     Objects.requireNonNull(fileName, "fileName");
     if (fileName.isBlank()) {
@@ -17,7 +21,12 @@ public record FileDescription(
     records = List.copyOf(records);
   }
 
+  public FileDescription(
+      String fileName, SourceSpan fileNameSpan, List<DataItem> records, SourceSpan span) {
+    this(fileName, fileNameSpan, records, null, span);
+  }
+
   public FileDescription(String fileName, List<DataItem> records, SourceSpan span) {
-    this(fileName, span, records, span);
+    this(fileName, span, records, null, span);
   }
 }

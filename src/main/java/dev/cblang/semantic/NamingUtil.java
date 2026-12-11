@@ -129,6 +129,7 @@ public final class NamingUtil {
           "CblFile",
           "CblFileSpec",
           "CblOpenMode",
+          "CblStartOp",
           "CblFileBackend",
           "CblFileHandle",
           "CblInteropException",

@@ -529,6 +529,8 @@ class AstModelTest {
                 case ReadStmt rd -> "READ";
                 case WriteStmt wr -> "WRITE";
                 case RewriteStmt rw -> "REWRITE";
+                case StartStmt stt -> "START";
+                case DeleteStmt del -> "DELETE";
                 case StringStmt st -> "STRING";
                 case UnstringStmt un -> "UNSTRING";
                 case InspectStmt ins -> "INSPECT";

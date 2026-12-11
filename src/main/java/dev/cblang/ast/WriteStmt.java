@@ -1,10 +1,16 @@
 package dev.cblang.ast;
 
 import dev.cblang.diagnostic.SourceSpan;
+import java.util.List;
 import java.util.Objects;
 
 public record WriteStmt(
-    IdentifierRef recordName, Operand fromSource, AdvancingClause advancing, SourceSpan span)
+    IdentifierRef recordName,
+    Operand fromSource,
+    AdvancingClause advancing,
+    List<Statement> invalidKey,
+    List<Statement> notInvalidKey,
+    SourceSpan span)
     implements Statement {
   public enum AdvancingPosition {
     BEFORE,
@@ -27,10 +33,23 @@ public record WriteStmt(
 
   public WriteStmt {
     Objects.requireNonNull(recordName, "recordName");
+    Objects.requireNonNull(invalidKey, "invalidKey");
+    Objects.requireNonNull(notInvalidKey, "notInvalidKey");
     Objects.requireNonNull(span, "span");
+    invalidKey = List.copyOf(invalidKey);
+    notInvalidKey = List.copyOf(notInvalidKey);
+  }
+
+  public WriteStmt(
+      IdentifierRef recordName, Operand fromSource, AdvancingClause advancing, SourceSpan span) {
+    this(recordName, fromSource, advancing, List.of(), List.of(), span);
   }
 
   public WriteStmt(IdentifierRef recordName, Operand fromSource, SourceSpan span) {
-    this(recordName, fromSource, null, span);
+    this(recordName, fromSource, null, List.of(), List.of(), span);
+  }
+
+  public boolean hasInvalidKey() {
+    return !invalidKey.isEmpty() || !notInvalidKey.isEmpty();
   }
 }
