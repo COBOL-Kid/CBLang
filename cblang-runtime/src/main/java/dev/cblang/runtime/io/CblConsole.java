@@ -1,28 +1,37 @@
 package dev.cblang.runtime.io;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalTime;
 
 /**
- * Per-context console reader for COBOL {@code ACCEPT} from stdin and static {@code ACCEPT FROM}
- * date/time helpers.
+ * Per-context console I/O helper for COBOL {@code ACCEPT} / {@code DISPLAY} and static {@code
+ * ACCEPT FROM} date/time helpers.
  */
 public final class CblConsole {
+  private static final Object SYS_IN_LOCK = new Object();
+
   private final InputStream inOverride;
-  private BufferedReader stdinReader;
+  private final PrintStream outOverride;
+  private final PrintStream errOverride;
   private String environmentName = "";
 
   public CblConsole() {
-    this(null);
+    this(null, null, null);
   }
 
   public CblConsole(InputStream in) {
+    this(in, null, null);
+  }
+
+  public CblConsole(InputStream in, PrintStream out, PrintStream err) {
     this.inOverride = in;
+    this.outOverride = out;
+    this.errOverride = err;
   }
 
   public void setEnvironmentName(String name) {
@@ -33,21 +42,74 @@ public final class CblConsole {
     return environmentName;
   }
 
+  public PrintStream out() {
+    return outOverride != null ? outOverride : System.out;
+  }
+
+  public PrintStream err() {
+    return errOverride != null ? errOverride : System.err;
+  }
+
+  public void printOut(String text) {
+    out().print(text);
+  }
+
+  public void printlnOut(String text) {
+    out().println(text);
+  }
+
+  public void printlnOut() {
+    out().println();
+  }
+
+  public void printErr(String text) {
+    err().print(text);
+  }
+
+  public void printlnErr(String text) {
+    err().println(text);
+  }
+
+  public void printlnErr() {
+    err().println();
+  }
+
   /**
-   * Reads a single UTF-8 line from stdin (lazily wrapping {@code System.in} or the injected stream
-   * in a per-context {@link BufferedReader}). Returns {@code ""} on EOF or {@link IOException}.
+   * Reads a single UTF-8 line from stdin or the injected {@link InputStream} without buffering past
+   * the newline, preventing read-ahead contention on shared {@code System.in}. Returns {@code ""}
+   * on EOF or {@link IOException}.
    */
   public String readLine() {
     try {
-      if (stdinReader == null) {
-        InputStream stream = inOverride != null ? inOverride : System.in;
-        stdinReader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
+      if (inOverride != null) {
+        synchronized (this) {
+          return readLineFromStream(inOverride);
+        }
       }
-      String line = stdinReader.readLine();
-      return line == null ? "" : line;
+      synchronized (SYS_IN_LOCK) {
+        return readLineFromStream(System.in);
+      }
     } catch (IOException e) {
       return "";
     }
+  }
+
+  private static String readLineFromStream(InputStream stream) throws IOException {
+    int b = stream.read();
+    if (b < 0) {
+      return "";
+    }
+    ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+    while (b >= 0 && b != '\n') {
+      baos.write(b);
+      b = stream.read();
+    }
+    byte[] bytes = baos.toByteArray();
+    int len = bytes.length;
+    if (len > 0 && bytes[len - 1] == '\r') {
+      len--;
+    }
+    return len == 0 ? "" : new String(bytes, 0, len, StandardCharsets.UTF_8);
   }
 
   public static long acceptDate() {

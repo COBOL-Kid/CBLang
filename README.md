@@ -68,6 +68,9 @@ This installs the executable CLI distribution at `build/install/cblang/bin/cblan
 
 # Print the absolute path to the bundled cblang-runtime.jar (for external javac/java)
 ./build/install/cblang/bin/cblang classpath
+
+# Print full CLI usage information (or pass --help / -h after any subcommand)
+./build/install/cblang/bin/cblang --help
 ```
 
 Source format defaults to classic 80-column fixed-format COBOL. Pass `--free` / `--format free` (or use `>>SOURCE FORMAT FREE` / `>>SOURCE FORMAT FIXED` directives inside a `.cbl` file) to enable free-format mode with `*>` inline comments and `&` string literal concatenation. When `./cblang.toml` is present in the working directory (unless `--no-config` is passed), `cblang build` and `cblang run` auto-discover project sources, entrypoint, copybook libraries, external JAR dependencies, and `[profile.<name>]` runtime overlays.
@@ -79,7 +82,7 @@ Generated `.java` files link against the pure-JDK `cblang-runtime.jar` (unnamed 
 CP=$(./build/install/cblang/bin/cblang classpath)
 javac -cp "$CP" out/HelloWorld.java && java -cp "out:$CP" HelloWorld
 
-# Or package a runnable JAR alongside cblang-runtime.jar
+# Or package a runnable JAR alongside cblang-runtime.jar (embedding cblang.toml as META-INF/cblang/cblang.toml when loaded)
 ./build/install/cblang/bin/cblang build HelloWorld.cbl --jar dist/app.jar --copy-runtime
 java -jar dist/app.jar
 ```

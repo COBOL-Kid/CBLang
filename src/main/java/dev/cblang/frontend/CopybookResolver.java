@@ -41,8 +41,37 @@ public final class CopybookResolver {
   public static final String CLASSPATH_PREFIX = "META-INF/cblang/copybooks/";
   private static final List<String> CANDIDATE_EXTENSIONS = List.of("", ".cpy", ".cbl", ".cob");
 
+  sealed interface IncludeContext permits FilesystemInclude, JarInclude {}
+
+  record FilesystemInclude(Path dir) implements IncludeContext {
+    FilesystemInclude {
+      Objects.requireNonNull(dir, "dir");
+    }
+  }
+
+  record JarInclude(Path jarPath, String entryDirPrefix) implements IncludeContext {
+    JarInclude {
+      Objects.requireNonNull(jarPath, "jarPath");
+      Objects.requireNonNull(entryDirPrefix, "entryDirPrefix");
+    }
+  }
+
   public record ResolvedCopybook(
-      String canonicalKey, String sourceName, String content, Path parentDirectory) {
+      String canonicalKey,
+      String sourceName,
+      String content,
+      Path parentDirectory,
+      IncludeContext includeContext) {
+    public ResolvedCopybook(
+        String canonicalKey, String sourceName, String content, Path parentDirectory) {
+      this(
+          canonicalKey,
+          sourceName,
+          content,
+          parentDirectory,
+          parentDirectory != null ? new FilesystemInclude(parentDirectory) : null);
+    }
+
     public ResolvedCopybook {
       Objects.requireNonNull(canonicalKey, "canonicalKey");
       Objects.requireNonNull(sourceName, "sourceName");
@@ -98,22 +127,37 @@ public final class CopybookResolver {
   }
 
   public ResolveResult resolve(String copybookName, String libraryName, Path includingFileDir) {
+    return resolveInContext(
+        copybookName,
+        libraryName,
+        includingFileDir != null ? new FilesystemInclude(includingFileDir) : null);
+  }
+
+  ResolveResult resolveInContext(
+      String copybookName, String libraryName, IncludeContext includingContext) {
     Objects.requireNonNull(copybookName, "copybookName");
     if (copybookName.isBlank()) {
+      return new NotFound(copybookName, libraryName);
+    }
+    String normalizedLib = normalizeLibraryName(libraryName);
+    if (libraryName != null && normalizedLib.isEmpty()) {
       return new NotFound(copybookName, libraryName);
     }
 
     // Tier 1: CLI -I / --copybook-path directories.
     for (Path dir : cliPaths) {
-      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, libraryName);
+      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, normalizedLib);
       if (res != null) {
         return res;
       }
     }
 
     // Tier 2: cblang.toml [copybooks.libraries].<lib> then [copybooks].paths.
-    if (libraryName != null) {
-      Path mappedDir = lookupConfigLibrary(libraryName);
+    if (normalizedLib != null) {
+      Path mappedDir = lookupConfigLibrary(normalizedLib);
+      if (mappedDir == null && !normalizedLib.equals(libraryName)) {
+        mappedDir = lookupConfigLibrary(libraryName);
+      }
       if (mappedDir != null) {
         ResolveResult res = probeDirectory(mappedDir, copybookName);
         if (res != null) {
@@ -122,7 +166,7 @@ public final class CopybookResolver {
       }
     }
     for (Path dir : configPaths) {
-      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, libraryName);
+      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, normalizedLib);
       if (res != null) {
         return res;
       }
@@ -130,21 +174,27 @@ public final class CopybookResolver {
 
     // Tier 3: Environment CBLANG_COPYBOOK_PATH, then SYSLIB.
     for (Path dir : parseEnvPaths("CBLANG_COPYBOOK_PATH")) {
-      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, libraryName);
+      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, normalizedLib);
       if (res != null) {
         return res;
       }
     }
     for (Path dir : parseEnvPaths("SYSLIB")) {
-      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, libraryName);
+      ResolveResult res = probeDirectoryWithLibrary(dir, copybookName, normalizedLib);
       if (res != null) {
         return res;
       }
     }
 
-    // Tier 4: Immediately including file's directory.
-    if (includingFileDir != null) {
-      ResolveResult res = probeDirectoryWithLibrary(includingFileDir, copybookName, libraryName);
+    // Tier 4: Immediately including file's directory (filesystem or JAR entry directory).
+    if (includingContext instanceof FilesystemInclude fs) {
+      ResolveResult res = probeDirectoryWithLibrary(fs.dir(), copybookName, normalizedLib);
+      if (res != null) {
+        return res;
+      }
+    } else if (includingContext instanceof JarInclude ji) {
+      ResolveResult res =
+          probeJarPrefix(ji.jarPath(), ji.entryDirPrefix(), copybookName, normalizedLib);
       if (res != null) {
         return res;
       }
@@ -154,12 +204,12 @@ public final class CopybookResolver {
     for (Path entry : classpathEntries) {
       if (Files.isDirectory(entry)) {
         Path baseDir = entry.resolve("META-INF").resolve("cblang").resolve("copybooks");
-        ResolveResult res = probeDirectoryWithLibrary(baseDir, copybookName, libraryName);
+        ResolveResult res = probeDirectoryWithLibrary(baseDir, copybookName, normalizedLib);
         if (res != null) {
           return res;
         }
       } else if (Files.isRegularFile(entry)) {
-        ResolveResult res = probeJar(entry, copybookName, libraryName);
+        ResolveResult res = probeJarPrefix(entry, CLASSPATH_PREFIX, copybookName, normalizedLib);
         if (res != null) {
           return res;
         }
@@ -167,6 +217,20 @@ public final class CopybookResolver {
     }
 
     return new NotFound(copybookName, libraryName);
+  }
+
+  private static String normalizeLibraryName(String libraryName) {
+    if (libraryName == null) {
+      return null;
+    }
+    String normalized = libraryName.replace('\\', '/');
+    while (normalized.startsWith("/")) {
+      normalized = normalized.substring(1);
+    }
+    while (normalized.endsWith("/")) {
+      normalized = normalized.substring(0, normalized.length() - 1);
+    }
+    return normalized;
   }
 
   private Path lookupConfigLibrary(String libraryName) {
@@ -204,20 +268,32 @@ public final class CopybookResolver {
   }
 
   private ResolveResult probeDirectoryWithLibrary(
-      Path baseDir, String copybookName, String libraryName) {
+      Path baseDir, String copybookName, String normalizedLib) {
     if (baseDir == null || !Files.isDirectory(baseDir)) {
       return null;
     }
-    if (libraryName != null) {
-      Path libDir = resolveSubdir(baseDir, libraryName);
-      if (libDir != null) {
-        ResolveResult libRes = probeDirectory(libDir, copybookName);
-        if (libRes != null) {
-          return libRes;
-        }
-      }
+    if (normalizedLib != null) {
+      Path libDir = resolveLibraryDir(baseDir, normalizedLib);
+      return libDir != null ? probeDirectory(libDir, copybookName) : null;
     }
     return probeDirectory(baseDir, copybookName);
+  }
+
+  private static Path resolveLibraryDir(Path baseDir, String normalizedLib) {
+    Path target = baseDir;
+    for (String seg : normalizedLib.split("/")) {
+      if (seg.isEmpty() || seg.equals(".")) {
+        continue;
+      }
+      if (seg.equals("..")) {
+        return null;
+      }
+      target = resolveSubdir(target, seg);
+      if (target == null) {
+        return null;
+      }
+    }
+    return target;
   }
 
   private ResolveResult probeDirectory(Path dir, String copybookName) {
@@ -330,31 +406,24 @@ public final class CopybookResolver {
     }
   }
 
-  private ResolveResult probeJar(Path jarPath, String copybookName, String libraryName) {
+  private ResolveResult probeJarPrefix(
+      Path jarPath, String basePrefix, String copybookName, String normalizedLib) {
     String normalized = copybookName.replace('\\', '/');
     while (normalized.startsWith("/")) {
       normalized = normalized.substring(1);
     }
+    if (normalized.isEmpty()) {
+      return null;
+    }
     List<String> candidates = candidateNames(normalized);
 
     try (JarFile jar = new JarFile(jarPath.toFile())) {
-      if (libraryName != null) {
-        String normalizedLib = libraryName.replace('\\', '/');
-        while (normalizedLib.startsWith("/")) {
-          normalizedLib = normalizedLib.substring(1);
-        }
-        while (normalizedLib.endsWith("/")) {
-          normalizedLib = normalizedLib.substring(0, normalizedLib.length() - 1);
-        }
-        if (!normalizedLib.isEmpty()) {
-          String libPrefix = CLASSPATH_PREFIX + normalizedLib + "/";
-          JarEntry matched = findJarEntry(jar, libPrefix, candidates);
-          if (matched != null) {
-            return readJarCopybook(jarPath, jar, matched);
-          }
-        }
+      if (normalizedLib != null) {
+        String libPrefix = basePrefix + normalizedLib + "/";
+        JarEntry matched = findJarEntry(jar, libPrefix, candidates);
+        return matched != null ? readJarCopybook(jarPath, jar, matched) : null;
       }
-      JarEntry matched = findJarEntry(jar, CLASSPATH_PREFIX, candidates);
+      JarEntry matched = findJarEntry(jar, basePrefix, candidates);
       if (matched != null) {
         return readJarCopybook(jarPath, jar, matched);
       }
@@ -410,8 +479,13 @@ public final class CopybookResolver {
               .onUnmappableCharacter(CodingErrorAction.REPORT);
       String content = decoder.decode(ByteBuffer.wrap(bytes)).toString();
       content = stripBom(content);
-      String canonicalKey = "jar:" + jarPath.toRealPath().toUri() + "!/" + entry.getName();
-      return new Found(new ResolvedCopybook(canonicalKey, displayName, content, null));
+      String entryName = entry.getName();
+      int slash = entryName.lastIndexOf('/');
+      String entryDirPrefix = slash >= 0 ? entryName.substring(0, slash + 1) : "";
+      String canonicalKey = "jar:" + jarPath.toRealPath().toUri() + "!/" + entryName;
+      return new Found(
+          new ResolvedCopybook(
+              canonicalKey, displayName, content, null, new JarInclude(jarPath, entryDirPrefix)));
     } catch (CharacterCodingException e) {
       return new ReadError(displayName, "copybook is not valid UTF-8");
     } catch (IOException e) {

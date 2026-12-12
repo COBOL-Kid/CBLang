@@ -72,6 +72,10 @@ public final class NamingUtil {
   private static final Set<String> RESERVED_CLASS_MEMBERS =
       Set.of("run", "main", "args", "getReturnCode");
 
+  // Package root identifiers imported or qualified in generated classes that fields must not
+  // shadow.
+  private static final Set<String> RESERVED_ROOT_PACKAGES = Set.of("java", "javax", "dev");
+
   // java.lang.Object methods that generated private procedure methods must not clash with.
   private static final Set<String> OBJECT_METHODS =
       Set.of(
@@ -115,7 +119,18 @@ public final class NamingUtil {
           "Files",
           "Path",
           "RandomAccessFile",
-          "StandardOpenOption");
+          "StandardOpenOption",
+          "Throwable",
+          "Exception",
+          "RuntimeException",
+          "Error",
+          "SuppressWarnings",
+          "Override",
+          "Boolean",
+          "Byte",
+          "Short",
+          "CharSequence",
+          "Class");
 
   // cblang-runtime types imported unqualified in generated classes that PROGRAM-ID must not shadow.
   private static final Set<String> RUNTIME_SHADOWED_TYPES =
@@ -124,8 +139,10 @@ public final class NamingUtil {
           "CblData",
           "CblCodec",
           "CblConsole",
+          "CblControlFlowSignal",
           "CblStopRun",
           "CblExitSection",
+          "CblAdvancing",
           "CblFile",
           "CblFileSpec",
           "CblOpenMode",
@@ -178,10 +195,21 @@ public final class NamingUtil {
   }
 
   public static String resolveUniqueFieldName(String cobolName, Set<String> usedFieldNames) {
+    return resolveUniqueFieldName(cobolName, usedFieldNames, Set.of());
+  }
+
+  public static String resolveUniqueFieldName(
+      String cobolName, Set<String> usedFieldNames, Set<String> extraReservedNames) {
     Objects.requireNonNull(cobolName, "cobolName");
     Objects.requireNonNull(usedFieldNames, "usedFieldNames");
+    Objects.requireNonNull(extraReservedNames, "extraReservedNames");
     String base = toCamelCaseFieldName(cobolName);
-    if (!usedFieldNames.contains(base)) {
+    if (extraReservedNames.contains(base)) {
+      base = base + "_";
+    }
+    if (!usedFieldNames.contains(base)
+        && !isReservedFieldName(base)
+        && !extraReservedNames.contains(base)) {
       return base;
     }
     // Avoid double underscores when base already ends with '_' (e.g., class_ -> class_2).
@@ -189,7 +217,9 @@ public final class NamingUtil {
     int suffix = 2;
     while (true) {
       String candidate = prefix + suffix;
-      if (!usedFieldNames.contains(candidate) && !isReservedFieldName(candidate)) {
+      if (!usedFieldNames.contains(candidate)
+          && !isReservedFieldName(candidate)
+          && !extraReservedNames.contains(candidate)) {
         return candidate;
       }
       suffix++;
@@ -273,6 +303,7 @@ public final class NamingUtil {
   private static boolean isReservedFieldName(String candidate) {
     return JAVA_KEYWORDS_AND_RESTRICTED.contains(candidate)
         || RESERVED_CLASS_MEMBERS.contains(candidate)
+        || RESERVED_ROOT_PACKAGES.contains(candidate)
         || candidate.startsWith("_cbl")
         || candidate.startsWith("_buf_");
   }

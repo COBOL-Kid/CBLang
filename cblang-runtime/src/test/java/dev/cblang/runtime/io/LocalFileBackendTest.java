@@ -430,4 +430,181 @@ class LocalFileBackendTest {
     assertEquals("46", rel.readPrevious());
     assertEquals("00", rel.close());
   }
+
+  @Test
+  void ksdsJournalReplayCompactionAndDuplicateAltFifoAcrossRewrite() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path idxFile = tempDir.resolve("ksds-journal.idx");
+    byte[] buf = new byte[16];
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("REC-ID", 0, 4, false);
+    CblFileSpec.KeySpec deptKey = new CblFileSpec.KeySpec("REC-DEPT", 4, 2, true);
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            16,
+            0,
+            0,
+            pk,
+            List.of(deptKey));
+
+    CblFile seed = new CblFile(ctx, spec, buf);
+    assertEquals("00", seed.open(CblOpenMode.OUTPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 16, "0100D1ALPHA     ");
+    assertEquals("00", seed.write(16));
+    CblCodec.putAlpha(buf, 0, 16, "0200D1BETA      ");
+    assertEquals("02", seed.write(16));
+    CblCodec.putAlpha(buf, 0, 16, "0300D2GAMMA     ");
+    assertEquals("00", seed.write(16));
+    assertEquals("00", seed.close());
+
+    // Mutate in IO without closing first so uncompacted journal frames are on disk.
+    CblFile live = new CblFile(ctx, spec, buf);
+    assertEquals("00", live.open(CblOpenMode.IO, idxFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 16, "0400D1DELTA     ");
+    assertEquals("02", live.write(16));
+    CblCodec.putAlpha(buf, 0, 16, "0300D1GAMMA2    ");
+    assertEquals("02", live.rewrite(16));
+    // Rewriting 0200 with unchanged alt key D1 must keep its earlier FIFO sequence before
+    // 0400/0300.
+    CblCodec.putAlpha(buf, 0, 16, "0200D1BETA2     ");
+    assertEquals("02", live.rewrite(16));
+    CblCodec.putAlpha(buf, 0, 16, "0100            ");
+    assertEquals("00", live.delete());
+    long journaledSize = Files.size(idxFile);
+
+    // Simulate crash recovery before close by opening a fresh handle in INPUT and replaying
+    // journal.
+    byte[] replayBuf = new byte[16];
+    CblFile replay = new CblFile(ctx, spec, replayBuf);
+    assertEquals("00", replay.open(CblOpenMode.INPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(replayBuf, 0, 4, "0100");
+    assertEquals("23", replay.readByKey(null));
+    CblCodec.putAlpha(replayBuf, 4, 2, "D1");
+    assertEquals("02", replay.readByKey("REC-DEPT"));
+    assertEquals("0200D1BETA2     ", CblCodec.getAlpha(replayBuf, 0, 16));
+    assertEquals("02", replay.read());
+    assertEquals("0400D1DELTA     ", CblCodec.getAlpha(replayBuf, 0, 16));
+    assertEquals("00", replay.read());
+    assertEquals("0300D1GAMMA2    ", CblCodec.getAlpha(replayBuf, 0, 16));
+    assertEquals("10", replay.read());
+    assertEquals("00", replay.close());
+
+    // Clean close compacts the v2 journal while preserving compacted order across subsequent open.
+    assertEquals("00", live.close());
+    long compactedSize = Files.size(idxFile);
+    assertTrue(
+        compactedSize < journaledSize,
+        () ->
+            "Expected compacted size < journaled size: " + compactedSize + " vs " + journaledSize);
+
+    CblFile reopened = new CblFile(ctx, spec, replayBuf);
+    assertEquals("00", reopened.open(CblOpenMode.INPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(replayBuf, 4, 2, "D1");
+    assertEquals("02", reopened.readByKey("REC-DEPT"));
+    assertEquals("0200D1BETA2     ", CblCodec.getAlpha(replayBuf, 0, 16));
+    assertEquals("02", reopened.read());
+    assertEquals("0400D1DELTA     ", CblCodec.getAlpha(replayBuf, 0, 16));
+    assertEquals("00", reopened.read());
+    assertEquals("0300D1GAMMA2    ", CblCodec.getAlpha(replayBuf, 0, 16));
+    assertEquals("00", reopened.close());
+  }
+
+  @Test
+  void layoutConflict39ShorterRecordPaddingExtend35AndLineSeqAdvancingZero() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+
+    // KSDS & RRDS status "39" on conflicting fixed record length / key layout.
+    Path idxFile = tempDir.resolve("layout-check.idx");
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("REC-ID", 0, 4, false);
+    CblFileSpec origIdxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.RANDOM,
+            false,
+            12,
+            0,
+            0,
+            pk,
+            List.of());
+    CblFile fIdx = new CblFile(ctx, origIdxSpec, new byte[12]);
+    assertEquals("00", fIdx.open(CblOpenMode.OUTPUT, idxFile.toString(), false));
+    assertEquals("00", fIdx.close());
+
+    CblFileSpec mismatchIdxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.RANDOM,
+            false,
+            20,
+            0,
+            0,
+            pk,
+            List.of());
+    assertEquals(
+        "39",
+        new CblFile(ctx, mismatchIdxSpec, new byte[20])
+            .open(CblOpenMode.INPUT, idxFile.toString(), false));
+
+    Path relFile = tempDir.resolve("layout-check.rrds");
+    CblFileSpec origRel =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            8,
+            0,
+            0,
+            null,
+            List.of());
+    CblFile fRel = new CblFile(ctx, origRel, new byte[8]);
+    assertEquals("00", fRel.open(CblOpenMode.OUTPUT, relFile.toString(), false));
+    assertEquals("00", fRel.close());
+    CblFileSpec mismatchRel =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            12,
+            0,
+            0,
+            null,
+            List.of());
+    assertEquals(
+        "39",
+        new CblFile(ctx, mismatchRel, new byte[12])
+            .open(CblOpenMode.IO, relFile.toString(), false));
+
+    // Multi-01 shorter fixed SEQUENTIAL write pads remaining bytes with 0x20 spaces.
+    Path seqFile = tempDir.resolve("short-write.dat");
+    byte[] seqBuf = "ABCDZZZZZZ".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+    CblFile fSeq = new CblFile(ctx, CblFileSpec.sequential(10), seqBuf);
+    assertEquals("00", fSeq.open(CblOpenMode.OUTPUT, seqFile.toString(), false));
+    assertEquals("00", fSeq.write(4));
+    assertEquals("00", fSeq.close());
+    assertEquals(
+        "ABCD      ", Files.readString(seqFile, java.nio.charset.StandardCharsets.ISO_8859_1));
+
+    // OPEN EXTEND returns "35" on missing non-OPTIONAL file and does not create it.
+    Path missingExtend = tempDir.resolve("missing-extend.dat");
+    assertEquals(
+        "35",
+        new CblFile(ctx, CblFileSpec.sequential(8), new byte[8])
+            .open(CblOpenMode.EXTEND, missingExtend.toString(), false));
+    assertFalse(Files.exists(missingExtend));
+
+    // LINE SEQUENTIAL AFTER ADVANCING 0 LINES emits '\r' overprint marker.
+    Path lsFile = tempDir.resolve("overprint.txt");
+    byte[] lsBuf = new byte[10];
+    CblFile fLs = new CblFile(ctx, CblFileSpec.lineSequential(10), lsBuf);
+    assertEquals("00", fLs.open(CblOpenMode.OUTPUT, lsFile.toString(), false));
+    CblCodec.putAlpha(lsBuf, 0, 10, "FIRST");
+    assertEquals("00", fLs.write(10, CblAdvancing.NONE, 1));
+    CblCodec.putAlpha(lsBuf, 0, 10, "OVER");
+    assertEquals("00", fLs.write(10, CblAdvancing.AFTER_LINES, 0));
+    assertEquals("00", fLs.close());
+    assertEquals(
+        "FIRST\rOVER\n", Files.readString(lsFile, java.nio.charset.StandardCharsets.ISO_8859_1));
+  }
 }

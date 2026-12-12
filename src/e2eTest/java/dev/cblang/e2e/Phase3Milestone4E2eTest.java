@@ -10,9 +10,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+@Tag("tier1")
+@Tag("phase3")
 class Phase3Milestone4E2eTest {
 
   private static Path buildHelperJar(Path workDir, String jarName, Map<String, String> sources)

@@ -223,4 +223,128 @@ class CopybookExpanderTest {
   private static void writeFile(Path path, String content) throws IOException {
     Files.writeString(path, content, StandardCharsets.UTF_8);
   }
+
+  @Test
+  void handlesPseudoTextThreeEqualsGreaterEqualsRefModColonUnaryMinusAndPartialWordBoundaries(
+      @TempDir Path tempDir) throws IOException {
+    Path mod = tempDir.resolve("MOD.cpy");
+    writeFile(
+        mod,
+        """
+               01 :TAG:-BUF PIC X(10) VALUE "ABCDEFGHIJ".
+               01 :TAG:-OUT PIC X(5) VALUE SPACES.
+               01 :TAG:-N   PIC S9(3) VALUE 10.
+               01 :TAG:-NEG PIC S9(3) VALUE 0.
+               01 :TAG:-VAL PIC X(3) VALUE "AAA".
+        """);
+
+    DiagnosticBag diag = new DiagnosticBag();
+    String cobol =
+        """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. EXP-EDGE.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               COPY MOD REPLACING ==:TAG:-== BY ==SRC-==.
+               01 POS PIC 9 VALUE 2.
+               01 LEN PIC 9 VALUE 4.
+               01 X-IN PIC X(3) VALUE "OK".
+               01 MY-IN-X PIC X(3) VALUE "MID".
+               01 IN PIC X(3) VALUE "SOL".
+               PROCEDURE DIVISION.
+                   REPLACE ==:A:== BY ===X===
+                           ==:GT:== BY ==>==
+                           ==-IN== BY ==-OUT==.
+                   MOVE SRC-BUF(POS:LEN) TO SRC-OUT.
+                   MOVE "Y" TO X-IN.
+                   COMPUTE SRC-NEG = -SRC-N.
+                   DISPLAY SRC-OUT "|" SRC-NEG "|" X-IN "|" MY-IN-X "|" IN.
+                   DISPLAY ":A:" ":GT:".
+                   REPLACE OFF.
+                   REPLACE ==:OP:== BY ==>==
+                           ==:PAD:== BY ===Z===.
+                   DISPLAY ":OP:" ":PAD:".
+                   STOP RUN.
+        """;
+    // Also verify === and ==>== directly inside pseudo-text replacement targets.
+    String directPseudo =
+        """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PSEUDO-OPS.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 A PIC 9 VALUE 5.
+               01 B PIC 9 VALUE 3.
+               01 FLAG PIC X VALUE "N".
+               01 X PIC X(3) VALUE SPACES.
+               01 Y PIC X(3) VALUE SPACES.
+               PROCEDURE DIVISION.
+                   REPLACE ==GT-OP== BY ==>==
+                           ==EQ-TAIL== BY ==A=B===.
+                   IF A GT-OP B
+                       MOVE "Y" TO FLAG
+                   END-IF.
+                   MOVE "X=" TO X.
+                   REPLACE ==EQ-CHECK== BY =====.
+                   IF "A" EQ-CHECK "A"
+                       DISPLAY FLAG
+                   END-IF.
+                   STOP RUN.
+        """;
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(tempDir), Map.of(), List.of(), k -> null, List.of());
+
+    PreprocessedSource res =
+        CopybookExpander.expand("exp-edge.cbl", cobol, SourceFormat.FIXED, null, resolver, diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.errors());
+    String text = res.text();
+    assertTrue(text.contains("SRC-BUF(POS:LEN)"), text);
+    assertTrue(text.contains("COMPUTE SRC-NEG = -SRC-N."), text);
+    assertTrue(text.contains("MOVE \"Y\" TO X-OUT."), text);
+    assertTrue(text.contains("MY-IN-X"), text);
+    assertTrue(text.contains("\"|\" IN."), text);
+
+    // Ensure expanded source parses and analyzes cleanly (Wait: X-OUT replaces X-IN declaration).
+    String analyzableCobol =
+        """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. EXP-PARSE.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               COPY MOD REPLACING ==:TAG:-== BY ==SRC-==.
+               01 POS PIC 9 VALUE 2.
+               01 LEN PIC 9 VALUE 4.
+               REPLACE ==-IN== BY ==-OUT==.
+               01 X-IN PIC X(3) VALUE "OK".
+               01 MY-IN-X PIC X(3) VALUE "MID".
+               01 IN-FLAG PIC X(3) VALUE "SOL".
+               PROCEDURE DIVISION.
+                   MOVE SRC-BUF(POS:LEN) TO SRC-OUT.
+                   MOVE "Y" TO X-IN.
+                   COMPUTE SRC-NEG = -SRC-N.
+                   DISPLAY SRC-OUT "|" SRC-NEG "|" X-IN "|" MY-IN-X "|" IN-FLAG.
+                   STOP RUN.
+        """;
+    DiagnosticBag parseDiag = new DiagnosticBag();
+    PreprocessedSource analyzable =
+        CopybookExpander.expand(
+            "exp-parse.cbl", analyzableCobol, SourceFormat.FIXED, null, resolver, parseDiag);
+    assertFalse(parseDiag.hasErrors(), () -> "Unexpected expand errors: " + parseDiag.errors());
+    assertTrue(analyzable.text().contains("01 X-OUT PIC X(3)"), analyzable.text());
+    assertTrue(analyzable.text().contains("01 MY-IN-X PIC X(3)"), analyzable.text());
+    assertTrue(analyzable.text().contains("01 IN-FLAG PIC X(3)"), analyzable.text());
+    var tokens = Lexer.tokenize(analyzable, parseDiag);
+    var ast = Parser.parse(tokens, parseDiag);
+    SemanticAnalyzer.analyze(ast, parseDiag);
+    assertFalse(parseDiag.hasErrors(), () -> "Unexpected semantic errors: " + parseDiag.errors());
+
+    DiagnosticBag pseudoDiag = new DiagnosticBag();
+    PreprocessedSource pseudoRes =
+        CopybookExpander.expand(
+            "pseudo-ops.cbl", directPseudo, SourceFormat.FIXED, null, resolver, pseudoDiag);
+    assertFalse(pseudoDiag.hasErrors(), () -> "Unexpected pseudo errors: " + pseudoDiag.errors());
+    assertTrue(pseudoRes.text().contains("IF A > B"), pseudoRes.text());
+    assertTrue(pseudoRes.text().contains("IF \"A\" = \"A\""), pseudoRes.text());
+  }
 }

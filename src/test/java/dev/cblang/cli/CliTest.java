@@ -189,7 +189,6 @@ class CliTest {
             new String[] {"build", null},
             new String[] {"BUILD", "a.cbl"},
             new String[] {"compile", "a.cbl"},
-            new String[] {"-h"},
             new String[] {"build"},
             new String[] {"run"},
             new String[] {"build", "-o", "out"},

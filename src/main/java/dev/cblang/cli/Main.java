@@ -74,9 +74,14 @@ public final class Main {
       return EXIT_ERROR;
     }
 
+    if (options.command() == CliOptions.Command.HELP) {
+      out.println(CliOptions.usage());
+      return EXIT_OK;
+    }
+
     if (options.command() == CliOptions.Command.CLASSPATH) {
       try {
-        out.println(RuntimeClasspath.runtimeEntry().toAbsolutePath().normalize());
+        out.println(RuntimeClasspath.runtimeJar().toAbsolutePath().normalize());
         return EXIT_OK;
       } catch (IllegalStateException e) {
         err.println("error: " + e.getMessage());
@@ -87,6 +92,7 @@ public final class Main {
     // Discover and load cblang.toml (CWD only unless --config / --no-config is set).
     CblangConfig config;
     boolean configLoaded = false;
+    Path loadedConfigPath = null;
     if (options.noConfig()) {
       config = CblangConfig.defaults();
     } else if (options.configFile() != null) {
@@ -101,7 +107,12 @@ public final class Main {
       }
       try {
         config = CblangConfig.load(cfgPath);
+        loadedConfigPath = cfgPath;
         configLoaded = true;
+        Path cfgParent = cfgPath.normalize().getParent();
+        if (cfgParent != null) {
+          config = config.resolveRelativePaths(cfgParent);
+        }
       } catch (TomlParseException e) {
         err.println("error: failed to parse config file '" + cfgPath + "': " + e.getMessage());
         return EXIT_ERROR;
@@ -114,6 +125,7 @@ public final class Main {
       if (Files.isRegularFile(cwdConfig)) {
         try {
           config = CblangConfig.load(cwdConfig);
+          loadedConfigPath = cwdConfig;
           configLoaded = true;
         } catch (TomlParseException e) {
           err.println("error: failed to parse './cblang.toml': " + e.getMessage());
@@ -199,7 +211,11 @@ public final class Main {
       if (!options.sourceFiles().isEmpty()) {
         sourceFiles = options.sourceFiles();
       } else if (!config.project().sources().isEmpty()) {
-        sourceFiles = config.project().sources();
+        String entry = config.project().entrypoint();
+        sourceFiles =
+            (entry != null && !entry.isBlank())
+                ? deduplicateSources(config.project().sources(), entry)
+                : config.project().sources();
       } else if (config.project().entrypoint() != null
           && !config.project().entrypoint().isBlank()) {
         sourceFiles = List.of(config.project().entrypoint());
@@ -292,7 +308,13 @@ public final class Main {
       }
 
       return executeBuild(
-          options, generatedUnits, effectiveOutputDir, mainClass, extraClasspath, err);
+          options,
+          generatedUnits,
+          effectiveOutputDir,
+          mainClass,
+          extraClasspath,
+          loadedConfigPath,
+          err);
     }
 
     String entryClassName;
@@ -476,7 +498,7 @@ public final class Main {
 
     AnalyzedProgram analyzed = null;
     if (!diagnostics.hasErrors()) {
-      analyzed = SemanticAnalyzer.analyze(ast, diagnostics, extraClasspath);
+      analyzed = SemanticAnalyzer.analyze(ast, diagnostics, extraClasspath, packageName);
     }
 
     diagnostics.printTo(err);
@@ -493,6 +515,7 @@ public final class Main {
       Path outputDir,
       String mainClass,
       List<Path> extraClasspath,
+      Path loadedConfigPath,
       PrintStream err) {
     if (options.compile()) {
       CompileResult compileResult =
@@ -513,6 +536,10 @@ public final class Main {
     }
 
     if (options.jarFile() != null) {
+      if (generatedUnits.size() > 1 && mainClass == null) {
+        err.println(
+            "warning: multiple source files packaged into JAR without project.entrypoint; omitting Main-Class from MANIFEST.MF");
+      }
       Path normalizedJar = options.jarFile().toAbsolutePath().normalize();
       Path jarParent = normalizedJar.getParent();
       Path runtimeTargetDir =
@@ -523,12 +550,7 @@ public final class Main {
       if (jarParent != null && runtimeTargetDir != null) {
         Path runtimeJarTarget = runtimeTargetDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
         try {
-          runtimeCpEntry =
-              jarParent
-                  .relativize(runtimeJarTarget)
-                  .toString()
-                  .replace('\\', '/')
-                  .replace(" ", "%20");
+          runtimeCpEntry = encodeRelativeClassPathUri(jarParent.relativize(runtimeJarTarget));
         } catch (IllegalArgumentException ignored) {
           runtimeCpEntry = JarPackager.DEFAULT_RUNTIME_CLASS_PATH;
         }
@@ -540,13 +562,12 @@ public final class Main {
         String formatted;
         if (jarParent != null) {
           try {
-            formatted =
-                jarParent.relativize(absEntry).toString().replace('\\', '/').replace(" ", "%20");
+            formatted = encodeRelativeClassPathUri(jarParent.relativize(absEntry));
           } catch (IllegalArgumentException ignored) {
-            formatted = absEntry.toUri().toString();
+            formatted = absEntry.toUri().toASCIIString();
           }
         } else {
-          formatted = absEntry.toUri().toString();
+          formatted = absEntry.toUri().toASCIIString();
         }
         if (formatted.isEmpty()) {
           formatted = "./";
@@ -573,7 +594,8 @@ public final class Main {
           }
           return EXIT_ERROR;
         }
-        JarPackager.packageJar(tempDir, options.jarFile(), mainClass, jarClassPath);
+        JarPackager.packageJar(
+            tempDir, options.jarFile(), mainClass, jarClassPath, loadedConfigPath);
       } catch (IOException e) {
         err.println(
             "error: failed to create JAR '" + options.jarFile() + "': " + describeIoError(e));
@@ -677,6 +699,43 @@ public final class Main {
       return EXIT_ERROR;
     } finally {
       TempDirectories.deleteRecursively(tempDir);
+    }
+  }
+
+  private static String encodeRelativeClassPathUri(Path relPath) {
+    StringBuilder sb = new StringBuilder();
+    int count = relPath.getNameCount();
+    for (int i = 0; i < count; i++) {
+      if (i > 0) {
+        sb.append('/');
+      }
+      String seg = relPath.getName(i).toString();
+      if (seg.equals(".") || seg.equals("..")) {
+        sb.append(seg);
+      } else {
+        appendPercentEncodedSegment(sb, seg);
+      }
+    }
+    return sb.toString();
+  }
+
+  private static void appendPercentEncodedSegment(StringBuilder sb, String segment) {
+    byte[] bytes = segment.getBytes(StandardCharsets.UTF_8);
+    for (byte b : bytes) {
+      int c = b & 0xFF;
+      if ((c >= 'A' && c <= 'Z')
+          || (c >= 'a' && c <= 'z')
+          || (c >= '0' && c <= '9')
+          || c == '-'
+          || c == '.'
+          || c == '_'
+          || c == '~') {
+        sb.append((char) c);
+      } else {
+        sb.append('%');
+        sb.append(Character.toUpperCase(Character.forDigit((c >>> 4) & 0xF, 16)));
+        sb.append(Character.toUpperCase(Character.forDigit(c & 0xF, 16)));
+      }
     }
   }
 

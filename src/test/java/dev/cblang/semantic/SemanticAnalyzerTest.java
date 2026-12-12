@@ -1508,4 +1508,124 @@ class SemanticAnalyzerTest {
     assertTrue(
         hasErrorContaining(bag, "AT END on READ is not valid for random READ; use INVALID KEY"));
   }
+
+  @Test
+  void rejectsAmbiguousNestedOccursAndObjectRefOccursKeys(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path tmp) {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OCC-KEYS-BAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 TABLES-GRP.
+           05 T-AMBIG OCCURS 3 TIMES ASCENDING KEY IS K-DUP.
+              10 G1.
+                 15 K-DUP PIC 9(2).
+              10 G2.
+                 15 K-DUP PIC 9(2).
+           05 T-NEST OCCURS 3 TIMES ASCENDING KEY IS K-SUB.
+              10 INNER-T OCCURS 2 TIMES.
+                 15 K-SUB PIC 9(2).
+           05 T-OBJ OCCURS 3 TIMES ASCENDING KEY IS K-OBJ.
+              10 K-OBJ USAGE OBJECT REFERENCE JSTR.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    var pre =
+        dev.cblang.frontend.SourcePreprocessor.preprocess(
+            "occ.cbl", cobol, dev.cblang.frontend.SourceFormat.FREE, bag);
+    var ast = dev.cblang.parser.Parser.parse(dev.cblang.frontend.Lexer.tokenize(pre, bag), bag);
+    SemanticAnalyzer.analyze(ast, bag, List.of(), "");
+    assertTrue(
+        hasErrorContaining(bag, "OCCURS KEY 'K-DUP' is ambiguous within table 'T-AMBIG'"),
+        () -> bag.all().toString());
+    assertTrue(
+        hasErrorContaining(
+            bag,
+            "OCCURS KEY 'K-SUB' cannot be subordinate to a nested OCCURS within table 'T-NEST'"),
+        () -> bag.all().toString());
+    assertTrue(
+        hasErrorContaining(
+            bag,
+            "USAGE OBJECT REFERENCE item 'K-OBJ' must be a level 01 or 77 item in WORKING-STORAGE"),
+        () -> bag.all().toString());
+    assertTrue(
+        hasErrorContaining(
+            bag, "OCCURS KEY 'K-OBJ' must be the table item 'T-OBJ' or a subordinate item"),
+        () -> bag.all().toString());
+  }
+
+  @Test
+  void rejectsReferenceModifiedGroupsInCorrespondingStatements() {
+    DiagnosticBag bag = new DiagnosticBag();
+    String ws =
+        fixedLines(
+            areaA("01 GRP-A."),
+            areaB("05 VAL-X PIC 9(3) VALUE 1."),
+            areaA("01 GRP-B."),
+            areaB("05 VAL-X PIC 9(3) VALUE 2."));
+    String proc =
+        fixedLines(
+            areaB("MOVE CORRESPONDING GRP-A(1:2) TO GRP-B."),
+            areaB("ADD CORRESPONDING GRP-A TO GRP-B(1:2)."),
+            areaB("SUBTRACT CORRESPONDING GRP-A(1:2) FROM GRP-B."),
+            areaB("STOP RUN."));
+    analyzeWithWs("CORR-REFMOD", ws, proc, bag);
+    assertTrue(
+        hasErrorContaining(bag, "MOVE CORRESPONDING operand cannot be reference-modified"),
+        () -> bag.all().toString());
+    assertTrue(
+        hasErrorContaining(bag, "ADD CORRESPONDING operand cannot be reference-modified"),
+        () -> bag.all().toString());
+    assertTrue(
+        hasErrorContaining(bag, "SUBTRACT CORRESPONDING operand cannot be reference-modified"),
+        () -> bag.all().toString());
+  }
+
+  @Test
+  void rejectsUnnamedPackageRepositoryClassWhenCompilingWithTargetPackage(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path cpDir) throws java.io.IOException {
+    java.nio.file.Path javaSrc = cpDir.resolve("DefaultPkgBox.java");
+    java.nio.file.Files.writeString(
+        javaSrc,
+        "public class DefaultPkgBox { public static int value() { return 7; } }\n",
+        java.nio.charset.StandardCharsets.UTF_8);
+    javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+    int rc = compiler.run(null, null, null, "-d", cpDir.toString(), javaSrc.toString());
+    assertEquals(0, rc);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNNAMED-DEP.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS DPBOX IS "DefaultPkgBox".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-V PIC S9(9) VALUE 0.
+        PROCEDURE DIVISION.
+            INVOKE DPBOX "value" RETURNING WS-V.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    var pre =
+        dev.cblang.frontend.SourcePreprocessor.preprocess(
+            "dep.cbl", cobol, dev.cblang.frontend.SourceFormat.FREE, bag);
+    var ast = dev.cblang.parser.Parser.parse(dev.cblang.frontend.Lexer.tokenize(pre, bag), bag);
+    SemanticAnalyzer.analyze(ast, bag, List.of(cpDir), "com.example");
+    assertTrue(
+        hasErrorContaining(
+            bag,
+            "Cannot reference unnamed-package class 'DefaultPkgBox' when compiling into package"
+                + " 'com.example'"),
+        () -> bag.all().toString());
+  }
 }

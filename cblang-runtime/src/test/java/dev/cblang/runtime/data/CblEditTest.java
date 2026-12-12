@@ -65,4 +65,15 @@ class CblEditTest {
     assertEquals(new BigDecimal("7.50"), CblEdit.deeditNumeric("*****7.50", "**,**9.99"));
     assertEquals(BigDecimal.ZERO, CblEdit.deeditNumeric("          ", "$ZZ,ZZ9.99"));
   }
+
+  @Test
+  void simpleInsertionAdjacentToFloatingAndSuppression() {
+    assertEquals("  $005", CblEdit.formatNumericEdited(5L, "$$$099", false));
+    assertEquals("  $000", CblEdit.formatNumericEdited(0L, "$$$099", false));
+    assertEquals("      ", CblEdit.formatNumericEdited(0L, "$$$099", true));
+    assertEquals("***5", CblEdit.formatNumericEdited(5L, "0***", false));
+    assertEquals("0125", CblEdit.formatNumericEdited(125L, "0***", false));
+    assertEquals("   /05", CblEdit.formatNumericEdited(5L, "ZZZ/99", false));
+    assertEquals("123/45", CblEdit.formatNumericEdited(12345L, "ZZZ/99", false));
+  }
 }

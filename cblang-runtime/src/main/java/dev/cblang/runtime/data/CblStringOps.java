@@ -228,6 +228,7 @@ public final class CblStringOps {
     int[] winStart = new int[n];
     int[] winEnd = new int[n];
     boolean[] leadingActive = new boolean[n];
+    boolean[] firstUsed = new boolean[n];
     for (int r = 0; r < n; r++) {
       int[] bounds = resolveInspectWindow(target, beforeDelims[r], afterDelims[r]);
       winStart[r] = bounds[0];
@@ -261,8 +262,14 @@ public final class CblStringOps {
         if (mode == MODE_LEADING && !leadingActive[r]) {
           continue;
         }
-        if ((mode == MODE_ALL || mode == MODE_LEADING)
+        if (mode == MODE_FIRST && firstUsed[r]) {
+          continue;
+        }
+        if ((mode == MODE_ALL || mode == MODE_LEADING || mode == MODE_FIRST)
             && target.regionMatches(pos, pat, 0, patLen)) {
+          if (mode == MODE_FIRST) {
+            firstUsed[r] = true;
+          }
           matchedRule = r;
           matchLen = patLen;
           break;
@@ -271,7 +278,7 @@ public final class CblStringOps {
       if (matchedRule >= 0) {
         counts[matchedRule]++;
         for (int k = 0; k < n; k++) {
-          if (k != matchedRule && leadingActive[k] && pos >= winStart[k]) {
+          if (k != matchedRule && leadingActive[k] && pos + matchLen > winStart[k]) {
             leadingActive[k] = false;
           }
         }
@@ -379,7 +386,7 @@ public final class CblStringOps {
       }
       if (matchedRule >= 0) {
         for (int k = 0; k < n; k++) {
-          if (k != matchedRule && leadingActive[k] && pos >= winStart[k]) {
+          if (k != matchedRule && leadingActive[k] && pos + matchLen > winStart[k]) {
             leadingActive[k] = false;
           }
         }

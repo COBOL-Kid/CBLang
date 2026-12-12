@@ -26,13 +26,21 @@ public final class TomlParser {
   }
 
   public static Map<String, Object> parse(String content) {
+    return parseWithLines(content).root();
+  }
+
+  record ParsedToml(Map<String, Object> root, Map<List<String>, Integer> lines) {}
+
+  static ParsedToml parseWithLines(String content) {
     return new TomlParser(content).parseDocument();
   }
 
   @SuppressWarnings("unchecked")
-  private Map<String, Object> parseDocument() {
+  private ParsedToml parseDocument() {
     Map<String, Object> root = new LinkedHashMap<>();
+    Map<List<String>, Integer> lines = new LinkedHashMap<>();
     Map<String, Object> currentTable = root;
+    List<String> currentTablePath = List.of();
     // Tracks table paths explicitly declared with [header] so duplicate [header] is rejected.
     Map<List<String>, Integer> declaredHeaders = new LinkedHashMap<>();
 
@@ -61,6 +69,8 @@ public final class TomlParser {
         }
         declaredHeaders.put(path, stmtLine);
         currentTable = navigateOrCreateTable(root, path, stmtLine);
+        currentTablePath = List.copyOf(path);
+        recordPathLines(lines, currentTablePath, stmtLine, true);
       } else {
         List<String> keyPath = parseKeyPath();
         skipHorizontalWhitespace();
@@ -69,7 +79,8 @@ public final class TomlParser {
         }
         pos++;
         skipHorizontalWhitespace();
-        Object value = parseValue(stmtLine);
+        List<String> fullPath = appendPath(currentTablePath, keyPath);
+        Object value = parseValue(stmtLine, fullPath, lines);
         expectEndOfLine(stmtLine);
 
         Map<String, Object> target = currentTable;
@@ -82,9 +93,29 @@ public final class TomlParser {
           throw new TomlParseException(stmtLine, "Duplicate key '" + leaf + "'");
         }
         target.put(leaf, value);
+        recordPathLines(lines, fullPath, stmtLine, false);
       }
     }
-    return root;
+    return new ParsedToml(root, lines);
+  }
+
+  private static void recordPathLines(
+      Map<List<String>, Integer> lines, List<String> fullPath, int stmtLine, boolean header) {
+    for (int i = 1; i < fullPath.size(); i++) {
+      lines.putIfAbsent(List.copyOf(fullPath.subList(0, i)), stmtLine);
+    }
+    if (header) {
+      lines.put(fullPath, stmtLine);
+    } else {
+      lines.putIfAbsent(fullPath, stmtLine);
+    }
+  }
+
+  private static List<String> appendPath(List<String> prefix, List<String> suffix) {
+    List<String> out = new ArrayList<>(prefix.size() + suffix.size());
+    out.addAll(prefix);
+    out.addAll(suffix);
+    return List.copyOf(out);
   }
 
   @SuppressWarnings("unchecked")
@@ -151,7 +182,8 @@ public final class TomlParser {
         || c == '-';
   }
 
-  private Object parseValue(int valueLine) {
+  private Object parseValue(
+      int valueLine, List<String> valuePath, Map<List<String>, Integer> lines) {
     if (pos >= len) {
       throw new TomlParseException(valueLine, "Expected value");
     }
@@ -163,7 +195,7 @@ public final class TomlParser {
       return parseLiteralString();
     }
     if (c == '[') {
-      return parseArray();
+      return parseArray(valuePath, lines);
     }
     if (startsWithKeyword("true")) {
       pos += 4;
@@ -305,7 +337,7 @@ public final class TomlParser {
     }
   }
 
-  private List<Object> parseArray() {
+  private List<Object> parseArray(List<String> arrayPath, Map<List<String>, Integer> lines) {
     int startLine = line;
     pos++; // consume '['
     List<Object> items = new ArrayList<>();
@@ -318,7 +350,10 @@ public final class TomlParser {
         pos++;
         return items;
       }
-      items.add(parseValue(line));
+      int elemLine = line;
+      List<String> elemPath = appendPath(arrayPath, List.of("[" + items.size() + "]"));
+      lines.put(elemPath, elemLine);
+      items.add(parseValue(elemLine, elemPath, lines));
       skipWhitespaceAndCommentsAndNewlines();
       if (pos >= len) {
         throw new TomlParseException(startLine, "Unterminated array");

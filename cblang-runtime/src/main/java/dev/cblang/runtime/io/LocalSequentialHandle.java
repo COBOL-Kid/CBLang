@@ -1,0 +1,207 @@
+package dev.cblang.runtime.io;
+
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.util.Arrays;
+
+/**
+ * Package-private {@link CblFileHandle} for fixed and variable-length binary {@code SEQUENTIAL}.
+ */
+final class LocalSequentialHandle implements CblFileHandle {
+  private final CblFileSpec spec;
+  private final boolean variableLength;
+  private final int recLen;
+  private final CblOpenMode mode;
+  private boolean atEof;
+  private long lastReadPos = -1L;
+  private int lastReadLength = -1;
+  private RandomAccessFile raf;
+
+  LocalSequentialHandle(CblFileSpec spec, CblOpenMode mode, RandomAccessFile raf) {
+    this.spec = spec;
+    this.variableLength = spec.isVariableLength();
+    this.recLen = spec.recordLength();
+    this.mode = mode;
+    this.raf = raf;
+  }
+
+  @Override
+  public String read(byte[] buf) {
+    if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      return "47";
+    }
+    if (atEof) {
+      return "46";
+    }
+    lastReadPos = -1L;
+    try {
+      long pos = raf.getFilePointer();
+      if (variableLength) {
+        long fileLen = raf.length();
+        if (pos >= fileLen) {
+          atEof = true;
+          return "10";
+        }
+        if (fileLen - pos < 4L) {
+          return "30";
+        }
+        int len = raf.readInt();
+        if (len < 0 || pos + 4L + len > fileLen) {
+          return "30";
+        }
+        int toCopy = Math.min(len, buf.length);
+        int total = 0;
+        while (total < toCopy) {
+          int r = raf.read(buf, total, toCopy - total);
+          if (r < 0) {
+            break;
+          }
+          total += r;
+        }
+        if (len > toCopy) {
+          raf.seek(pos + 4L + len);
+        }
+        if (toCopy < buf.length) {
+          Arrays.fill(buf, toCopy, buf.length, (byte) 0x20);
+        }
+        lastReadPos = pos;
+        lastReadLength = len;
+        return (len < spec.minRecordLength() || len > spec.maxRecordLength()) ? "04" : "00";
+      }
+      int total = 0;
+      while (total < recLen) {
+        int r = raf.read(buf, total, recLen - total);
+        if (r < 0) {
+          break;
+        }
+        total += r;
+      }
+      if (total == 0) {
+        atEof = true;
+        return "10";
+      }
+      if (total < recLen) {
+        Arrays.fill(buf, total, recLen, (byte) 0x20);
+      }
+      lastReadPos = pos;
+      lastReadLength = total;
+      return "00";
+    } catch (IOException e) {
+      return "30";
+    }
+  }
+
+  private void writeFixedPadded(byte[] buf, int writeLen) throws IOException {
+    int copyLen = Math.min(Math.max(0, writeLen), Math.min(recLen, buf.length));
+    if (copyLen > 0) {
+      raf.write(buf, 0, copyLen);
+    }
+    if (copyLen < recLen) {
+      byte[] pad = new byte[recLen - copyLen];
+      Arrays.fill(pad, (byte) 0x20);
+      raf.write(pad);
+    }
+  }
+
+  @Override
+  public String write(byte[] buf, int writeLen, CblAdvancing advancing, int lines) {
+    return writeBinary(buf, writeLen);
+  }
+
+  @Override
+  public String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv) {
+    return writeBinary(buf, writeLen);
+  }
+
+  private String writeBinary(byte[] buf, int writeLen) {
+    if (mode != CblOpenMode.OUTPUT && mode != CblOpenMode.EXTEND) {
+      return "48";
+    }
+    lastReadPos = -1L;
+    try {
+      if (variableLength) {
+        if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+          return "44";
+        }
+        raf.writeInt(writeLen);
+        if (writeLen > 0) {
+          raf.write(buf, 0, writeLen);
+        }
+        return "00";
+      }
+      if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+        return "44";
+      }
+      writeFixedPadded(buf, writeLen);
+      return "00";
+    } catch (IOException e) {
+      return "30";
+    }
+  }
+
+  @Override
+  public String rewrite(byte[] buf) {
+    return rewrite(buf, variableLength ? (lastReadLength >= 0 ? lastReadLength : recLen) : recLen);
+  }
+
+  @Override
+  public String rewrite(byte[] buf, int writeLen) {
+    if (mode != CblOpenMode.IO) {
+      return "49";
+    }
+    if (lastReadPos < 0L) {
+      return "43";
+    }
+    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+      return "44";
+    }
+    try {
+      if (variableLength) {
+        if (writeLen != lastReadLength) {
+          return "44";
+        }
+        raf.seek(lastReadPos + 4L);
+        if (writeLen > 0) {
+          raf.write(buf, 0, writeLen);
+        }
+      } else {
+        raf.seek(lastReadPos);
+        writeFixedPadded(buf, writeLen);
+      }
+      lastReadPos = -1L;
+      return "00";
+    } catch (IOException e) {
+      return "30";
+    }
+  }
+
+  @Override
+  public int lastReadLength() {
+    return lastReadLength;
+  }
+
+  @Override
+  public String close() {
+    atEof = false;
+    lastReadPos = -1L;
+    try {
+      if (raf != null) {
+        RandomAccessFile f = raf;
+        raf = null;
+        f.close();
+      }
+      return "00";
+    } catch (IOException e) {
+      return "30";
+    }
+  }
+
+  @Override
+  public void closeQuietly() {
+    atEof = false;
+    lastReadPos = -1L;
+    RandomAccessFile f = raf;
+    raf = null;
+    LocalFileBackend.closeSilently(null, null, f);
+  }
+}

@@ -18,6 +18,7 @@ import org.junit.jupiter.api.io.TempDir;
  * SELECT OPTIONAL}, {@code START}/{@code DELETE}/{@code READ NEXT|PREVIOUS}/{@code INVALID KEY},
  * full 2-char {@code FILE STATUS}, and DD-name resolution order).
  */
+@Tag("tier1")
 @Tag("phase3")
 class Phase3Milestone5E2eTest {
 

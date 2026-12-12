@@ -1,0 +1,2902 @@
+package dev.cblang.codegen;
+
+import dev.cblang.ast.AcceptSource;
+import dev.cblang.ast.AcceptStmt;
+import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.ArithmeticTarget;
+import dev.cblang.ast.ComputeStmt;
+import dev.cblang.ast.DataCategory;
+import dev.cblang.ast.DisplayStmt;
+import dev.cblang.ast.DisplayTarget;
+import dev.cblang.ast.DivideForm;
+import dev.cblang.ast.DivideStmt;
+import dev.cblang.ast.Expr;
+import dev.cblang.ast.FigurativeKind;
+import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FunctionCall;
+import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.InitializeStmt;
+import dev.cblang.ast.Literal;
+import dev.cblang.ast.MoveStmt;
+import dev.cblang.ast.MultiplyStmt;
+import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.Operand;
+import dev.cblang.ast.SetStmt;
+import dev.cblang.ast.Statement;
+import dev.cblang.ast.StringLiteral;
+import dev.cblang.ast.SubtractStmt;
+import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.JavaTypeKind;
+import dev.cblang.semantic.OccursDimension;
+import dev.cblang.semantic.ResolvedConditionName;
+import dev.cblang.semantic.ResolvedDataItem;
+import dev.cblang.semantic.ResolvedIndexName;
+import dev.cblang.semantic.ResolvedRef;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+
+final class MoveArithmeticEmitter {
+  private final JavaCodeGenerator.Emitter em;
+
+  MoveArithmeticEmitter(JavaCodeGenerator.Emitter em) {
+    this.em = em;
+  }
+
+  void emitDisplay(DisplayStmt stmt, int indent) {
+    List<Operand> operands = stmt.operands();
+    if (stmt.target() == DisplayTarget.ENVIRONMENT_NAME) {
+      StringBuilder expr = new StringBuilder();
+      for (int i = 0; i < operands.size(); i++) {
+        if (i > 0) {
+          expr.append(" + ");
+        }
+        expr.append(emitDisplayOperand(operands.get(i)));
+      }
+      em.line(
+          indent,
+          "_cblCtx.console().setEnvironmentName(" + (expr.isEmpty() ? "\"\"" : expr) + ");");
+      return;
+    }
+    boolean isErr = stmt.target() == DisplayTarget.SYSERR;
+    if (operands.isEmpty()) {
+      if (!stmt.noAdvancing()) {
+        em.line(
+            indent, isErr ? "_cblCtx.console().printlnErr();" : "_cblCtx.console().printlnOut();");
+      }
+      return;
+    }
+    String printCall =
+        "_cblCtx.console()."
+            + (isErr
+                ? (stmt.noAdvancing() ? "printErr" : "printlnErr")
+                : (stmt.noAdvancing() ? "printOut" : "printlnOut"));
+    if (operands.size() > JavaCodeGenerator.DISPLAY_STRING_BUILDER_THRESHOLD) {
+      String sb = em.nextTemp();
+      em.line(indent, "StringBuilder " + sb + " = new StringBuilder();");
+      for (Operand op : operands) {
+        em.line(indent, sb + ".append(" + emitDisplayOperand(op) + ");");
+      }
+      em.line(indent, printCall + "(" + sb + ".toString());");
+      return;
+    }
+    StringBuilder expr = new StringBuilder();
+    for (int i = 0; i < operands.size(); i++) {
+      if (i > 0) {
+        expr.append(" + ");
+      }
+      expr.append(emitDisplayOperand(operands.get(i)));
+    }
+    em.line(indent, printCall + "(" + expr + ");");
+  }
+
+  // Always emits an expression of static Java type String so adjacent operands concatenate, never
+  // add.
+  String emitDisplayOperand(Operand op) {
+    return switch (op) {
+      case IdentifierRef ref -> {
+        ResolvedRef resolved = em.resolveRef(ref);
+        if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+          yield "String.valueOf(" + idx.javaFieldName() + ")";
+        }
+        ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
+        String readExpr = em.emitRead(ref);
+        if (ref.hasRefMod()) {
+          yield readExpr;
+        }
+        yield switch (item.javaType()) {
+          case STRING -> readExpr;
+          case INT -> "String.valueOf(" + readExpr + ")";
+          case LONG -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            yield "CblData.fmtLong(" + readExpr + ", " + item.integerDigits() + ")";
+          }
+          case BIG_DECIMAL -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            yield "CblData.fmtDec("
+                + readExpr
+                + ", "
+                + item.integerDigits()
+                + ", "
+                + item.fractionalDigits()
+                + ")";
+          }
+          case FLOAT, DOUBLE, OBJECT_REF -> "String.valueOf(" + readExpr + ")";
+        };
+      }
+      case StringLiteral str -> CodegenHelpers.escapeJavaString(str.value());
+      case NumericLiteral num ->
+          CodegenHelpers.escapeJavaString(CodegenHelpers.formatDisplayNumericLiteral(num.raw()));
+      case FigurativeLiteral fig -> em.emitFigurativeSingleChar(fig);
+      case FunctionCall fn -> em.controlFlowExprEmitter.emitDisplayFunctionCall(fn);
+    };
+  }
+
+  void emitMove(MoveStmt stmt, int indent) {
+    if (stmt.targets().isEmpty()) {
+      throw new IllegalArgumentException("MOVE requires at least one target");
+    }
+    if (stmt.corresponding()) {
+      IdentifierRef srcRef = (IdentifierRef) stmt.source();
+      List<AnalyzedProgram.CorrespondingPair> pairs = em.program.correspondingPairs(stmt);
+      for (AnalyzedProgram.CorrespondingPair pair : pairs) {
+        IdentifierRef dstRef =
+            pair.targetRef() != null ? pair.targetRef() : stmt.targets().getFirst();
+        String srcOff = em.emitOffsetExpr(pair.source(), srcRef.subscripts());
+        String dstOff = em.emitOffsetExpr(pair.target(), dstRef.subscripts());
+        emitMoveFromItem(
+            pair.source(),
+            em.emitReadAtOffset(pair.source(), srcOff),
+            false,
+            pair.target(),
+            dstOff,
+            indent);
+      }
+      return;
+    }
+
+    List<IdentifierRef> targetRefs = stmt.targets();
+    List<ResolvedDataItem> targets = new ArrayList<>(targetRefs.size());
+    boolean anyGroupTarget = false;
+    boolean anyNonGroupTarget = false;
+    for (IdentifierRef ref : targetRefs) {
+      ResolvedDataItem t = em.resolve(ref);
+      targets.add(t);
+      if (t.isGroup()) {
+        anyGroupTarget = true;
+      } else {
+        anyNonGroupTarget = true;
+      }
+    }
+    Operand source = stmt.source();
+    if (source instanceof FunctionCall fn) {
+      boolean fnNumeric = em.controlFlowExprEmitter.isFunctionNumeric(fn);
+      String fnExpr =
+          fnNumeric
+              ? em.controlFlowExprEmitter.emitNumericFunctionAsBigDecimal(fn)
+              : em.controlFlowExprEmitter.emitAlphaFunctionCall(fn);
+      if (targets.size() > 1) {
+        String tmp = em.nextTemp();
+        em.line(indent, (fnNumeric ? "BigDecimal " : "String ") + tmp + " = " + fnExpr + ";");
+        fnExpr = tmp;
+      }
+      for (int i = 0; i < targets.size(); i++) {
+        ResolvedDataItem dst = targets.get(i);
+        IdentifierRef dstRef = targetRefs.get(i);
+        if (dstRef.hasRefMod()) {
+          String strVal = fnNumeric ? fnExpr + ".toPlainString()" : fnExpr;
+          em.line(indent, em.emitWriteStmt(dstRef, strVal));
+        } else if (fnNumeric) {
+          if (dst.isNumeric() || dst.isNumericEdited()) {
+            assignFromBigDecimal(dstRef, dst, fnExpr, false, null, false, indent);
+          } else {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            String s =
+                dst.isJustifiedRight()
+                    ? "CblData.fixAlphaRight(" + fnExpr + ".toPlainString(), " + dst.length() + ")"
+                    : "CblData.fixAlpha(" + fnExpr + ".toPlainString(), " + dst.length() + ")";
+            em.line(indent, em.emitWriteStmt(dstRef, s));
+          }
+        } else {
+          String dstOff = em.emitOffsetExpr(dst, dstRef.subscripts());
+          emitMoveStringExprToTarget(fnExpr, dst, dstOff, indent);
+        }
+      }
+      return;
+    }
+    if (source instanceof IdentifierRef srcRef) {
+      ResolvedDataItem src = em.resolve(srcRef);
+      boolean srcRefMod = srcRef.hasRefMod();
+      boolean needNativeSrc =
+          srcRefMod
+              || src.isGroup()
+              || anyNonGroupTarget
+              || !src.isBufferBacked()
+              || src.isString();
+      String srcNativeExpr = null;
+      if (needNativeSrc) {
+        srcNativeExpr = em.emitRead(srcRef);
+        if (targets.size() > 1) {
+          String tmp = em.nextTemp();
+          String typeName = srcRefMod ? "String" : em.javaTypeName(src.javaType());
+          em.line(indent, typeName + " " + tmp + " = " + srcNativeExpr + ";");
+          srcNativeExpr = tmp;
+        }
+      }
+      boolean needRawAlphaSrc =
+          !srcRefMod && !src.isGroup() && anyGroupTarget && src.isBufferBacked() && !src.isString();
+      String srcRawAlphaExpr = null;
+      if (needRawAlphaSrc) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+        String rawExpr =
+            "CblCodec.getAlpha("
+                + src.recordBuffer().javaFieldName()
+                + ", "
+                + em.emitOffsetExpr(src, srcRef.subscripts())
+                + ", "
+                + src.byteLength()
+                + ")";
+        if (targets.size() > 1) {
+          String tmp = em.nextTemp();
+          em.line(indent, "String " + tmp + " = " + rawExpr + ";");
+          srcRawAlphaExpr = tmp;
+        } else {
+          srcRawAlphaExpr = rawExpr;
+        }
+      }
+      for (int i = 0; i < targets.size(); i++) {
+        ResolvedDataItem dst = targets.get(i);
+        IdentifierRef dstRef = targetRefs.get(i);
+        if (dstRef.hasRefMod()) {
+          String srcStr =
+              (srcRefMod || src.isGroup() || src.isString())
+                  ? srcNativeExpr
+                  : emitNumericItemAsAlpha(src, srcNativeExpr);
+          em.line(indent, em.emitWriteStmt(dstRef, srcStr));
+          continue;
+        }
+        boolean isGroupTransfer = !srcRefMod && (src.isGroup() || dst.isGroup());
+        if (isGroupTransfer) {
+          String srcStr;
+          if (src.isGroup() || src.isString()) {
+            srcStr = srcNativeExpr;
+          } else if (srcRawAlphaExpr != null) {
+            srcStr = srcRawAlphaExpr;
+          } else {
+            srcStr = emitNumericItemAsAlpha(src, srcNativeExpr);
+          }
+          if (dst.isJustifiedRight()) {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            em.line(
+                indent,
+                em.emitWriteStmtAtOffset(
+                    dst,
+                    em.emitOffsetExpr(dst, dstRef.subscripts()),
+                    "CblData.fixAlphaRight(" + srcStr + ", " + dst.length() + ")"));
+          } else if (dst.isBufferBacked()) {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+            em.line(
+                indent,
+                "CblCodec.putAlpha("
+                    + dst.recordBuffer().javaFieldName()
+                    + ", "
+                    + em.emitOffsetExpr(dst, dstRef.subscripts())
+                    + ", "
+                    + dst.byteLength()
+                    + ", "
+                    + srcStr
+                    + ");");
+          } else if (dst.isString()) {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            em.line(
+                indent,
+                dst.javaFieldName() + " = CblData.fixAlpha(" + srcStr + ", " + dst.length() + ");");
+          } else {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            assignFromBigDecimal(
+                dstRef, dst, "CblData.parseDec(" + srcStr + ")", false, null, false, indent);
+          }
+        } else {
+          String dstOff = em.emitOffsetExpr(dst, dstRef.subscripts());
+          emitMoveFromItem(src, srcNativeExpr, srcRefMod, dst, dstOff, indent);
+        }
+      }
+    } else {
+      Literal lit = (Literal) source;
+      for (int i = 0; i < targets.size(); i++) {
+        ResolvedDataItem target = targets.get(i);
+        IdentifierRef dstRef = targetRefs.get(i);
+        if (dstRef.hasRefMod()) {
+          String strExpr =
+              switch (lit) {
+                case StringLiteral s -> CodegenHelpers.escapeJavaString(s.value());
+                case NumericLiteral n ->
+                    CodegenHelpers.escapeJavaString(CodegenHelpers.stripLeadingSign(n.raw()));
+                case FigurativeLiteral f ->
+                    f.kind() == FigurativeKind.SPACE
+                        ? "\"\""
+                        : em.emitFigurativeForWidth(f, target.length());
+              };
+          em.line(indent, em.emitWriteStmt(dstRef, strExpr));
+        } else {
+          String dstOff = em.emitOffsetExpr(target, dstRef.subscripts());
+          emitMoveFromLiteral(lit, target, dstOff, indent);
+        }
+      }
+    }
+  }
+
+  private String emitNumericItemAsAlpha(ResolvedDataItem src, String srcNativeExpr) {
+    return switch (src.javaType()) {
+      case STRING -> srcNativeExpr;
+      case INT -> "String.valueOf(" + srcNativeExpr + ")";
+      case LONG -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        yield "CblData.intToAlpha("
+            + srcNativeExpr
+            + ", "
+            + src.integerDigits()
+            + ", "
+            + src.integerDigits()
+            + ")";
+      }
+      case BIG_DECIMAL -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        yield "CblData.decIntToAlpha("
+            + srcNativeExpr
+            + ", "
+            + src.integerDigits()
+            + ", "
+            + src.integerDigits()
+            + ")";
+      }
+      case FLOAT, DOUBLE, OBJECT_REF -> "String.valueOf(" + srcNativeExpr + ")";
+    };
+  }
+
+  void emitMoveStringExprToTarget(String strExpr, ResolvedDataItem dst, String dstOff, int indent) {
+    if (dst.isAlphanumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+      em.line(
+          indent,
+          em.emitWriteStmtAtOffset(
+              dst,
+              dstOff,
+              "CblEdit.formatAlphanumericEdited("
+                  + strExpr
+                  + ", "
+                  + CodegenHelpers.escapeJavaString(dst.effectiveEditMask())
+                  + ")"));
+    } else if (dst.isJustifiedRight()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      em.line(
+          indent,
+          em.emitWriteStmtAtOffset(
+              dst, dstOff, "CblData.fixAlphaRight(" + strExpr + ", " + dst.length() + ")"));
+    } else if (dst.isBufferBacked()) {
+      em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, strExpr));
+    } else {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      em.line(
+          indent,
+          em.emitWriteStmtAtOffset(
+              dst, dstOff, "CblData.fixAlpha(" + strExpr + ", " + dst.length() + ")"));
+    }
+  }
+
+  void emitMoveFromItem(
+      ResolvedDataItem src, String srcExpr, ResolvedDataItem dst, String dstOff, int indent) {
+    emitMoveFromItem(src, srcExpr, false, dst, dstOff, indent);
+  }
+
+  void emitMoveFromItem(
+      ResolvedDataItem src,
+      String srcExpr,
+      boolean srcRefMod,
+      ResolvedDataItem dst,
+      String dstOff,
+      int indent) {
+    // De-editing: NUMERIC_EDITED source -> NUMERIC or NUMERIC_EDITED target
+    if (!srcRefMod && src.isNumericEdited() && (dst.isNumeric() || dst.isNumericEdited())) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+      String deeditExpr =
+          "CblEdit.deeditNumeric("
+              + srcExpr
+              + ", "
+              + CodegenHelpers.escapeJavaString(src.effectiveEditMask())
+              + ")";
+      if (dst.isNumericEdited()) {
+        em.line(
+            indent,
+            em.emitWriteStmtAtOffset(
+                dst,
+                dstOff,
+                "CblEdit.formatNumericEdited("
+                    + deeditExpr
+                    + ", "
+                    + CodegenHelpers.escapeJavaString(dst.effectiveEditMask())
+                    + ", "
+                    + dst.isBlankWhenZero()
+                    + ")"));
+      } else {
+        String fit = fitFromBigDecimal(dst, deeditExpr, false, false);
+        em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, fit));
+      }
+      return;
+    }
+
+    // Formatting: numeric source -> NUMERIC_EDITED target
+    if (dst.isNumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+      String maskLit = CodegenHelpers.escapeJavaString(dst.effectiveEditMask());
+      String formatted =
+          switch (src.javaType()) {
+            case LONG ->
+                "CblEdit.formatNumericEdited("
+                    + srcExpr
+                    + ", "
+                    + maskLit
+                    + ", "
+                    + dst.isBlankWhenZero()
+                    + ")";
+            case BIG_DECIMAL ->
+                "CblEdit.formatNumericEdited("
+                    + srcExpr
+                    + ", "
+                    + maskLit
+                    + ", "
+                    + dst.isBlankWhenZero()
+                    + ")";
+            case FLOAT -> {
+              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+              yield "CblEdit.formatNumericEdited(CblData.floatToDec("
+                  + srcExpr
+                  + "), "
+                  + maskLit
+                  + ", "
+                  + dst.isBlankWhenZero()
+                  + ")";
+            }
+            case DOUBLE -> {
+              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+              yield "CblEdit.formatNumericEdited(CblData.doubleToDec("
+                  + srcExpr
+                  + "), "
+                  + maskLit
+                  + ", "
+                  + dst.isBlankWhenZero()
+                  + ")";
+            }
+            case STRING, INT, OBJECT_REF ->
+                throw new IllegalArgumentException(
+                    "Cannot MOVE non-numeric item to numeric-edited target: " + dst.cobolName());
+          };
+      em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, formatted));
+      return;
+    }
+
+    // Formatting: any compatible source -> ALPHANUMERIC_EDITED target
+    if (dst.isAlphanumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+      String rawStr =
+          (srcRefMod || src.isString()) ? srcExpr : emitNumericItemAsAlpha(src, srcExpr);
+      em.line(
+          indent,
+          em.emitWriteStmtAtOffset(
+              dst,
+              dstOff,
+              "CblEdit.formatAlphanumericEdited("
+                  + rawStr
+                  + ", "
+                  + CodegenHelpers.escapeJavaString(dst.effectiveEditMask())
+                  + ")"));
+      return;
+    }
+
+    switch (dst.javaType()) {
+      case STRING -> {
+        if (srcRefMod) {
+          emitMoveStringExprToTarget(srcExpr, dst, dstOff, indent);
+          return;
+        }
+        switch (src.javaType()) {
+          case STRING -> {
+            if (dst.isJustifiedRight()) {
+              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+              em.line(
+                  indent,
+                  em.emitWriteStmtAtOffset(
+                      dst, dstOff, "CblData.fixAlphaRight(" + srcExpr + ", " + dst.length() + ")"));
+            } else if (dst.isBufferBacked() || src.length() == dst.length()) {
+              em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr));
+            } else {
+              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+              em.line(
+                  indent,
+                  em.emitWriteStmtAtOffset(
+                      dst, dstOff, "CblData.fixAlpha(" + srcExpr + ", " + dst.length() + ")"));
+            }
+          }
+          case LONG -> {
+            if (dst.isAlphabetic()) {
+              throw new IllegalArgumentException(
+                  "Cannot MOVE numeric item to PIC A: " + dst.cobolName());
+            }
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            String alpha =
+                "CblData.intToAlpha("
+                    + srcExpr
+                    + ", "
+                    + src.integerDigits()
+                    + ", "
+                    + (dst.isJustifiedRight() ? src.integerDigits() : dst.length())
+                    + ")";
+            if (dst.isJustifiedRight()) {
+              alpha = "CblData.fixAlphaRight(" + alpha + ", " + dst.length() + ")";
+            }
+            em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, alpha));
+          }
+          case BIG_DECIMAL -> {
+            if (dst.isAlphabetic() || src.fractionalDigits() != 0) {
+              throw new IllegalArgumentException(
+                  "Cannot MOVE fractional/incompatible item to " + dst.cobolName());
+            }
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            String alpha =
+                "CblData.decIntToAlpha("
+                    + srcExpr
+                    + ", "
+                    + src.integerDigits()
+                    + ", "
+                    + (dst.isJustifiedRight() ? src.integerDigits() : dst.length())
+                    + ")";
+            if (dst.isJustifiedRight()) {
+              alpha = "CblData.fixAlphaRight(" + alpha + ", " + dst.length() + ")";
+            }
+            em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, alpha));
+          }
+          case FLOAT, DOUBLE, INT, OBJECT_REF ->
+              throw new IllegalArgumentException(
+                  "Cannot MOVE floating-point/index/object item to string target: "
+                      + dst.cobolName());
+        }
+      }
+      case LONG -> {
+        if (dst.isComp5()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          int bytes = dst.comp5ByteWidth();
+          String expr =
+              switch (src.javaType()) {
+                case LONG ->
+                    "CblData.fixComp5Long(" + srcExpr + ", " + bytes + ", " + dst.signed() + ")";
+                case BIG_DECIMAL ->
+                    "CblData.decToComp5Long("
+                        + srcExpr
+                        + ", "
+                        + bytes
+                        + ", "
+                        + dst.signed()
+                        + ", false)";
+                case FLOAT ->
+                    "CblData.decToComp5Long(CblData.floatToDec("
+                        + srcExpr
+                        + "), "
+                        + bytes
+                        + ", "
+                        + dst.signed()
+                        + ", false)";
+                case DOUBLE ->
+                    "CblData.decToComp5Long(CblData.doubleToDec("
+                        + srcExpr
+                        + "), "
+                        + bytes
+                        + ", "
+                        + dst.signed()
+                        + ", false)";
+                case STRING, INT, OBJECT_REF ->
+                    throw new IllegalArgumentException(
+                        "Cannot MOVE string/index/object item to COMP-5 target: "
+                            + dst.cobolName());
+              };
+          em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, expr));
+          return;
+        }
+        if (dst.scalingPositions() > 0) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          String expr =
+              switch (src.javaType()) {
+                case LONG ->
+                    "CblData.fixScaledLong("
+                        + srcExpr
+                        + ", "
+                        + dst.storageDigits()
+                        + ", "
+                        + dst.scalingPositions()
+                        + ", "
+                        + dst.signed()
+                        + ")";
+                case BIG_DECIMAL ->
+                    "CblData.fixScaledDec("
+                        + srcExpr
+                        + ", "
+                        + dst.storageDigits()
+                        + ", "
+                        + dst.scalingPositions()
+                        + ", "
+                        + dst.signed()
+                        + ", false).longValue()";
+                case FLOAT ->
+                    "CblData.fixScaledDec(CblData.floatToDec("
+                        + srcExpr
+                        + "), "
+                        + dst.storageDigits()
+                        + ", "
+                        + dst.scalingPositions()
+                        + ", "
+                        + dst.signed()
+                        + ", false).longValue()";
+                case DOUBLE ->
+                    "CblData.fixScaledDec(CblData.doubleToDec("
+                        + srcExpr
+                        + "), "
+                        + dst.storageDigits()
+                        + ", "
+                        + dst.scalingPositions()
+                        + ", "
+                        + dst.signed()
+                        + ", false).longValue()";
+                case STRING, INT, OBJECT_REF ->
+                    throw new IllegalArgumentException(
+                        "Cannot MOVE string/index/object item to LONG target: " + dst.cobolName());
+              };
+          em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, expr));
+          return;
+        }
+        long mod = CodegenHelpers.pow10Long(dst.integerDigits());
+        switch (src.javaType()) {
+          case LONG -> {
+            if (!src.isComp5()
+                && src.integerDigits() <= dst.integerDigits()
+                && (!src.signed() || dst.signed())) {
+              em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr));
+            } else {
+              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+              em.line(
+                  indent,
+                  em.emitWriteStmtAtOffset(
+                      dst,
+                      dstOff,
+                      "CblData.fixLong(" + srcExpr + ", " + mod + "L, " + dst.signed() + ")"));
+            }
+          }
+          case BIG_DECIMAL -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            em.line(
+                indent,
+                em.emitWriteStmtAtOffset(
+                    dst,
+                    dstOff,
+                    "CblData.decToLong(" + srcExpr + ", " + mod + "L, " + dst.signed() + ")"));
+          }
+          case FLOAT -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            em.line(
+                indent,
+                em.emitWriteStmtAtOffset(
+                    dst,
+                    dstOff,
+                    "CblData.decToLong(CblData.floatToDec("
+                        + srcExpr
+                        + "), "
+                        + mod
+                        + "L, "
+                        + dst.signed()
+                        + ")"));
+          }
+          case DOUBLE -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            em.line(
+                indent,
+                em.emitWriteStmtAtOffset(
+                    dst,
+                    dstOff,
+                    "CblData.decToLong(CblData.doubleToDec("
+                        + srcExpr
+                        + "), "
+                        + mod
+                        + "L, "
+                        + dst.signed()
+                        + ")"));
+          }
+          case STRING, INT, OBJECT_REF ->
+              throw new IllegalArgumentException(
+                  "Cannot MOVE string/index/object item to LONG target: " + dst.cobolName());
+        }
+      }
+      case BIG_DECIMAL -> {
+        if (dst.scalingPositions() != 0) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+          String bdSrc =
+              switch (src.javaType()) {
+                case LONG -> "BigDecimal.valueOf(" + srcExpr + ")";
+                case BIG_DECIMAL -> srcExpr;
+                case FLOAT -> "CblData.floatToDec(" + srcExpr + ")";
+                case DOUBLE -> "CblData.doubleToDec(" + srcExpr + ")";
+                case STRING, INT, OBJECT_REF ->
+                    throw new IllegalArgumentException(
+                        "Cannot MOVE string/index/object item to BIG_DECIMAL target: "
+                            + dst.cobolName());
+              };
+          em.line(
+              indent,
+              em.emitWriteStmtAtOffset(
+                  dst,
+                  dstOff,
+                  "CblData.fixScaledDec("
+                      + bdSrc
+                      + ", "
+                      + dst.storageDigits()
+                      + ", "
+                      + dst.scalingPositions()
+                      + ", "
+                      + dst.signed()
+                      + ", false)"));
+          return;
+        }
+        switch (src.javaType()) {
+          case LONG -> {
+            em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+            if (!src.isComp5()
+                && src.integerDigits() <= dst.integerDigits()
+                && dst.fractionalDigits() == 0
+                && (!src.signed() || dst.signed())) {
+              em.line(
+                  indent,
+                  em.emitWriteStmtAtOffset(dst, dstOff, "BigDecimal.valueOf(" + srcExpr + ")"));
+            } else {
+              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+              em.line(
+                  indent,
+                  em.emitWriteStmtAtOffset(
+                      dst,
+                      dstOff,
+                      "CblData.fixDec(BigDecimal.valueOf("
+                          + srcExpr
+                          + "), "
+                          + dst.integerDigits()
+                          + ", "
+                          + dst.fractionalDigits()
+                          + ", "
+                          + dst.signed()
+                          + ")"));
+            }
+          }
+          case BIG_DECIMAL -> {
+            if (src.integerDigits() <= dst.integerDigits()
+                && src.fractionalDigits() == dst.fractionalDigits()
+                && (!src.signed() || dst.signed())) {
+              em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr));
+            } else {
+              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+              em.line(
+                  indent,
+                  em.emitWriteStmtAtOffset(
+                      dst,
+                      dstOff,
+                      "CblData.fixDec("
+                          + srcExpr
+                          + ", "
+                          + dst.integerDigits()
+                          + ", "
+                          + dst.fractionalDigits()
+                          + ", "
+                          + dst.signed()
+                          + ")"));
+            }
+          }
+          case FLOAT -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            em.line(
+                indent,
+                em.emitWriteStmtAtOffset(
+                    dst,
+                    dstOff,
+                    "CblData.fixDec(CblData.floatToDec("
+                        + srcExpr
+                        + "), "
+                        + dst.integerDigits()
+                        + ", "
+                        + dst.fractionalDigits()
+                        + ", "
+                        + dst.signed()
+                        + ")"));
+          }
+          case DOUBLE -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            em.line(
+                indent,
+                em.emitWriteStmtAtOffset(
+                    dst,
+                    dstOff,
+                    "CblData.fixDec(CblData.doubleToDec("
+                        + srcExpr
+                        + "), "
+                        + dst.integerDigits()
+                        + ", "
+                        + dst.fractionalDigits()
+                        + ", "
+                        + dst.signed()
+                        + ")"));
+          }
+          case STRING, INT ->
+              throw new IllegalArgumentException(
+                  "Cannot MOVE string/index item to BIG_DECIMAL target: " + dst.cobolName());
+        }
+      }
+      case FLOAT -> {
+        switch (src.javaType()) {
+          case LONG, FLOAT -> em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr));
+          case BIG_DECIMAL ->
+              em.line(
+                  indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr + ".floatValue() + 0.0f"));
+          case DOUBLE ->
+              em.line(
+                  indent, em.emitWriteStmtAtOffset(dst, dstOff, "(float) " + srcExpr + " + 0.0f"));
+          case STRING, INT ->
+              throw new IllegalArgumentException(
+                  "Cannot MOVE string/index item to FLOAT target: " + dst.cobolName());
+        }
+      }
+      case DOUBLE -> {
+        switch (src.javaType()) {
+          case LONG, FLOAT, DOUBLE ->
+              em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr));
+          case BIG_DECIMAL ->
+              em.line(
+                  indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr + ".doubleValue() + 0.0d"));
+          case STRING, INT ->
+              throw new IllegalArgumentException(
+                  "Cannot MOVE string/index item to DOUBLE target: " + dst.cobolName());
+        }
+      }
+      case INT ->
+          throw new IllegalArgumentException(
+              "Cannot MOVE to USAGE INDEX target: " + dst.cobolName());
+    }
+  }
+
+  private void emitMoveFromLiteral(Literal lit, ResolvedDataItem dst, String dstOff, int indent) {
+    if (dst.isNumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+      String maskLit = CodegenHelpers.escapeJavaString(dst.effectiveEditMask());
+      if (JavaCodeGenerator.Emitter.isZeroFigurative(lit)) {
+        em.line(
+            indent,
+            em.emitWriteStmtAtOffset(
+                dst,
+                dstOff,
+                "CblEdit.formatNumericEdited(0L, " + maskLit + ", " + dst.isBlankWhenZero() + ")"));
+        return;
+      }
+      if (lit instanceof NumericLiteral num) {
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        em.line(
+            indent,
+            em.emitWriteStmtAtOffset(
+                dst,
+                dstOff,
+                "CblEdit.formatNumericEdited(new BigDecimal("
+                    + CodegenHelpers.escapeJavaString(num.value().toPlainString())
+                    + "), "
+                    + maskLit
+                    + ", "
+                    + dst.isBlankWhenZero()
+                    + ")"));
+        return;
+      }
+    }
+    if (dst.isAlphanumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+      String rawStr =
+          switch (lit) {
+            case StringLiteral s -> CodegenHelpers.escapeJavaString(s.value());
+            case FigurativeLiteral f -> em.emitFigurativeForWidth(f, dst.length());
+            case NumericLiteral n ->
+                CodegenHelpers.escapeJavaString(CodegenHelpers.stripLeadingSign(n.raw()));
+          };
+      em.line(
+          indent,
+          em.emitWriteStmtAtOffset(
+              dst,
+              dstOff,
+              "CblEdit.formatAlphanumericEdited("
+                  + rawStr
+                  + ", "
+                  + CodegenHelpers.escapeJavaString(dst.effectiveEditMask())
+                  + ")"));
+      return;
+    }
+
+    switch (dst.javaType()) {
+      case STRING -> {
+        switch (lit) {
+          case StringLiteral str -> {
+            String fitted =
+                dst.isJustifiedRight()
+                    ? CodegenHelpers.fitStringLiteralRightExpr(str.value(), dst.length())
+                    : CodegenHelpers.fitStringLiteralExpr(str.value(), dst.length());
+            em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, fitted));
+          }
+          case FigurativeLiteral fig ->
+              em.line(
+                  indent,
+                  em.emitWriteStmtAtOffset(
+                      dst, dstOff, em.emitFigurativeForWidth(fig, dst.length())));
+          case NumericLiteral num -> {
+            if (dst.isAlphabetic() || num.raw().indexOf('.') >= 0) {
+              throw new IllegalArgumentException(
+                  "Cannot MOVE literal '" + num.raw() + "' to " + dst.cobolName());
+            }
+            String digits = CodegenHelpers.stripLeadingSign(num.raw());
+            String fitted =
+                dst.isJustifiedRight()
+                    ? CodegenHelpers.fitStringLiteralRightExpr(digits, dst.length())
+                    : CodegenHelpers.fitStringLiteralExpr(digits, dst.length());
+            em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, fitted));
+          }
+        }
+      }
+      case LONG -> {
+        if (JavaCodeGenerator.Emitter.isZeroFigurative(lit)) {
+          em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, "0L"));
+        } else if (lit instanceof NumericLiteral num) {
+          String fitted;
+          if (dst.isComp5()) {
+            fitted =
+                CodegenHelpers.fitComp5LongLiteralExpr(
+                    num.value(), dst.comp5ByteWidth(), dst.signed());
+          } else if (dst.scalingPositions() > 0) {
+            fitted =
+                CodegenHelpers.fitScaledLongLiteralExpr(
+                    num.value(), dst.storageDigits(), dst.scalingPositions(), dst.signed());
+          } else {
+            fitted =
+                CodegenHelpers.fitLongLiteralExpr(num.value(), dst.integerDigits(), dst.signed());
+          }
+          em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, fitted));
+        } else {
+          throw new IllegalArgumentException(
+              "Cannot MOVE non-numeric literal to LONG: " + dst.cobolName());
+        }
+      }
+      case BIG_DECIMAL -> {
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        if (JavaCodeGenerator.Emitter.isZeroFigurative(lit)) {
+          em.line(
+              indent,
+              em.emitWriteStmtAtOffset(
+                  dst, dstOff, CodegenHelpers.zeroBigDecimalExpr(dst.fractionalDigits())));
+        } else if (lit instanceof NumericLiteral num) {
+          String fitted;
+          if (dst.scalingPositions() != 0) {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            fitted =
+                "CblData.fixScaledDec(new BigDecimal("
+                    + CodegenHelpers.escapeJavaString(num.value().toPlainString())
+                    + "), "
+                    + dst.storageDigits()
+                    + ", "
+                    + dst.scalingPositions()
+                    + ", "
+                    + dst.signed()
+                    + ", false)";
+          } else {
+            fitted =
+                CodegenHelpers.fitBigDecimalLiteralExpr(
+                    num.value(), dst.integerDigits(), dst.fractionalDigits(), dst.signed());
+          }
+          em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, fitted));
+        } else {
+          throw new IllegalArgumentException(
+              "Cannot MOVE non-numeric literal to BIG_DECIMAL: " + dst.cobolName());
+        }
+      }
+      case FLOAT -> {
+        if (JavaCodeGenerator.Emitter.isZeroFigurative(lit)) {
+          em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, "0.0f"));
+        } else if (lit instanceof NumericLiteral num) {
+          em.line(
+              indent,
+              em.emitWriteStmtAtOffset(
+                  dst, dstOff, CodegenHelpers.safeFloatLiteralExpr(num.value())));
+        } else {
+          throw new IllegalArgumentException(
+              "Cannot MOVE non-numeric literal to FLOAT: " + dst.cobolName());
+        }
+      }
+      case DOUBLE -> {
+        if (JavaCodeGenerator.Emitter.isZeroFigurative(lit)) {
+          em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, "0.0d"));
+        } else if (lit instanceof NumericLiteral num) {
+          em.line(
+              indent,
+              em.emitWriteStmtAtOffset(
+                  dst, dstOff, CodegenHelpers.safeDoubleLiteralExpr(num.value())));
+        } else {
+          throw new IllegalArgumentException(
+              "Cannot MOVE non-numeric literal to DOUBLE: " + dst.cobolName());
+        }
+      }
+      case INT ->
+          throw new IllegalArgumentException(
+              "Cannot MOVE literal to USAGE INDEX: " + dst.cobolName());
+    }
+  }
+
+  @FunctionalInterface
+  private interface SizeErrorBody {
+    void emit(String seVar, int bodyIndent);
+  }
+
+  private boolean emitWithSizeError(
+      boolean hasSizeError,
+      List<Statement> onSizeError,
+      List<Statement> notOnSizeError,
+      int indent,
+      SizeErrorBody body) {
+    if (!hasSizeError) {
+      body.emit(null, indent);
+      return false;
+    }
+    String seVar = em.nextTemp();
+    String excVar = em.nextTemp();
+    em.line(indent, "boolean " + seVar + " = false;");
+    em.line(indent, "try {");
+    body.emit(seVar, indent + 1);
+    em.line(indent, "} catch (java.lang.ArithmeticException " + excVar + ") {");
+    em.line(indent + 1, seVar + " = true;");
+    em.line(indent, "}");
+    return emitSizeErrorBranches(seVar, onSizeError, notOnSizeError, indent);
+  }
+
+  private boolean emitSizeErrorBranches(
+      String seVar, List<Statement> onSizeError, List<Statement> notOnSizeError, int indent) {
+    boolean hasOn = !onSizeError.isEmpty();
+    boolean hasNotOn = !notOnSizeError.isEmpty();
+    if (hasOn && hasNotOn) {
+      em.line(indent, "if (" + seVar + ") {");
+      boolean onTerm = em.emitStatements(onSizeError, indent + 1);
+      em.line(indent, "} else {");
+      boolean notOnTerm = em.emitStatements(notOnSizeError, indent + 1);
+      em.line(indent, "}");
+      return onTerm && notOnTerm;
+    }
+    if (hasOn) {
+      em.line(indent, "if (" + seVar + ") {");
+      em.emitStatements(onSizeError, indent + 1);
+      em.line(indent, "}");
+      return false;
+    }
+    if (hasNotOn) {
+      em.line(indent, "if (!" + seVar + ") {");
+      em.emitStatements(notOnSizeError, indent + 1);
+      em.line(indent, "}");
+      return false;
+    }
+    return false;
+  }
+
+  private void emitTargetAssignment(
+      String assignmentStmt, String seVar, boolean wrapPerTarget, int indent) {
+    if (seVar != null && wrapPerTarget) {
+      String excVar = em.nextTemp();
+      em.line(indent, "try {");
+      em.line(indent + 1, assignmentStmt);
+      em.line(indent, "} catch (java.lang.ArithmeticException " + excVar + ") {");
+      em.line(indent + 1, seVar + " = true;");
+      em.line(indent, "}");
+    } else {
+      em.line(indent, assignmentStmt);
+    }
+  }
+
+  boolean emitAdd(AddStmt stmt, int indent) {
+    if (stmt.addends().isEmpty()) {
+      throw new IllegalArgumentException("ADD requires at least one addend");
+    }
+    return emitWithSizeError(
+        stmt.hasSizeError(),
+        stmt.onSizeError(),
+        stmt.notOnSizeError(),
+        indent,
+        (seVar, bodyIndent) -> emitAddBody(stmt, seVar, bodyIndent));
+  }
+
+  private void emitAddBody(AddStmt stmt, String seVar, int indent) {
+    boolean checkOverflow = seVar != null;
+    if (stmt.corresponding()) {
+      IdentifierRef srcRef = (IdentifierRef) stmt.addends().getFirst();
+      IdentifierRef dstRef = (IdentifierRef) stmt.toOperands().getFirst();
+      boolean rounded = stmt.isToRounded(0);
+      List<AnalyzedProgram.CorrespondingPair> pairs = em.program.correspondingPairs(stmt);
+      boolean wrapEach = checkOverflow && pairs.size() > 1;
+      for (AnalyzedProgram.CorrespondingPair pair : pairs) {
+        emitCorrespondingArithPair(
+            pair.source(),
+            srcRef.subscripts(),
+            pair.target(),
+            dstRef.subscripts(),
+            true,
+            rounded,
+            seVar,
+            wrapEach,
+            indent);
+      }
+      return;
+    }
+    if (stmt.givingTargets().isEmpty()) {
+      if (stmt.toOperands().isEmpty()) {
+        throw new IllegalArgumentException("ADD without GIVING requires TO targets");
+      }
+      List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
+          em.resolveOperandTargets(stmt.toOperands(), stmt.toRounded());
+      boolean srcDouble = em.controlFlowExprEmitter.anyFloatingPoint(stmt.addends());
+      if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+        JavaCodeGenerator.Emitter.ResolvedTarget target = targets.get(0);
+        String sumExpr = em.controlFlowExprEmitter.sumDouble(stmt.addends(), indent);
+        assignFromDouble(
+            target.ref(),
+            target.item(),
+            "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " + " + sumExpr + ")",
+            target.rounded(),
+            seVar,
+            false,
+            indent);
+        return;
+      }
+      String sumExpr =
+          srcDouble
+              ? em.controlFlowExprEmitter.sumDouble(stmt.addends(), indent)
+              : em.controlFlowExprEmitter.sumBigDecimal(stmt.addends(), indent);
+      if (targets.size() > 1
+          && stmt.addends().size() <= JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
+        String tmp = em.nextTemp();
+        em.line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + sumExpr + ";");
+        sumExpr = tmp;
+      }
+      boolean wrapEach = checkOverflow && targets.size() > 1;
+      for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+        ResolvedDataItem item = target.item();
+        if (srcDouble) {
+          assignFromDouble(
+              target.ref(),
+              item,
+              "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " + " + sumExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (item.isFloatingPoint()) {
+          assignFromDouble(
+              target.ref(),
+              item,
+              "("
+                  + em.controlFlowExprEmitter.toDoubleRef(target.ref())
+                  + " + "
+                  + sumExpr
+                  + ".doubleValue())",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else {
+          assignFromBigDecimal(
+              target.ref(),
+              item,
+              em.controlFlowExprEmitter.toBigDecimalRef(target.ref()) + ".add(" + sumExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        }
+      }
+      return;
+    }
+    if (stmt.toOperands().size() > 1) {
+      throw new IllegalArgumentException("ADD ... GIVING allows at most one TO operand");
+    }
+    List<Operand> allSources = new ArrayList<>(stmt.addends().size() + stmt.toOperands().size());
+    allSources.addAll(stmt.addends());
+    allSources.addAll(stmt.toOperands());
+    List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
+        em.resolveArithmeticTargets(stmt.givingTargets());
+    boolean useDouble = em.controlFlowExprEmitter.anyFloatingPoint(allSources);
+    if (useDouble) {
+      String sumExpr = em.controlFlowExprEmitter.sumDouble(allSources, indent);
+      if (allSources.size() > JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
+        boolean wrapEach = checkOverflow && targets.size() > 1;
+        for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+          assignFromDouble(
+              target.ref(), target.item(), sumExpr, target.rounded(), seVar, wrapEach, indent);
+        }
+      } else {
+        assignDoubleToTargets(sumExpr, targets, seVar, indent);
+      }
+    } else {
+      String sumExpr = em.controlFlowExprEmitter.sumBigDecimal(allSources, indent);
+      if (allSources.size() > JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
+        boolean wrapEach = checkOverflow && targets.size() > 1;
+        for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+          assignFromBigDecimal(
+              target.ref(), target.item(), sumExpr, target.rounded(), seVar, wrapEach, indent);
+        }
+      } else {
+        assignBigDecimalToTargets(sumExpr, targets, seVar, indent);
+      }
+    }
+  }
+
+  boolean emitSubtract(SubtractStmt stmt, int indent) {
+    if (stmt.subtrahends().isEmpty() || stmt.fromOperands().isEmpty()) {
+      throw new IllegalArgumentException("SUBTRACT requires subtrahends and FROM operands");
+    }
+    return emitWithSizeError(
+        stmt.hasSizeError(),
+        stmt.onSizeError(),
+        stmt.notOnSizeError(),
+        indent,
+        (seVar, bodyIndent) -> emitSubtractBody(stmt, seVar, bodyIndent));
+  }
+
+  private void emitSubtractBody(SubtractStmt stmt, String seVar, int indent) {
+    boolean checkOverflow = seVar != null;
+    if (stmt.corresponding()) {
+      IdentifierRef srcRef = (IdentifierRef) stmt.subtrahends().getFirst();
+      IdentifierRef dstRef = (IdentifierRef) stmt.fromOperands().getFirst();
+      boolean rounded = stmt.isFromRounded(0);
+      List<AnalyzedProgram.CorrespondingPair> pairs = em.program.correspondingPairs(stmt);
+      boolean wrapEach = checkOverflow && pairs.size() > 1;
+      for (AnalyzedProgram.CorrespondingPair pair : pairs) {
+        emitCorrespondingArithPair(
+            pair.source(),
+            srcRef.subscripts(),
+            pair.target(),
+            dstRef.subscripts(),
+            false,
+            rounded,
+            seVar,
+            wrapEach,
+            indent);
+      }
+      return;
+    }
+    if (stmt.givingTargets().isEmpty()) {
+      List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
+          em.resolveOperandTargets(stmt.fromOperands(), stmt.fromRounded());
+      boolean srcDouble = em.controlFlowExprEmitter.anyFloatingPoint(stmt.subtrahends());
+      if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+        JavaCodeGenerator.Emitter.ResolvedTarget target = targets.get(0);
+        String subExpr = em.controlFlowExprEmitter.sumDouble(stmt.subtrahends(), indent);
+        assignFromDouble(
+            target.ref(),
+            target.item(),
+            "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " - " + subExpr + ")",
+            target.rounded(),
+            seVar,
+            false,
+            indent);
+        return;
+      }
+      String subExpr =
+          srcDouble
+              ? em.controlFlowExprEmitter.sumDouble(stmt.subtrahends(), indent)
+              : em.controlFlowExprEmitter.sumBigDecimal(stmt.subtrahends(), indent);
+      if (targets.size() > 1
+          && stmt.subtrahends().size() <= JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
+        String tmp = em.nextTemp();
+        em.line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + subExpr + ";");
+        subExpr = tmp;
+      }
+      boolean wrapEach = checkOverflow && targets.size() > 1;
+      for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+        ResolvedDataItem item = target.item();
+        if (srcDouble) {
+          assignFromDouble(
+              target.ref(),
+              item,
+              "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " - " + subExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (item.isFloatingPoint()) {
+          assignFromDouble(
+              target.ref(),
+              item,
+              "("
+                  + em.controlFlowExprEmitter.toDoubleRef(target.ref())
+                  + " - "
+                  + subExpr
+                  + ".doubleValue())",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else {
+          assignFromBigDecimal(
+              target.ref(),
+              item,
+              em.controlFlowExprEmitter.toBigDecimalRef(target.ref())
+                  + ".subtract("
+                  + subExpr
+                  + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        }
+      }
+      return;
+    }
+    if (stmt.fromOperands().size() != 1) {
+      throw new IllegalArgumentException("SUBTRACT ... GIVING requires exactly one FROM operand");
+    }
+    Operand minuend = stmt.fromOperands().get(0);
+    List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
+        em.resolveArithmeticTargets(stmt.givingTargets());
+    boolean useDouble =
+        em.controlFlowExprEmitter.anyFloatingPoint(stmt.subtrahends())
+            || em.controlFlowExprEmitter.isFloatingPoint(minuend);
+    if (useDouble) {
+      String subExpr = em.controlFlowExprEmitter.sumDouble(stmt.subtrahends(), indent);
+      assignDoubleToTargets(
+          "(" + em.controlFlowExprEmitter.toDoubleExpr(minuend) + " - " + subExpr + ")",
+          targets,
+          seVar,
+          indent);
+    } else {
+      String subExpr = em.controlFlowExprEmitter.sumBigDecimal(stmt.subtrahends(), indent);
+      assignBigDecimalToTargets(
+          em.controlFlowExprEmitter.toBigDecimalExpr(minuend) + ".subtract(" + subExpr + ")",
+          targets,
+          seVar,
+          indent);
+    }
+  }
+
+  boolean emitMultiply(MultiplyStmt stmt, int indent) {
+    if (stmt.byOperands().isEmpty()) {
+      throw new IllegalArgumentException("MULTIPLY requires at least one BY operand");
+    }
+    return emitWithSizeError(
+        stmt.hasSizeError(),
+        stmt.onSizeError(),
+        stmt.notOnSizeError(),
+        indent,
+        (seVar, bodyIndent) -> emitMultiplyBody(stmt, seVar, bodyIndent));
+  }
+
+  private void emitMultiplyBody(MultiplyStmt stmt, String seVar, int indent) {
+    boolean checkOverflow = seVar != null;
+    if (stmt.givingTargets().isEmpty()) {
+      List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
+          em.resolveOperandTargets(stmt.byOperands(), stmt.byRounded());
+      boolean srcDouble = em.controlFlowExprEmitter.isFloatingPoint(stmt.factor());
+      if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+        JavaCodeGenerator.Emitter.ResolvedTarget target = targets.get(0);
+        assignFromDouble(
+            target.ref(),
+            target.item(),
+            "("
+                + em.controlFlowExprEmitter.toDoubleRef(target.ref())
+                + " * "
+                + em.controlFlowExprEmitter.toDoubleExpr(stmt.factor())
+                + ")",
+            target.rounded(),
+            seVar,
+            false,
+            indent);
+        return;
+      }
+      String factorExpr =
+          srcDouble
+              ? em.controlFlowExprEmitter.toDoubleExpr(stmt.factor())
+              : em.controlFlowExprEmitter.toBigDecimalExpr(stmt.factor());
+      if (targets.size() > 1) {
+        String tmp = em.nextTemp();
+        em.line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + factorExpr + ";");
+        factorExpr = tmp;
+      }
+      boolean wrapEach = checkOverflow && targets.size() > 1;
+      for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+        ResolvedDataItem item = target.item();
+        if (srcDouble) {
+          assignFromDouble(
+              target.ref(),
+              item,
+              "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " * " + factorExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (item.isFloatingPoint()) {
+          assignFromDouble(
+              target.ref(),
+              item,
+              "("
+                  + em.controlFlowExprEmitter.toDoubleRef(target.ref())
+                  + " * "
+                  + factorExpr
+                  + ".doubleValue())",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else {
+          assignFromBigDecimal(
+              target.ref(),
+              item,
+              em.controlFlowExprEmitter.toBigDecimalRef(target.ref())
+                  + ".multiply("
+                  + factorExpr
+                  + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        }
+      }
+      return;
+    }
+    if (stmt.byOperands().size() != 1) {
+      throw new IllegalArgumentException("MULTIPLY ... GIVING requires exactly one BY operand");
+    }
+    Operand right = stmt.byOperands().get(0);
+    List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
+        em.resolveArithmeticTargets(stmt.givingTargets());
+    boolean useDouble =
+        em.controlFlowExprEmitter.isFloatingPoint(stmt.factor())
+            || em.controlFlowExprEmitter.isFloatingPoint(right);
+    if (useDouble) {
+      assignDoubleToTargets(
+          "("
+              + em.controlFlowExprEmitter.toDoubleExpr(stmt.factor())
+              + " * "
+              + em.controlFlowExprEmitter.toDoubleExpr(right)
+              + ")",
+          targets,
+          seVar,
+          indent);
+    } else {
+      assignBigDecimalToTargets(
+          em.controlFlowExprEmitter.toBigDecimalExpr(stmt.factor())
+              + ".multiply("
+              + em.controlFlowExprEmitter.toBigDecimalExpr(right)
+              + ")",
+          targets,
+          seVar,
+          indent);
+    }
+  }
+
+  boolean emitDivide(DivideStmt stmt, int indent) {
+    if (stmt.secondOperands().isEmpty()) {
+      throw new IllegalArgumentException("DIVIDE requires at least one second operand");
+    }
+    return emitWithSizeError(
+        stmt.hasSizeError(),
+        stmt.onSizeError(),
+        stmt.notOnSizeError(),
+        indent,
+        (seVar, bodyIndent) -> emitDivideBody(stmt, seVar, bodyIndent));
+  }
+
+  private void emitDivideBody(DivideStmt stmt, String seVar, int indent) {
+    boolean checkOverflow = seVar != null;
+    if (stmt.givingTargets().isEmpty()) {
+      if (stmt.form() != DivideForm.INTO || stmt.remainderTarget() != null) {
+        throw new IllegalArgumentException(
+            "DIVIDE without GIVING requires INTO form and no REMAINDER");
+      }
+      List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
+          em.resolveOperandTargets(stmt.secondOperands(), stmt.secondRounded());
+      boolean srcDouble = em.controlFlowExprEmitter.isFloatingPoint(stmt.first());
+      if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+        JavaCodeGenerator.Emitter.ResolvedTarget target = targets.get(0);
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        assignFromDouble(
+            target.ref(),
+            target.item(),
+            "CblData.divDouble("
+                + em.controlFlowExprEmitter.toDoubleRef(target.ref())
+                + ", "
+                + em.controlFlowExprEmitter.toDoubleExpr(stmt.first())
+                + ")",
+            target.rounded(),
+            seVar,
+            false,
+            indent);
+        return;
+      }
+      String divExpr =
+          srcDouble
+              ? em.controlFlowExprEmitter.toDoubleExpr(stmt.first())
+              : em.controlFlowExprEmitter.toBigDecimalExpr(stmt.first());
+      if (targets.size() > 1) {
+        String tmp = em.nextTemp();
+        em.line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + divExpr + ";");
+        divExpr = tmp;
+      }
+      boolean wrapEach = checkOverflow && targets.size() > 1;
+      for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+        ResolvedDataItem item = target.item();
+        if (srcDouble) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          assignFromDouble(
+              target.ref(),
+              item,
+              "CblData.divDouble("
+                  + em.controlFlowExprEmitter.toDoubleRef(target.ref())
+                  + ", "
+                  + divExpr
+                  + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (item.isFloatingPoint()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          assignFromDouble(
+              target.ref(),
+              item,
+              "CblData.divDouble("
+                  + em.controlFlowExprEmitter.toDoubleRef(target.ref())
+                  + ", "
+                  + divExpr
+                  + ".doubleValue())",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else {
+          // Target-scale division stays exact past 34 digits (e.g. PIC 9(40), PIC V9(34)).
+          em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
+          String mode = target.rounded() ? "RoundingMode.HALF_UP" : "RoundingMode.DOWN";
+          assignFromBigDecimal(
+              target.ref(),
+              item,
+              em.controlFlowExprEmitter.toBigDecimalRef(target.ref())
+                  + ".divide("
+                  + divExpr
+                  + ", "
+                  + item.fractionalDigits()
+                  + ", "
+                  + mode
+                  + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        }
+      }
+      return;
+    }
+
+    if (stmt.secondOperands().size() != 1) {
+      throw new IllegalArgumentException("DIVIDE ... GIVING requires exactly one second operand");
+    }
+    Operand dividend = stmt.form() == DivideForm.INTO ? stmt.secondOperands().get(0) : stmt.first();
+    Operand divisor = stmt.form() == DivideForm.INTO ? stmt.first() : stmt.secondOperands().get(0);
+    boolean useDouble =
+        em.controlFlowExprEmitter.isFloatingPoint(dividend)
+            || em.controlFlowExprEmitter.isFloatingPoint(divisor);
+
+    if (stmt.remainderTarget() != null) {
+      if (stmt.givingTargets().size() != 1) {
+        throw new IllegalArgumentException(
+            "DIVIDE ... REMAINDER requires exactly one GIVING target");
+      }
+      ArithmeticTarget qAst = stmt.givingTargets().get(0);
+      ResolvedDataItem qTarget = em.resolveNumeric(qAst.target());
+      ResolvedDataItem rTarget = em.resolveNumeric(stmt.remainderTarget());
+      emitDivideRemainder(
+          dividend,
+          divisor,
+          qAst.target(),
+          qTarget,
+          qAst.rounded(),
+          stmt.remainderTarget(),
+          rTarget,
+          useDouble,
+          seVar,
+          indent);
+      return;
+    }
+
+    List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
+        em.resolveArithmeticTargets(stmt.givingTargets());
+    if (useDouble) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      assignDoubleToTargets(
+          "CblData.divDouble("
+              + em.controlFlowExprEmitter.toDoubleExpr(dividend)
+              + ", "
+              + em.controlFlowExprEmitter.toDoubleExpr(divisor)
+              + ")",
+          targets,
+          seVar,
+          indent);
+      return;
+    }
+
+    boolean hasFixed = false;
+    boolean hasFloat = false;
+    boolean anyFixedRounded = false;
+    int maxFixedScale = 0;
+    for (JavaCodeGenerator.Emitter.ResolvedTarget t : targets) {
+      if (t.item().isFloatingPoint()) {
+        hasFloat = true;
+      } else {
+        hasFixed = true;
+        maxFixedScale = Math.max(maxFixedScale, t.item().fractionalDigits());
+        if (t.rounded()) {
+          anyFixedRounded = true;
+        }
+      }
+    }
+    // One extra DOWN digit preserves exact base-10 HALF_UP rounding with zero double-rounding.
+    int divideScale = anyFixedRounded ? maxFixedScale + 1 : maxFixedScale;
+    if (!hasFloat) {
+      em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
+      String qExpr =
+          em.controlFlowExprEmitter.toBigDecimalExpr(dividend)
+              + ".divide("
+              + em.controlFlowExprEmitter.toBigDecimalExpr(divisor)
+              + ", "
+              + divideScale
+              + ", RoundingMode.DOWN)";
+      assignBigDecimalToTargets(qExpr, targets, seVar, indent);
+    } else if (!hasFixed) {
+      em.useImport(JavaCodeGenerator.IMPORT_MATH_CONTEXT);
+      String qExpr =
+          em.controlFlowExprEmitter.toBigDecimalExpr(dividend)
+              + ".divide("
+              + em.controlFlowExprEmitter.toBigDecimalExpr(divisor)
+              + ", MathContext.DECIMAL128)";
+      assignBigDecimalToTargets(qExpr, targets, seVar, indent);
+    } else {
+      // Mixed fixed-point and floating-point GIVING targets need separate precision modes.
+      em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+      em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
+      em.useImport(JavaCodeGenerator.IMPORT_MATH_CONTEXT);
+      String divdVar = em.nextTemp();
+      String divrVar = em.nextTemp();
+      String fixedQ = em.nextTemp();
+      String floatQ = em.nextTemp();
+      em.line(
+          indent,
+          "BigDecimal "
+              + divdVar
+              + " = "
+              + em.controlFlowExprEmitter.toBigDecimalExpr(dividend)
+              + ";");
+      em.line(
+          indent,
+          "BigDecimal "
+              + divrVar
+              + " = "
+              + em.controlFlowExprEmitter.toBigDecimalExpr(divisor)
+              + ";");
+      em.line(
+          indent,
+          "BigDecimal "
+              + fixedQ
+              + " = "
+              + divdVar
+              + ".divide("
+              + divrVar
+              + ", "
+              + divideScale
+              + ", RoundingMode.DOWN);");
+      em.line(
+          indent,
+          "BigDecimal "
+              + floatQ
+              + " = "
+              + divdVar
+              + ".divide("
+              + divrVar
+              + ", MathContext.DECIMAL128);");
+      boolean wrapEach = checkOverflow && targets.size() > 1;
+      for (JavaCodeGenerator.Emitter.ResolvedTarget t : targets) {
+        assignFromBigDecimal(
+            t.ref(),
+            t.item(),
+            t.item().isFloatingPoint() ? floatQ : fixedQ,
+            t.rounded(),
+            seVar,
+            wrapEach,
+            indent);
+      }
+    }
+  }
+
+  private void emitDivideRemainder(
+      Operand dividend,
+      Operand divisor,
+      IdentifierRef qRef,
+      ResolvedDataItem qTarget,
+      boolean qRounded,
+      IdentifierRef rRef,
+      ResolvedDataItem rTarget,
+      boolean useDouble,
+      String seVar,
+      int indent) {
+    // Compute fitted quotient first, then remainder from the truncated intermediate quotient:
+    // (1) REMAINDER always uses the signed scale-truncated intermediate quotient (even when Q is
+    // ROUNDED); (2) with ON SIZE ERROR, Q overflow leaves both Q and R unchanged while R overflow
+    // preserves R after updating Q; (3) writing qTarget then rTarget preserves aliasing.
+    boolean checkOverflow = seVar != null;
+    String qValVar;
+    String rAssignExpr;
+    if (useDouble) {
+      String divdVar = em.nextTemp();
+      String divrVar = em.nextTemp();
+      em.line(
+          indent,
+          "double " + divdVar + " = " + em.controlFlowExprEmitter.toDoubleExpr(dividend) + ";");
+      em.line(
+          indent,
+          "double " + divrVar + " = " + em.controlFlowExprEmitter.toDoubleExpr(divisor) + ";");
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      if (!qTarget.isFloatingPoint()) {
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        String qIntVar;
+        String qFitSource;
+        if (qRounded) {
+          String qFullVar = em.nextTemp();
+          em.line(
+              indent,
+              "BigDecimal "
+                  + qFullVar
+                  + " = CblData.doubleToDec(CblData.divDouble("
+                  + divdVar
+                  + ", "
+                  + divrVar
+                  + "));");
+          qIntVar = em.nextTemp();
+          em.line(
+              indent,
+              "BigDecimal "
+                  + qIntVar
+                  + " = "
+                  + qFullVar
+                  + ".setScale("
+                  + qTarget.fractionalDigits()
+                  + ", RoundingMode.DOWN);");
+          qFitSource = qFullVar;
+        } else {
+          qIntVar = em.nextTemp();
+          em.line(
+              indent,
+              "BigDecimal "
+                  + qIntVar
+                  + " = CblData.doubleToDec(CblData.divDouble("
+                  + divdVar
+                  + ", "
+                  + divrVar
+                  + ")).setScale("
+                  + qTarget.fractionalDigits()
+                  + ", RoundingMode.DOWN);");
+          qFitSource = qIntVar;
+        }
+        qValVar = em.nextTemp();
+        em.line(
+            indent,
+            em.javaTypeName(qTarget.javaType())
+                + " "
+                + qValVar
+                + " = "
+                + fitFromBigDecimal(qTarget, qFitSource, qRounded, checkOverflow)
+                + ";");
+        if (!rTarget.isFloatingPoint()) {
+          String remBd =
+              "CblData.doubleToDec("
+                  + divdVar
+                  + ").subtract("
+                  + qIntVar
+                  + ".multiply(CblData.doubleToDec("
+                  + divrVar
+                  + ")))";
+          rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
+        } else {
+          String remDbl = "(" + divdVar + " - (" + qIntVar + ".doubleValue() * " + divrVar + "))";
+          rAssignExpr = fitFromDouble(rTarget, remDbl, false, checkOverflow);
+        }
+      } else {
+        qValVar = em.nextTemp();
+        em.line(
+            indent,
+            em.javaTypeName(qTarget.javaType())
+                + " "
+                + qValVar
+                + " = "
+                + fitFromDouble(
+                    qTarget,
+                    "CblData.divDouble(" + divdVar + ", " + divrVar + ")",
+                    qRounded,
+                    checkOverflow)
+                + ";");
+        if (!rTarget.isFloatingPoint()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          String qAsBd;
+          if (qTarget.javaType() == JavaTypeKind.FLOAT) {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            qAsBd = "CblData.floatToDec(" + qValVar + ")";
+          } else {
+            qAsBd = "CblData.doubleToDec(" + qValVar + ")";
+          }
+          String remBd =
+              "CblData.doubleToDec("
+                  + divdVar
+                  + ").subtract("
+                  + qAsBd
+                  + ".multiply(CblData.doubleToDec("
+                  + divrVar
+                  + ")))";
+          rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
+        } else {
+          String qAsDouble =
+              qTarget.javaType() == JavaTypeKind.FLOAT ? "((double) " + qValVar + ")" : qValVar;
+          String remDbl = "(" + divdVar + " - (" + qAsDouble + " * " + divrVar + "))";
+          rAssignExpr = fitFromDouble(rTarget, remDbl, false, checkOverflow);
+        }
+      }
+    } else {
+      em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+      String divdVar = em.nextTemp();
+      String divrVar = em.nextTemp();
+      em.line(
+          indent,
+          "BigDecimal "
+              + divdVar
+              + " = "
+              + em.controlFlowExprEmitter.toBigDecimalExpr(dividend)
+              + ";");
+      em.line(
+          indent,
+          "BigDecimal "
+              + divrVar
+              + " = "
+              + em.controlFlowExprEmitter.toBigDecimalExpr(divisor)
+              + ";");
+      if (!qTarget.isFloatingPoint()) {
+        em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
+        String qIntVar;
+        String qFitSource;
+        if (qRounded) {
+          String qRawVar = em.nextTemp();
+          em.line(
+              indent,
+              "BigDecimal "
+                  + qRawVar
+                  + " = "
+                  + divdVar
+                  + ".divide("
+                  + divrVar
+                  + ", "
+                  + (qTarget.fractionalDigits() + 1)
+                  + ", RoundingMode.DOWN);");
+          qIntVar = em.nextTemp();
+          em.line(
+              indent,
+              "BigDecimal "
+                  + qIntVar
+                  + " = "
+                  + qRawVar
+                  + ".setScale("
+                  + qTarget.fractionalDigits()
+                  + ", RoundingMode.DOWN);");
+          qFitSource = qRawVar;
+        } else {
+          qIntVar = em.nextTemp();
+          em.line(
+              indent,
+              "BigDecimal "
+                  + qIntVar
+                  + " = "
+                  + divdVar
+                  + ".divide("
+                  + divrVar
+                  + ", "
+                  + qTarget.fractionalDigits()
+                  + ", RoundingMode.DOWN);");
+          qFitSource = qIntVar;
+        }
+        qValVar = em.nextTemp();
+        em.line(
+            indent,
+            em.javaTypeName(qTarget.javaType())
+                + " "
+                + qValVar
+                + " = "
+                + fitFromBigDecimal(qTarget, qFitSource, qRounded, checkOverflow)
+                + ";");
+        String remBd = divdVar + ".subtract(" + qIntVar + ".multiply(" + divrVar + "))";
+        rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
+      } else {
+        em.useImport(JavaCodeGenerator.IMPORT_MATH_CONTEXT);
+        qValVar = em.nextTemp();
+        em.line(
+            indent,
+            em.javaTypeName(qTarget.javaType())
+                + " "
+                + qValVar
+                + " = "
+                + fitFromBigDecimal(
+                    qTarget,
+                    divdVar + ".divide(" + divrVar + ", MathContext.DECIMAL128)",
+                    qRounded,
+                    checkOverflow)
+                + ";");
+        if (!rTarget.isFloatingPoint()) {
+          String qAsBd;
+          if (qTarget.javaType() == JavaTypeKind.FLOAT) {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            qAsBd = "CblData.floatToDec(" + qValVar + ")";
+          } else {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            qAsBd = "CblData.doubleToDec(" + qValVar + ")";
+          }
+          String remBd = divdVar + ".subtract(" + qAsBd + ".multiply(" + divrVar + "))";
+          rAssignExpr = fitFromBigDecimal(rTarget, remBd, false, checkOverflow);
+        } else {
+          String qAsDouble =
+              qTarget.javaType() == JavaTypeKind.FLOAT ? "((double) " + qValVar + ")" : qValVar;
+          String remDbl =
+              "("
+                  + divdVar
+                  + ".doubleValue() - ("
+                  + qAsDouble
+                  + " * "
+                  + divrVar
+                  + ".doubleValue()))";
+          rAssignExpr = fitFromDouble(rTarget, remDbl, false, checkOverflow);
+        }
+      }
+    }
+    if (checkOverflow) {
+      em.line(indent, em.emitWriteStmt(qRef, qValVar));
+      emitTargetAssignment(em.emitWriteStmt(rRef, rAssignExpr), seVar, true, indent);
+    } else {
+      String rValVar = em.nextTemp();
+      em.line(
+          indent, em.javaTypeName(rTarget.javaType()) + " " + rValVar + " = " + rAssignExpr + ";");
+      em.line(indent, em.emitWriteStmt(qRef, qValVar));
+      em.line(indent, em.emitWriteStmt(rRef, rValVar));
+    }
+  }
+
+  boolean emitCompute(ComputeStmt stmt, int indent) {
+    if (stmt.targets().isEmpty()) {
+      throw new IllegalArgumentException("COMPUTE requires at least one target");
+    }
+    return emitWithSizeError(
+        stmt.hasSizeError(),
+        stmt.onSizeError(),
+        stmt.notOnSizeError(),
+        indent,
+        (seVar, bodyIndent) -> {
+          List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
+              em.resolveArithmeticTargets(stmt.targets());
+          boolean useDouble =
+              em.controlFlowExprEmitter.exprContainsFloatingPoint(stmt.expression());
+          if (useDouble) {
+            assignDoubleToTargets(
+                em.controlFlowExprEmitter.emitDoubleExpr(stmt.expression()),
+                targets,
+                seVar,
+                bodyIndent);
+          } else {
+            assignBigDecimalToTargets(
+                em.controlFlowExprEmitter.emitBigDecimalExpr(stmt.expression()),
+                targets,
+                seVar,
+                bodyIndent);
+          }
+        });
+  }
+
+  private void assignBigDecimalToTargets(
+      String bdExpr,
+      List<JavaCodeGenerator.Emitter.ResolvedTarget> targets,
+      String seVar,
+      int indent) {
+    String expr = bdExpr;
+    if (targets.size() > 1) {
+      em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+      String tmp = em.nextTemp();
+      em.line(indent, "BigDecimal " + tmp + " = " + bdExpr + ";");
+      expr = tmp;
+    }
+    boolean wrapEach = seVar != null && targets.size() > 1;
+    for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+      assignFromBigDecimal(
+          target.ref(), target.item(), expr, target.rounded(), seVar, wrapEach, indent);
+    }
+  }
+
+  private void assignDoubleToTargets(
+      String dblExpr,
+      List<JavaCodeGenerator.Emitter.ResolvedTarget> targets,
+      String seVar,
+      int indent) {
+    String expr = dblExpr;
+    if (targets.size() > 1) {
+      String tmp = em.nextTemp();
+      em.line(indent, "double " + tmp + " = " + dblExpr + ";");
+      expr = tmp;
+    }
+    boolean wrapEach = seVar != null && targets.size() > 1;
+    for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+      assignFromDouble(
+          target.ref(), target.item(), expr, target.rounded(), seVar, wrapEach, indent);
+    }
+  }
+
+  private void emitCorrespondingArithPair(
+      ResolvedDataItem src,
+      List<Expr> srcSubs,
+      ResolvedDataItem dst,
+      List<Expr> dstSubs,
+      boolean isAdd,
+      boolean rounded,
+      String seVar,
+      boolean wrapEach,
+      int indent) {
+    String srcOff = em.emitOffsetExpr(src, srcSubs);
+    String dstOff = em.emitOffsetExpr(dst, dstSubs);
+    String srcRead = em.emitReadAtOffset(src, srcOff);
+    String dstRead = em.emitReadAtOffset(dst, dstOff);
+    if (src.isFloatingPoint() || dst.isFloatingPoint()) {
+      String srcD =
+          src.javaType() == JavaTypeKind.BIG_DECIMAL
+              ? srcRead + ".doubleValue()"
+              : "((double) " + srcRead + ")";
+      String dstD =
+          dst.javaType() == JavaTypeKind.BIG_DECIMAL
+              ? dstRead + ".doubleValue()"
+              : "((double) " + dstRead + ")";
+      String op = isAdd ? " + " : " - ";
+      String fit = fitFromDouble(dst, "(" + dstD + op + srcD + ")", rounded, seVar != null);
+      emitTargetAssignment(em.emitWriteStmtAtOffset(dst, dstOff, fit), seVar, wrapEach, indent);
+    } else {
+      em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+      String srcBd =
+          src.javaType() == JavaTypeKind.BIG_DECIMAL
+              ? srcRead
+              : "BigDecimal.valueOf(" + srcRead + ")";
+      String dstBd =
+          dst.javaType() == JavaTypeKind.BIG_DECIMAL
+              ? dstRead
+              : "BigDecimal.valueOf(" + dstRead + ")";
+      String expr = isAdd ? dstBd + ".add(" + srcBd + ")" : dstBd + ".subtract(" + srcBd + ")";
+      String fit = fitFromBigDecimal(dst, expr, rounded, seVar != null);
+      emitTargetAssignment(em.emitWriteStmtAtOffset(dst, dstOff, fit), seVar, wrapEach, indent);
+    }
+  }
+
+  private String fitFromBigDecimal(
+      ResolvedDataItem target, String bdExpr, boolean rounded, boolean checkOverflow) {
+    if (target.isNumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+      em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
+      String val =
+          rounded
+              ? "("
+                  + bdExpr
+                  + ").setScale("
+                  + target.ast().pic().fractionalDigits()
+                  + ", RoundingMode.HALF_UP)"
+              : bdExpr;
+      if (checkOverflow) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        val =
+            "CblData.checkFixDec("
+                + bdExpr
+                + ", "
+                + target.ast().pic().integerDigits()
+                + ", "
+                + target.ast().pic().fractionalDigits()
+                + ", "
+                + target.ast().pic().signed()
+                + ", "
+                + rounded
+                + ")";
+      }
+      return "CblEdit.formatNumericEdited("
+          + val
+          + ", "
+          + CodegenHelpers.escapeJavaString(target.effectiveEditMask())
+          + ", "
+          + target.isBlankWhenZero()
+          + ")";
+    }
+    if (checkOverflow) {
+      return switch (target.javaType()) {
+        case LONG -> {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          if (target.isComp5()) {
+            yield "CblData.checkDecToComp5Long("
+                + bdExpr
+                + ", "
+                + target.comp5ByteWidth()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ")";
+          }
+          if (target.scalingPositions() > 0) {
+            yield "CblData.checkFixScaledDec("
+                + bdExpr
+                + ", "
+                + target.storageDigits()
+                + ", "
+                + target.scalingPositions()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ").longValue()";
+          }
+          yield "CblData.checkDecToLong("
+              + bdExpr
+              + ", "
+              + target.integerDigits()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ")";
+        }
+        case BIG_DECIMAL -> {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          if (target.scalingPositions() != 0) {
+            yield "CblData.checkFixScaledDec("
+                + bdExpr
+                + ", "
+                + target.storageDigits()
+                + ", "
+                + target.scalingPositions()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ")";
+          }
+          yield "CblData.checkFixDec("
+              + bdExpr
+              + ", "
+              + target.integerDigits()
+              + ", "
+              + target.fractionalDigits()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ")";
+        }
+        case FLOAT -> {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          yield "CblData.checkFloat((" + bdExpr + ").floatValue())";
+        }
+        case DOUBLE -> {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          yield "CblData.checkDouble((" + bdExpr + ").doubleValue())";
+        }
+        case STRING, INT, OBJECT_REF ->
+            throw new IllegalArgumentException(
+                "Cannot assign numeric result to target: " + target.cobolName());
+      };
+    }
+    return switch (target.javaType()) {
+      case LONG -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        if (target.isComp5()) {
+          yield "CblData.decToComp5Long("
+              + bdExpr
+              + ", "
+              + target.comp5ByteWidth()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ")";
+        }
+        if (target.scalingPositions() > 0) {
+          yield "CblData.fixScaledDec("
+              + bdExpr
+              + ", "
+              + target.storageDigits()
+              + ", "
+              + target.scalingPositions()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ").longValue()";
+        }
+        long mod = CodegenHelpers.pow10Long(target.integerDigits());
+        String fn = rounded ? "CblData.decToLongRound" : "CblData.decToLong";
+        yield fn + "(" + bdExpr + ", " + mod + "L, " + target.signed() + ")";
+      }
+      case BIG_DECIMAL -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        if (target.scalingPositions() != 0) {
+          yield "CblData.fixScaledDec("
+              + bdExpr
+              + ", "
+              + target.storageDigits()
+              + ", "
+              + target.scalingPositions()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ")";
+        }
+        String fn = rounded ? "CblData.fixDecRound" : "CblData.fixDec";
+        yield fn
+            + "("
+            + bdExpr
+            + ", "
+            + target.integerDigits()
+            + ", "
+            + target.fractionalDigits()
+            + ", "
+            + target.signed()
+            + ")";
+      }
+      case FLOAT -> "(" + bdExpr + ").floatValue() + 0.0f";
+      case DOUBLE -> "(" + bdExpr + ").doubleValue() + 0.0d";
+      case STRING, INT, OBJECT_REF ->
+          throw new IllegalArgumentException(
+              "Cannot assign numeric result to target: " + target.cobolName());
+    };
+  }
+
+  private String fitFromDouble(
+      ResolvedDataItem target, String dblExpr, boolean rounded, boolean checkOverflow) {
+    if (target.isNumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      return fitFromBigDecimal(
+          target, "CblData.doubleToDec(" + dblExpr + ")", rounded, checkOverflow);
+    }
+    if (checkOverflow) {
+      return switch (target.javaType()) {
+        case LONG -> {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          if (target.isComp5()) {
+            yield "CblData.checkDecToComp5Long(CblData.doubleToDec("
+                + dblExpr
+                + "), "
+                + target.comp5ByteWidth()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ")";
+          }
+          if (target.scalingPositions() > 0) {
+            yield "CblData.checkFixScaledDec(CblData.doubleToDec("
+                + dblExpr
+                + "), "
+                + target.storageDigits()
+                + ", "
+                + target.scalingPositions()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ").longValue()";
+          }
+          yield "CblData.checkDecToLong(CblData.doubleToDec("
+              + dblExpr
+              + "), "
+              + target.integerDigits()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ")";
+        }
+        case BIG_DECIMAL -> {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          if (target.scalingPositions() != 0) {
+            yield "CblData.checkFixScaledDec(CblData.doubleToDec("
+                + dblExpr
+                + "), "
+                + target.storageDigits()
+                + ", "
+                + target.scalingPositions()
+                + ", "
+                + target.signed()
+                + ", "
+                + rounded
+                + ")";
+          }
+          yield "CblData.checkFixDec(CblData.doubleToDec("
+              + dblExpr
+              + "), "
+              + target.integerDigits()
+              + ", "
+              + target.fractionalDigits()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ")";
+        }
+        case FLOAT -> {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          yield "CblData.checkFloat((float) (" + dblExpr + "))";
+        }
+        case DOUBLE -> {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          yield "CblData.checkDouble(" + dblExpr + ")";
+        }
+        case STRING, INT, OBJECT_REF ->
+            throw new IllegalArgumentException(
+                "Cannot assign numeric result to target: " + target.cobolName());
+      };
+    }
+    return switch (target.javaType()) {
+      case LONG -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        if (target.isComp5()) {
+          yield "CblData.decToComp5Long(CblData.doubleToDec("
+              + dblExpr
+              + "), "
+              + target.comp5ByteWidth()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ")";
+        }
+        if (target.scalingPositions() > 0) {
+          yield "CblData.fixScaledDec(CblData.doubleToDec("
+              + dblExpr
+              + "), "
+              + target.storageDigits()
+              + ", "
+              + target.scalingPositions()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ").longValue()";
+        }
+        long mod = CodegenHelpers.pow10Long(target.integerDigits());
+        String fn = rounded ? "CblData.decToLongRound" : "CblData.decToLong";
+        yield fn + "(CblData.doubleToDec(" + dblExpr + "), " + mod + "L, " + target.signed() + ")";
+      }
+      case BIG_DECIMAL -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        if (target.scalingPositions() != 0) {
+          yield "CblData.fixScaledDec(CblData.doubleToDec("
+              + dblExpr
+              + "), "
+              + target.storageDigits()
+              + ", "
+              + target.scalingPositions()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ")";
+        }
+        String fn = rounded ? "CblData.fixDecRound" : "CblData.fixDec";
+        yield fn
+            + "(CblData.doubleToDec("
+            + dblExpr
+            + "), "
+            + target.integerDigits()
+            + ", "
+            + target.fractionalDigits()
+            + ", "
+            + target.signed()
+            + ")";
+      }
+      case FLOAT -> "(float) (" + dblExpr + ") + 0.0f";
+      case DOUBLE -> "(" + dblExpr + ") + 0.0d";
+      case STRING, INT, OBJECT_REF ->
+          throw new IllegalArgumentException(
+              "Cannot assign numeric result to target: " + target.cobolName());
+    };
+  }
+
+  void assignFromBigDecimal(
+      IdentifierRef ref,
+      ResolvedDataItem target,
+      String bdExpr,
+      boolean rounded,
+      String seVar,
+      boolean wrapPerTarget,
+      int indent) {
+    String fit = fitFromBigDecimal(target, bdExpr, rounded, seVar != null);
+    emitTargetAssignment(em.emitWriteStmt(ref, fit), seVar, wrapPerTarget, indent);
+  }
+
+  void assignFromDouble(
+      IdentifierRef ref,
+      ResolvedDataItem target,
+      String dblExpr,
+      boolean rounded,
+      String seVar,
+      boolean wrapPerTarget,
+      int indent) {
+    String fit = fitFromDouble(target, dblExpr, rounded, seVar != null);
+    emitTargetAssignment(em.emitWriteStmt(ref, fit), seVar, wrapPerTarget, indent);
+  }
+
+  void emitAccept(AcceptStmt stmt, int indent) {
+    IdentifierRef targetRef = stmt.target();
+    ResolvedDataItem target = em.resolve(targetRef);
+    if (stmt.source() == AcceptSource.STDIN
+        || stmt.source() == AcceptSource.COMMAND_LINE
+        || stmt.source() == AcceptSource.ENVIRONMENT_VALUE
+        || stmt.source() == AcceptSource.ENVIRONMENT) {
+      String rawExpr =
+          switch (stmt.source()) {
+            case STDIN -> "_cblCtx.console().readLine()";
+            case COMMAND_LINE -> "_cblCtx.commandLine()";
+            case ENVIRONMENT_VALUE -> "_cblCtx.getEnvironmentValue()";
+            case ENVIRONMENT ->
+                "_cblCtx.getEnvironmentValue("
+                    + em.stringTableEmitter.emitStringOperand(stmt.environmentName())
+                    + ")";
+            default -> throw new IllegalStateException("Unreachable");
+          };
+      if (targetRef.hasRefMod()) {
+        em.line(indent, em.emitWriteStmt(targetRef, rawExpr));
+      } else if (target.isString() && !target.isNumericEdited()) {
+        emitMoveStringExprToTarget(
+            rawExpr, target, em.emitOffsetExpr(target, targetRef.subscripts()), indent);
+      } else {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        assignFromBigDecimal(
+            targetRef, target, "CblData.parseDec(" + rawExpr + ")", false, null, false, indent);
+      }
+      return;
+    }
+
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_CONSOLE);
+    String callExpr =
+        switch (stmt.source()) {
+          case DATE -> "CblConsole.acceptDate()";
+          case DATE_YYYYMMDD -> "CblConsole.acceptDateYyyymmdd()";
+          case DAY -> "CblConsole.acceptDay()";
+          case DAY_YYYYDDD -> "CblConsole.acceptDayYyyyddd()";
+          case DAY_OF_WEEK -> "CblConsole.acceptDayOfWeek()";
+          case TIME -> "CblConsole.acceptTime()";
+          case STDIN, COMMAND_LINE, ENVIRONMENT_VALUE, ENVIRONMENT ->
+              throw new IllegalStateException("Unreachable");
+        };
+    int conceptualWidth =
+        switch (stmt.source()) {
+          case DATE -> 6;
+          case DATE_YYYYMMDD, TIME -> 8;
+          case DAY -> 5;
+          case DAY_YYYYDDD -> 7;
+          case DAY_OF_WEEK -> 1;
+          case STDIN, COMMAND_LINE, ENVIRONMENT_VALUE, ENVIRONMENT ->
+              throw new IllegalStateException("Unreachable");
+        };
+
+    if (targetRef.hasRefMod()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      em.line(
+          indent,
+          em.emitWriteStmt(
+              targetRef,
+              "CblData.intToAlpha("
+                  + callExpr
+                  + ", "
+                  + conceptualWidth
+                  + ", "
+                  + conceptualWidth
+                  + ")"));
+      return;
+    }
+
+    if (target.isNumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+      em.line(
+          indent,
+          em.emitWriteStmt(
+              targetRef,
+              "CblEdit.formatNumericEdited("
+                  + callExpr
+                  + ", "
+                  + CodegenHelpers.escapeJavaString(target.effectiveEditMask())
+                  + ", "
+                  + target.isBlankWhenZero()
+                  + ")"));
+      return;
+    }
+
+    switch (target.javaType()) {
+      case STRING -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        int rawWidth =
+            (target.isAlphanumericEdited() || target.isJustifiedRight())
+                ? conceptualWidth
+                : target.length();
+        String strExpr =
+            "CblData.intToAlpha(" + callExpr + ", " + conceptualWidth + ", " + rawWidth + ")";
+        if (target.isAlphanumericEdited()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  targetRef,
+                  "CblEdit.formatAlphanumericEdited("
+                      + strExpr
+                      + ", "
+                      + CodegenHelpers.escapeJavaString(target.effectiveEditMask())
+                      + ")"));
+        } else if (target.isJustifiedRight()) {
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  targetRef, "CblData.fixAlphaRight(" + strExpr + ", " + target.length() + ")"));
+        } else {
+          em.line(indent, em.emitWriteStmt(targetRef, strExpr));
+        }
+      }
+      case LONG -> {
+        if (target.isComp5()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  targetRef,
+                  "CblData.fixComp5Long("
+                      + callExpr
+                      + ", "
+                      + target.comp5ByteWidth()
+                      + ", "
+                      + target.signed()
+                      + ")"));
+        } else if (target.scalingPositions() > 0) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  targetRef,
+                  "CblData.fixScaledLong("
+                      + callExpr
+                      + ", "
+                      + target.storageDigits()
+                      + ", "
+                      + target.scalingPositions()
+                      + ", "
+                      + target.signed()
+                      + ")"));
+        } else if (conceptualWidth <= target.integerDigits()) {
+          em.line(indent, em.emitWriteStmt(targetRef, callExpr));
+        } else {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          long mod = CodegenHelpers.pow10Long(target.integerDigits());
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  targetRef,
+                  "CblData.fixLong(" + callExpr + ", " + mod + "L, " + target.signed() + ")"));
+        }
+      }
+      case BIG_DECIMAL -> {
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        if (target.scalingPositions() != 0) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  targetRef,
+                  "CblData.fixScaledDec(BigDecimal.valueOf("
+                      + callExpr
+                      + "), "
+                      + target.storageDigits()
+                      + ", "
+                      + target.scalingPositions()
+                      + ", "
+                      + target.signed()
+                      + ", false)"));
+        } else if (conceptualWidth <= target.integerDigits() && target.fractionalDigits() == 0) {
+          em.line(indent, em.emitWriteStmt(targetRef, "BigDecimal.valueOf(" + callExpr + ")"));
+        } else {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  targetRef,
+                  "CblData.fixDec(BigDecimal.valueOf("
+                      + callExpr
+                      + "), "
+                      + target.integerDigits()
+                      + ", "
+                      + target.fractionalDigits()
+                      + ", "
+                      + target.signed()
+                      + ")"));
+        }
+      }
+      case FLOAT, DOUBLE -> em.line(indent, em.emitWriteStmt(targetRef, callExpr));
+      case INT -> em.line(indent, em.emitWriteStmt(targetRef, "(int) (" + callExpr + ")"));
+    }
+  }
+
+  void emitSet(SetStmt stmt, int indent) {
+    switch (stmt) {
+      case SetStmt.ToTrue toTrue -> {
+        for (IdentifierRef target : toTrue.targets()) {
+          ResolvedRef resolved = em.resolveRef(target);
+          ResolvedConditionName cond = ((ResolvedRef.ConditionNameRef) resolved).conditionName();
+          Literal firstVal = cond.values().getFirst().low();
+          ResolvedDataItem parent = cond.parent();
+          String offExpr = em.emitOffsetExpr(parent, target.subscripts());
+          emitMoveFromLiteral(firstVal, parent, offExpr, indent);
+        }
+      }
+      case SetStmt.ToValue toValue -> {
+        boolean isObjSet =
+            (toValue.value() instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL)
+                || (toValue.value() instanceof IdentifierRef idRef
+                    && em.resolveRef(idRef)
+                        instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+                    && item.isObjectRef());
+        if (isObjSet) {
+          String srcExpr =
+              toValue.value() instanceof FigurativeLiteral
+                  ? "null"
+                  : em.emitRead((IdentifierRef) toValue.value());
+          for (IdentifierRef target : toValue.targets()) {
+            em.line(indent, em.emitWriteStmt(target, srcExpr));
+          }
+          break;
+        }
+        String srcLong = emitIntegerOperandAsLong(toValue.value());
+        if (toValue.targets().size() > 1) {
+          String tmp = em.nextTemp();
+          em.line(indent, "long " + tmp + " = " + srcLong + ";");
+          srcLong = tmp;
+        }
+        for (IdentifierRef target : toValue.targets()) {
+          ResolvedRef tRef = em.resolveRef(target);
+          if (tRef instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+            em.line(indent, idx.javaFieldName() + " = (int) (" + srcLong + ");");
+          } else if (tRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+            if (item.isUsageIndex()) {
+              em.line(indent, em.emitWriteStmt(target, "(int) (" + srcLong + ")"));
+            } else if (item.javaType() == JavaTypeKind.LONG) {
+              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+              if (item.isComp5()) {
+                em.line(
+                    indent,
+                    em.emitWriteStmt(
+                        target,
+                        "CblData.fixComp5Long("
+                            + srcLong
+                            + ", "
+                            + item.comp5ByteWidth()
+                            + ", "
+                            + item.signed()
+                            + ")"));
+              } else if (item.scalingPositions() > 0) {
+                em.line(
+                    indent,
+                    em.emitWriteStmt(
+                        target,
+                        "CblData.fixScaledLong("
+                            + srcLong
+                            + ", "
+                            + item.storageDigits()
+                            + ", "
+                            + item.scalingPositions()
+                            + ", "
+                            + item.signed()
+                            + ")"));
+              } else {
+                long mod = CodegenHelpers.pow10Long(item.integerDigits());
+                em.line(
+                    indent,
+                    em.emitWriteStmt(
+                        target,
+                        "CblData.fixLong(" + srcLong + ", " + mod + "L, " + item.signed() + ")"));
+              }
+            } else {
+              em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+              assignFromBigDecimal(
+                  target, item, "BigDecimal.valueOf(" + srcLong + ")", false, null, false, indent);
+            }
+          }
+        }
+      }
+      case SetStmt.UpDownBy upDown -> {
+        String deltaLong = emitIntegerOperandAsLong(upDown.delta());
+        String deltaExpr = "(int) (" + deltaLong + ")";
+        if (upDown.targets().size() > 1) {
+          String tmp = em.nextTemp();
+          em.line(indent, "int " + tmp + " = " + deltaExpr + ";");
+          deltaExpr = tmp;
+        }
+        String op = upDown.up() ? " += " : " -= ";
+        String arithOp = upDown.up() ? " + " : " - ";
+        for (IdentifierRef target : upDown.targets()) {
+          ResolvedRef tRef = em.resolveRef(target);
+          if (tRef instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+            em.line(indent, idx.javaFieldName() + op + deltaExpr + ";");
+          } else if (tRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+              && item.isUsageIndex()) {
+            em.line(
+                indent,
+                em.emitWriteStmt(target, "(" + em.emitRead(target) + arithOp + deltaExpr + ")"));
+          }
+        }
+      }
+    }
+  }
+
+  String emitIntegerOperandAsLong(Operand op) {
+    return switch (op) {
+      case IdentifierRef ref -> {
+        ResolvedRef resolved = em.resolveRef(ref);
+        if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+          yield "((long) " + idx.javaFieldName() + ")";
+        }
+        ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
+        if (item.isUsageIndex()) {
+          yield "((long) " + em.emitRead(ref) + ")";
+        }
+        yield em.emitReadAsLong(item, em.emitOffsetExpr(item, ref.subscripts()));
+      }
+      case NumericLiteral num -> num.value().longValue() + "L";
+      case FigurativeLiteral ignored -> "0L";
+      case StringLiteral ignored ->
+          throw new IllegalArgumentException("Expected integer operand in SET");
+      case FunctionCall fn -> em.controlFlowExprEmitter.emitNumericFunctionAsLong(fn);
+    };
+  }
+
+  private record ReplacingSnapshot(
+      ResolvedDataItem srcItem,
+      String srcExpr,
+      boolean srcRefMod,
+      Literal lit,
+      String fnNumericExpr,
+      String fnAlphaExpr) {}
+
+  void emitInitialize(InitializeStmt stmt, int indent) {
+    Map<DataCategory, ReplacingSnapshot> replacing = new EnumMap<>(DataCategory.class);
+    for (InitializeStmt.ReplacingClause clause : stmt.replacing()) {
+      switch (clause.value()) {
+        case IdentifierRef valRef -> {
+          ResolvedDataItem srcItem = em.resolve(valRef);
+          boolean srcRefMod = valRef.hasRefMod();
+          String tmp = em.nextTemp();
+          String typeName = srcRefMod ? "String" : em.javaTypeName(srcItem.javaType());
+          em.line(indent, typeName + " " + tmp + " = " + em.emitRead(valRef) + ";");
+          replacing.put(
+              clause.category(), new ReplacingSnapshot(srcItem, tmp, srcRefMod, null, null, null));
+        }
+        case Literal lit ->
+            replacing.put(
+                clause.category(), new ReplacingSnapshot(null, null, false, lit, null, null));
+        case FunctionCall fn -> {
+          if (em.controlFlowExprEmitter.isFunctionNumeric(fn)) {
+            em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+            String tmp = em.nextTemp();
+            em.line(
+                indent,
+                "BigDecimal "
+                    + tmp
+                    + " = "
+                    + em.controlFlowExprEmitter.emitNumericFunctionAsBigDecimal(fn)
+                    + ";");
+            replacing.put(
+                clause.category(), new ReplacingSnapshot(null, null, false, null, tmp, null));
+          } else {
+            String tmp = em.nextTemp();
+            em.line(
+                indent,
+                "String "
+                    + tmp
+                    + " = "
+                    + em.controlFlowExprEmitter.emitAlphaFunctionCall(fn)
+                    + ";");
+            replacing.put(
+                clause.category(), new ReplacingSnapshot(null, null, false, null, null, tmp));
+          }
+        }
+      }
+    }
+
+    for (IdentifierRef targetRef : stmt.targets()) {
+      ResolvedDataItem target = em.resolve(targetRef);
+      String baseOff = em.emitOffsetExpr(target, targetRef.subscripts());
+      emitInitializeNode(target, baseOff, replacing, indent, 0);
+    }
+  }
+
+  private void emitInitializeNode(
+      ResolvedDataItem item,
+      String offExpr,
+      Map<DataCategory, ReplacingSnapshot> replacing,
+      int indent,
+      int loopDepth) {
+    if (!item.isGroup()) {
+      if (item.isUsageIndex() || item.isObjectRef()) {
+        return;
+      }
+      ReplacingSnapshot snap = replacing.get(item.category());
+      if (snap != null) {
+        if (snap.srcItem() != null) {
+          emitMoveFromItem(snap.srcItem(), snap.srcExpr(), snap.srcRefMod(), item, offExpr, indent);
+        } else if (snap.fnNumericExpr() != null) {
+          if (item.isNumeric() || item.isNumericEdited()) {
+            em.line(
+                indent,
+                em.emitWriteStmtAtOffset(
+                    item, offExpr, fitFromBigDecimal(item, snap.fnNumericExpr(), false, false)));
+          } else {
+            emitMoveStringExprToTarget(
+                snap.fnNumericExpr() + ".toPlainString()", item, offExpr, indent);
+          }
+        } else if (snap.fnAlphaExpr() != null) {
+          emitMoveStringExprToTarget(snap.fnAlphaExpr(), item, offExpr, indent);
+        } else {
+          emitMoveFromLiteral(snap.lit(), item, offExpr, indent);
+        }
+      } else {
+        Literal defLit =
+            (item.isNumeric() || item.isNumericEdited())
+                ? new FigurativeLiteral(FigurativeKind.ZERO, item.ast().span())
+                : new FigurativeLiteral(FigurativeKind.SPACE, item.ast().span());
+        emitMoveFromLiteral(defLit, item, offExpr, indent);
+      }
+      return;
+    }
+
+    for (ResolvedDataItem child : item.children()) {
+      if (child.isFiller() || child.isRedefines()) {
+        continue;
+      }
+      int relOff = child.byteOffset() - item.byteOffset();
+      String childBaseOff = JavaCodeGenerator.Emitter.addOffset(offExpr, relOff);
+      if (child.ast().occurs() != null) {
+        OccursDimension dim = child.dimensions().getLast();
+        String idxVar = "_i" + loopDepth;
+        String limitExpr = em.emitOccursLimitExpr(dim);
+        em.line(
+            indent,
+            "for (int " + idxVar + " = 0; " + idxVar + " < " + limitExpr + "; " + idxVar + "++) {");
+        String elemOff =
+            JavaCodeGenerator.Emitter.addOffsetExpr(
+                childBaseOff,
+                dim.elementStride() == 1
+                    ? idxVar
+                    : "(" + idxVar + " * " + dim.elementStride() + ")");
+        emitInitializeNode(child, elemOff, replacing, indent + 1, loopDepth + 1);
+        em.line(indent, "}");
+      } else {
+        emitInitializeNode(child, childBaseOff, replacing, indent, loopDepth);
+      }
+    }
+  }
+}

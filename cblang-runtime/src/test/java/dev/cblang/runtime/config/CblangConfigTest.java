@@ -83,4 +83,69 @@ class CblangConfigTest {
         TomlParseException.class,
         () -> CblangConfig.parse("[project]\nsources = [\"a.cbl\", 42]\n"));
   }
+
+  @Test
+  void rejectsUnknownSectionsAndKeysWithExactLineNumbers() {
+    TomlParseException badSection =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    # leading comment
+                    [project]
+                    name = "ok"
+
+                    [unknown_sec]
+                    foo = "bar"
+                    """));
+    assertEquals(5, badSection.line());
+
+    TomlParseException badKey =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [project]
+                    name = "ok"
+                    bogus-key = "oops"
+                    """));
+    assertEquals(3, badKey.line());
+
+    TomlParseException badArrayElem =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [project]
+                    sources = [
+                      "a.cbl",
+                      99
+                    ]
+                    """));
+    assertEquals(4, badArrayElem.line());
+  }
+
+  @Test
+  void supportsProfileProjectOverlays() {
+    CblangConfig cfg =
+        CblangConfig.parse(
+            """
+            [project]
+            name = "base"
+            entrypoint = "src/main.cbl"
+            sources = ["src/main.cbl"]
+
+            [profile.batch.project]
+            name = "batch-job"
+            entrypoint = "src/batch.cbl"
+            sources = ["src/batch.cbl", "src/helper.cbl"]
+            """);
+    CblangConfig prod = cfg.withProfile("batch");
+    assertEquals("batch-job", prod.project().name());
+    assertEquals("src/batch.cbl", prod.project().entrypoint());
+    assertEquals(java.util.List.of("src/batch.cbl", "src/helper.cbl"), prod.project().sources());
+  }
 }

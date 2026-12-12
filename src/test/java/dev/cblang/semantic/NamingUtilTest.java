@@ -93,8 +93,8 @@ class NamingUtilTest {
     assertEquals("Process", NamingUtil.toPascalCaseClassName("PROCESS"));
     assertEquals("Number", NamingUtil.toPascalCaseClassName("NUMBER"));
     assertEquals("Module", NamingUtil.toPascalCaseClassName("MODULE"));
-    assertEquals("Error", NamingUtil.toPascalCaseClassName("ERROR"));
-    assertEquals("Exception", NamingUtil.toPascalCaseClassName("EXCEPTION"));
+    assertEquals("ErrorProgram", NamingUtil.toPascalCaseClassName("ERROR"));
+    assertEquals("ExceptionProgram", NamingUtil.toPascalCaseClassName("EXCEPTION"));
     assertEquals("Runtime", NamingUtil.toPascalCaseClassName("RUNTIME"));
     assertEquals("Main", NamingUtil.toPascalCaseClassName("MAIN"));
     assertEquals("Run", NamingUtil.toPascalCaseClassName("RUN"));

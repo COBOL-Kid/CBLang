@@ -159,4 +159,55 @@ class CopybookResolverTest {
       }
     }
   }
+
+  @Test
+  void enforcesStrictLibraryScopingAndResolvesNestedJarCopybooksInTier4(@TempDir Path tempDir)
+      throws IOException {
+    Path cliDir = Files.createDirectories(tempDir.resolve("cli"));
+    Files.createDirectories(cliDir.resolve("MYLIB"));
+    writeFile(cliDir.resolve("ITEM.cpy"), "01 UNQUAL-ITEM PIC X.");
+    writeFile(cliDir.resolve("MYLIB").resolve("ITEM.cpy"), "01 LIB-ITEM PIC X.");
+
+    CopybookResolver strictResolver =
+        new CopybookResolver(List.of(cliDir), Map.of(), List.of(), k -> null, List.of());
+    CopybookResolver.ResolveResult slashLib = strictResolver.resolve("ITEM", "/MYLIB/", null);
+    assertInstanceOf(CopybookResolver.Found.class, slashLib);
+    assertEquals("01 LIB-ITEM PIC X.", ((CopybookResolver.Found) slashLib).copybook().content());
+
+    CopybookResolver.ResolveResult missingLib = strictResolver.resolve("ITEM", "OTHERLIB", null);
+    assertInstanceOf(CopybookResolver.NotFound.class, missingLib);
+
+    Path jarPath = tempDir.resolve("copybooks.jar");
+    writeJar(
+        jarPath,
+        Map.of(
+            "META-INF/cblang/copybooks/SUBLIB/OUTER.cpy",
+            "       COPY INNER.\n",
+            "META-INF/cblang/copybooks/SUBLIB/INNER.cpy",
+            "       01 FROM-JAR-SUBDIR PIC X VALUE \"J\".\n"));
+
+    CopybookResolver jarResolver =
+        new CopybookResolver(List.of(), Map.of(), List.of(), k -> null, List.of(jarPath));
+    // Tier 5 cannot resolve SUBLIB/INNER unqualified, so nested resolution succeeds only via Tier 4
+    // JarInclude.
+    assertInstanceOf(CopybookResolver.NotFound.class, jarResolver.resolve("INNER", null, null));
+    dev.cblang.diagnostic.DiagnosticBag diag = new dev.cblang.diagnostic.DiagnosticBag();
+    String rootSrc =
+        """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. JAR-NEST.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               COPY OUTER OF SUBLIB.
+               PROCEDURE DIVISION.
+                   DISPLAY FROM-JAR-SUBDIR.
+                   STOP RUN.
+        """;
+    dev.cblang.frontend.PreprocessedSource expanded =
+        CopybookExpander.expand(
+            "prog.cbl", rootSrc, dev.cblang.frontend.SourceFormat.FIXED, null, jarResolver, diag);
+    org.junit.jupiter.api.Assertions.assertFalse(
+        diag.hasErrors(), () -> "Unexpected errors: " + diag.errors());
+    assertTrue(expanded.text().contains("FROM-JAR-SUBDIR"), expanded.text());
+  }
 }

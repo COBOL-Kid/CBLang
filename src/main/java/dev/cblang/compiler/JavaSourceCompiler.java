@@ -213,8 +213,7 @@ public final class JavaSourceCompiler {
     while (true) {
       int dot = packageName.indexOf('.', start);
       int end = (dot == -1) ? packageName.length() : dot;
-      if (!isValidIdentifierSegment(packageName, start, end)
-          || RESTRICTED_TYPE_NAMES.contains(packageName.substring(start, end))) {
+      if (!isValidIdentifierSegment(packageName, start, end)) {
         return false;
       }
       if (dot == -1) {

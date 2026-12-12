@@ -135,7 +135,7 @@ public final class CblangCliHarness {
   // -------------------------------------------------------------------------
 
   private static boolean isWindows() {
-    return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("win");
   }
 
   public static Path resolveCblangBin() {
@@ -146,9 +146,7 @@ public final class CblangCliHarness {
       bin = base.resolve(bin);
     }
     bin = bin.toAbsolutePath().normalize();
-    if (isWindows()
-        && !Files.isRegularFile(bin)
-        && !bin.toString().toLowerCase(Locale.ROOT).endsWith(".bat")) {
+    if (isWindows() && !bin.toString().toLowerCase(Locale.ROOT).endsWith(".bat")) {
       Path bat = Path.of(bin + ".bat");
       if (Files.isRegularFile(bat)) {
         bin = bat;

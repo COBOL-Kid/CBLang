@@ -238,7 +238,8 @@ public final class Lexer {
             || upper.equals("INSTALLATION")
             || upper.equals("DATE-WRITTEN")
             || upper.equals("DATE-COMPILED")
-            || upper.equals("SECURITY"))
+            || upper.equals("SECURITY")
+            || upper.equals("REMARKS"))
         && !eof()
         && peek() == '.') {
       int dotStart = pos;

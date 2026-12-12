@@ -28,6 +28,12 @@ public final class JarPackager {
 
   public static void packageJar(Path classesDir, Path jarPath, String mainClass, String classPath)
       throws IOException {
+    packageJar(classesDir, jarPath, mainClass, classPath, null);
+  }
+
+  public static void packageJar(
+      Path classesDir, Path jarPath, String mainClass, String classPath, Path configToml)
+      throws IOException {
     Objects.requireNonNull(classesDir, "classesDir");
     Objects.requireNonNull(jarPath, "jarPath");
 
@@ -52,13 +58,22 @@ public final class JarPackager {
       files = walk.filter(Files::isRegularFile).sorted().toList();
     }
 
+    boolean wroteConfig = false;
     try (OutputStream fileOut = Files.newOutputStream(normalizedJar);
         JarOutputStream jarOut = new JarOutputStream(fileOut, manifest)) {
       for (Path file : files) {
         String entryName = normalizedClasses.relativize(file).toString().replace('\\', '/');
+        if (entryName.equals("META-INF/cblang/cblang.toml")) {
+          wroteConfig = true;
+        }
         JarEntry entry = new JarEntry(entryName);
         jarOut.putNextEntry(entry);
         Files.copy(file, jarOut);
+        jarOut.closeEntry();
+      }
+      if (configToml != null && !wroteConfig && Files.isRegularFile(configToml)) {
+        jarOut.putNextEntry(new JarEntry("META-INF/cblang/cblang.toml"));
+        Files.copy(configToml, jarOut);
         jarOut.closeEntry();
       }
     }

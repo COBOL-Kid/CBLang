@@ -1,0 +1,658 @@
+package dev.cblang.codegen;
+
+import dev.cblang.ast.Expr;
+import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FunctionCall;
+import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.InspectStmt;
+import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.Operand;
+import dev.cblang.ast.OperandExpr;
+import dev.cblang.ast.SearchStmt;
+import dev.cblang.ast.Statement;
+import dev.cblang.ast.StringLiteral;
+import dev.cblang.ast.StringStmt;
+import dev.cblang.ast.UnstringStmt;
+import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.JavaTypeKind;
+import dev.cblang.semantic.OccursDimension;
+import dev.cblang.semantic.ResolvedDataItem;
+import dev.cblang.semantic.ResolvedIndexName;
+import dev.cblang.semantic.ResolvedRef;
+import java.util.ArrayList;
+import java.util.List;
+
+final class StringTableEmitter {
+  private final JavaCodeGenerator.Emitter em;
+
+  StringTableEmitter(JavaCodeGenerator.Emitter em) {
+    this.em = em;
+  }
+
+  String emitStringOperand(Operand op) {
+    return switch (op) {
+      case IdentifierRef ref -> {
+        ResolvedDataItem item = em.resolve(ref);
+        if (ref.hasRefMod() || item.isString() || item.isGroup()) {
+          yield em.emitRead(ref);
+        }
+        yield em.moveArithEmitter.emitDisplayOperand(op);
+      }
+      case StringLiteral str -> CodegenHelpers.escapeJavaString(str.value());
+      case FigurativeLiteral fig -> em.emitFigurativeSingleChar(fig);
+      case NumericLiteral num ->
+          CodegenHelpers.escapeJavaString(CodegenHelpers.stripLeadingSign(num.raw()));
+      case FunctionCall fn -> em.controlFlowExprEmitter.emitAlphaFunctionCall(fn);
+    };
+  }
+
+  boolean emitString(StringStmt stmt, int indent) {
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
+    List<String> srcExprs = new ArrayList<>();
+    List<String> delimExprs = new ArrayList<>();
+    for (StringStmt.SourceGroup group : stmt.sources()) {
+      String delimExpr = group.delimiter() == null ? "null" : emitStringOperand(group.delimiter());
+      for (Operand op : group.operands()) {
+        srcExprs.add(emitStringOperand(op));
+        delimExprs.add(delimExpr);
+      }
+    }
+    String ptrExpr =
+        stmt.pointer() != null
+            ? "(int) (" + em.moveArithEmitter.emitIntegerOperandAsLong(stmt.pointer()) + ")"
+            : "1";
+    String resVar = em.nextTemp();
+    em.line(
+        indent,
+        "CblStringOps.StringResult "
+            + resVar
+            + " = CblStringOps.string("
+            + em.emitRead(stmt.intoTarget())
+            + ", "
+            + ptrExpr
+            + ", new String[]{"
+            + String.join(", ", srcExprs)
+            + "}, new String[]{"
+            + String.join(", ", delimExprs)
+            + "});");
+    em.line(indent, em.emitWriteStmt(stmt.intoTarget(), resVar + ".value()"));
+    if (stmt.pointer() != null) {
+      ResolvedDataItem ptrItem = em.resolve(stmt.pointer());
+      emitWriteLongToItem(stmt.pointer(), ptrItem, "((long) " + resVar + ".pointer())", indent);
+    }
+    return emitOverflowBranches(
+        resVar + ".overflow()", stmt.onOverflow(), stmt.notOnOverflow(), indent);
+  }
+
+  boolean emitUnstring(UnstringStmt stmt, int indent) {
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
+    List<String> delimExprs = new ArrayList<>();
+    List<String> allExprs = new ArrayList<>();
+    for (UnstringStmt.DelimiterSpec spec : stmt.delimiters()) {
+      delimExprs.add(emitStringOperand(spec.value()));
+      allExprs.add(Boolean.toString(spec.all()));
+    }
+    List<String> lenExprs = new ArrayList<>();
+    for (UnstringStmt.IntoTarget t : stmt.intoTargets()) {
+      ResolvedDataItem item = em.resolve(t.target());
+      int itemWidth = item.isBufferBacked() ? item.byteLength() : item.length();
+      if (t.target().hasRefMod()) {
+        IdentifierRef.RefMod rm = t.target().refMod();
+        if (rm.length() != null) {
+          lenExprs.add("(int) (" + em.emitSubscriptLongExpr(rm.length()) + ")");
+        } else {
+          lenExprs.add(
+              "(int) (" + itemWidth + "L - (" + em.emitSubscriptLongExpr(rm.start()) + ") + 1L)");
+        }
+      } else {
+        lenExprs.add(Integer.toString(Math.max(1, itemWidth)));
+      }
+    }
+    String ptrExpr =
+        stmt.pointer() != null
+            ? "(int) (" + em.moveArithEmitter.emitIntegerOperandAsLong(stmt.pointer()) + ")"
+            : "1";
+    String resVar = em.nextTemp();
+    em.line(
+        indent,
+        "CblStringOps.UnstringResult "
+            + resVar
+            + " = CblStringOps.unstring("
+            + em.emitRead(stmt.source())
+            + ", "
+            + ptrExpr
+            + ", new String[]{"
+            + String.join(", ", delimExprs)
+            + "}, new boolean[]{"
+            + String.join(", ", allExprs)
+            + "}, new int[]{"
+            + String.join(", ", lenExprs)
+            + "});");
+    for (int i = 0; i < stmt.intoTargets().size(); i++) {
+      UnstringStmt.IntoTarget t = stmt.intoTargets().get(i);
+      em.line(indent, "if (" + resVar + ".receivingCount() > " + i + ") {");
+      ResolvedDataItem targetItem = em.resolve(t.target());
+      String valExpr = resVar + ".values()[" + i + "]";
+      if (t.target().hasRefMod()) {
+        em.line(indent + 1, em.emitWriteStmt(t.target(), valExpr));
+      } else if (targetItem.isGroup() || (targetItem.isString() && !targetItem.isNumericEdited())) {
+        em.moveArithEmitter.emitMoveStringExprToTarget(
+            valExpr,
+            targetItem,
+            em.emitOffsetExpr(targetItem, t.target().subscripts()),
+            indent + 1);
+      } else {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        em.moveArithEmitter.assignFromBigDecimal(
+            t.target(),
+            targetItem,
+            "CblData.parseDec(" + valExpr + ")",
+            false,
+            null,
+            false,
+            indent + 1);
+      }
+      if (t.delimiterIn() != null) {
+        ResolvedDataItem dItem = em.resolve(t.delimiterIn());
+        String dVal = resVar + ".delimiters()[" + i + "]";
+        if (t.delimiterIn().hasRefMod()) {
+          em.line(indent + 1, em.emitWriteStmt(t.delimiterIn(), dVal));
+        } else {
+          em.moveArithEmitter.emitMoveStringExprToTarget(
+              dVal, dItem, em.emitOffsetExpr(dItem, t.delimiterIn().subscripts()), indent + 1);
+        }
+      }
+      if (t.countIn() != null) {
+        ResolvedDataItem cItem = em.resolve(t.countIn());
+        emitWriteLongToItem(
+            t.countIn(), cItem, "((long) " + resVar + ".counts()[" + i + "])", indent + 1);
+      }
+      em.line(indent, "}");
+    }
+    if (stmt.pointer() != null) {
+      ResolvedDataItem ptrItem = em.resolve(stmt.pointer());
+      emitWriteLongToItem(stmt.pointer(), ptrItem, "((long) " + resVar + ".pointer())", indent);
+    }
+    if (stmt.tallying() != null) {
+      ResolvedDataItem talItem = em.resolve(stmt.tallying());
+      emitWriteLongToItem(
+          stmt.tallying(),
+          talItem,
+          "("
+              + em.moveArithEmitter.emitIntegerOperandAsLong(stmt.tallying())
+              + " + (long) "
+              + resVar
+              + ".receivingCount())",
+          indent);
+    }
+    return emitOverflowBranches(
+        resVar + ".overflow()", stmt.onOverflow(), stmt.notOnOverflow(), indent);
+  }
+
+  private boolean emitOverflowBranches(
+      String condExpr, List<Statement> onOverflow, List<Statement> notOnOverflow, int indent) {
+    boolean hasOn = !onOverflow.isEmpty();
+    boolean hasNotOn = !notOnOverflow.isEmpty();
+    if (hasOn && hasNotOn) {
+      em.line(indent, "if (" + condExpr + ") {");
+      boolean onTerm = em.emitStatements(onOverflow, indent + 1);
+      em.line(indent, "} else {");
+      boolean notOnTerm = em.emitStatements(notOnOverflow, indent + 1);
+      em.line(indent, "}");
+      return onTerm && notOnTerm;
+    }
+    if (hasOn) {
+      em.line(indent, "if (" + condExpr + ") {");
+      em.emitStatements(onOverflow, indent + 1);
+      em.line(indent, "}");
+      return false;
+    }
+    if (hasNotOn) {
+      em.line(indent, "if (!(" + condExpr + ")) {");
+      em.emitStatements(notOnOverflow, indent + 1);
+      em.line(indent, "}");
+      return false;
+    }
+    return false;
+  }
+
+  private void emitWriteLongToItem(
+      IdentifierRef ref, ResolvedDataItem item, String longExpr, int indent) {
+    if (item.javaType() == JavaTypeKind.LONG) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      if (item.isComp5()) {
+        em.line(
+            indent,
+            em.emitWriteStmt(
+                ref,
+                "CblData.fixComp5Long("
+                    + longExpr
+                    + ", "
+                    + item.comp5ByteWidth()
+                    + ", "
+                    + item.signed()
+                    + ")"));
+      } else if (item.scalingPositions() > 0) {
+        em.line(
+            indent,
+            em.emitWriteStmt(
+                ref,
+                "CblData.fixScaledLong("
+                    + longExpr
+                    + ", "
+                    + item.storageDigits()
+                    + ", "
+                    + item.scalingPositions()
+                    + ", "
+                    + item.signed()
+                    + ")"));
+      } else {
+        long mod = CodegenHelpers.pow10Long(item.integerDigits());
+        em.line(
+            indent,
+            em.emitWriteStmt(
+                ref, "CblData.fixLong(" + longExpr + ", " + mod + "L, " + item.signed() + ")"));
+      }
+    } else {
+      em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+      em.moveArithEmitter.assignFromBigDecimal(
+          ref, item, "BigDecimal.valueOf(" + longExpr + ")", false, null, false, indent);
+    }
+  }
+
+  void emitInspect(InspectStmt stmt, int indent) {
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
+    String sVar = em.nextTemp();
+    em.line(indent, "String " + sVar + " = " + em.emitRead(stmt.target()) + ";");
+    if (!stmt.tallies().isEmpty()) {
+      record FlatTally(IdentifierRef counter, ResolvedDataItem item, InspectStmt.TallyRule rule) {}
+      List<FlatTally> flatTallies = new ArrayList<>();
+      for (InspectStmt.TallyClause clause : stmt.tallies()) {
+        ResolvedDataItem cntItem = em.resolve(clause.counter());
+        for (InspectStmt.TallyRule rule : clause.rules()) {
+          flatTallies.add(new FlatTally(clause.counter(), cntItem, rule));
+        }
+      }
+      if (flatTallies.size() == 1) {
+        FlatTally ft = flatTallies.getFirst();
+        InspectStmt.TallyRule rule = ft.rule();
+        String modeConst = tallyModeConst(rule.mode());
+        String patExpr = rule.pattern() == null ? "null" : emitStringOperand(rule.pattern());
+        String beforeExpr = emitInspectBound(rule.bounds(), InspectStmt.BoundKind.BEFORE);
+        String afterExpr = emitInspectBound(rule.bounds(), InspectStmt.BoundKind.AFTER);
+        String tallyCall =
+            "CblStringOps.inspectTally("
+                + sVar
+                + ", "
+                + modeConst
+                + ", "
+                + patExpr
+                + ", "
+                + beforeExpr
+                + ", "
+                + afterExpr
+                + ")";
+        emitWriteLongToItem(
+            ft.counter(),
+            ft.item(),
+            "("
+                + em.moveArithEmitter.emitIntegerOperandAsLong(ft.counter())
+                + " + "
+                + tallyCall
+                + ")",
+            indent);
+      } else if (!flatTallies.isEmpty()) {
+        List<String> modes = new ArrayList<>();
+        List<String> pats = new ArrayList<>();
+        List<String> befores = new ArrayList<>();
+        List<String> afters = new ArrayList<>();
+        for (FlatTally ft : flatTallies) {
+          InspectStmt.TallyRule rule = ft.rule();
+          modes.add(tallyModeConst(rule.mode()));
+          pats.add(rule.pattern() == null ? "null" : emitStringOperand(rule.pattern()));
+          befores.add(emitInspectBound(rule.bounds(), InspectStmt.BoundKind.BEFORE));
+          afters.add(emitInspectBound(rule.bounds(), InspectStmt.BoundKind.AFTER));
+        }
+        String countsVar = em.nextTemp();
+        em.line(
+            indent,
+            "long[] "
+                + countsVar
+                + " = CblStringOps.inspectTally("
+                + sVar
+                + ", new int[]{"
+                + String.join(", ", modes)
+                + "}, new String[]{"
+                + String.join(", ", pats)
+                + "}, new String[]{"
+                + String.join(", ", befores)
+                + "}, new String[]{"
+                + String.join(", ", afters)
+                + "});");
+        for (int i = 0; i < flatTallies.size(); i++) {
+          FlatTally ft = flatTallies.get(i);
+          emitWriteLongToItem(
+              ft.counter(),
+              ft.item(),
+              "("
+                  + em.moveArithEmitter.emitIntegerOperandAsLong(ft.counter())
+                  + " + "
+                  + countsVar
+                  + "["
+                  + i
+                  + "])",
+              indent);
+        }
+      }
+    }
+    if (!stmt.replacements().isEmpty()) {
+      if (stmt.replacements().size() == 1) {
+        InspectStmt.ReplaceRule rule = stmt.replacements().getFirst();
+        String modeConst = replaceModeConst(rule.mode());
+        String patExpr = rule.pattern() == null ? "null" : emitStringOperand(rule.pattern());
+        String replExpr = emitInspectReplacement(rule, patExpr, indent);
+        String effectivePat = patExpr;
+        if (rule.mode() != InspectStmt.ReplaceMode.CHARACTERS
+            && rule.replacement() instanceof FigurativeLiteral) {
+          String patVar = em.nextTemp();
+          em.line(indent, "String " + patVar + " = " + patExpr + ";");
+          effectivePat = patVar;
+          replExpr = emitInspectReplacement(rule, patVar, indent);
+        }
+        String beforeExpr = emitInspectBound(rule.bounds(), InspectStmt.BoundKind.BEFORE);
+        String afterExpr = emitInspectBound(rule.bounds(), InspectStmt.BoundKind.AFTER);
+        em.line(
+            indent,
+            sVar
+                + " = CblStringOps.inspectReplace("
+                + sVar
+                + ", "
+                + modeConst
+                + ", "
+                + effectivePat
+                + ", "
+                + replExpr
+                + ", "
+                + beforeExpr
+                + ", "
+                + afterExpr
+                + ");");
+      } else {
+        List<String> modes = new ArrayList<>();
+        List<String> pats = new ArrayList<>();
+        List<String> repls = new ArrayList<>();
+        List<String> befores = new ArrayList<>();
+        List<String> afters = new ArrayList<>();
+        for (InspectStmt.ReplaceRule rule : stmt.replacements()) {
+          modes.add(replaceModeConst(rule.mode()));
+          String patExpr = rule.pattern() == null ? "null" : emitStringOperand(rule.pattern());
+          String effectivePat = patExpr;
+          if (rule.mode() != InspectStmt.ReplaceMode.CHARACTERS
+              && rule.replacement() instanceof FigurativeLiteral) {
+            String patVar = em.nextTemp();
+            em.line(indent, "String " + patVar + " = " + patExpr + ";");
+            effectivePat = patVar;
+          }
+          pats.add(effectivePat);
+          repls.add(emitInspectReplacement(rule, effectivePat, indent));
+          befores.add(emitInspectBound(rule.bounds(), InspectStmt.BoundKind.BEFORE));
+          afters.add(emitInspectBound(rule.bounds(), InspectStmt.BoundKind.AFTER));
+        }
+        em.line(
+            indent,
+            sVar
+                + " = CblStringOps.inspectReplace("
+                + sVar
+                + ", new int[]{"
+                + String.join(", ", modes)
+                + "}, new String[]{"
+                + String.join(", ", pats)
+                + "}, new String[]{"
+                + String.join(", ", repls)
+                + "}, new String[]{"
+                + String.join(", ", befores)
+                + "}, new String[]{"
+                + String.join(", ", afters)
+                + "});");
+      }
+      em.line(indent, em.emitWriteStmt(stmt.target(), sVar));
+    }
+    if (stmt.converting() != null) {
+      InspectStmt.ConvertingClause conv = stmt.converting();
+      String fromExpr = emitStringOperand(conv.from());
+      String toExpr = emitStringOperand(conv.to());
+      String beforeExpr = emitInspectBound(conv.bounds(), InspectStmt.BoundKind.BEFORE);
+      String afterExpr = emitInspectBound(conv.bounds(), InspectStmt.BoundKind.AFTER);
+      em.line(
+          indent,
+          sVar
+              + " = CblStringOps.inspectConvert("
+              + sVar
+              + ", "
+              + fromExpr
+              + ", "
+              + toExpr
+              + ", "
+              + beforeExpr
+              + ", "
+              + afterExpr
+              + ");");
+      em.line(indent, em.emitWriteStmt(stmt.target(), sVar));
+    }
+  }
+
+  private static String tallyModeConst(InspectStmt.TallyMode mode) {
+    return switch (mode) {
+      case CHARACTERS -> "CblStringOps.MODE_CHARACTERS";
+      case ALL -> "CblStringOps.MODE_ALL";
+      case LEADING -> "CblStringOps.MODE_LEADING";
+    };
+  }
+
+  private static String replaceModeConst(InspectStmt.ReplaceMode mode) {
+    return switch (mode) {
+      case CHARACTERS -> "CblStringOps.MODE_CHARACTERS";
+      case ALL -> "CblStringOps.MODE_ALL";
+      case LEADING -> "CblStringOps.MODE_LEADING";
+      case FIRST -> "CblStringOps.MODE_FIRST";
+    };
+  }
+
+  private String emitInspectReplacement(InspectStmt.ReplaceRule rule, String patExpr, int indent) {
+    if (rule.mode() != InspectStmt.ReplaceMode.CHARACTERS
+        && rule.replacement() instanceof FigurativeLiteral fig) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      return "CblData.repeatToLength("
+          + em.emitFigurativeSingleChar(fig)
+          + ", ("
+          + patExpr
+          + ").length())";
+    }
+    return emitStringOperand(rule.replacement());
+  }
+
+  private String emitInspectBound(
+      List<InspectStmt.BoundClause> bounds, InspectStmt.BoundKind kind) {
+    for (InspectStmt.BoundClause b : bounds) {
+      if (b.kind() == kind) {
+        return emitStringOperand(b.delimiter());
+      }
+    }
+    return "null";
+  }
+
+  boolean emitSearch(SearchStmt stmt, int indent) {
+    AnalyzedProgram.ResolvedSearch rs = em.program.resolvedSearch(stmt);
+    if (rs == null) {
+      return false;
+    }
+    String limitExpr = em.emitOccursLimitExpr(rs.dimension());
+    String foundVar = em.nextTemp();
+    em.line(indent, "boolean " + foundVar + " = false;");
+
+    if (!stmt.all()) {
+      // Linear SEARCH
+      String idxField = rs.primaryIndex().javaFieldName();
+      boolean varyingIsSameTableIndex = false;
+      ResolvedIndexName varyingIndex = null;
+      ResolvedDataItem varyingItem = null;
+      if (stmt.varying() != null) {
+        ResolvedRef vr = em.resolveRef(stmt.varying());
+        if (vr instanceof ResolvedRef.IndexNameRef(ResolvedIndexName vIdx)) {
+          if (vIdx.tableItem() == rs.tableItem()) {
+            idxField = vIdx.javaFieldName();
+            varyingIsSameTableIndex = true;
+          } else {
+            varyingIndex = vIdx;
+          }
+        } else if (vr instanceof ResolvedRef.DataItemRef(ResolvedDataItem vItem)) {
+          varyingItem = vItem;
+        }
+      }
+      String limVar = em.nextTemp();
+      em.line(indent, "int " + limVar + " = " + limitExpr + ";");
+      em.line(indent, "while (" + idxField + " >= 1 && " + idxField + " <= " + limVar + ") {");
+      for (int i = 0; i < stmt.whenClauses().size(); i++) {
+        SearchStmt.WhenClause wc = stmt.whenClauses().get(i);
+        String kw = i == 0 ? "if (" : "} else if (";
+        em.line(indent + 1, kw + em.controlFlowExprEmitter.emitCondition(wc.condition()) + ") {");
+        em.line(indent + 2, foundVar + " = true;");
+        boolean term = em.emitStatements(wc.statements(), indent + 2);
+        if (!term) {
+          em.line(indent + 2, "break;");
+        }
+      }
+      em.line(indent + 1, "}");
+      em.line(indent + 1, idxField + "++;");
+      if (!varyingIsSameTableIndex && varyingIndex != null) {
+        em.line(indent + 1, varyingIndex.javaFieldName() + "++;");
+      } else if (varyingItem != null) {
+        if (varyingItem.isUsageIndex()) {
+          em.line(
+              indent + 1,
+              em.emitWriteStmt(stmt.varying(), "(" + em.emitRead(stmt.varying()) + " + 1)"));
+        } else {
+          emitWriteLongToItem(
+              stmt.varying(),
+              varyingItem,
+              "(" + em.moveArithEmitter.emitIntegerOperandAsLong(stmt.varying()) + " + 1L)",
+              indent + 1);
+        }
+      }
+      em.line(indent, "}");
+    } else {
+      // Binary SEARCH ALL
+      String idxField = rs.primaryIndex().javaFieldName();
+      String loVar = em.nextTemp();
+      String hiVar = em.nextTemp();
+      em.line(indent, "int " + loVar + " = 1;");
+      em.line(indent, "int " + hiVar + " = " + limitExpr + ";");
+      em.line(indent, "while (" + loVar + " <= " + hiVar + ") {");
+      em.line(indent + 1, idxField + " = " + loVar + " + ((" + hiVar + " - " + loVar + ") >>> 1);");
+      String cmpVar = em.nextTemp();
+      em.line(indent + 1, "int " + cmpVar + " = 0;");
+      List<Expr> outerSubs = stmt.table().subscripts();
+      for (AnalyzedProgram.SearchKeyMatch match : rs.keyMatches()) {
+        ResolvedDataItem keyItem = match.key().keyItem();
+        List<Expr> keySubs = new ArrayList<>(outerSubs.size() + 1);
+        keySubs.addAll(outerSubs);
+        keySubs.add(
+            new OperandExpr(
+                new IdentifierRef(rs.primaryIndex().cobolName(), stmt.span()), stmt.span()));
+        // Compute offset of keyItem at [outerSubs..., primaryIndex]
+        String keyOff = emitSearchKeyOffsetExpr(keyItem, outerSubs, idxField);
+        String keyRead = em.emitReadAtOffset(keyItem, keyOff);
+        String cmpExpr;
+        if (keyItem.isNumeric()) {
+          if (keyItem.isFloatingPoint()) {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            cmpExpr =
+                "CblData.cmpDouble("
+                    + keyRead
+                    + ", "
+                    + em.controlFlowExprEmitter.emitDoubleExpr(match.valueExpr())
+                    + ")";
+          } else if (keyItem.javaType() == JavaTypeKind.LONG) {
+            String rhsLong = em.controlFlowExprEmitter.tryEmitExactLong(match.valueExpr());
+            if (rhsLong != null) {
+              cmpExpr = "Long.compare(" + keyRead + ", " + rhsLong + ")";
+            } else {
+              em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+              cmpExpr =
+                  "BigDecimal.valueOf("
+                      + keyRead
+                      + ").compareTo("
+                      + em.controlFlowExprEmitter.emitBigDecimalExpr(match.valueExpr())
+                      + ")";
+            }
+          } else {
+            cmpExpr =
+                keyRead
+                    + ".compareTo("
+                    + em.controlFlowExprEmitter.emitBigDecimalExpr(match.valueExpr())
+                    + ")";
+          }
+        } else {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          Operand rhsOp = ((OperandExpr) match.valueExpr()).operand();
+          String rhsStr =
+              em.controlFlowExprEmitter.emitAlphaCompareOperand(rhsOp, keyItem.length());
+          cmpExpr = "CblData.cmpAlpha(" + keyRead + ", " + rhsStr + ")";
+        }
+        em.line(indent + 1, "if (" + cmpVar + " == 0) {");
+        em.line(
+            indent + 2,
+            cmpVar + " = " + (match.key().ascending() ? cmpExpr : "-(" + cmpExpr + ")") + ";");
+        em.line(indent + 1, "}");
+      }
+      em.line(indent + 1, "if (" + cmpVar + " == 0) {");
+      em.line(indent + 2, foundVar + " = true;");
+      boolean term = em.emitStatements(stmt.whenClauses().getFirst().statements(), indent + 2);
+      if (!term) {
+        em.line(indent + 2, "break;");
+      }
+      em.line(indent + 1, "} else if (" + cmpVar + " < 0) {");
+      em.line(indent + 2, loVar + " = " + idxField + " + 1;");
+      em.line(indent + 1, "} else {");
+      em.line(indent + 2, hiVar + " = " + idxField + " - 1;");
+      em.line(indent + 1, "}");
+      em.line(indent, "}");
+    }
+
+    if (!stmt.atEnd().isEmpty()) {
+      em.line(indent, "if (!" + foundVar + ") {");
+      em.emitStatements(stmt.atEnd(), indent + 1);
+      em.line(indent, "}");
+    }
+    return false;
+  }
+
+  private String emitSearchKeyOffsetExpr(
+      ResolvedDataItem keyItem, List<Expr> outerSubs, String idxField) {
+    List<OccursDimension> dims = keyItem.dimensions();
+    int base = keyItem.byteOffset();
+    StringBuilder sb = new StringBuilder();
+    sb.append(base);
+    for (int i = 0; i < dims.size(); i++) {
+      OccursDimension dim = dims.get(i);
+      String zeroBased;
+      if (i < outerSubs.size()) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        zeroBased =
+            "CblData.idxCheck("
+                + em.emitSubscriptLongExpr(outerSubs.get(i))
+                + ", "
+                + em.emitOccursLimitExpr(dim)
+                + ")";
+      } else {
+        zeroBased = "(" + idxField + " - 1)";
+      }
+      if (dim.elementStride() == 1) {
+        sb.append(" + ").append(zeroBased);
+      } else {
+        sb.append(" + ").append(zeroBased).append(" * ").append(dim.elementStride());
+      }
+    }
+    return sb.toString();
+  }
+}

@@ -57,6 +57,8 @@ final class DataLayoutCalculator {
   private final Set<String> usedJavaFieldNames;
   private final Set<String> invalidSymbols;
   private final Map<String, ResolvedClass> resolvedClasses;
+  private final Set<String> refModTargetKeys;
+  private final Set<String> reservedPackageRoots;
   private final DiagnosticBag diagnostics;
 
   private final List<ResolvedDataItem> allItems = new ArrayList<>();
@@ -73,10 +75,14 @@ final class DataLayoutCalculator {
       Set<String> usedJavaFieldNames,
       Set<String> invalidSymbols,
       Map<String, ResolvedClass> resolvedClasses,
+      Set<String> refModTargetKeys,
+      Set<String> reservedPackageRoots,
       DiagnosticBag diagnostics) {
     this.usedJavaFieldNames = usedJavaFieldNames;
     this.invalidSymbols = invalidSymbols;
     this.resolvedClasses = resolvedClasses;
+    this.refModTargetKeys = refModTargetKeys;
+    this.reservedPackageRoots = reservedPackageRoots;
     this.diagnostics = diagnostics;
   }
 
@@ -87,8 +93,33 @@ final class DataLayoutCalculator {
       Set<String> invalidSymbols,
       Map<String, ResolvedClass> resolvedClasses,
       DiagnosticBag diagnostics) {
+    return compute(
+        roots,
+        fdGroups,
+        usedJavaFieldNames,
+        invalidSymbols,
+        resolvedClasses,
+        Set.of(),
+        Set.of(),
+        diagnostics);
+  }
+
+  static LayoutResult compute(
+      List<BuildNode> roots,
+      List<FdBuildGroup> fdGroups,
+      Set<String> usedJavaFieldNames,
+      Set<String> invalidSymbols,
+      Map<String, ResolvedClass> resolvedClasses,
+      Set<String> refModTargetKeys,
+      Set<String> reservedPackageRoots,
+      DiagnosticBag diagnostics) {
     return new DataLayoutCalculator(
-            usedJavaFieldNames, invalidSymbols, resolvedClasses, diagnostics)
+            usedJavaFieldNames,
+            invalidSymbols,
+            resolvedClasses,
+            refModTargetKeys,
+            reservedPackageRoots,
+            diagnostics)
         .computeAll(roots, fdGroups);
   }
 
@@ -131,7 +162,8 @@ final class DataLayoutCalculator {
           cluster.size() == 1
               && !base.isGroup()
               && base.ast.occurs() == null
-              && base.ast.redefinesTarget() == null;
+              && base.ast.redefinesTarget() == null
+              && !isRefModDisplayNumeric(base);
       if (isPlain) {
         ResolvedDataItem plainItem = buildPlainItem(base);
         if (plainItem != null) {
@@ -157,6 +189,15 @@ final class DataLayoutCalculator {
         odoDimensions,
         fdLayouts,
         fdBuffers);
+  }
+
+  private boolean isRefModDisplayNumeric(BuildNode base) {
+    return base.effectiveUsage == Usage.DISPLAY
+        && base.ast.pic() != null
+        && base.ast.pic().category() == DataCategory.NUMERIC
+        && !base.ast.filler()
+        && base.ast.name() != null
+        && refModTargetKeys.contains(NamingUtil.canonicalCobolKey(base.ast.name()));
   }
 
   private void layoutAndBuildFdGroup(FdBuildGroup fdGroup) {
@@ -205,7 +246,8 @@ final class DataLayoutCalculator {
     PicClause pic = ast.pic();
     JavaTypeKind javaType = resolveJavaType(usage, pic, ast.blankWhenZero());
     String baseName = ast.filler() || ast.name() == null ? "filler" : ast.name();
-    String javaFieldName = NamingUtil.resolveUniqueFieldName(baseName, usedJavaFieldNames);
+    String javaFieldName =
+        NamingUtil.resolveUniqueFieldName(baseName, usedJavaFieldNames, reservedPackageRoots);
     usedJavaFieldNames.add(javaFieldName);
 
     int intDigits = 0;
@@ -622,7 +664,8 @@ final class DataLayoutCalculator {
               node.ast.occurs().span(), "Duplicate INDEXED BY index name '" + idxName + "'");
           continue;
         }
-        String idxFieldName = NamingUtil.resolveUniqueFieldName(idxName, usedJavaFieldNames);
+        String idxFieldName =
+            NamingUtil.resolveUniqueFieldName(idxName, usedJavaFieldNames, reservedPackageRoots);
         usedJavaFieldNames.add(idxFieldName);
         indexNames.add(
             new ResolvedIndexName(

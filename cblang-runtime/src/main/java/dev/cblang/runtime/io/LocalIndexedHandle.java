@@ -1,0 +1,1052 @@
+package dev.cblang.runtime.io;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+
+/** Package-private {@link CblFileHandle} for local {@code INDEXED} (KSDS v2 journal) files. */
+final class LocalIndexedHandle implements CblFileHandle {
+  private static final byte OP_SNAPSHOT = 1;
+  private static final byte OP_INSERT = 2;
+  private static final byte OP_REWRITE = 3;
+  private static final byte OP_DELETE = 4;
+  private static final Comparator<AltEntry> ALT_ENTRY_COMPARATOR =
+      Comparator.comparingLong(AltEntry::seq);
+
+  private static final class ByteKey implements Comparable<ByteKey> {
+    private final byte[] bytes;
+
+    ByteKey(byte[] bytes) {
+      this.bytes = bytes;
+    }
+
+    @Override
+    public int compareTo(ByteKey other) {
+      return Arrays.compareUnsigned(this.bytes, other.bytes);
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      return obj instanceof ByteKey other && Arrays.equals(this.bytes, other.bytes);
+    }
+
+    @Override
+    public int hashCode() {
+      return Arrays.hashCode(bytes);
+    }
+  }
+
+  private record AltEntry(long seq, int recordId) {}
+
+  private final CblFileSpec spec;
+  private final CblOpenMode mode;
+  private final Path path;
+  private final CblFileSpec.KeySpec primarySpec;
+  private final String primaryNameUpper;
+  private final List<CblFileSpec.KeySpec> altSpecsOrdered;
+  private final List<String> altNamesOrdered;
+  private final Map<String, CblFileSpec.KeySpec> altKeySpecs = new LinkedHashMap<>();
+  private final Map<String, TreeMap<ByteKey, List<AltEntry>>> altIndexes = new LinkedHashMap<>();
+  private final TreeMap<ByteKey, Integer> primaryIndex = new TreeMap<>();
+  private final Map<Integer, byte[]> records = new HashMap<>();
+  private final Map<Integer, long[]> altSeqsByRecord = new HashMap<>();
+
+  private int nextRecordId = 1;
+  private long nextAltSeq = 1L;
+  private String activeKeyName = null; // null == primary key
+  private ByteKey currentKey = null;
+  private int currentRecordId = -1;
+  private long currentAltSeq = -1L;
+  private boolean positionedBeforeStart = true;
+  private boolean pendingCurrent = false;
+  private boolean atEof = false;
+  private int lastReadRecordId = -1;
+  private int lastReadLength = -1;
+  private ByteKey lastWrittenPrimaryKey = null;
+  private boolean needsCompaction = false;
+  private FileChannel channel = null;
+
+  LocalIndexedHandle(CblFileSpec spec, CblOpenMode mode, Path path) {
+    this.spec = spec;
+    this.mode = mode;
+    this.path = path;
+    this.primarySpec = spec.primaryKey();
+    this.primaryNameUpper = primarySpec.name().toUpperCase(Locale.ROOT);
+    List<CblFileSpec.KeySpec> orderedSpecs = new ArrayList<>();
+    List<String> orderedNames = new ArrayList<>();
+    for (CblFileSpec.KeySpec alt : spec.alternateKeys()) {
+      String key = alt.name().toUpperCase(Locale.ROOT);
+      orderedSpecs.add(alt);
+      orderedNames.add(key);
+      altKeySpecs.put(key, alt);
+      altIndexes.put(key, new TreeMap<>());
+    }
+    this.altSpecsOrdered = List.copyOf(orderedSpecs);
+    this.altNamesOrdered = List.copyOf(orderedNames);
+  }
+
+  private static ByteKey extractKey(byte[] buf, CblFileSpec.KeySpec ks) {
+    byte[] out = new byte[ks.byteLength()];
+    Arrays.fill(out, (byte) 0x20);
+    if (ks.byteOffset() < buf.length) {
+      int available = Math.min(ks.byteLength(), buf.length - ks.byteOffset());
+      System.arraycopy(buf, ks.byteOffset(), out, 0, available);
+    }
+    return new ByteKey(out);
+  }
+
+  private void writeHeader(DataOutputStream out) throws IOException {
+    out.writeInt(LocalFileBackend.INDEXED_MAGIC);
+    out.writeInt(LocalFileBackend.INDEXED_FORMAT_VERSION);
+    out.writeInt(spec.recordLength());
+    out.writeBoolean(spec.isVariableLength());
+    out.writeInt(spec.minRecordLength());
+    out.writeInt(spec.maxRecordLength());
+    out.writeInt(primarySpec.byteOffset());
+    out.writeInt(primarySpec.byteLength());
+    out.writeInt(altSpecsOrdered.size());
+    for (CblFileSpec.KeySpec alt : altSpecsOrdered) {
+      out.writeInt(alt.byteOffset());
+      out.writeInt(alt.byteLength());
+      out.writeBoolean(alt.withDuplicates());
+    }
+  }
+
+  private boolean isValidHeaderAndLayout(DataInputStream in) throws IOException {
+    int magic = in.readInt();
+    int version = in.readInt();
+    if (magic != LocalFileBackend.INDEXED_MAGIC
+        || version != LocalFileBackend.INDEXED_FORMAT_VERSION) {
+      return false;
+    }
+    int recLen = in.readInt();
+    boolean varLen = in.readBoolean();
+    int minLen = in.readInt();
+    int maxLen = in.readInt();
+    int pkOffset = in.readInt();
+    int pkLength = in.readInt();
+    int altCount = in.readInt();
+    if (recLen != spec.recordLength()
+        || varLen != spec.isVariableLength()
+        || minLen != spec.minRecordLength()
+        || maxLen != spec.maxRecordLength()
+        || pkOffset != primarySpec.byteOffset()
+        || pkLength != primarySpec.byteLength()
+        || altCount != altSpecsOrdered.size()) {
+      return false;
+    }
+    for (CblFileSpec.KeySpec alt : altSpecsOrdered) {
+      int altOffset = in.readInt();
+      int altLength = in.readInt();
+      boolean withDuplicates = in.readBoolean();
+      if (altOffset != alt.byteOffset()
+          || altLength != alt.byteLength()
+          || withDuplicates != alt.withDuplicates()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  boolean createEmptyOnDisk() {
+    try {
+      closeChannel();
+      try (DataOutputStream out =
+          new DataOutputStream(
+              new BufferedOutputStream(
+                  Files.newOutputStream(
+                      path,
+                      StandardOpenOption.CREATE,
+                      StandardOpenOption.TRUNCATE_EXISTING,
+                      StandardOpenOption.WRITE)))) {
+        writeHeader(out);
+      }
+      needsCompaction = false;
+      return true;
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  String loadFromDisk() {
+    try (DataInputStream in =
+        new DataInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
+      if (!isValidHeaderAndLayout(in)) {
+        return "39";
+      }
+      int altCount = altSpecsOrdered.size();
+      while (true) {
+        int op = in.read();
+        if (op == -1) {
+          break;
+        }
+        switch (op) {
+          case OP_SNAPSHOT -> {
+            int id = in.readInt();
+            long[] seqs = new long[altCount];
+            for (int k = 0; k < altCount; k++) {
+              seqs[k] = in.readLong();
+              if (seqs[k] >= nextAltSeq) {
+                nextAltSeq = seqs[k] + 1L;
+              }
+            }
+            int len = in.readInt();
+            if (len < 0 || len > spec.recordLength()) {
+              return "39";
+            }
+            byte[] rec = in.readNBytes(len);
+            if (rec.length != len) {
+              return "39";
+            }
+            records.put(id, rec);
+            primaryIndex.put(extractKey(rec, primarySpec), id);
+            altSeqsByRecord.put(id, seqs);
+            for (int k = 0; k < altCount; k++) {
+              ByteKey ak = extractKey(rec, altSpecsOrdered.get(k));
+              altIndexes
+                  .get(altNamesOrdered.get(k))
+                  .computeIfAbsent(ak, x -> new ArrayList<>())
+                  .add(new AltEntry(seqs[k], id));
+            }
+            if (id >= nextRecordId) {
+              nextRecordId = id + 1;
+            }
+          }
+          case OP_INSERT -> {
+            int id = in.readInt();
+            long seq = in.readLong();
+            int len = in.readInt();
+            if (len < 0 || len > spec.recordLength()) {
+              return "39";
+            }
+            byte[] rec = in.readNBytes(len);
+            if (rec.length != len) {
+              return "39";
+            }
+            long[] seqs = new long[altCount];
+            Arrays.fill(seqs, seq);
+            records.put(id, rec);
+            primaryIndex.put(extractKey(rec, primarySpec), id);
+            altSeqsByRecord.put(id, seqs);
+            for (int k = 0; k < altCount; k++) {
+              ByteKey ak = extractKey(rec, altSpecsOrdered.get(k));
+              altIndexes
+                  .get(altNamesOrdered.get(k))
+                  .computeIfAbsent(ak, x -> new ArrayList<>())
+                  .add(new AltEntry(seq, id));
+            }
+            if (id >= nextRecordId) {
+              nextRecordId = id + 1;
+            }
+            if (seq >= nextAltSeq) {
+              nextAltSeq = seq + 1L;
+            }
+            if (mode == CblOpenMode.IO) {
+              needsCompaction = true;
+            }
+          }
+          case OP_REWRITE -> {
+            int id = in.readInt();
+            long rewriteSeq = in.readLong();
+            int len = in.readInt();
+            if (len < 0 || len > spec.recordLength()) {
+              return "39";
+            }
+            byte[] newRec = in.readNBytes(len);
+            if (newRec.length != len) {
+              return "39";
+            }
+            byte[] oldRec = records.get(id);
+            long[] seqs = altSeqsByRecord.get(id);
+            if (oldRec == null || seqs == null || seqs.length != altCount) {
+              return "39";
+            }
+            ByteKey oldPk = extractKey(oldRec, primarySpec);
+            ByteKey newPk = extractKey(newRec, primarySpec);
+            if (!oldPk.equals(newPk)) {
+              primaryIndex.remove(oldPk);
+              primaryIndex.put(newPk, id);
+            }
+            for (int k = 0; k < altCount; k++) {
+              CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
+              ByteKey oldAk = extractKey(oldRec, ks);
+              ByteKey newAk = extractKey(newRec, ks);
+              if (!oldAk.equals(newAk)) {
+                TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(altNamesOrdered.get(k));
+                removeAltEntry(idx, oldAk, id);
+                idx.computeIfAbsent(newAk, x -> new ArrayList<>())
+                    .add(new AltEntry(rewriteSeq, id));
+                seqs[k] = rewriteSeq;
+              }
+            }
+            records.put(id, newRec);
+            if (rewriteSeq >= nextAltSeq) {
+              nextAltSeq = rewriteSeq + 1L;
+            }
+            if (mode == CblOpenMode.IO) {
+              needsCompaction = true;
+            }
+          }
+          case OP_DELETE -> {
+            int id = in.readInt();
+            byte[] oldRec = records.remove(id);
+            altSeqsByRecord.remove(id);
+            if (oldRec != null) {
+              primaryIndex.remove(extractKey(oldRec, primarySpec));
+              for (int k = 0; k < altCount; k++) {
+                ByteKey oldAk = extractKey(oldRec, altSpecsOrdered.get(k));
+                removeAltEntry(altIndexes.get(altNamesOrdered.get(k)), oldAk, id);
+              }
+            }
+            if (mode == CblOpenMode.IO) {
+              needsCompaction = true;
+            }
+          }
+          default -> {
+            return "39";
+          }
+        }
+      }
+      for (TreeMap<ByteKey, List<AltEntry>> idx : altIndexes.values()) {
+        for (List<AltEntry> list : idx.values()) {
+          if (list.size() > 1) {
+            list.sort(ALT_ENTRY_COMPARATOR);
+          }
+        }
+      }
+      return "00";
+    } catch (IOException e) {
+      return "39";
+    }
+  }
+
+  private static void removeAltEntry(
+      TreeMap<ByteKey, List<AltEntry>> idx, ByteKey key, int recordId) {
+    List<AltEntry> list = idx.get(key);
+    if (list == null) {
+      return;
+    }
+    for (int i = 0; i < list.size(); i++) {
+      if (list.get(i).recordId() == recordId) {
+        list.remove(i);
+        break;
+      }
+    }
+    if (list.isEmpty()) {
+      idx.remove(key);
+    }
+  }
+
+  private boolean appendRecordFrame(byte op, int id, long seq, byte[] rec) {
+    try {
+      ByteArrayOutputStream baos = new ByteArrayOutputStream(1 + 4 + 8 + 4 + rec.length);
+      DataOutputStream dos = new DataOutputStream(baos);
+      dos.writeByte(op);
+      dos.writeInt(id);
+      dos.writeLong(seq);
+      dos.writeInt(rec.length);
+      dos.write(rec);
+      dos.flush();
+      return appendJournalFrame(baos.toByteArray());
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  private boolean appendDeleteFrame(int id) {
+    ByteBuffer buf = ByteBuffer.allocate(5);
+    buf.put(OP_DELETE);
+    buf.putInt(id);
+    return appendJournalFrame(buf.array());
+  }
+
+  private boolean appendJournalFrame(byte[] frame) {
+    FileChannel ch;
+    long posBefore;
+    try {
+      if (channel == null) {
+        channel = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        channel.position(channel.size());
+      }
+      ch = channel;
+      posBefore = ch.position();
+    } catch (IOException e) {
+      return false;
+    }
+    try {
+      ByteBuffer buf = ByteBuffer.wrap(frame);
+      while (buf.hasRemaining()) {
+        ch.write(buf);
+      }
+      needsCompaction = true;
+      return true;
+    } catch (IOException e) {
+      try {
+        ch.truncate(posBefore);
+        ch.position(posBefore);
+      } catch (IOException ignored) {
+      }
+      return false;
+    }
+  }
+
+  private boolean closeChannel() {
+    FileChannel ch = channel;
+    channel = null;
+    if (ch == null) {
+      return true;
+    }
+    try {
+      ch.close();
+      return true;
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  private boolean compact() {
+    Path abs = path.toAbsolutePath();
+    Path parent = abs.getParent();
+    Path tmpDir = parent != null ? parent : Path.of(".");
+    String prefix = abs.getFileName().toString() + ".";
+    Path tmp = null;
+    try {
+      tmp = Files.createTempFile(tmpDir, prefix, ".cbli.tmp");
+      try (DataOutputStream out =
+          new DataOutputStream(
+              new BufferedOutputStream(
+                  Files.newOutputStream(
+                      tmp,
+                      StandardOpenOption.CREATE,
+                      StandardOpenOption.TRUNCATE_EXISTING,
+                      StandardOpenOption.WRITE)))) {
+        writeHeader(out);
+        for (Integer id : primaryIndex.values()) {
+          byte[] rec = records.get(id);
+          long[] seqs = altSeqsByRecord.get(id);
+          out.writeByte(OP_SNAPSHOT);
+          out.writeInt(id);
+          for (int k = 0; k < altSpecsOrdered.size(); k++) {
+            out.writeLong(seqs != null ? seqs[k] : 0L);
+          }
+          out.writeInt(rec.length);
+          out.write(rec);
+        }
+      }
+      if (!closeChannel()) {
+        Files.deleteIfExists(tmp);
+        return false;
+      }
+      try {
+        Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      } catch (AtomicMoveNotSupportedException ignored) {
+        Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING);
+      }
+      needsCompaction = false;
+      return true;
+    } catch (IOException e) {
+      if (tmp != null) {
+        try {
+          Files.deleteIfExists(tmp);
+        } catch (IOException ignored) {
+        }
+      }
+      return false;
+    }
+  }
+
+  private String normalizeKeyName(String keyName) {
+    if (keyName == null || keyName.isBlank()) {
+      return null;
+    }
+    String upper = keyName.trim().toUpperCase(Locale.ROOT);
+    if (upper.equals(primaryNameUpper)) {
+      return null;
+    }
+    return upper;
+  }
+
+  private String copyRecordToBuf(int id, byte[] buf, boolean hasDuplicateAhead) {
+    byte[] rec = records.get(id);
+    int toCopy = Math.min(rec.length, buf.length);
+    System.arraycopy(rec, 0, buf, 0, toCopy);
+    if (toCopy < buf.length) {
+      Arrays.fill(buf, toCopy, buf.length, (byte) 0x20);
+    }
+    lastReadRecordId = id;
+    lastReadLength = rec.length;
+    if (spec.isVariableLength()
+        && (rec.length < spec.minRecordLength() || rec.length > spec.maxRecordLength())) {
+      return "04";
+    }
+    return hasDuplicateAhead ? "02" : "00";
+  }
+
+  private boolean hasMoreAltDuplicates(String keyName, ByteKey key, long altSeq, boolean forward) {
+    if (keyName == null) {
+      return false;
+    }
+    List<AltEntry> entries = altIndexes.get(keyName).get(key);
+    if (entries == null || entries.size() <= 1) {
+      return false;
+    }
+    if (forward) {
+      return entries.get(entries.size() - 1).seq() > altSeq;
+    }
+    return entries.get(0).seq() < altSeq;
+  }
+
+  @Override
+  public String read(byte[] buf) {
+    if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      return "47";
+    }
+    if (atEof) {
+      return "46";
+    }
+    lastReadRecordId = -1;
+
+    if (pendingCurrent) {
+      pendingCurrent = false;
+      if (records.containsKey(currentRecordId)) {
+        boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, true);
+        return copyRecordToBuf(currentRecordId, buf, dup);
+      }
+    }
+
+    if (activeKeyName == null) {
+      if (!positionedBeforeStart && currentKey == null) {
+        return "46";
+      }
+      Map.Entry<ByteKey, Integer> entry =
+          positionedBeforeStart ? primaryIndex.firstEntry() : primaryIndex.higherEntry(currentKey);
+      positionedBeforeStart = false;
+      if (entry == null) {
+        atEof = true;
+        return "10";
+      }
+      currentKey = entry.getKey();
+      currentRecordId = entry.getValue();
+      currentAltSeq = -1L;
+      return copyRecordToBuf(currentRecordId, buf, false);
+    }
+
+    TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(activeKeyName);
+    if (idx == null) {
+      return "30";
+    }
+    if (positionedBeforeStart) {
+      positionedBeforeStart = false;
+      Map.Entry<ByteKey, List<AltEntry>> first = idx.firstEntry();
+      if (first == null || first.getValue().isEmpty()) {
+        atEof = true;
+        return "10";
+      }
+      currentKey = first.getKey();
+      AltEntry firstEntry = first.getValue().get(0);
+      currentRecordId = firstEntry.recordId();
+      currentAltSeq = firstEntry.seq();
+      boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, true);
+      return copyRecordToBuf(currentRecordId, buf, dup);
+    }
+
+    if (currentKey == null) {
+      return "46";
+    }
+    List<AltEntry> sameKeyEntries = idx.get(currentKey);
+    if (sameKeyEntries != null) {
+      for (AltEntry entry : sameKeyEntries) {
+        if (entry.seq() > currentAltSeq) {
+          currentRecordId = entry.recordId();
+          currentAltSeq = entry.seq();
+          boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, true);
+          return copyRecordToBuf(currentRecordId, buf, dup);
+        }
+      }
+    }
+    Map.Entry<ByteKey, List<AltEntry>> next = idx.higherEntry(currentKey);
+    if (next == null || next.getValue().isEmpty()) {
+      atEof = true;
+      return "10";
+    }
+    currentKey = next.getKey();
+    AltEntry nextEntry = next.getValue().get(0);
+    currentRecordId = nextEntry.recordId();
+    currentAltSeq = nextEntry.seq();
+    boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, true);
+    return copyRecordToBuf(currentRecordId, buf, dup);
+  }
+
+  @Override
+  public String readPrevious(byte[] buf) {
+    if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      return "47";
+    }
+    if (atEof) {
+      return "46";
+    }
+    lastReadRecordId = -1;
+
+    if (pendingCurrent) {
+      pendingCurrent = false;
+      if (records.containsKey(currentRecordId)) {
+        boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, false);
+        return copyRecordToBuf(currentRecordId, buf, dup);
+      }
+    }
+
+    if (positionedBeforeStart) {
+      positionedBeforeStart = false;
+      atEof = true;
+      return "10";
+    }
+
+    if (currentKey == null) {
+      return "46";
+    }
+
+    if (activeKeyName == null) {
+      Map.Entry<ByteKey, Integer> entry = primaryIndex.lowerEntry(currentKey);
+      if (entry == null) {
+        atEof = true;
+        return "10";
+      }
+      currentKey = entry.getKey();
+      currentRecordId = entry.getValue();
+      currentAltSeq = -1L;
+      return copyRecordToBuf(currentRecordId, buf, false);
+    }
+
+    TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(activeKeyName);
+    if (idx == null) {
+      return "30";
+    }
+    List<AltEntry> sameKeyEntries = idx.get(currentKey);
+    if (sameKeyEntries != null) {
+      for (int i = sameKeyEntries.size() - 1; i >= 0; i--) {
+        AltEntry entry = sameKeyEntries.get(i);
+        if (entry.seq() < currentAltSeq) {
+          currentRecordId = entry.recordId();
+          currentAltSeq = entry.seq();
+          boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, false);
+          return copyRecordToBuf(currentRecordId, buf, dup);
+        }
+      }
+    }
+    Map.Entry<ByteKey, List<AltEntry>> prev = idx.lowerEntry(currentKey);
+    if (prev == null || prev.getValue().isEmpty()) {
+      atEof = true;
+      return "10";
+    }
+    currentKey = prev.getKey();
+    List<AltEntry> prevEntries = prev.getValue();
+    AltEntry prevEntry = prevEntries.get(prevEntries.size() - 1);
+    currentRecordId = prevEntry.recordId();
+    currentAltSeq = prevEntry.seq();
+    boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, false);
+    return copyRecordToBuf(currentRecordId, buf, dup);
+  }
+
+  @Override
+  public String readByKey(byte[] buf, String keyName) {
+    if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      return "47";
+    }
+    pendingCurrent = false;
+    positionedBeforeStart = false;
+    lastReadRecordId = -1;
+
+    String normalized = normalizeKeyName(keyName);
+    if (normalized == null) {
+      ByteKey pk = extractKey(buf, primarySpec);
+      Integer id = primaryIndex.get(pk);
+      if (id == null) {
+        atEof = true;
+        currentKey = null;
+        return "23";
+      }
+      atEof = false;
+      activeKeyName = null;
+      currentKey = pk;
+      currentRecordId = id;
+      currentAltSeq = -1L;
+      return copyRecordToBuf(id, buf, false);
+    }
+
+    CblFileSpec.KeySpec ks = altKeySpecs.get(normalized);
+    TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(normalized);
+    if (ks == null || idx == null) {
+      atEof = true;
+      currentKey = null;
+      return "30";
+    }
+    ByteKey ak = extractKey(buf, ks);
+    List<AltEntry> entries = idx.get(ak);
+    if (entries == null || entries.isEmpty()) {
+      atEof = true;
+      currentKey = null;
+      return "23";
+    }
+    atEof = false;
+    activeKeyName = normalized;
+    currentKey = ak;
+    AltEntry first = entries.get(0);
+    currentRecordId = first.recordId();
+    currentAltSeq = first.seq();
+    boolean dup = entries.size() > 1;
+    return copyRecordToBuf(currentRecordId, buf, dup);
+  }
+
+  @Override
+  public String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv) {
+    if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL) {
+      if (mode != CblOpenMode.OUTPUT) {
+        return "48";
+      }
+    } else {
+      if (mode != CblOpenMode.OUTPUT && mode != CblOpenMode.IO) {
+        return "48";
+      }
+    }
+    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+      return "44";
+    }
+    lastReadRecordId = -1;
+
+    int actualLen = spec.isVariableLength() ? writeLen : spec.recordLength();
+    int copyLen = Math.min(Math.max(0, writeLen), actualLen);
+    byte[] rec = new byte[actualLen];
+    Arrays.fill(rec, (byte) 0x20);
+    if (copyLen > 0) {
+      System.arraycopy(buf, 0, rec, 0, Math.min(copyLen, buf.length));
+    }
+
+    ByteKey pk = extractKey(rec, primarySpec);
+    if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL
+        && lastWrittenPrimaryKey != null
+        && pk.compareTo(lastWrittenPrimaryKey) < 0) {
+      return "21";
+    }
+    if (primaryIndex.containsKey(pk)) {
+      return "22";
+    }
+
+    int altCount = altSpecsOrdered.size();
+    List<ByteKey> altKeys = new ArrayList<>(altCount);
+    for (int k = 0; k < altCount; k++) {
+      CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
+      ByteKey ak = extractKey(rec, ks);
+      altKeys.add(ak);
+      if (!ks.withDuplicates()) {
+        List<AltEntry> existing = altIndexes.get(altNamesOrdered.get(k)).get(ak);
+        if (existing != null && !existing.isEmpty()) {
+          return "22";
+        }
+      }
+    }
+
+    int id = nextRecordId;
+    long opSeq = nextAltSeq;
+    if (!appendRecordFrame(OP_INSERT, id, opSeq, rec)) {
+      return "30";
+    }
+    nextRecordId = id + 1;
+    nextAltSeq = opSeq + 1L;
+    long[] seqs = new long[altCount];
+    Arrays.fill(seqs, opSeq);
+    records.put(id, rec);
+    primaryIndex.put(pk, id);
+    altSeqsByRecord.put(id, seqs);
+
+    boolean dupAltCreated = false;
+    for (int k = 0; k < altCount; k++) {
+      List<AltEntry> list =
+          altIndexes
+              .get(altNamesOrdered.get(k))
+              .computeIfAbsent(altKeys.get(k), x -> new ArrayList<>());
+      list.add(new AltEntry(opSeq, id));
+      if (altSpecsOrdered.get(k).withDuplicates() && list.size() > 1) {
+        dupAltCreated = true;
+      }
+    }
+    lastWrittenPrimaryKey = pk;
+    return dupAltCreated ? "02" : "00";
+  }
+
+  @Override
+  public String rewrite(byte[] buf) {
+    return rewrite(buf, spec.recordLength());
+  }
+
+  @Override
+  public String rewrite(byte[] buf, int writeLen) {
+    if (mode != CblOpenMode.IO) {
+      return "49";
+    }
+    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+      return "44";
+    }
+
+    int actualLen = spec.isVariableLength() ? writeLen : spec.recordLength();
+    int copyLen = Math.min(Math.max(0, writeLen), actualLen);
+    byte[] newRec = new byte[actualLen];
+    Arrays.fill(newRec, (byte) 0x20);
+    if (copyLen > 0) {
+      System.arraycopy(buf, 0, newRec, 0, Math.min(copyLen, buf.length));
+    }
+    ByteKey newPk = extractKey(newRec, primarySpec);
+
+    Integer targetId;
+    if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL) {
+      if (lastReadRecordId < 0 || !records.containsKey(lastReadRecordId)) {
+        return "43";
+      }
+      ByteKey oldPk = extractKey(records.get(lastReadRecordId), primarySpec);
+      if (!oldPk.equals(newPk)) {
+        return "21";
+      }
+      targetId = lastReadRecordId;
+    } else {
+      targetId = primaryIndex.get(newPk);
+      if (targetId == null) {
+        return "23";
+      }
+    }
+
+    int altCount = altSpecsOrdered.size();
+    List<ByteKey> newAltKeys = new ArrayList<>(altCount);
+    for (int k = 0; k < altCount; k++) {
+      CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
+      ByteKey ak = extractKey(newRec, ks);
+      newAltKeys.add(ak);
+      if (!ks.withDuplicates()) {
+        List<AltEntry> existing = altIndexes.get(altNamesOrdered.get(k)).get(ak);
+        if (existing != null) {
+          for (AltEntry entry : existing) {
+            if (entry.recordId() != targetId) {
+              return "22";
+            }
+          }
+        }
+      }
+    }
+
+    byte[] oldRec = records.get(targetId);
+    boolean anyAltChanged = false;
+    for (int k = 0; k < altCount; k++) {
+      ByteKey oldAk = extractKey(oldRec, altSpecsOrdered.get(k));
+      if (!oldAk.equals(newAltKeys.get(k))) {
+        anyAltChanged = true;
+        break;
+      }
+    }
+    long rewriteSeq = anyAltChanged ? nextAltSeq : 0L;
+    if (!appendRecordFrame(OP_REWRITE, targetId, rewriteSeq, newRec)) {
+      return "30";
+    }
+    if (anyAltChanged) {
+      nextAltSeq = rewriteSeq + 1L;
+    }
+
+    long[] seqs = altSeqsByRecord.get(targetId);
+    if (seqs == null || seqs.length != altCount) {
+      seqs = new long[altCount];
+      altSeqsByRecord.put(targetId, seqs);
+    }
+    boolean dupAltExists = false;
+    for (int k = 0; k < altCount; k++) {
+      CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
+      TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(altNamesOrdered.get(k));
+      ByteKey oldAk = extractKey(oldRec, ks);
+      ByteKey newAk = newAltKeys.get(k);
+      if (!oldAk.equals(newAk)) {
+        removeAltEntry(idx, oldAk, targetId);
+        List<AltEntry> list = idx.computeIfAbsent(newAk, x -> new ArrayList<>());
+        list.add(new AltEntry(rewriteSeq, targetId));
+        seqs[k] = rewriteSeq;
+        if (targetId == currentRecordId
+            && activeKeyName != null
+            && altNamesOrdered.get(k).equals(activeKeyName)) {
+          pendingCurrent = false;
+        }
+      }
+      List<AltEntry> activeList = idx.get(newAk);
+      if (ks.withDuplicates() && activeList != null && activeList.size() > 1) {
+        dupAltExists = true;
+      }
+    }
+
+    records.put(targetId, newRec);
+    lastReadRecordId = -1;
+    return dupAltExists ? "02" : "00";
+  }
+
+  @Override
+  public String delete(byte[] buf) {
+    if (mode != CblOpenMode.IO) {
+      return "49";
+    }
+    Integer targetId;
+    if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL) {
+      if (lastReadRecordId < 0 || !records.containsKey(lastReadRecordId)) {
+        return "43";
+      }
+      targetId = lastReadRecordId;
+    } else {
+      ByteKey pk = extractKey(buf, primarySpec);
+      targetId = primaryIndex.get(pk);
+      if (targetId == null) {
+        return "23";
+      }
+    }
+
+    if (!appendDeleteFrame(targetId)) {
+      return "30";
+    }
+
+    byte[] oldRec = records.remove(targetId);
+    altSeqsByRecord.remove(targetId);
+    if (oldRec != null) {
+      primaryIndex.remove(extractKey(oldRec, primarySpec));
+      for (int k = 0; k < altSpecsOrdered.size(); k++) {
+        ByteKey oldAk = extractKey(oldRec, altSpecsOrdered.get(k));
+        removeAltEntry(altIndexes.get(altNamesOrdered.get(k)), oldAk, targetId);
+      }
+    }
+    if (currentRecordId == targetId) {
+      pendingCurrent = false;
+    }
+    lastReadRecordId = -1;
+    return "00";
+  }
+
+  @Override
+  public String startIndexed(byte[] buf, String keyName, CblStartOp op) {
+    if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      return "47";
+    }
+    if (spec.accessMode() == CblFileSpec.AccessMode.RANDOM) {
+      return "30";
+    }
+    lastReadRecordId = -1;
+    String normalized = normalizeKeyName(keyName);
+
+    if (normalized == null) {
+      ByteKey target = extractKey(buf, primarySpec);
+      Map.Entry<ByteKey, Integer> found =
+          switch (op) {
+            case EQUAL -> {
+              Integer id = primaryIndex.get(target);
+              yield id != null ? Map.entry(target, id) : null;
+            }
+            case GREATER -> primaryIndex.higherEntry(target);
+            case GREATER_EQUAL -> primaryIndex.ceilingEntry(target);
+            case LESS -> primaryIndex.lowerEntry(target);
+            case LESS_EQUAL -> primaryIndex.floorEntry(target);
+          };
+      if (found == null) {
+        pendingCurrent = false;
+        positionedBeforeStart = false;
+        atEof = true;
+        currentKey = null;
+        return "23";
+      }
+      activeKeyName = null;
+      currentKey = found.getKey();
+      currentRecordId = found.getValue();
+      currentAltSeq = -1L;
+      positionedBeforeStart = false;
+      pendingCurrent = true;
+      atEof = false;
+      return "00";
+    }
+
+    CblFileSpec.KeySpec ks = altKeySpecs.get(normalized);
+    TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(normalized);
+    if (ks == null || idx == null) {
+      return "30";
+    }
+    ByteKey target = extractKey(buf, ks);
+    Map.Entry<ByteKey, List<AltEntry>> found =
+        switch (op) {
+          case EQUAL -> {
+            List<AltEntry> entries = idx.get(target);
+            yield (entries != null && !entries.isEmpty()) ? Map.entry(target, entries) : null;
+          }
+          case GREATER -> idx.higherEntry(target);
+          case GREATER_EQUAL -> idx.ceilingEntry(target);
+          case LESS -> idx.lowerEntry(target);
+          case LESS_EQUAL -> idx.floorEntry(target);
+        };
+    if (found == null || found.getValue().isEmpty()) {
+      pendingCurrent = false;
+      positionedBeforeStart = false;
+      atEof = true;
+      currentKey = null;
+      return "23";
+    }
+    activeKeyName = normalized;
+    currentKey = found.getKey();
+    boolean pickLast = (op == CblStartOp.LESS || op == CblStartOp.LESS_EQUAL);
+    List<AltEntry> entries = found.getValue();
+    AltEntry chosen = pickLast ? entries.get(entries.size() - 1) : entries.get(0);
+    currentRecordId = chosen.recordId();
+    currentAltSeq = chosen.seq();
+    positionedBeforeStart = false;
+    pendingCurrent = true;
+    atEof = false;
+    return "00";
+  }
+
+  @Override
+  public int lastReadLength() {
+    return lastReadLength;
+  }
+
+  @Override
+  public String close() {
+    lastReadRecordId = -1;
+    boolean ok = true;
+    try {
+      if (needsCompaction && (mode == CblOpenMode.OUTPUT || mode == CblOpenMode.IO)) {
+        ok = compact();
+      }
+    } finally {
+      if (!closeChannel()) {
+        ok = false;
+      }
+    }
+    return ok ? "00" : "30";
+  }
+
+  @Override
+  public void closeQuietly() {
+    lastReadRecordId = -1;
+    try {
+      if (needsCompaction && (mode == CblOpenMode.OUTPUT || mode == CblOpenMode.IO)) {
+        compact();
+      }
+    } finally {
+      closeChannel();
+    }
+  }
+}

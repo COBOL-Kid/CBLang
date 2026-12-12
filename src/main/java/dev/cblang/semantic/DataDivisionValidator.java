@@ -1,0 +1,1398 @@
+package dev.cblang.semantic;
+
+import dev.cblang.ast.AlternateKeySpec;
+import dev.cblang.ast.ConditionValue;
+import dev.cblang.ast.DataCategory;
+import dev.cblang.ast.DataItem;
+import dev.cblang.ast.FigurativeKind;
+import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FileAccessMode;
+import dev.cblang.ast.FileControlEntry;
+import dev.cblang.ast.FileDescription;
+import dev.cblang.ast.FileOrganization;
+import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.Literal;
+import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OccursKey;
+import dev.cblang.ast.PicClause;
+import dev.cblang.ast.Program;
+import dev.cblang.ast.RecordVaryingClause;
+import dev.cblang.ast.StringLiteral;
+import dev.cblang.ast.Usage;
+import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.diagnostic.SourceSpan;
+import dev.cblang.semantic.DataLayoutCalculator.BuildNode;
+import dev.cblang.semantic.DataLayoutCalculator.FdLayoutResult;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.lang.reflect.RecordComponent;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+final class DataDivisionValidator {
+  private final SemanticAnalyzer sem;
+
+  DataDivisionValidator(SemanticAnalyzer sem) {
+    this.sem = sem;
+  }
+
+  static Set<String> collectReservedPackageRoots(
+      String targetPackage, Collection<Class<?>> loadedClasses) {
+    Set<String> roots = new HashSet<>();
+    addPackageRoot(roots, targetPackage);
+    for (Class<?> cls : loadedClasses) {
+      addTypePackageRoot(roots, cls);
+      for (Constructor<?> ctor : cls.getConstructors()) {
+        for (Class<?> paramType : ctor.getParameterTypes()) {
+          addTypePackageRoot(roots, paramType);
+        }
+      }
+      for (Method method : cls.getMethods()) {
+        addTypePackageRoot(roots, method.getReturnType());
+        for (Class<?> paramType : method.getParameterTypes()) {
+          addTypePackageRoot(roots, paramType);
+        }
+      }
+    }
+    return roots;
+  }
+
+  private static void addTypePackageRoot(Set<String> roots, Class<?> type) {
+    Class<?> c = type;
+    while (c != null && c.isArray()) {
+      c = c.getComponentType();
+    }
+    if (c != null && !c.isPrimitive()) {
+      addPackageRoot(roots, c.getPackageName());
+    }
+  }
+
+  private static void addPackageRoot(Set<String> roots, String pkg) {
+    if (pkg == null || pkg.isEmpty()) {
+      return;
+    }
+    int dot = pkg.indexOf('.');
+    roots.add(dot >= 0 ? pkg.substring(0, dot) : pkg);
+  }
+
+  static Set<String> collectRefModTargetKeys(Program program) {
+    Set<String> keys = new HashSet<>();
+    collectRefModTargets(program.statements(), keys);
+    collectRefModTargets(program.paragraphs(), keys);
+    collectRefModTargets(program.sections(), keys);
+    return keys;
+  }
+
+  private static void collectRefModTargets(Object node, Set<String> keys) {
+    switch (node) {
+      case null -> {}
+      case SourceSpan ignored -> {}
+      case IdentifierRef ref -> {
+        if (ref.hasRefMod()) {
+          keys.add(NamingUtil.canonicalCobolKey(ref.name()));
+        }
+        collectRefModTargets(ref.subscripts(), keys);
+        if (ref.refMod() != null) {
+          collectRefModTargets(ref.refMod().start(), keys);
+          collectRefModTargets(ref.refMod().length(), keys);
+        }
+      }
+      case Iterable<?> list -> {
+        for (Object elem : list) {
+          collectRefModTargets(elem, keys);
+        }
+      }
+      default -> {
+        Class<?> cls = node.getClass();
+        if (cls.isRecord() && "dev.cblang.ast".equals(cls.getPackageName())) {
+          for (RecordComponent comp : cls.getRecordComponents()) {
+            try {
+              collectRefModTargets(comp.getAccessor().invoke(node), keys);
+            } catch (ReflectiveOperationException e) {
+              throw new IllegalStateException("Failed to traverse AST node " + cls.getName(), e);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  static void recordItemNamesAsInvalid(List<DataItem> items, Set<String> invalidSymbols) {
+    for (DataItem item : items) {
+      if (!item.filler() && item.name() != null) {
+        invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+      }
+    }
+  }
+
+  static List<BuildNode> buildHierarchy(
+      List<DataItem> items,
+      boolean fileSection,
+      Set<String> rootSiblingKeys,
+      Set<String> invalidSymbols,
+      DiagnosticBag diagnostics) {
+    List<BuildNode> roots = new ArrayList<>();
+    Deque<BuildNode> stack = new ArrayDeque<>();
+    BuildNode lastDataNode = null;
+    Map<BuildNode, Set<String>> childSiblingKeys = new IdentityHashMap<>();
+    Map<BuildNode, Set<String>> condNameKeys = new IdentityHashMap<>();
+
+    for (DataItem item : items) {
+      int level = item.level();
+      boolean validLevel = (level >= 1 && level <= 49) || level == 77 || level == 88;
+      if (!validLevel) {
+        diagnostics.error(
+            item.span(),
+            "Unsupported level number "
+                + level
+                + " for data item '"
+                + item.displayName()
+                + "': expected 01-49, 77, or 88");
+        if (!item.filler() && item.name() != null) {
+          invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+        }
+        continue;
+      }
+
+      if (fileSection && level == 77) {
+        diagnostics.error(
+            item.span(),
+            "Level 77 data item '" + item.displayName() + "' is not allowed in FILE SECTION");
+        if (!item.filler() && item.name() != null) {
+          invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+        }
+        stack.clear();
+        lastDataNode = null;
+        continue;
+      }
+
+      if (level == 88) {
+        if (lastDataNode == null) {
+          diagnostics.error(
+              item.span(),
+              "Level 88 condition name '"
+                  + item.displayName()
+                  + "' requires a preceding data item");
+          if (item.name() != null) {
+            invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+          }
+          continue;
+        }
+        if (item.filler() || item.name() == null) {
+          diagnostics.error(item.span(), "Level 88 condition item requires a condition name");
+          continue;
+        }
+        String condKey = NamingUtil.canonicalCobolKey(item.name());
+        Set<String> siblingConds = condNameKeys.computeIfAbsent(lastDataNode, k -> new HashSet<>());
+        if (!siblingConds.add(condKey)) {
+          diagnostics.error(item.span(), "Duplicate condition name '" + item.name() + "'");
+          continue;
+        }
+        boolean condOk = true;
+        if (item.pic() != null) {
+          diagnostics.error(
+              item.pic().span(),
+              "Level 88 condition name '" + item.name() + "' must not have a PIC clause");
+          condOk = false;
+        }
+        if (item.usageExplicit()) {
+          diagnostics.error(
+              item.span(),
+              "Level 88 condition name '" + item.name() + "' must not have a USAGE clause");
+          condOk = false;
+        }
+        if (item.sign() != null) {
+          diagnostics.error(
+              item.sign().span(),
+              "Level 88 condition name '" + item.name() + "' must not have a SIGN clause");
+          condOk = false;
+        }
+        if (item.redefinesTarget() != null) {
+          diagnostics.error(
+              item.span(),
+              "Level 88 condition name '" + item.name() + "' must not have a REDEFINES clause");
+          condOk = false;
+        }
+        if (item.occurs() != null) {
+          diagnostics.error(
+              item.occurs().span(),
+              "Level 88 condition name '" + item.name() + "' must not have an OCCURS clause");
+          condOk = false;
+        }
+        if (item.conditionValues().isEmpty()) {
+          diagnostics.error(
+              item.span(),
+              "Level 88 condition name '" + item.name() + "' requires at least one VALUE");
+          condOk = false;
+        }
+        if (condOk) {
+          lastDataNode.conditionItems.add(item);
+        } else {
+          invalidSymbols.add(condKey);
+        }
+        continue;
+      }
+
+      if (level == 1 || level == 77) {
+        stack.clear();
+        if (!item.filler() && item.name() != null) {
+          String key = NamingUtil.canonicalCobolKey(item.name());
+          if (!rootSiblingKeys.add(key)) {
+            diagnostics.error(item.span(), "Duplicate data item '" + item.name() + "'");
+            lastDataNode = null;
+            continue;
+          }
+        }
+        BuildNode node = new BuildNode(item, null);
+        roots.add(node);
+        stack.push(node);
+        lastDataNode = node;
+      } else {
+        // Subordinate level 02-49
+        if (stack.isEmpty()) {
+          diagnostics.error(
+              item.span(),
+              "Level "
+                  + String.format("%02d", level)
+                  + " data item '"
+                  + item.displayName()
+                  + "' must be subordinate to a level 01-48 item");
+          if (!item.filler() && item.name() != null) {
+            invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+          }
+          continue;
+        }
+        if (stack.peek().ast.level() == 77) {
+          diagnostics.error(
+              item.span(),
+              "Level 77 data item '"
+                  + stack.peek().ast.displayName()
+                  + "' cannot have subordinate item '"
+                  + item.displayName()
+                  + "'");
+          if (!item.filler() && item.name() != null) {
+            invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+          }
+          continue;
+        }
+        while (!stack.isEmpty() && stack.peek().ast.level() >= level) {
+          stack.pop();
+        }
+        if (stack.isEmpty()) {
+          diagnostics.error(
+              item.span(),
+              "Level "
+                  + String.format("%02d", level)
+                  + " data item '"
+                  + item.displayName()
+                  + "' must be subordinate to a level 01-48 item");
+          if (!item.filler() && item.name() != null) {
+            invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+          }
+          continue;
+        }
+        BuildNode parent = stack.peek();
+        if (!item.filler() && item.name() != null) {
+          String key = NamingUtil.canonicalCobolKey(item.name());
+          Set<String> siblings = childSiblingKeys.computeIfAbsent(parent, k -> new HashSet<>());
+          if (!siblings.add(key)) {
+            diagnostics.error(item.span(), "Duplicate data item '" + item.name() + "'");
+            continue;
+          }
+        }
+        BuildNode node = new BuildNode(item, parent);
+        parent.children.add(node);
+        stack.push(node);
+        lastDataNode = node;
+      }
+    }
+    return roots;
+  }
+
+  static void validateTreeNodes(
+      List<BuildNode> nodes,
+      Usage inheritedUsage,
+      boolean inFileSection,
+      Map<String, ResolvedClass> resolvedClasses,
+      Set<String> invalidRepositoryAliases,
+      Set<String> invalidSymbols,
+      DiagnosticBag diagnostics) {
+    for (BuildNode node : nodes) {
+      DataItem item = node.ast;
+      Usage effective = item.usageExplicit() ? item.usage() : inheritedUsage;
+      node.effectiveUsage = effective;
+
+      if (item.occurs() != null && (item.level() == 1 || item.level() == 77)) {
+        diagnostics.error(
+            item.occurs().span(),
+            "OCCURS clause is not allowed on level "
+                + String.format("%02d", item.level())
+                + " data item '"
+                + item.displayName()
+                + "'");
+        markNodeInvalid(node, invalidSymbols);
+        continue;
+      }
+
+      if (node.isGroup()) {
+        boolean groupOk = true;
+        if (effective == Usage.OBJECT_REFERENCE) {
+          diagnostics.error(
+              item.span(),
+              "Group item '" + item.displayName() + "' cannot have USAGE OBJECT REFERENCE");
+          groupOk = false;
+        }
+        if (item.pic() != null) {
+          diagnostics.error(
+              item.pic().span(),
+              "Group item '" + item.displayName() + "' must not have a PIC clause");
+          groupOk = false;
+        }
+        if (item.sign() != null) {
+          diagnostics.error(
+              item.sign().span(),
+              "Group item '" + item.displayName() + "' must not have a SIGN clause");
+          groupOk = false;
+        }
+        if (item.justifiedRight()) {
+          diagnostics.error(
+              item.span(),
+              "Group item '" + item.displayName() + "' must not have a JUSTIFIED clause");
+          groupOk = false;
+        }
+        if (item.blankWhenZero()) {
+          diagnostics.error(
+              item.span(),
+              "Group item '" + item.displayName() + "' must not have a BLANK WHEN ZERO clause");
+          groupOk = false;
+        }
+        if (!groupOk) {
+          markNodeInvalid(node, invalidSymbols);
+          continue;
+        }
+        validateTreeNodes(
+            node.children,
+            effective,
+            inFileSection,
+            resolvedClasses,
+            invalidRepositoryAliases,
+            invalidSymbols,
+            diagnostics);
+      } else {
+        PicClause pic = item.pic();
+        if (effective == Usage.OBJECT_REFERENCE) {
+          if (inFileSection || node.parent != null) {
+            diagnostics.error(
+                item.span(),
+                "USAGE OBJECT REFERENCE item '"
+                    + item.displayName()
+                    + "' must be a level 01 or 77 item in WORKING-STORAGE");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (pic != null) {
+            diagnostics.error(
+                pic.span(),
+                "Data item '"
+                    + item.displayName()
+                    + "' with USAGE OBJECT REFERENCE must not have a PIC clause");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (item.sign() != null
+              || item.justifiedRight()
+              || item.blankWhenZero()
+              || item.occurs() != null
+              || item.redefinesTarget() != null) {
+            diagnostics.error(
+                item.span(),
+                "Data item '"
+                    + item.displayName()
+                    + "' with USAGE OBJECT REFERENCE cannot have SIGN, JUSTIFIED, BLANK WHEN ZERO,"
+                    + " OCCURS, or REDEFINES");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (item.objectClassAlias() != null) {
+            String aliasKey = NamingUtil.canonicalCobolKey(item.objectClassAlias());
+            if (!resolvedClasses.containsKey(aliasKey)
+                && !invalidRepositoryAliases.contains(aliasKey)) {
+              diagnostics.error(
+                  item.objectClassAliasSpan() != null ? item.objectClassAliasSpan() : item.span(),
+                  "Unknown REPOSITORY class alias '"
+                      + item.objectClassAlias()
+                      + "' on USAGE OBJECT REFERENCE item '"
+                      + item.displayName()
+                      + "'");
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
+            if (invalidRepositoryAliases.contains(aliasKey)) {
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
+          }
+        } else if (effective == Usage.INDEX) {
+          if (pic != null) {
+            diagnostics.error(
+                pic.span(),
+                "Data item '"
+                    + item.displayName()
+                    + "' with USAGE INDEX must not have a PIC clause");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (item.sign() != null
+              || item.justifiedRight()
+              || item.blankWhenZero()
+              || item.initialValue() != null) {
+            diagnostics.error(
+                item.span(),
+                "Data item '"
+                    + item.displayName()
+                    + "' with USAGE INDEX cannot have SIGN, JUSTIFIED, BLANK WHEN ZERO, or VALUE");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+        } else if (effective == Usage.COMP_1 || effective == Usage.COMP_2) {
+          if (pic != null) {
+            diagnostics.error(
+                pic.span(),
+                "Data item '"
+                    + item.displayName()
+                    + "' with USAGE "
+                    + SemanticAnalyzer.formatUsage(effective)
+                    + " must not have a PIC clause");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (item.sign() != null || item.justifiedRight() || item.blankWhenZero()) {
+            diagnostics.error(
+                item.span(),
+                "SIGN, JUSTIFIED, and BLANK WHEN ZERO are not allowed on floating-point item '"
+                    + item.displayName()
+                    + "'");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+        } else {
+          if (pic == null) {
+            diagnostics.error(
+                item.span(),
+                "Data item '"
+                    + item.displayName()
+                    + "' with USAGE "
+                    + SemanticAnalyzer.formatUsage(effective)
+                    + " requires a PIC clause");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (effective != Usage.DISPLAY && pic.category() != DataCategory.NUMERIC) {
+            diagnostics.error(
+                pic.span(),
+                "Data item '"
+                    + item.displayName()
+                    + "' with USAGE "
+                    + SemanticAnalyzer.formatUsage(effective)
+                    + " requires a numeric PIC clause, found PIC "
+                    + pic.raw());
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (effective == Usage.COMP_5 && pic.storageDigits() > 18) {
+            diagnostics.error(
+                pic.span(),
+                "COMP-5 data item '" + item.displayName() + "' cannot exceed 18 digits");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (item.justifiedRight()) {
+            if (effective != Usage.DISPLAY
+                || (pic.category() != DataCategory.ALPHANUMERIC
+                    && pic.category() != DataCategory.ALPHABETIC)) {
+              diagnostics.error(
+                  item.span(),
+                  "JUSTIFIED RIGHT on '"
+                      + item.displayName()
+                      + "' is only allowed on elementary alphabetic or alphanumeric items");
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
+          }
+          if (item.blankWhenZero()) {
+            if (effective != Usage.DISPLAY
+                || (pic.category() != DataCategory.NUMERIC
+                    && pic.category() != DataCategory.NUMERIC_EDITED)) {
+              diagnostics.error(
+                  item.span(),
+                  "BLANK WHEN ZERO on '"
+                      + item.displayName()
+                      + "' is only allowed on numeric or numeric-edited USAGE DISPLAY items");
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
+            if (pic.normalizedMask() != null && pic.normalizedMask().indexOf('*') >= 0) {
+              diagnostics.error(
+                  item.span(),
+                  "BLANK WHEN ZERO on '"
+                      + item.displayName()
+                      + "' cannot be combined with '*' check protection");
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
+          }
+          if (pic.category() == DataCategory.NUMERIC
+              && pic.totalDigits() > SemanticAnalyzer.MAX_NUMERIC_PIC_DIGITS) {
+            diagnostics.error(
+                pic.span(),
+                "Numeric PIC '"
+                    + pic.raw()
+                    + "' exceeds maximum supported digits ("
+                    + SemanticAnalyzer.MAX_NUMERIC_PIC_DIGITS
+                    + ")");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (pic.category() != DataCategory.NUMERIC
+              && pic.length() > SemanticAnalyzer.MAX_ALPHA_PIC_LENGTH) {
+            diagnostics.error(
+                pic.span(),
+                "Alphanumeric/alphabetic PIC '"
+                    + pic.raw()
+                    + "' exceeds maximum supported length ("
+                    + SemanticAnalyzer.MAX_ALPHA_PIC_LENGTH
+                    + ")");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
+          if (item.sign() != null) {
+            if (effective != Usage.DISPLAY
+                || pic.category() != DataCategory.NUMERIC
+                || !pic.signed()) {
+              diagnostics.error(
+                  item.sign().span(),
+                  "SIGN clause on '"
+                      + item.displayName()
+                      + "' requires a signed numeric USAGE DISPLAY item");
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static void markNodeInvalid(BuildNode node, Set<String> invalidSymbols) {
+    node.valid = false;
+    if (!node.ast.filler() && node.ast.name() != null) {
+      invalidSymbols.add(NamingUtil.canonicalCobolKey(node.ast.name()));
+    }
+    for (DataItem cond : node.conditionItems) {
+      if (cond.name() != null) {
+        invalidSymbols.add(NamingUtil.canonicalCobolKey(cond.name()));
+      }
+    }
+    for (BuildNode child : node.children) {
+      markNodeInvalid(child, invalidSymbols);
+    }
+  }
+
+  static void validateIndexNameCollisions(
+      DataLayoutCalculator.LayoutResult layout, DiagnosticBag diagnostics) {
+    Set<String> dataAndCondKeys = new HashSet<>();
+    for (ResolvedDataItem item : layout.allItems()) {
+      if (!item.isFiller()) {
+        dataAndCondKeys.add(NamingUtil.canonicalCobolKey(item.ast().name()));
+      }
+    }
+    for (ResolvedConditionName cond : layout.conditionNames()) {
+      dataAndCondKeys.add(NamingUtil.canonicalCobolKey(cond.cobolName()));
+    }
+    for (ResolvedIndexName idx : layout.indexNames()) {
+      String key = NamingUtil.canonicalCobolKey(idx.cobolName());
+      if (dataAndCondKeys.contains(key)) {
+        diagnostics.error(
+            idx.span(),
+            "Index name '"
+                + idx.cobolName()
+                + "' conflicts with an existing data or condition name");
+      }
+    }
+  }
+
+  static void validateAllInitialValues(
+      List<ResolvedDataItem> items, Set<RecordBuffer> fdBuffers, DiagnosticBag diagnostics) {
+    for (ResolvedDataItem item : items) {
+      Literal init = item.ast().initialValue();
+      if (init == null) {
+        continue;
+      }
+      if (isFileSectionItem(item, fdBuffers)) {
+        diagnostics.error(
+            init.span(),
+            "VALUE clause is not allowed on FILE SECTION data item '"
+                + item.cobolName()
+                + "' (only allowed on level 88 condition names)");
+        continue;
+      }
+      if (isInsideRedefines(item)) {
+        diagnostics.error(
+            init.span(),
+            "VALUE clause is not allowed on REDEFINES item or subordinate '"
+                + item.cobolName()
+                + "'");
+        continue;
+      }
+      if (item.isGroup()) {
+        if (hasSubordinateValueOrOccursOrRedefines(item)) {
+          diagnostics.error(
+              init.span(),
+              "Group item '"
+                  + item.cobolName()
+                  + "' with VALUE clause cannot contain subordinate VALUE, OCCURS, or REDEFINES");
+          continue;
+        }
+      }
+      validateInitialValue(item, init, diagnostics);
+    }
+  }
+
+  private static boolean isFileSectionItem(ResolvedDataItem item, Set<RecordBuffer> fdBuffers) {
+    return item.recordBuffer() != null && fdBuffers.contains(item.recordBuffer());
+  }
+
+  private static boolean isValidFileStatusItem(ResolvedDataItem item) {
+    if (item.isAlphanumeric() && item.length() == 2) {
+      return true;
+    }
+    return item.isNumeric()
+        && !item.isGroup()
+        && item.effectiveUsage() == Usage.DISPLAY
+        && !item.signed()
+        && item.integerDigits() == 2
+        && item.fractionalDigits() == 0;
+  }
+
+  FileTable buildFileTable(
+      Map<String, FileControlEntry> selectsByKey,
+      Map<String, FileDescription> fdsByKey,
+      DataLayoutCalculator.LayoutResult layout,
+      Set<String> usedJavaFieldNames) {
+    if (selectsByKey.isEmpty()) {
+      return FileTable.empty();
+    }
+    List<ResolvedFile> resolvedFiles = new ArrayList<>();
+    for (Map.Entry<String, FileControlEntry> e : selectsByKey.entrySet()) {
+      String key = e.getKey();
+      FileControlEntry select = e.getValue();
+      FdLayoutResult fdLayout = layout.fdLayouts().get(key);
+      if (fdLayout == null) {
+        sem.invalidFiles.add(key);
+        continue;
+      }
+      FileDescription fd = fdsByKey.get(key);
+
+      ResolvedAssign assign;
+      if (select.assignIsLiteral()) {
+        if (select.assignTarget().isBlank()) {
+          sem.diagnostics.error(select.assignSpan(), "ASSIGN TO path literal must not be blank");
+          sem.invalidFiles.add(key);
+          continue;
+        }
+        assign = new ResolvedAssign.LiteralPath(select.assignTarget());
+      } else {
+        SymbolTable.ResolutionResult res = sem.symbols.resolve(select.assignTarget(), List.of());
+        switch (res) {
+          case SymbolTable.ResolutionResult.NotFound ignored ->
+              assign = new ResolvedAssign.DdName(select.assignTarget());
+          case SymbolTable.ResolutionResult.Ambiguous ignored -> {
+            sem.diagnostics.error(
+                select.assignSpan(),
+                "Ambiguous ASSIGN TO data item '" + select.assignTarget() + "'");
+            sem.invalidFiles.add(key);
+            continue;
+          }
+          case SymbolTable.ResolutionResult.Found(ResolvedRef found) -> {
+            if (found instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+              if (isFileSectionItem(item, layout.fdBuffers())) {
+                sem.diagnostics.error(
+                    select.assignSpan(),
+                    "ASSIGN TO data item '"
+                        + item.cobolName()
+                        + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+                sem.invalidFiles.add(key);
+                continue;
+              }
+              if (!item.isString()) {
+                sem.diagnostics.error(
+                    select.assignSpan(),
+                    "ASSIGN TO data item '"
+                        + item.cobolName()
+                        + "' must be an alphanumeric or group item");
+                sem.invalidFiles.add(key);
+                continue;
+              }
+              if (!item.dimensions().isEmpty()) {
+                sem.diagnostics.error(
+                    select.assignSpan(),
+                    "ASSIGN TO data item '" + item.cobolName() + "' cannot be an OCCURS item");
+                sem.invalidFiles.add(key);
+                continue;
+              }
+              assign = new ResolvedAssign.DynamicItem(item);
+            } else {
+              sem.diagnostics.error(
+                  select.assignSpan(),
+                  "ASSIGN TO '"
+                      + select.assignTarget()
+                      + "' cannot reference a condition name or index name");
+              sem.invalidFiles.add(key);
+              continue;
+            }
+          }
+        }
+      }
+
+      // Access mode vs organization validation.
+      FileOrganization org = select.organization();
+      FileAccessMode accessMode = select.accessMode();
+      if ((org == FileOrganization.SEQUENTIAL || org == FileOrganization.LINE_SEQUENTIAL)
+          && accessMode != FileAccessMode.SEQUENTIAL) {
+        sem.diagnostics.error(
+            select.span(),
+            "ACCESS MODE "
+                + accessMode.name()
+                + " is not valid for "
+                + org.name().replace('_', ' ')
+                + " file '"
+                + select.fileName()
+                + "'; only SEQUENTIAL is allowed");
+      }
+
+      // FILE STATUS validation.
+      ResolvedDataItem statusItem = null;
+      if (select.fileStatus() != null) {
+        IdentifierRef statusRef = select.fileStatus();
+        if (statusRef.isSubscripted() || statusRef.refMod() != null) {
+          sem.diagnostics.error(
+              statusRef.span(),
+              "FILE STATUS item '"
+                  + statusRef.name()
+                  + "' cannot be subscripted or reference-modified");
+        } else {
+          ResolvedRef foundStatus = sem.resolveRefInternal(statusRef, false);
+          if (foundStatus instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+            if (isFileSectionItem(item, layout.fdBuffers())) {
+              sem.diagnostics.error(
+                  statusRef.span(),
+                  "FILE STATUS item '"
+                      + item.cobolName()
+                      + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+            } else if (!item.dimensions().isEmpty()) {
+              sem.diagnostics.error(
+                  statusRef.span(),
+                  "FILE STATUS item '" + item.cobolName() + "' cannot be an OCCURS item");
+            } else if (!isValidFileStatusItem(item)) {
+              sem.diagnostics.error(
+                  statusRef.span(),
+                  "FILE STATUS item '"
+                      + item.cobolName()
+                      + "' must be a 2-character alphanumeric (PIC X(2)) or 2-digit unsigned"
+                      + " DISPLAY numeric (PIC 9(2)) item");
+            } else {
+              statusItem = item;
+            }
+          } else if (foundStatus != null) {
+            sem.diagnostics.error(
+                statusRef.span(),
+                "FILE STATUS item '"
+                    + statusRef.name()
+                    + "' must be a data item, not a condition or index name");
+          }
+        }
+      }
+
+      // RELATIVE KEY validation.
+      ResolvedDataItem relativeKeyItem = null;
+      if (select.relativeKey() != null) {
+        IdentifierRef relRef = select.relativeKey();
+        if (org != FileOrganization.RELATIVE) {
+          sem.diagnostics.error(
+              relRef.span(),
+              "RELATIVE KEY clause is only valid for ORGANIZATION IS RELATIVE files");
+        } else if (relRef.isSubscripted() || relRef.refMod() != null) {
+          sem.diagnostics.error(
+              relRef.span(),
+              "RELATIVE KEY item '"
+                  + relRef.name()
+                  + "' cannot be subscripted or reference-modified");
+        } else {
+          ResolvedRef foundRel = sem.resolveRefInternal(relRef, false);
+          if (foundRel instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+            if (isFileSectionItem(item, layout.fdBuffers())) {
+              sem.diagnostics.error(
+                  relRef.span(),
+                  "RELATIVE KEY item '"
+                      + item.cobolName()
+                      + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+            } else if (!item.dimensions().isEmpty()) {
+              sem.diagnostics.error(
+                  relRef.span(),
+                  "RELATIVE KEY item '" + item.cobolName() + "' cannot be an OCCURS item");
+            } else if (!item.isNumeric()
+                || item.isFloatingPoint()
+                || item.fractionalDigits() != 0
+                || item.signed()) {
+              sem.diagnostics.error(
+                  relRef.span(),
+                  "RELATIVE KEY item '"
+                      + item.cobolName()
+                      + "' must be an unsigned integer numeric item");
+            } else {
+              relativeKeyItem = item;
+            }
+          } else if (foundRel != null) {
+            sem.diagnostics.error(
+                relRef.span(),
+                "RELATIVE KEY item '"
+                    + relRef.name()
+                    + "' must be a data item, not a condition or index name");
+          }
+        }
+      } else if (org == FileOrganization.RELATIVE
+          && (accessMode == FileAccessMode.RANDOM || accessMode == FileAccessMode.DYNAMIC)) {
+        sem.diagnostics.error(
+            select.span(),
+            "RELATIVE KEY clause is required for ORGANIZATION IS RELATIVE file '"
+                + select.fileName()
+                + "' with ACCESS MODE "
+                + accessMode.name());
+      }
+
+      // RECORD KEY validation.
+      ResolvedFile.ResolvedFileKey primaryKey = null;
+      Set<String> seenKeyNames = new HashSet<>();
+      if (select.recordKey() != null) {
+        IdentifierRef recKeyRef = select.recordKey();
+        if (org != FileOrganization.INDEXED) {
+          sem.diagnostics.error(
+              recKeyRef.span(),
+              "RECORD KEY clause is only valid for ORGANIZATION IS INDEXED files");
+        } else {
+          primaryKey =
+              validateIndexedKey(
+                  recKeyRef, "RECORD KEY", false, fdLayout.buffer(), select.fileName());
+          if (primaryKey != null) {
+            seenKeyNames.add(primaryKey.canonicalName());
+          }
+        }
+      } else if (org == FileOrganization.INDEXED) {
+        sem.diagnostics.error(
+            select.span(),
+            "RECORD KEY clause is required for ORGANIZATION IS INDEXED file '"
+                + select.fileName()
+                + "'");
+      }
+
+      // ALTERNATE RECORD KEY validation.
+      List<ResolvedFile.ResolvedFileKey> alternateKeys = new ArrayList<>();
+      for (AlternateKeySpec altSpec : select.alternateKeys()) {
+        if (org != FileOrganization.INDEXED) {
+          sem.diagnostics.error(
+              altSpec.span(),
+              "ALTERNATE RECORD KEY clause is only valid for ORGANIZATION IS INDEXED files");
+          continue;
+        }
+        ResolvedFile.ResolvedFileKey resolvedAlt =
+            validateIndexedKey(
+                altSpec.keyRef(),
+                "ALTERNATE RECORD KEY",
+                altSpec.withDuplicates(),
+                fdLayout.buffer(),
+                select.fileName());
+        if (resolvedAlt != null) {
+          if (!seenKeyNames.add(resolvedAlt.canonicalName())) {
+            sem.diagnostics.error(
+                altSpec.span(),
+                "Duplicate key '"
+                    + resolvedAlt.item().cobolName()
+                    + "' in SELECT for file '"
+                    + select.fileName()
+                    + "'");
+          } else {
+            alternateKeys.add(resolvedAlt);
+          }
+        }
+      }
+
+      // RECORD IS VARYING validation.
+      int minRecordLength = 0;
+      int maxRecordLength = 0;
+      ResolvedDataItem varyingDependingOn = null;
+      if (fd != null && fd.recordVarying() != null) {
+        RecordVaryingClause varying = fd.recordVarying();
+        if (org != FileOrganization.SEQUENTIAL) {
+          sem.diagnostics.error(
+              varying.span(),
+              "RECORD IS VARYING is only supported for ORGANIZATION IS SEQUENTIAL files");
+        } else {
+          int recordLen = fdLayout.buffer().byteLength();
+          int min01Len = recordLen;
+          for (ResolvedDataItem rec : fdLayout.records()) {
+            min01Len = Math.min(min01Len, rec.byteLength());
+          }
+          int maxLen = varying.maxLength() != null ? varying.maxLength() : recordLen;
+          int minLen =
+              varying.minLength() != null ? varying.minLength() : Math.min(min01Len, maxLen);
+          if (minLen < 0 || maxLen <= 0 || minLen > maxLen || maxLen > recordLen) {
+            sem.diagnostics.error(
+                varying.span(),
+                "Invalid RECORD IS VARYING bounds (min="
+                    + minLen
+                    + ", max="
+                    + maxLen
+                    + ") for FD '"
+                    + select.fileName()
+                    + "' with record length "
+                    + recordLen);
+          } else {
+            minRecordLength = minLen;
+            maxRecordLength = maxLen;
+          }
+          if (varying.dependingOn() != null) {
+            IdentifierRef depRef = varying.dependingOn();
+            if (depRef.isSubscripted() || depRef.refMod() != null) {
+              sem.diagnostics.error(
+                  depRef.span(),
+                  "RECORD VARYING DEPENDING ON item '"
+                      + depRef.name()
+                      + "' cannot be subscripted or reference-modified");
+            } else {
+              ResolvedRef foundDep = sem.resolveRefInternal(depRef, false);
+              if (foundDep instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+                if (isFileSectionItem(item, layout.fdBuffers())) {
+                  sem.diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item '"
+                          + item.cobolName()
+                          + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+                } else if (!item.dimensions().isEmpty()) {
+                  sem.diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item '"
+                          + item.cobolName()
+                          + "' cannot be an OCCURS item");
+                } else if (!item.isNumeric()
+                    || item.isFloatingPoint()
+                    || item.fractionalDigits() != 0) {
+                  sem.diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item '"
+                          + item.cobolName()
+                          + "' must be an integer numeric item");
+                } else {
+                  varyingDependingOn = item;
+                }
+              } else if (foundDep != null) {
+                sem.diagnostics.error(
+                    depRef.span(),
+                    "RECORD VARYING DEPENDING ON item '"
+                        + depRef.name()
+                        + "' must be a data item, not a condition or index name");
+              }
+            }
+          }
+        }
+      }
+
+      String javaFieldName = "_cblFile" + resolvedFiles.size();
+      usedJavaFieldNames.add(javaFieldName);
+      resolvedFiles.add(
+          new ResolvedFile(
+              select.fileName(),
+              javaFieldName,
+              org,
+              accessMode,
+              select.optional(),
+              assign,
+              fdLayout.buffer(),
+              fdLayout.records(),
+              statusItem,
+              relativeKeyItem,
+              primaryKey,
+              alternateKeys,
+              minRecordLength,
+              maxRecordLength,
+              varyingDependingOn,
+              select.span()));
+    }
+    return resolvedFiles.isEmpty() ? FileTable.empty() : new FileTable(resolvedFiles);
+  }
+
+  private ResolvedFile.ResolvedFileKey validateIndexedKey(
+      IdentifierRef keyRef,
+      String clauseName,
+      boolean withDuplicates,
+      RecordBuffer fdBuffer,
+      String fileName) {
+    if (keyRef.isSubscripted() || keyRef.refMod() != null) {
+      sem.diagnostics.error(
+          keyRef.span(),
+          clauseName + " item '" + keyRef.name() + "' cannot be subscripted or reference-modified");
+      return null;
+    }
+    ResolvedRef found = sem.resolveRefInternal(keyRef, false);
+    if (!(found instanceof ResolvedRef.DataItemRef(ResolvedDataItem item))) {
+      if (found != null) {
+        sem.diagnostics.error(
+            keyRef.span(),
+            clauseName
+                + " item '"
+                + keyRef.name()
+                + "' must be a data item, not a condition or index name");
+      }
+      return null;
+    }
+    if (item.recordBuffer() != fdBuffer) {
+      sem.diagnostics.error(
+          keyRef.span(),
+          clauseName
+              + " item '"
+              + item.cobolName()
+              + "' must be defined within FD '"
+              + fileName
+              + "'");
+      return null;
+    }
+    if (!item.dimensions().isEmpty()) {
+      sem.diagnostics.error(
+          keyRef.span(), clauseName + " item '" + item.cobolName() + "' cannot be an OCCURS item");
+      return null;
+    }
+    if (item.isObjectRef() || item.isUsageIndex()) {
+      sem.diagnostics.error(
+          keyRef.span(),
+          clauseName
+              + " item '"
+              + item.cobolName()
+              + "' cannot be USAGE OBJECT REFERENCE or USAGE INDEX");
+      return null;
+    }
+    if (item.byteLength() <= 0 || item.byteOffset() + item.byteLength() > fdBuffer.byteLength()) {
+      sem.diagnostics.error(
+          keyRef.span(), clauseName + " item '" + item.cobolName() + "' exceeds FD record bounds");
+      return null;
+    }
+    return new ResolvedFile.ResolvedFileKey(
+        item,
+        NamingUtil.canonicalCobolKey(item.cobolName()),
+        item.byteOffset(),
+        item.byteLength(),
+        withDuplicates);
+  }
+
+  private static boolean isInsideRedefines(ResolvedDataItem item) {
+    ResolvedDataItem curr = item;
+    while (curr != null) {
+      if (curr.isRedefines()) {
+        return true;
+      }
+      curr = curr.parent();
+    }
+    return false;
+  }
+
+  private static boolean hasSubordinateValueOrOccursOrRedefines(ResolvedDataItem group) {
+    for (ResolvedDataItem child : group.children()) {
+      if (child.ast().initialValue() != null
+          || child.ast().occurs() != null
+          || child.isRedefines()
+          || hasSubordinateValueOrOccursOrRedefines(child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static void validateAllConditionValues(
+      List<ResolvedConditionName> conditionNames, DiagnosticBag diagnostics) {
+    for (ResolvedConditionName cond : conditionNames) {
+      for (ConditionValue cv : cond.values()) {
+        validateInitialValue(cond.parent(), cv.low(), diagnostics);
+        if (cv.isRange()) {
+          validateInitialValue(cond.parent(), cv.high(), diagnostics);
+        }
+      }
+    }
+  }
+
+  void resolveOdoDimensions(List<ResolvedDataItem> allItems) {
+    for (ResolvedDataItem item : allItems) {
+      if (item.ast().occurs() == null || !item.ast().occurs().isVariable()) {
+        continue;
+      }
+      OccursDimension dim = item.dimensions().getLast();
+      IdentifierRef depRef = dim.dependingOnRef();
+      if (depRef.isSubscripted()) {
+        sem.diagnostics.error(
+            depRef.span(),
+            "OCCURS DEPENDING ON object '" + depRef.name() + "' cannot be subscripted");
+        continue;
+      }
+      ResolvedRef resolved = sem.resolveRefInternal(depRef, false);
+      if (resolved == null) {
+        continue;
+      }
+      if (!(resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem depItem))) {
+        sem.diagnostics.error(
+            depRef.span(),
+            "OCCURS DEPENDING ON object '" + depRef.name() + "' must be a data item");
+        continue;
+      }
+      if (!depItem.isNumeric() || depItem.isFloatingPoint() || depItem.fractionalDigits() != 0) {
+        sem.diagnostics.error(
+            depRef.span(),
+            "OCCURS DEPENDING ON object '"
+                + depItem.cobolName()
+                + "' must be an integer numeric data item");
+        continue;
+      }
+      if (!depItem.dimensions().isEmpty()) {
+        sem.diagnostics.error(
+            depRef.span(),
+            "OCCURS DEPENDING ON object '"
+                + depItem.cobolName()
+                + "' cannot be subordinate to an OCCURS clause");
+        continue;
+      }
+      if (isAncestorOrSelf(item, depItem)) {
+        sem.diagnostics.error(
+            depRef.span(),
+            "OCCURS DEPENDING ON object '"
+                + depItem.cobolName()
+                + "' cannot be subordinate to the OCCURS item '"
+                + item.cobolName()
+                + "'");
+        continue;
+      }
+      dim.setDependingOnItem(depItem);
+    }
+  }
+
+  void resolveOccursKeys(List<ResolvedDataItem> allItems) {
+    for (ResolvedDataItem item : allItems) {
+      if (item.ast().occurs() == null || item.ast().occurs().keys().isEmpty()) {
+        continue;
+      }
+      OccursDimension dim = item.dimensions().getLast();
+      List<OccursDimension.ResolvedOccursKey> resolvedKeys = new ArrayList<>();
+      for (OccursKey keySpec : item.ast().occurs().keys()) {
+        for (String keyName : keySpec.keyNames()) {
+          List<ResolvedDataItem> matches = new ArrayList<>();
+          collectOccursKeyMatches(item, NamingUtil.canonicalCobolKey(keyName), matches);
+          if (matches.isEmpty()) {
+            sem.diagnostics.error(
+                keySpec.span(),
+                "OCCURS KEY '"
+                    + keyName
+                    + "' must be the table item '"
+                    + item.cobolName()
+                    + "' or a subordinate item");
+            continue;
+          }
+          if (matches.size() > 1) {
+            sem.diagnostics.error(
+                keySpec.span(),
+                "OCCURS KEY '"
+                    + keyName
+                    + "' is ambiguous within table '"
+                    + item.cobolName()
+                    + "'");
+            continue;
+          }
+          ResolvedDataItem found = matches.getFirst();
+          if (found.dimensions().size() > item.dimensions().size()) {
+            sem.diagnostics.error(
+                keySpec.span(),
+                "OCCURS KEY '"
+                    + keyName
+                    + "' cannot be subordinate to a nested OCCURS within table '"
+                    + item.cobolName()
+                    + "'");
+            continue;
+          }
+          if (found.isObjectRef()) {
+            sem.diagnostics.error(
+                keySpec.span(),
+                "OBJECT REFERENCE item '"
+                    + found.cobolName()
+                    + "' cannot be used as an OCCURS KEY");
+            continue;
+          }
+          resolvedKeys.add(new OccursDimension.ResolvedOccursKey(keySpec.ascending(), found));
+        }
+      }
+      dim.setKeys(resolvedKeys);
+    }
+  }
+
+  private static void collectOccursKeyMatches(
+      ResolvedDataItem tableItem, String key, List<ResolvedDataItem> out) {
+    if (!tableItem.isFiller()
+        && tableItem.ast().name() != null
+        && NamingUtil.canonicalCobolKey(tableItem.ast().name()).equals(key)) {
+      out.add(tableItem);
+    }
+    collectSubordinatesByKey(tableItem, key, out);
+  }
+
+  private static void collectSubordinatesByKey(
+      ResolvedDataItem parent, String key, List<ResolvedDataItem> out) {
+    for (ResolvedDataItem child : parent.children()) {
+      if (!child.isFiller()
+          && child.ast().name() != null
+          && NamingUtil.canonicalCobolKey(child.ast().name()).equals(key)) {
+        out.add(child);
+      }
+      if (child.isGroup()) {
+        collectSubordinatesByKey(child, key, out);
+      }
+    }
+  }
+
+  static boolean isAncestorOrSelf(ResolvedDataItem ancestor, ResolvedDataItem node) {
+    ResolvedDataItem curr = node;
+    while (curr != null) {
+      if (curr == ancestor) {
+        return true;
+      }
+      curr = curr.parent();
+    }
+    return false;
+  }
+
+  private static void validateInitialValue(
+      ResolvedDataItem resolved, Literal initialValue, DiagnosticBag diagnostics) {
+    if (resolved.isUsageIndex()) {
+      diagnostics.error(
+          initialValue.span(),
+          "USAGE INDEX item '" + resolved.cobolName() + "' cannot have a VALUE clause");
+      return;
+    }
+    if (resolved.isObjectRef()) {
+      if (!(initialValue instanceof FigurativeLiteral fig) || fig.kind() != FigurativeKind.NULL) {
+        diagnostics.error(
+            initialValue.span(),
+            "USAGE OBJECT REFERENCE item '"
+                + resolved.cobolName()
+                + "' can only be initialized with VALUE NULL");
+      }
+      return;
+    }
+    if (resolved.isNumeric()) {
+      switch (initialValue) {
+        case NumericLiteral num -> {
+          if (!resolved.signed() && num.isNegative()) {
+            diagnostics.error(
+                num.span(),
+                "Unsigned numeric data item '"
+                    + resolved.cobolName()
+                    + "' cannot have negative VALUE "
+                    + num.raw());
+          }
+        }
+        case FigurativeLiteral fig -> {
+          if (fig.kind() != FigurativeKind.ZERO) {
+            diagnostics.error(
+                fig.span(),
+                "Figurative constant "
+                    + fig.kind()
+                    + " cannot initialize numeric data item '"
+                    + resolved.cobolName()
+                    + "'");
+          }
+        }
+        case StringLiteral str ->
+            diagnostics.error(
+                str.span(),
+                "String literal cannot initialize numeric data item '"
+                    + resolved.cobolName()
+                    + "'");
+      }
+    } else if (resolved.isNumericEdited()) {
+      switch (initialValue) {
+        case StringLiteral ignored -> {}
+        case NumericLiteral ignored -> {}
+        case FigurativeLiteral fig -> {
+          if (fig.kind() != FigurativeKind.SPACE && fig.kind() != FigurativeKind.ZERO) {
+            diagnostics.error(
+                fig.span(),
+                "Figurative constant "
+                    + fig.kind()
+                    + " cannot initialize numeric-edited data item '"
+                    + resolved.cobolName()
+                    + "'");
+          }
+        }
+      }
+    } else if (resolved.isAlphanumeric() || resolved.isAlphanumericEdited()) {
+      switch (initialValue) {
+        case StringLiteral str -> {}
+        case FigurativeLiteral fig -> {
+          if (fig.kind() == FigurativeKind.NULL) {
+            diagnostics.error(
+                fig.span(),
+                "Figurative constant NULL cannot initialize alphanumeric data item '"
+                    + resolved.cobolName()
+                    + "'");
+          }
+        }
+        case NumericLiteral num ->
+            diagnostics.error(
+                num.span(),
+                "Numeric literal cannot initialize alphanumeric data item '"
+                    + resolved.cobolName()
+                    + "'");
+      }
+    } else {
+      switch (initialValue) {
+        case StringLiteral str -> {
+          if (!SemanticAnalyzer.isAlphabeticString(str.value())) {
+            diagnostics.error(
+                str.span(),
+                "Alphabetic data item '"
+                    + resolved.cobolName()
+                    + "' VALUE must contain only ASCII letters and spaces");
+          }
+        }
+        case FigurativeLiteral fig -> {
+          if (fig.kind() != FigurativeKind.SPACE
+              && !(fig.kind() == FigurativeKind.ALL
+                  && SemanticAnalyzer.isAlphabeticString(fig.allLiteral()))) {
+            diagnostics.error(
+                fig.span(),
+                "Figurative constant "
+                    + fig.kind()
+                    + " cannot initialize alphabetic data item '"
+                    + resolved.cobolName()
+                    + "'");
+          }
+        }
+        case NumericLiteral num ->
+            diagnostics.error(
+                num.span(),
+                "Numeric literal cannot initialize alphabetic data item '"
+                    + resolved.cobolName()
+                    + "'");
+      }
+    }
+  }
+}

@@ -6,10 +6,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-class Milestone33E2eTest {
+@Tag("tier1")
+@Tag("phase3")
+class Phase3Milestone3E2eTest {
 
   @Test
   void stopRunReturningAndGobackPropagateExitCodeAndSyserrAndEnv(@TempDir Path workDir)

@@ -24,10 +24,10 @@ application {
 // Isolated opaque-box E2E sourceSet (src/e2eTest/java, src/e2eTest/resources):
 // JavaBasePlugin does NOT wire custom sourceSets to sourceSets.main, enforcing
 // zero compile/runtime visibility of dev.cblang.* internals.
-val e2eTest by sourceSets.creating
+val e2eTest = sourceSets.create("e2eTest")
 
-val e2eTestImplementation by configurations.getting
-val e2eTestRuntimeOnly by configurations.getting
+val e2eTestImplementation = configurations.getByName("e2eTestImplementation")
+val e2eTestRuntimeOnly = configurations.getByName("e2eTestRuntimeOnly")
 
 dependencies {
     implementation(project(":cblang-runtime"))
@@ -68,6 +68,7 @@ tasks.register<Test>("e2eTest") {
 
     testClassesDirs = e2eTest.output.classesDirs
     classpath = e2eTest.runtimeClasspath
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
 
     dependsOn("installDist")
     // Track installed CLI outputs as task inputs (without adding them to classpath)

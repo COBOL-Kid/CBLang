@@ -88,6 +88,10 @@ public final class CblData {
     return 0;
   }
 
+  public static int cmpDouble(double a, double b) {
+    return a < b ? -1 : (a > b ? 1 : 0);
+  }
+
   public static String intToAlpha(long v, int m, int n) {
     String d = v < 0L ? Long.toString(v).substring(1) : Long.toString(v);
     if (d.length() < m) {

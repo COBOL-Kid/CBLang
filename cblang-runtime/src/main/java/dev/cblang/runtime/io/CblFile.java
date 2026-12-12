@@ -62,7 +62,8 @@ public final class CblFile {
       return "30";
     }
     CblFileBackend backend = resolveBackend(context.fileBackend());
-    CblFileBackend.OpenResult result = backend.open(spec, openMode, resolvedTarget, context);
+    CblFileBackend.OpenResult result =
+        backend.open(spec, openMode, resolvedTarget, target, ddName, context);
     if (result.handle() != null) {
       this.handle = result.handle();
     }
@@ -98,7 +99,14 @@ public final class CblFile {
   }
 
   public String write(int writeLen) {
-    return write(writeLen, 0, 0);
+    return write(writeLen, CblAdvancing.NONE, 1);
+  }
+
+  public String write(int writeLen, CblAdvancing advancing, int lines) {
+    if (handle == null) {
+      return "48";
+    }
+    return handle.write(buf, writeLen, advancing, lines);
   }
 
   public String write(int writeLen, int beforeAdv, int afterAdv) {
@@ -166,16 +174,22 @@ public final class CblFile {
 
   public int lastReadLength() {
     if (handle == null) {
-      return -1;
+      return 0;
     }
-    return handle.lastReadLength();
+    int len = handle.lastReadLength();
+    return len >= 0 ? len : spec.recordLength();
   }
 
   public long lastRelativeKey() {
     if (handle == null) {
-      return -1L;
+      return 0L;
     }
-    return handle.lastRelativeKey();
+    long key = handle.lastRelativeKey();
+    if (key <= 0L && spec.organization() == CblFileSpec.Organization.RELATIVE) {
+      throw new IllegalStateException(
+          "CblFileHandle for RELATIVE file did not report a valid lastRelativeKey()");
+    }
+    return Math.max(0L, key);
   }
 
   public String close() {

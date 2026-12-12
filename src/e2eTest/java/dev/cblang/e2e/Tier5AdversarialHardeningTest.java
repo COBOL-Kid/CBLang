@@ -1490,8 +1490,6 @@ class Tier5AdversarialHardeningTest {
         Arguments.of("dash_out_dir_rejected_with_hint"),
         Arguments.of("duplicate_dash_o"),
         Arguments.of("run_with_dash_o"),
-        Arguments.of("help_long_flag"),
-        Arguments.of("help_short_flag"),
         Arguments.of("bom_only_file"),
         Arguments.of("non_utf8_binary"),
         Arguments.of("nul_outside_string"),
@@ -1520,8 +1518,6 @@ class Tier5AdversarialHardeningTest {
       case "duplicate_dash_o" ->
           res = runRawCli(caseDir, "build", "-o", "d1", "-o", "d2", validSrc.toString());
       case "run_with_dash_o" -> res = runRawCli(caseDir, "run", "-o", "out", validSrc.toString());
-      case "help_long_flag" -> res = runRawCli(caseDir, "--help");
-      case "help_short_flag" -> res = runRawCli(caseDir, "-h");
       case "bom_only_file" -> {
         Path f = caseDir.resolve("bom_only.cbl");
         Files.write(f, new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
@@ -1578,6 +1574,18 @@ class Tier5AdversarialHardeningTest {
         0, res.exitCode(), () -> kind + ": expected non-zero exit\nstderr:\n" + res.stderr());
     assertFalse(res.stderr().isBlank(), () -> kind + ": expected error message on stderr");
     assertNoUnhandledJavaCrash(res.stderr());
+  }
+
+  @Test
+  void t5_13_helpFlagsExitZeroWithUsageOnStdout() throws Exception {
+    for (List<String> args :
+        List.of(
+            List.of("--help"), List.of("-h"), List.of("build", "--help"), List.of("run", "-h"))) {
+      ProcessResult res = runRawCli(tempDir, args.toArray(String[]::new));
+      assertEquals(0, res.exitCode(), () -> args + " stderr:\n" + res.stderr());
+      assertTrue(res.stdout().contains("Usage:"), () -> args + " stdout:\n" + res.stdout());
+      assertTrue(res.stderr().isBlank(), () -> args + " unexpected stderr:\n" + res.stderr());
+    }
   }
 
   // -------------------------------------------------------------------------

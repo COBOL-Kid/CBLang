@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -31,6 +32,8 @@ import org.junit.jupiter.api.io.TempDir;
  * diagnostics, cycle detection, {@code >>SOURCE FORMAT} non-leakage, multi-file {@code build}, and
  * {@code run [-- <program-args>...]}.
  */
+@Tag("tier1")
+@Tag("phase3")
 class Phase3Milestone2E2eTest {
 
   @Test

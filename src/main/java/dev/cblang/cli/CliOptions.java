@@ -31,7 +31,8 @@ public record CliOptions(
   public enum Command {
     BUILD,
     RUN,
-    CLASSPATH
+    CLASSPATH,
+    HELP
   }
 
   public static final class ParseException extends Exception {
@@ -92,18 +93,38 @@ public record CliOptions(
     if (command != Command.RUN && !programArgs.isEmpty()) {
       throw new IllegalArgumentException("programArgs are only supported for RUN command");
     }
-    if (command == Command.CLASSPATH
+    if ((command == Command.CLASSPATH || command == Command.HELP)
         && (!sourceFiles.isEmpty()
             || !copybookPaths.isEmpty()
             || !classpathEntries.isEmpty()
             || packageName != null)) {
       throw new IllegalArgumentException(
-          "CLASSPATH command does not accept source, copybook, package, or classpath options");
+          command + " command does not accept source, copybook, package, or classpath options");
     }
   }
 
   public String sourceFile() {
     return sourceFiles.isEmpty() ? null : sourceFiles.get(0);
+  }
+
+  private static CliOptions helpOptions() {
+    return new CliOptions(
+        Command.HELP,
+        List.of(),
+        null,
+        SourceFormat.FIXED,
+        false,
+        false,
+        null,
+        false,
+        null,
+        false,
+        null,
+        false,
+        List.of(),
+        List.of(),
+        null,
+        List.of());
   }
 
   public static CliOptions parse(String[] args) throws ParseException {
@@ -114,6 +135,10 @@ public record CliOptions(
       if (arg == null) {
         throw new ParseException("Command-line arguments must not contain null values.");
       }
+    }
+
+    if (args[0].equals("-h") || args[0].equals("--help")) {
+      return helpOptions();
     }
 
     Command command =
@@ -137,6 +162,9 @@ public record CliOptions(
 
     if (command == Command.CLASSPATH) {
       if (args.length > 1) {
+        if (args.length == 2 && (args[1].equals("-h") || args[1].equals("--help"))) {
+          return helpOptions();
+        }
         throw new ParseException("Unexpected argument '" + args[1] + "' for 'classpath' command.");
       }
       return new CliOptions(
@@ -338,6 +366,8 @@ public record CliOptions(
           throw new ParseException("Duplicate option '--copy-runtime'.");
         }
         copyRuntime = true;
+      } else if (arg.equals("-h") || arg.equals("--help")) {
+        return helpOptions();
       } else if (arg.startsWith("-")) {
         throw new ParseException("Unknown option '" + arg + "' for '" + args[0] + "' command.");
       } else {
@@ -419,9 +449,10 @@ public record CliOptions(
   public static String usage() {
     return """
     Usage:
-      cblang build [<file.cbl>...] [-o <output-dir>] [--free | --fixed | --format <fixed|free>] [-I <dir>]... [--package <java.pkg>] [-cp <classpath>]... [--config <file> | --no-config] [--profile <name>] [--compile | --jar <out.jar>] [--copy-runtime]
-      cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>] [-I <dir>]... [--package <java.pkg>] [-cp <classpath>]... [--config <file> | --no-config] [--profile <name>] [-- <program-args>...]
-      cblang classpath\
+      cblang build [<file.cbl>...] [-o <output-dir>] [--free | --fixed | --format <fixed|free>] [-I <dir> | --copybook-path <dir>]... [--package <java.pkg>] [-cp <classpath> | --classpath <classpath>]... [--config <file> | --no-config] [--profile <name>] [--compile | --jar <out.jar>] [--copy-runtime]
+      cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>] [-I <dir> | --copybook-path <dir>]... [--package <java.pkg>] [-cp <classpath> | --classpath <classpath>]... [--config <file> | --no-config] [--profile <name>] [-- <program-args>...]
+      cblang classpath
+      cblang --help | -h\
     """;
   }
 }

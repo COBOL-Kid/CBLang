@@ -390,7 +390,7 @@ class Milestone33Test {
   }
 
   @Test
-  void rejectsInvalidM33ConstructsCleanly() {
+  void rejectsInvalidM33ConstructsCleanly() throws Exception {
     DiagnosticBag badEndProg =
         analyzeOnly(
             """
@@ -447,13 +447,30 @@ class Milestone33Test {
             PROGRAM-ID. BAD-RM.
             DATA DIVISION.
             WORKING-STORAGE SECTION.
-            01 WS-N PIC 9(4) VALUE 1234.
+            01 WS-N PIC 9(4) COMP-3 VALUE 1234.
             PROCEDURE DIVISION.
                 DISPLAY WS-N(1:2).
                 STOP RUN.
             """);
     assertTrue(badRefModNum.hasErrors());
     assertFalse(badRefModNum.errors().isEmpty());
+
+    RunResult displayRefMod =
+        compileAndRun(
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. DISP-RM.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-N PIC 9(4) VALUE 1234.
+            PROCEDURE DIVISION.
+                DISPLAY WS-N(1:2).
+                MOVE "98" TO WS-N(2:2).
+                DISPLAY WS-N.
+                STOP RUN.
+            """);
+    assertEquals("12\n1984\n", displayRefMod.stdout());
 
     DiagnosticBag badSearchAllNonKey =
         analyzeOnly(

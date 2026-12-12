@@ -114,6 +114,30 @@ final class CodegenHelpers {
     return fitted + "L";
   }
 
+  static String fitScaledLongLiteralExpr(
+      BigDecimal value, int storageDigits, int scalingPositions, boolean signed) {
+    if (scalingPositions <= 0) {
+      return fitLongLiteralExpr(value, storageDigits, signed);
+    }
+    if (value.signum() == 0
+        || value.scale() <= -(storageDigits + scalingPositions)
+        || (long) value.precision() - value.scale() <= scalingPositions) {
+      return "0L";
+    }
+    BigDecimal shifted =
+        value
+            .movePointLeft(scalingPositions)
+            .setScale(0, RoundingMode.DOWN)
+            .remainder(BigDecimal.TEN.pow(storageDigits));
+    if (!signed && shifted.signum() < 0) {
+      shifted = shifted.abs();
+    }
+    if (shifted.signum() == 0) {
+      return "0L";
+    }
+    return shifted.movePointRight(scalingPositions).longValueExact() + "L";
+  }
+
   static String zeroBigDecimalExpr(int scale) {
     if (scale == 0) {
       return "BigDecimal.ZERO";

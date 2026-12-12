@@ -36,6 +36,7 @@ public final class CblRuntimeContext {
   private final List<String> commandLineArgs;
   private final Map<String, String> envOverrides;
   private final CblConsole console;
+  private volatile int returnCode;
 
   private CblRuntimeContext(
       String fileBackend,
@@ -75,19 +76,27 @@ public final class CblRuntimeContext {
     boolean noConfig = "true".equalsIgnoreCase(trimToNull(sysProps.getProperty("cblang.noConfig")));
     CblangConfig config = CblangConfig.defaults();
     boolean configLoaded = false;
+    Path rebaseDir = null;
+    Path effectiveWorkDir = workingDir != null ? workingDir : Path.of(".");
+    Path normWorkDir = effectiveWorkDir.toAbsolutePath().normalize();
 
     if (!noConfig) {
       String explicitConfig = trimToNull(sysProps.getProperty("cblang.config"));
       if (explicitConfig != null) {
-        Path path = Path.of(explicitConfig);
+        Path rawPath = Path.of(explicitConfig);
+        Path path = rawPath.isAbsolute() ? rawPath : effectiveWorkDir.resolve(rawPath);
         try {
           config = CblangConfig.load(path);
           configLoaded = true;
+          Path cfgDir = path.toAbsolutePath().normalize().getParent();
+          if (cfgDir != null && !cfgDir.equals(normWorkDir)) {
+            rebaseDir = cfgDir;
+          }
         } catch (IOException e) {
           throw new UncheckedIOException("Failed to load cblang.toml from " + path, e);
         }
       } else {
-        Path cwdConfig = workingDir.resolve("cblang.toml");
+        Path cwdConfig = effectiveWorkDir.resolve("cblang.toml");
         if (Files.isRegularFile(cwdConfig)) {
           try {
             config = CblangConfig.load(cwdConfig);
@@ -96,28 +105,29 @@ public final class CblRuntimeContext {
             throw new UncheckedIOException("Failed to load cblang.toml from " + cwdConfig, e);
           }
         } else {
-          ClassLoader cl = CblRuntimeContext.class.getClassLoader();
-          if (cl != null) {
-            try (InputStream in = cl.getResourceAsStream(CLASSPATH_CONFIG_RESOURCE)) {
-              if (in != null) {
-                config = CblangConfig.load(in);
-                configLoaded = true;
-              }
-            } catch (IOException e) {
-              throw new UncheckedIOException(
-                  "Failed to load classpath " + CLASSPATH_CONFIG_RESOURCE, e);
-            }
+          CblangConfig cpConfig = loadClasspathConfig();
+          if (cpConfig != null) {
+            config = cpConfig;
+            configLoaded = true;
           }
         }
       }
     }
 
-    String profile = trimToNull(sysProps.getProperty("cblang.profile"));
-    if (profile == null && env != null) {
+    String propProfile = trimToNull(sysProps.getProperty("cblang.profile"));
+    String profile = propProfile;
+    if (profile == null && !noConfig && env != null) {
       profile = trimToNull(env.get("CBLANG_PROFILE"));
     }
-    if (profile != null && configLoaded) {
+    if (profile != null) {
+      if (!configLoaded) {
+        throw new IllegalArgumentException(
+            "Profile '" + profile + "' requested, but no cblang.toml was loaded");
+      }
       config = config.withProfile(profile);
+    }
+    if (rebaseDir != null) {
+      config = config.resolveRelativePaths(rebaseDir);
     }
 
     String backend = trimToNull(sysProps.getProperty("cblang.file.backend"));
@@ -132,6 +142,33 @@ public final class CblRuntimeContext {
     }
 
     return new CblRuntimeContext(backend, Map.of(), config.runtime().files(), args, env, console);
+  }
+
+  private static CblangConfig loadClasspathConfig() {
+    ClassLoader tccl = Thread.currentThread().getContextClassLoader();
+    ClassLoader own = CblRuntimeContext.class.getClassLoader();
+    ClassLoader[] loaders =
+        (tccl != null && tccl != own) ? new ClassLoader[] {tccl, own} : new ClassLoader[] {own};
+    for (ClassLoader cl : loaders) {
+      if (cl == null) {
+        continue;
+      }
+      try (InputStream in = cl.getResourceAsStream(CLASSPATH_CONFIG_RESOURCE)) {
+        if (in != null) {
+          return CblangConfig.load(in);
+        }
+      } catch (IOException e) {
+        throw new UncheckedIOException("Failed to load classpath " + CLASSPATH_CONFIG_RESOURCE, e);
+      }
+    }
+    try (InputStream sysIn = ClassLoader.getSystemResourceAsStream(CLASSPATH_CONFIG_RESOURCE)) {
+      if (sysIn != null) {
+        return CblangConfig.load(sysIn);
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to load classpath " + CLASSPATH_CONFIG_RESOURCE, e);
+    }
+    return null;
   }
 
   public static Builder builder() {
@@ -160,6 +197,14 @@ public final class CblRuntimeContext {
 
   public CblConsole console() {
     return console;
+  }
+
+  public int returnCode() {
+    return returnCode;
+  }
+
+  public void setReturnCode(int returnCode) {
+    this.returnCode = returnCode;
   }
 
   public String getEnv(String name) {
@@ -193,8 +238,8 @@ public final class CblRuntimeContext {
    *
    * <ol>
    *   <li>Explicit programmatic binding in {@link CblRuntimeContext}
-   *   <li>Environment variables {@code DD_<NAME>}, then {@code <NAME>} (when {@code ddName} is
-   *       true)
+   *   <li>Environment variables {@code DD_<NAME>}, then {@code <NAME>} (including {@code
+   *       '-'}-to-{@code '_'} fallbacks when {@code ddName} is true)
    *   <li>Active {@code cblang.toml} {@code [runtime.files]} mapping
    *   <li>Raw literal/dynamic target value
    * </ol>
@@ -203,28 +248,25 @@ public final class CblRuntimeContext {
     if (target == null) {
       return null;
     }
-    String key = ddName ? target : target.trim();
+    String key = target.trim();
     if (key.isEmpty()) {
       return "";
     }
+    if (!ddName) {
+      return key;
+    }
 
-    String programmatic = lookupBinding(fileBindings, key, ddName);
+    String programmatic = lookupBinding(fileBindings, key);
     if (programmatic != null && !programmatic.isEmpty()) {
       return programmatic;
     }
 
-    if (ddName) {
-      String ddEnv = getEnv("DD_" + key);
-      if (ddEnv != null && !ddEnv.isEmpty()) {
-        return ddEnv;
-      }
-      String rawEnv = getEnv(key);
-      if (rawEnv != null && !rawEnv.isEmpty()) {
-        return rawEnv;
-      }
+    String envResolved = resolveDdFromEnv(key);
+    if (envResolved != null) {
+      return envResolved;
     }
 
-    String configured = lookupBinding(configFiles, key, ddName);
+    String configured = lookupBinding(configFiles, key);
     if (configured != null && !configured.isEmpty()) {
       return configured;
     }
@@ -232,7 +274,61 @@ public final class CblRuntimeContext {
     return key;
   }
 
-  private static String lookupBinding(Map<String, String> map, String key, boolean ddName) {
+  private String resolveDdFromEnv(String key) {
+    String upper = key.toUpperCase(Locale.ROOT);
+    String val = getEnvNonEmpty("DD_" + key);
+    if (val != null) {
+      return val;
+    }
+    if (!upper.equals(key)) {
+      val = getEnvNonEmpty("DD_" + upper);
+      if (val != null) {
+        return val;
+      }
+    }
+    if (key.indexOf('-') >= 0) {
+      val = getEnvNonEmpty("DD_" + key.replace('-', '_'));
+      if (val != null) {
+        return val;
+      }
+      if (!upper.equals(key)) {
+        val = getEnvNonEmpty("DD_" + upper.replace('-', '_'));
+        if (val != null) {
+          return val;
+        }
+      }
+    }
+    val = getEnvNonEmpty(key);
+    if (val != null) {
+      return val;
+    }
+    if (!upper.equals(key)) {
+      val = getEnvNonEmpty(upper);
+      if (val != null) {
+        return val;
+      }
+    }
+    if (key.indexOf('-') >= 0) {
+      val = getEnvNonEmpty(key.replace('-', '_'));
+      if (val != null) {
+        return val;
+      }
+      if (!upper.equals(key)) {
+        val = getEnvNonEmpty(upper.replace('-', '_'));
+        if (val != null) {
+          return val;
+        }
+      }
+    }
+    return null;
+  }
+
+  private String getEnvNonEmpty(String name) {
+    String val = getEnv(name);
+    return (val != null && !val.isEmpty()) ? val : null;
+  }
+
+  private static String lookupBinding(Map<String, String> map, String key) {
     if (map.isEmpty()) {
       return null;
     }
@@ -240,16 +336,14 @@ public final class CblRuntimeContext {
     if (exact != null) {
       return exact;
     }
-    if (ddName) {
-      String upper = key.toUpperCase(Locale.ROOT);
-      String byUpper = map.get(upper);
-      if (byUpper != null) {
-        return byUpper;
-      }
-      for (Map.Entry<String, String> entry : map.entrySet()) {
-        if (entry.getKey().equalsIgnoreCase(key)) {
-          return entry.getValue();
-        }
+    String upper = key.toUpperCase(Locale.ROOT);
+    String byUpper = map.get(upper);
+    if (byUpper != null) {
+      return byUpper;
+    }
+    for (Map.Entry<String, String> entry : map.entrySet()) {
+      if (entry.getKey().equalsIgnoreCase(key)) {
+        return entry.getValue();
       }
     }
     return null;

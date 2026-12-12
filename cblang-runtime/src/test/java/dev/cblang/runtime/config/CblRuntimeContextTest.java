@@ -84,4 +84,51 @@ class CblRuntimeContextTest {
     assertEquals("world", custom.console().readLine());
     assertEquals("", custom.console().readLine());
   }
+
+  @Test
+  void rebasesExplicitConfigRelativePathsPreservesLiteralTargetsAndNormalizesHyphenatedDdNames(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws java.io.IOException {
+    java.nio.file.Path subDir = java.nio.file.Files.createDirectory(tempDir.resolve("cfg"));
+    java.nio.file.Path cfgFile = subDir.resolve("cblang.toml");
+    java.nio.file.Files.writeString(
+        cfgFile,
+        """
+        [runtime.files]
+        PAYIN = "data/pay.dat"
+
+        [profile.alt.runtime.files]
+        PAYIN = "data/alt-pay.dat"
+        """,
+        java.nio.charset.StandardCharsets.UTF_8);
+
+    java.util.Properties props = new java.util.Properties();
+    props.setProperty("cblang.config", cfgFile.toString());
+    props.setProperty("cblang.profile", "alt");
+    java.util.Map<String, String> env = java.util.Map.of("DD_PAY_IN", "/env/pay_in.dat");
+
+    CblRuntimeContext ctx =
+        CblRuntimeContext.resolveFromEnvironment(
+            java.util.List.of(), props, env, tempDir.resolve("runner"), null);
+
+    assertEquals(
+        subDir.resolve("data/alt-pay.dat").toString(), ctx.resolveFileTarget("PAYIN", true));
+    assertEquals("/env/pay_in.dat", ctx.resolveFileTarget("PAY-IN", true));
+    assertEquals("PAY-IN", ctx.resolveFileTarget("PAY-IN", false));
+    assertEquals("DD_PAY_IN", ctx.resolveFileTarget("DD_PAY_IN", false));
+
+    ctx.setReturnCode(12);
+    assertEquals(12, ctx.returnCode());
+  }
+
+  @Test
+  void throwsWhenProfileRequestedWithoutAnyConfig(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) {
+    java.util.Properties props = new java.util.Properties();
+    props.setProperty("cblang.profile", "prod");
+    org.junit.jupiter.api.Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            CblRuntimeContext.resolveFromEnvironment(
+                java.util.List.of(), props, java.util.Map.of(), tempDir, null));
+  }
 }

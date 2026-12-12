@@ -6,6 +6,19 @@ public interface CblFileHandle {
 
   String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv);
 
+  default String write(byte[] buf, int writeLen, CblAdvancing advancing, int lines) {
+    if (advancing == null || advancing == CblAdvancing.NONE) {
+      return write(buf, writeLen, 0, 1);
+    }
+    return switch (advancing) {
+      case NONE -> write(buf, writeLen, 0, 1);
+      case BEFORE_PAGE -> write(buf, writeLen, 0, -1);
+      case AFTER_PAGE -> write(buf, writeLen, -1, 1);
+      case BEFORE_LINES -> write(buf, writeLen, 0, Math.max(0, lines));
+      case AFTER_LINES -> write(buf, writeLen, Math.max(0, lines - 1), 1);
+    };
+  }
+
   String rewrite(byte[] buf);
 
   String close();

@@ -558,6 +558,20 @@ public final class ClasspathResolver implements AutoCloseable {
     return sb.toString();
   }
 
+  public static boolean isAccessibleReturnType(Class<?> cls) {
+    if (cls == null) {
+      return false;
+    }
+    if (cls == void.class || cls.isPrimitive()) {
+      return true;
+    }
+    Class<?> current = cls;
+    while (current.isArray()) {
+      current = current.getComponentType();
+    }
+    return current.isPrimitive() || isPubliclyAccessible(current);
+  }
+
   public static String javaSourceTypeName(Class<?> type) {
     String canonical = type.getCanonicalName();
     return canonical != null ? canonical : type.getName();

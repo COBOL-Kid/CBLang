@@ -66,4 +66,48 @@ class CblDataTest {
     assertSame(CblExitSection.INSTANCE, CblExitSection.INSTANCE);
     assertEquals(0, CblExitSection.INSTANCE.getStackTrace().length);
   }
+
+  @Test
+  void scaledNumericHelpersCmpDoubleAndControlFlowSignals() {
+    assertEquals(2300L, CblData.fixScaledLong(12345L, 2, 2, false));
+    assertEquals(2300L, CblData.fixScaledLong(-12345L, 2, 2, false));
+    assertEquals(-2300L, CblData.fixScaledLong(-12345L, 2, 2, true));
+
+    // Positive pScale (e.g. PIC 99PP)
+    assertEquals(
+        0,
+        new java.math.BigDecimal("2300")
+            .compareTo(
+                CblData.fixScaledDec(new java.math.BigDecimal("12345.6"), 2, 2, false, false)));
+    assertEquals(
+        0,
+        new java.math.BigDecimal("2300")
+            .compareTo(
+                CblData.checkFixScaledDec(new java.math.BigDecimal("2345"), 2, 2, false, false)));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblData.checkFixScaledDec(new java.math.BigDecimal("12345"), 2, 2, false, false));
+
+    // Negative pScale (e.g. PIC VP(2)99)
+    assertEquals(
+        0,
+        new java.math.BigDecimal("0.0023")
+            .compareTo(
+                CblData.fixScaledDec(new java.math.BigDecimal("0.01234"), 2, -2, false, false)));
+    assertEquals(
+        0,
+        new java.math.BigDecimal("0.0023")
+            .compareTo(
+                CblData.checkFixScaledDec(
+                    new java.math.BigDecimal("0.0023"), 2, -2, false, false)));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblData.checkFixScaledDec(new java.math.BigDecimal("0.0123"), 2, -2, false, false));
+
+    assertEquals(0, CblData.cmpDouble(-0.0d, 0.0d));
+    org.junit.jupiter.api.Assertions.assertInstanceOf(
+        CblControlFlowSignal.class, CblStopRun.INSTANCE);
+    org.junit.jupiter.api.Assertions.assertInstanceOf(
+        CblControlFlowSignal.class, CblExitSection.INSTANCE);
+  }
 }

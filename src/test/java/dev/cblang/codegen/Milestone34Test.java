@@ -1,11 +1,9 @@
-package dev.cblang;
+package dev.cblang.codegen;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 import dev.cblang.ast.Program;
 import dev.cblang.cli.CliOptions;
-import dev.cblang.codegen.GeneratedJava;
-import dev.cblang.codegen.JavaCodeGenerator;
 import dev.cblang.compiler.CompileResult;
 import dev.cblang.compiler.JavaSourceCompiler;
 import dev.cblang.compiler.ProgramRunner;
@@ -111,13 +109,15 @@ class Milestone34Test {
     assertEquals(List.of(Path.of("lib.jar")), run.classpathEntries());
 
     // Invalid package names rejected
-    for (String bad :
-        List.of("com..acme", ".com", "com.", "com.class.foo", "com.record.foo", "com.123", "_")) {
+    for (String bad : List.of("com..acme", ".com", "com.", "com.class.foo", "com.123", "_")) {
       assertThrows(
           CliOptions.ParseException.class,
           () -> CliOptions.parse(new String[] {"build", "--package", bad, "p.cbl"}),
           "Should reject package: " + bad);
     }
+    CliOptions restrictedPkg =
+        CliOptions.parse(new String[] {"build", "--package", "com.record.var.yield", "p.cbl"});
+    assertEquals("com.record.var.yield", restrictedPkg.packageName());
     // Duplicate --package rejected
     assertThrows(
         CliOptions.ParseException.class,
@@ -276,8 +276,7 @@ class Milestone34Test {
     assertTrue(gen.sourceCode().contains("@SuppressWarnings({\"rawtypes\", \"unchecked\"})"));
     assertTrue(gen.sourceCode().contains("java.util.ArrayList"));
     assertFalse(gen.sourceCode().contains("import java.util.ArrayList;"));
-    assertTrue(gen.sourceCode().contains("instanceof CblStopRun"));
-    assertTrue(gen.sourceCode().contains("instanceof CblExitSection"));
+    assertTrue(gen.sourceCode().contains("instanceof CblControlFlowSignal"));
 
     compileStrictXlint(gen, tempDir, List.of());
   }
@@ -306,7 +305,6 @@ class Milestone34Test {
         PROCEDURE DIVISION.
         INVOKE JLONG "parseLong" USING "1234567890123" RETURNING WS-L.
         INVOKE JLONG "parseLong" USING "1234567890123" RETURNING WS-L5.
-        INVOKE JLONG "parseLong" USING "42" RETURNING WS-D.
         INVOKE JLONG "parseLong" USING "42" RETURNING WS-F1.
         INVOKE JLONG "parseLong" USING "42" RETURNING WS-F2.
         INVOKE JLONG "parseLong" USING "7" RETURNING WS-IX.
@@ -504,9 +502,243 @@ class Milestone34Test {
             .filter(d ->
                 d.message()
                     .contains(
-                        "ACCEPT FROM ENVIRONMENT variable name must be alphanumeric or string literal"))
+                        "ACCEPT FROM ENVIRONMENT variable name must be alphanumeric or string"
+                            + " literal"))
             .count();
     assertEquals(
         2, acceptEnvErrors, () -> "Expected 2 ACCEPT FROM ENVIRONMENT errors, got: " + diag.all());
+  }
+
+  @Test
+  void level88OverNumericEditedBlankWhenZeroAndRootPackageShadowing(@TempDir Path tempDir)
+      throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EDITED-SHADOW.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSB IS "java.lang.StringBuilder".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 COM PIC X VALUE "C".
+        01 JAVA PIC X VALUE "J".
+        01 DEV PIC X VALUE "D".
+        01 WS-ED PIC $ZZ9.99 VALUE ZERO.
+           88 ED-ZERO VALUE 0.
+           88 ED-FIVE VALUE 5.
+        01 WS-BWZ PIC 9(3) BLANK WHEN ZERO VALUE 0.
+           88 BWZ-ZERO VALUE 0.
+           88 BWZ-FIVE VALUE 5.
+        01 WS-SB USAGE OBJECT REFERENCE JSB VALUE NULL.
+        PROCEDURE DIVISION.
+        INVOKE JSB "NEW" RETURNING WS-SB.
+        MOVE 0 TO WS-ED WS-BWZ.
+        IF ED-ZERO AND BWZ-ZERO
+            DISPLAY "Z1"
+        ELSE
+            DISPLAY "NZ1"
+        END-IF.
+        MOVE 5 TO WS-ED WS-BWZ.
+        IF ED-FIVE AND BWZ-FIVE
+            DISPLAY "F1"
+        ELSE
+            DISPLAY "NF1"
+        END-IF.
+        DISPLAY COM JAVA DEV.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, List.of(), diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed, "com.example");
+    compileStrictXlint(gen, tempDir, List.of());
+
+    RunResult run = ProgramRunner.runCapturing(tempDir, gen.fqcn(), "");
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals("Z1\nF1\nCJD\n", run.stdout().replace("\r\n", "\n"));
+  }
+
+  @Test
+  void functionLengthSelectsIntOverloadAndRejectsInaccessibleReturnType(@TempDir Path tempDir)
+      throws Exception {
+    Path cpDir = Files.createDirectory(tempDir.resolve("cp"));
+    Path pkgDir = Files.createDirectory(cpDir.resolve("pkg"));
+    Path hiddenJava = pkgDir.resolve("HiddenRet.java");
+    Path apiJava = pkgDir.resolve("OverloadApi.java");
+    Files.writeString(hiddenJava, "package pkg;\nclass HiddenRet {}\n", StandardCharsets.UTF_8);
+    Files.writeString(
+        apiJava,
+        """
+        package pkg;
+        public class OverloadApi {
+          public static String pick(int n) { return "int:" + n; }
+          public static String pick(long n) { return "long:" + n; }
+          public static HiddenRet makeHidden() { return new HiddenRet(); }
+        }
+        """,
+        StandardCharsets.UTF_8);
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    int rc =
+        compiler.run(
+            null, null, null, "-d", cpDir.toString(), hiddenJava.toString(), apiJava.toString());
+    assertEquals(0, rc);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FN-LEN-OVL.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS OAPI IS "pkg.OverloadApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OUT PIC X(10) VALUE SPACES.
+        PROCEDURE DIVISION.
+        INVOKE OAPI "pick" USING FUNCTION LENGTH("HELLO") RETURNING WS-OUT.
+        DISPLAY WS-OUT.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, List.of(cpDir), diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed, "com.acme.ovl");
+    Path classesDir = Files.createDirectory(tempDir.resolve("classes"));
+    compileStrictXlint(gen, classesDir, List.of(cpDir));
+    RunResult run =
+        ProgramRunner.runCapturing(
+            classesDir,
+            gen.fqcn(),
+            new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()),
+            "");
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals("int:5     \n", run.stdout().replace("\r\n", "\n"));
+
+    String badCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-RET.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS OAPI IS "pkg.OverloadApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RES PIC X(10) VALUE SPACES.
+        PROCEDURE DIVISION.
+        INVOKE OAPI "makeHidden" RETURNING WS-RES.
+        STOP RUN.
+        """;
+    DiagnosticBag badDiag = new DiagnosticBag();
+    analyzeFree(badCobol, List.of(cpDir), badDiag);
+    assertTrue(badDiag.hasErrors());
+    assertTrue(
+        badDiag.all().toString().contains("is not publicly accessible from COBOL program"),
+        () -> badDiag.all().toString());
+  }
+
+  @Test
+  void sharedReturnCodeControlFlowSignalAndConsoleInjection(@TempDir Path tempDir)
+      throws Exception {
+    Path cpDir = Files.createDirectory(tempDir.resolve("cp"));
+    Path pkgDir = Files.createDirectory(cpDir.resolve("pkg"));
+    Path helperJava = pkgDir.resolve("SignalHelper.java");
+    Files.writeString(
+        helperJava,
+        """
+        package pkg;
+        import dev.cblang.runtime.data.CblStopRun;
+        public class SignalHelper {
+          public static void stopNow() {
+            throw CblStopRun.INSTANCE;
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "-cp",
+            RuntimeClasspath.runtimeEntry().toString(),
+            "-d",
+            cpDir.toString(),
+            helperJava.toString());
+    assertEquals(0, rc);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CTX-HOOKS.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS SH IS "pkg.SignalHelper".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-FLAG PIC X(4) VALUE "ARG".
+        PROCEDURE DIVISION.
+        MAIN-PARA.
+            ACCEPT WS-FLAG FROM COMMAND-LINE.
+            MOVE 12 TO RETURN-CODE.
+            DISPLAY "TO-CONSOLE:" WS-FLAG.
+            DISPLAY "ERR-LINE" UPON SYSERR.
+            INVOKE SH "stopNow"
+                ON EXCEPTION
+                    DISPLAY "UNEXPECTED-EXCEPTION"
+                    MOVE 99 TO RETURN-CODE
+            END-INVOKE.
+            PERFORM SUB-PARA.
+            DISPLAY "AFTER-STOP".
+        SUB-PARA.
+            STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, List.of(cpDir), diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed, "com.acme.hooks");
+    Path classesDir = Files.createDirectory(tempDir.resolve("classes"));
+    compileStrictXlint(gen, classesDir, List.of(cpDir));
+
+    var outBuf = new java.io.ByteArrayOutputStream();
+    var errBuf = new java.io.ByteArrayOutputStream();
+    var console =
+        new dev.cblang.runtime.io.CblConsole(
+            new java.io.ByteArrayInputStream(new byte[0]),
+            new java.io.PrintStream(outBuf, true, StandardCharsets.UTF_8),
+            new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+    var ctx =
+        dev.cblang.runtime.config.CblRuntimeContext.builder()
+            .console(console)
+            .commandLineArgs(List.of("custom-arg"))
+            .build();
+
+    java.net.URL[] urls = {
+      classesDir.toUri().toURL(),
+      cpDir.toUri().toURL(),
+      RuntimeClasspath.runtimeEntry().toUri().toURL()
+    };
+    try (var loader = new java.net.URLClassLoader(urls, getClass().getClassLoader())) {
+      Class<?> progCls = Class.forName(gen.fqcn(), true, loader);
+      // CblRuntimeContext loaded by app classloader matches parent-first ClassLoader delegation.
+      Object prog =
+          progCls
+              .getConstructor(dev.cblang.runtime.config.CblRuntimeContext.class)
+              .newInstance(ctx);
+      progCls.getMethod("run").invoke(prog);
+      int actualRc = (int) progCls.getMethod("getReturnCode").invoke(prog);
+      assertEquals(12, actualRc);
+      assertEquals(12, ctx.returnCode());
+    }
+    String capturedOut = outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+    String capturedErr = errBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+    assertEquals("TO-CONSOLE:cust\n", capturedOut);
+    assertEquals("ERR-LINE\n", capturedErr);
   }
 }

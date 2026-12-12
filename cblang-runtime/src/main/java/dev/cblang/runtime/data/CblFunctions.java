@@ -65,7 +65,7 @@ public final class CblFunctions {
   }
 
   public static BigDecimal numvalC(String s, String currency) {
-    return parseNumval(s, currency == null ? "$" : currency);
+    return parseNumval(s, currency == null ? "$" : trim(currency));
   }
 
   private static BigDecimal parseNumval(String raw, String currency) {

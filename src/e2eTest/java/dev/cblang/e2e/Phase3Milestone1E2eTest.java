@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -25,6 +26,8 @@ import org.junit.jupiter.api.io.TempDir;
  * {@code run}, {@code --profile}, {@code --no-config}, and runtime-resolved {@code [runtime.files]}
  * / {@code file-backend}.
  */
+@Tag("tier1")
+@Tag("phase3")
 class Phase3Milestone1E2eTest {
 
   @Test
@@ -310,5 +313,111 @@ class Phase3Milestone1E2eTest {
     assertTrue(
         badBackendRun.stderr().contains("missing-backend"),
         () -> "Expected missing backend error: " + badBackendRun.stderr());
+  }
+
+  @Test
+  void explicitSubConfigJarRunsOutsideProjectRootWithSystemPropertyProfile(@TempDir Path tmp)
+      throws Exception {
+    Path projDir = Files.createDirectory(tmp.resolve("proj"));
+    Path subCfgDir = Files.createDirectory(projDir.resolve("config"));
+    Path srcDir = Files.createDirectory(subCfgDir.resolve("src"));
+    Path dataDir = Files.createDirectory(subCfgDir.resolve("data"));
+    Path outsideDir = Files.createDirectory(tmp.resolve("outside"));
+    Path jarPath = outsideDir.resolve("app.jar");
+
+    Path prodData =
+        Files.writeString(tmp.resolve("prod.txt"), "SUB-PROD-PROFILE\n", StandardCharsets.UTF_8);
+    Files.writeString(dataDir.resolve("base.txt"), "SUB-BASE\n", StandardCharsets.UTF_8);
+    Files.writeString(dataDir.resolve("qa.txt"), "SUB-QA-PROFILE\n", StandardCharsets.UTF_8);
+    Files.writeString(
+        srcDir.resolve("job.cbl"),
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-JOB.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT IN-FILE ASSIGN TO INFILE
+                ORGANIZATION IS LINE SEQUENTIAL
+                FILE STATUS IS WS-ST.
+        DATA DIVISION.
+        FILE SECTION.
+        FD IN-FILE.
+        01 IN-REC PIC X(20).
+        WORKING-STORAGE SECTION.
+        01 WS-ST PIC X(2) VALUE "00".
+        PROCEDURE DIVISION.
+            OPEN INPUT IN-FILE.
+            READ IN-FILE.
+            DISPLAY WS-ST "|" IN-REC.
+            CLOSE IN-FILE.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    String prodPathToml = prodData.toAbsolutePath().toString().replace("\\", "/");
+    Files.writeString(
+        subCfgDir.resolve("cblang.toml"),
+        """
+        [project]
+        name = "sub-job"
+        entrypoint = "src/job.cbl"
+        sources = ["src/job.cbl"]
+
+        [compiler]
+        format = "free"
+
+        [runtime.files]
+        INFILE = "data/base.txt"
+
+        [profile.qa.runtime.files]
+        INFILE = "data/qa.txt"
+
+        [profile.prod.runtime.files]
+        INFILE = "%s"
+        """
+            .formatted(prodPathToml),
+        StandardCharsets.UTF_8);
+
+    ProcessResult buildRes =
+        runRawCli(
+            projDir,
+            "build",
+            "--config",
+            "config/cblang.toml",
+            "--jar",
+            jarPath.toString(),
+            "--copy-runtime");
+    assertEquals(0, buildRes.exitCode(), buildRes.stderr());
+
+    // 1. Embedded META-INF/cblang/cblang.toml resolves -Dcblang.profile=prod without --config.
+    ProcessResult runProd =
+        exec(
+            List.of(
+                resolveJdkTool("java").toString(),
+                "-Dcblang.profile=prod",
+                "-jar",
+                jarPath.getFileName().toString()),
+            outsideDir,
+            Map.of(),
+            true,
+            DEFAULT_TIMEOUT);
+    assertEquals(0, runProd.exitCode(), runProd.stderr());
+    assertEquals("00|SUB-PROD-PROFILE    \n", runProd.normalizedStdout());
+
+    // 2. Explicit -Dcblang.config rebases relative [profile.qa.runtime.files] against subCfgDir.
+    ProcessResult runQa =
+        exec(
+            List.of(
+                resolveJdkTool("java").toString(),
+                "-Dcblang.config=" + subCfgDir.resolve("cblang.toml").toAbsolutePath(),
+                "-Dcblang.profile=qa",
+                "-jar",
+                jarPath.getFileName().toString()),
+            outsideDir,
+            Map.of(),
+            true,
+            DEFAULT_TIMEOUT);
+    assertEquals(0, runQa.exitCode(), runQa.stderr());
+    assertEquals("00|SUB-QA-PROFILE      \n", runQa.normalizedStdout());
   }
 }
