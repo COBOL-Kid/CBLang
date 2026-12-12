@@ -1,6 +1,8 @@
 package dev.cblang.runtime.data;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import org.junit.jupiter.api.Test;
@@ -91,5 +93,25 @@ class CblEditTest {
     assertEquals("     5", CblEdit.formatNumericEdited(5L, "--,--9", false));
     assertEquals("0,000", CblEdit.formatNumericEdited(0L, "0,009", false));
     assertEquals("      0", CblEdit.formatNumericEdited(0L, "ZZ0,ZZ9", false));
+  }
+
+  @Test
+  void numericEditedRangeValidation() {
+    assertTrue(
+        CblEdit.isNumericEditedInRange("   5", "ZZZ9", false, BigDecimal.ZERO, BigDecimal.TEN));
+    assertTrue(
+        CblEdit.isNumericEditedInRange("   0", "ZZZ9", false, BigDecimal.ZERO, BigDecimal.TEN));
+    assertFalse(
+        CblEdit.isNumericEditedInRange("    ", "ZZZ9", false, BigDecimal.ZERO, BigDecimal.TEN));
+    assertTrue(
+        CblEdit.isNumericEditedInRange("    ", "ZZZ9", true, BigDecimal.ZERO, BigDecimal.TEN));
+    assertTrue(
+        CblEdit.isNumericEditedInRange("    ", "ZZZZ", false, BigDecimal.ZERO, BigDecimal.TEN));
+    assertFalse(
+        CblEdit.isNumericEditedInRange("  11", "ZZZ9", false, BigDecimal.ZERO, BigDecimal.TEN));
+    assertFalse(
+        CblEdit.isNumericEditedInRange("XXXX", "ZZZ9", false, BigDecimal.ZERO, BigDecimal.TEN));
+    assertFalse(
+        CblEdit.isNumericEditedInRange(null, "ZZZ9", false, BigDecimal.ZERO, BigDecimal.TEN));
   }
 }

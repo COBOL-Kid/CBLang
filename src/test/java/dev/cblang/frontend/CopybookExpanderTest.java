@@ -392,4 +392,98 @@ class CopybookExpanderTest {
     SemanticAnalyzer.analyze(ast, diag);
     assertFalse(diag.hasErrors(), () -> "Unexpected semantic errors: " + diag.all());
   }
+
+  @Test
+  void signedLiteralAndHyphenSuffixRulesPreserveBinaryPlusAndMinus(@TempDir Path tempDir)
+      throws Exception {
+    Path procCopy = tempDir.resolve("SIGNED-PROC.cpy");
+    writeFile(
+        procCopy,
+        """
+               MOVE -1 TO CP-A.
+               COMPUTE CP-B = (-1) + CP-A.
+               COMPUTE CP-C = CP-A - 1.
+               COMPUTE CP-D = (CP-A)-1.
+        """);
+
+    String cobol =
+        """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. EXP-BIN-SIGNS.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 A      PIC S9(4) VALUE 10.
+               01 B      PIC S9(4) VALUE 3.
+               01 C      PIC S9(4) VALUE 9.
+               01 AMT    PIC S9(4) VALUE 2.
+               01 WS-1   PIC 9(2) VALUE 1.
+               01 CP-A   PIC S9(4) VALUE 0.
+               01 CP-B   PIC S9(4) VALUE 0.
+               01 CP-C   PIC S9(4) VALUE 0.
+               01 CP-D   PIC S9(4) VALUE 0.
+               01 R      PIC S9(4) VALUE 0.
+               REPLACE ==-AMT== BY ==-TOT==.
+               01 WS-AMT PIC 9(2) VALUE 4.
+               REPLACE OFF.
+               REPLACE == -1 == BY == 5 ==.
+               01 D-NEG  PIC S9(4) VALUE -1.
+               REPLACE OFF.
+               REPLACE == +5 == BY == 10 ==.
+               01 D-POS  PIC S9(4) VALUE +5.
+               REPLACE OFF.
+               PROCEDURE DIVISION.
+                   REPLACE == -1 == BY == 5 ==.
+                   COMPUTE R = (-1).
+                   COMPUTE R = A - 1.
+                   COMPUTE R = (A)-1.
+                   REPLACE OFF.
+                   REPLACE == +5 == BY == 10 ==.
+                   COMPUTE R = A + 5.
+                   COMPUTE R = A+5.
+                   REPLACE OFF.
+                   REPLACE ==-AMT== BY ==-TOT==.
+                   MOVE 8 TO WS-AMT.
+                   COMPUTE R = A - AMT.
+                   REPLACE OFF.
+                   REPLACE == - 1 == BY == - 2 ==.
+                   COMPUTE R = A - 1.
+                   REPLACE OFF.
+                   REPLACE == A+B == BY == C ==.
+                   COMPUTE R = A + B.
+                   REPLACE OFF.
+                   COPY SIGNED-PROC REPLACING -1 BY 5.
+                   DISPLAY WS-1 "|" WS-TOT "|" D-NEG "|" D-POS "|" R.
+                   STOP RUN.
+        """;
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(tempDir), Map.of(), List.of(), k -> null, List.of());
+    DiagnosticBag diag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand(
+            "exp-bin-signs.cbl", cobol, SourceFormat.FIXED, null, resolver, diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected expand errors: " + diag.all());
+    String text = expanded.text();
+    assertTrue(text.contains("01 WS-TOT PIC 9(2) VALUE 4."), text);
+    assertTrue(text.contains("01 D-NEG  PIC S9(4) VALUE 5."), text);
+    assertTrue(text.contains("01 D-POS  PIC S9(4) VALUE 10."), text);
+    assertTrue(text.contains("COMPUTE R = (5)."), text);
+    assertTrue(text.contains("COMPUTE R = A - 1."), text);
+    assertTrue(text.contains("COMPUTE R = (A)-1."), text);
+    assertTrue(text.contains("COMPUTE R = A + 5."), text);
+    assertTrue(text.contains("COMPUTE R = A+5."), text);
+    assertTrue(text.contains("MOVE 8 TO WS-TOT."), text);
+    assertTrue(text.contains("COMPUTE R = A - AMT."), text);
+    assertTrue(text.contains("COMPUTE R = A - 2."), text);
+    assertTrue(text.contains("COMPUTE R = C."), text);
+    assertTrue(text.contains("MOVE 5 TO CP-A."), text);
+    assertTrue(text.contains("COMPUTE CP-B = (5) + CP-A."), text);
+    assertTrue(text.contains("COMPUTE CP-C = CP-A - 1."), text);
+    assertTrue(text.contains("COMPUTE CP-D = (CP-A)-1."), text);
+
+    var tokens = Lexer.tokenize(expanded, diag);
+    var ast = Parser.parse(tokens, diag);
+    SemanticAnalyzer.analyze(ast, diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected semantic errors: " + diag.all());
+  }
 }

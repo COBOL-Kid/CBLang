@@ -430,7 +430,21 @@ public final class CopybookExpander {
     TRAILING
   }
 
-  private record MatchToken(TextTokenKind kind, String text) {}
+  private record MatchToken(TextTokenKind kind, String text, boolean requireAdjacent) {
+    MatchToken(TextTokenKind kind, String text) {
+      this(kind, text, false);
+    }
+  }
+
+  private static boolean isSignPunct(TextTokenKind kind, String text) {
+    return kind == TextTokenKind.PUNCT && (text.equals("-") || text.equals("+"));
+  }
+
+  private static boolean isValueEndingToken(TextTokenKind kind, String text) {
+    return kind == TextTokenKind.WORD
+        || kind == TextTokenKind.STRING_LITERAL
+        || (kind == TextTokenKind.PUNCT && text.equals(")"));
+  }
 
   private record ReplaceRule(
       MatchMode mode,
@@ -503,8 +517,10 @@ public final class CopybookExpander {
           continue;
         }
 
-        CopybookResolver.ResolveResult res =
-            resolver.resolveInContext(parsed.copybookName(), parsed.libraryName(), currentContext);
+        CopybookResolver.ResolvedWithContext resolvedWithCtx =
+            resolver.resolveWithContext(
+                parsed.copybookName(), parsed.libraryName(), currentContext);
+        CopybookResolver.ResolveResult res = resolvedWithCtx.result();
         if (res instanceof CopybookResolver.NotFound nf) {
           String libSuffix =
               nf.libraryName() != null ? " in library '" + nf.libraryName() + "'" : "";
@@ -554,7 +570,7 @@ public final class CopybookExpander {
               expandCopies(
                   copyPreprocessed,
                   copyTokens,
-                  resolved.includeContext(),
+                  resolvedWithCtx.childContext(),
                   copySitePos,
                   activeStack,
                   resolver,
@@ -848,8 +864,8 @@ public final class CopybookExpander {
     } else if (isAdjacentSignedNumber(tokens, idx)) {
       oldTokens =
           List.of(
-              new MatchToken(TextTokenKind.PUNCT, firstOld.text()),
-              new MatchToken(TextTokenKind.WORD, tokens.get(idx + 1).text()));
+              new MatchToken(TextTokenKind.PUNCT, firstOld.text(), false),
+              new MatchToken(TextTokenKind.WORD, tokens.get(idx + 1).text(), true));
       idx = skipTriviaTokens(tokens, idx + 2);
     } else {
       diagnostics.error(
@@ -1023,16 +1039,29 @@ public final class CopybookExpander {
         int depth = 1;
         result.add(new MatchToken(TextTokenKind.PUNCT, "("));
         int p = next + 1;
+        boolean prevCanLeadSign = false;
+        boolean prevWasValueEnding = false;
+        boolean sawTriviaSincePrev = false;
         while (p < tokens.size() && depth > 0) {
           TextToken t = tokens.get(p);
+          if (t.isTrivia()) {
+            sawTriviaSincePrev = true;
+            p++;
+            continue;
+          }
           if (t.kind() == TextTokenKind.PUNCT && t.text().equals("(")) {
             depth++;
           } else if (t.kind() == TextTokenKind.PUNCT && t.text().equals(")")) {
             depth--;
           }
-          if (!t.isTrivia()) {
-            result.add(new MatchToken(t.kind(), t.text()));
-          }
+          boolean requireAdjacent =
+              !sawTriviaSincePrev && prevCanLeadSign && t.kind() == TextTokenKind.WORD;
+          result.add(new MatchToken(t.kind(), t.text(), requireAdjacent));
+          boolean canLeadSign =
+              isSignPunct(t.kind(), t.text()) && (sawTriviaSincePrev || !prevWasValueEnding);
+          prevCanLeadSign = canLeadSign;
+          prevWasValueEnding = isValueEndingToken(t.kind(), t.text());
+          sawTriviaSincePrev = false;
           p++;
         }
         idx = p;
@@ -1055,11 +1084,23 @@ public final class CopybookExpander {
   private static List<MatchToken> extractMatchTokensFromTokens(
       List<TextToken> tokens, int start, int endExclusive) {
     List<MatchToken> result = new ArrayList<>();
+    boolean prevCanLeadSign = false;
+    boolean prevWasValueEnding = false;
+    boolean sawTriviaSincePrev = true;
     for (int i = start; i < endExclusive; i++) {
       TextToken t = tokens.get(i);
-      if (!t.isTrivia()) {
-        result.add(new MatchToken(t.kind(), t.text()));
+      if (t.isTrivia()) {
+        sawTriviaSincePrev = true;
+        continue;
       }
+      boolean requireAdjacent =
+          !sawTriviaSincePrev && prevCanLeadSign && t.kind() == TextTokenKind.WORD;
+      result.add(new MatchToken(t.kind(), t.text(), requireAdjacent));
+      boolean canLeadSign =
+          isSignPunct(t.kind(), t.text()) && (sawTriviaSincePrev || !prevWasValueEnding);
+      prevCanLeadSign = canLeadSign;
+      prevWasValueEnding = isValueEndingToken(t.kind(), t.text());
+      sawTriviaSincePrev = false;
     }
     return result;
   }
@@ -1488,11 +1529,23 @@ public final class CopybookExpander {
   private static List<MatchToken> extractMatchTokensFromPieces(
       List<ExpandedPiece> pieces, int start, int endExclusive) {
     List<MatchToken> result = new ArrayList<>();
+    boolean prevCanLeadSign = false;
+    boolean prevWasValueEnding = false;
+    boolean sawTriviaSincePrev = true;
     for (int i = start; i < endExclusive; i++) {
       ExpandedPiece p = pieces.get(i);
-      if (!p.isTrivia()) {
-        result.add(new MatchToken(p.kind(), p.text()));
+      if (p.isTrivia()) {
+        sawTriviaSincePrev = true;
+        continue;
       }
+      boolean requireAdjacent =
+          !sawTriviaSincePrev && prevCanLeadSign && p.kind() == TextTokenKind.WORD;
+      result.add(new MatchToken(p.kind(), p.text(), requireAdjacent));
+      boolean canLeadSign =
+          isSignPunct(p.kind(), p.text()) && (sawTriviaSincePrev || !prevWasValueEnding);
+      prevCanLeadSign = canLeadSign;
+      prevWasValueEnding = isValueEndingToken(p.kind(), p.text());
+      sawTriviaSincePrev = false;
     }
     return result;
   }
@@ -1663,11 +1716,18 @@ public final class CopybookExpander {
     int pIdx = index;
     int lastMatchedIdx = index;
     boolean matched = true;
-    for (int k = 0; k < pattern.size(); k++) {
-      if (k > 0) {
+    if (pattern.size() >= 2 && pattern.get(1).requireAdjacent() && index > 0) {
+      ExpandedPiece prevPiece = pieces.get(index - 1);
+      if (!prevPiece.isTrivia() && isValueEndingToken(prevPiece.kind(), prevPiece.text())) {
+        matched = false;
+      }
+    }
+    for (int k = 0; matched && k < pattern.size(); k++) {
+      MatchToken expected = pattern.get(k);
+      if (k > 0 && !expected.requireAdjacent()) {
         pIdx = skipTriviaPieces(pieces, pIdx);
       }
-      if (pIdx >= pieces.size() || !tokenMatches(pieces.get(pIdx), pattern.get(k))) {
+      if (pIdx >= pieces.size() || !tokenMatches(pieces.get(pIdx), expected)) {
         matched = false;
         break;
       }

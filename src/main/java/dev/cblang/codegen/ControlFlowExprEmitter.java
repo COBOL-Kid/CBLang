@@ -1008,7 +1008,11 @@ final class ControlFlowExprEmitter {
     return switch (item.javaType()) {
       case LONG, INT -> "BigDecimal.valueOf(" + read + ")";
       case BIG_DECIMAL -> read;
-      case FLOAT, DOUBLE -> {
+      case FLOAT -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        yield "CblData.floatToDec(" + read + ")";
+      }
+      case DOUBLE -> {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
         yield "CblData.doubleToDec(" + read + ")";
       }
@@ -1397,6 +1401,10 @@ final class ControlFlowExprEmitter {
       ConditionValue cv = values.get(i);
       if (!cv.isRange()) {
         sb.append(emitParentLiteralCompare(parent, parentRead, ComparisonOp.EQ, cv.low()));
+      } else if (parent.isNumericEdited()
+          && isNumericOrZeroLiteral(cv.low())
+          && isNumericOrZeroLiteral(cv.high())) {
+        sb.append(emitNumericEditedRangeCompare(parent, parentRead, cv.low(), cv.high()));
       } else {
         sb.append('(')
             .append(emitParentLiteralCompare(parent, parentRead, ComparisonOp.GE, cv.low()))
@@ -1409,6 +1417,30 @@ final class ControlFlowExprEmitter {
       sb.append(')');
     }
     return sb.toString();
+  }
+
+  private static boolean isNumericOrZeroLiteral(Literal lit) {
+    return lit instanceof NumericLiteral
+        || (lit instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.ZERO);
+  }
+
+  private String emitNumericEditedRangeCompare(
+      ResolvedDataItem parent, String parentRead, Literal low, Literal high) {
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+    String maskLit = CodegenHelpers.escapeJavaString(parent.effectiveEditMask());
+    String lowExpr = low != null ? toBigDecimalExpr(low) : "null";
+    String highExpr = high != null ? toBigDecimalExpr(high) : "null";
+    return "CblEdit.isNumericEditedInRange("
+        + parentRead
+        + ", "
+        + maskLit
+        + ", "
+        + parent.isBlankWhenZero()
+        + ", "
+        + lowExpr
+        + ", "
+        + highExpr
+        + ")";
   }
 
   private String emitParentLiteralCompare(
@@ -1436,14 +1468,12 @@ final class ControlFlowExprEmitter {
       }
       return "(" + parentRead + ".compareTo(" + toBigDecimalExpr(lit) + ") " + opSym + " 0)";
     }
-    if (parent.isNumericEdited()
-        && (lit instanceof NumericLiteral
-            || (lit instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.ZERO))) {
-      String mask = parent.effectiveEditMask();
-      BigDecimal targetVal = (lit instanceof NumericLiteral num) ? num.value() : BigDecimal.ZERO;
-      String formatted = CblEdit.formatNumericEdited(targetVal, mask, parent.isBlankWhenZero());
-      BigDecimal roundTripped = CblEdit.deeditNumeric(formatted, mask);
+    if (parent.isNumericEdited() && isNumericOrZeroLiteral(lit)) {
       if (op == ComparisonOp.EQ) {
+        String mask = parent.effectiveEditMask();
+        BigDecimal targetVal = (lit instanceof NumericLiteral num) ? num.value() : BigDecimal.ZERO;
+        String formatted = CblEdit.formatNumericEdited(targetVal, mask, parent.isBlankWhenZero());
+        BigDecimal roundTripped = CblEdit.deeditNumeric(formatted, mask);
         if (roundTripped.compareTo(targetVal) != 0) {
           return "false";
         }
@@ -1454,23 +1484,11 @@ final class ControlFlowExprEmitter {
             + CodegenHelpers.escapeJavaString(formatted)
             + ") == 0)";
       }
-      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
-      String maskLit = CodegenHelpers.escapeJavaString(mask);
-      String cmpExpr =
-          "(CblEdit.deeditNumeric("
-              + parentRead
-              + ", "
-              + maskLit
-              + ").compareTo("
-              + toBigDecimalExpr(lit)
-              + ") "
-              + opSym
-              + " 0)";
-      String zeroFormatted = CblEdit.formatNumericEdited(0L, mask, parent.isBlankWhenZero());
-      if (!zeroFormatted.isBlank()) {
-        return "(!(" + parentRead + ").isBlank() && " + cmpExpr + ")";
-      }
-      return cmpExpr;
+      return emitNumericEditedRangeCompare(
+          parent,
+          parentRead,
+          op == ComparisonOp.GE ? lit : null,
+          op == ComparisonOp.LE ? lit : null);
     }
     // Alphanumeric, alphabetic, or group parent
     String rightStr;

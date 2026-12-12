@@ -625,6 +625,20 @@ class LocalFileBackendTest {
     assertEquals(
         "REC1\r\fREC2\n", Files.readString(pageFile, java.nio.charset.StandardCharsets.ISO_8859_1));
 
+    Path legacyAdvFile = tempDir.resolve("legacy-adv.txt");
+    CblFile fLegacy = new CblFile(ctx, CblFileSpec.lineSequential(10), lsBuf);
+    assertEquals("00", fLegacy.open(CblOpenMode.OUTPUT, legacyAdvFile.toString(), false));
+    CblCodec.putAlpha(lsBuf, 0, 10, "REC1");
+    assertEquals("00", fLegacy.write(10, CblAdvancing.BEFORE_LINES, 0));
+    CblCodec.putAlpha(lsBuf, 0, 10, "REC2");
+    assertEquals("00", fLegacy.write(10, 1, 0));
+    CblCodec.putAlpha(lsBuf, 0, 10, "REC3");
+    assertEquals("00", fLegacy.write(10, CblAdvancing.NONE, 1));
+    assertEquals("00", fLegacy.close());
+    assertEquals(
+        "REC1\r\n\nREC2\nREC3\n",
+        Files.readString(legacyAdvFile, java.nio.charset.StandardCharsets.ISO_8859_1));
+
     // 2. Legacy CBLI v1 indexed file opens INPUT and upgrades to v2 on OPEN I-O.
     Path v1File = tempDir.resolve("legacy-v1.idx");
     try (var out = new java.io.DataOutputStream(Files.newOutputStream(v1File))) {

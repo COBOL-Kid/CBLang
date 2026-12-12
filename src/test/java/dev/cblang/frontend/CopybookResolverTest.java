@@ -209,5 +209,14 @@ class CopybookResolverTest {
     org.junit.jupiter.api.Assertions.assertFalse(
         diag.hasErrors(), () -> "Unexpected errors: " + diag.errors());
     assertTrue(expanded.text().contains("FROM-JAR-SUBDIR"), expanded.text());
+
+    java.lang.reflect.RecordComponent[] components =
+        CopybookResolver.ResolvedCopybook.class.getRecordComponents();
+    assertEquals(4, components.length);
+    for (java.lang.reflect.RecordComponent component : components) {
+      assertTrue(
+          java.lang.reflect.Modifier.isPublic(component.getType().getModifiers()),
+          () -> "Expected public type for " + component.getName() + ": " + component.getType());
+    }
   }
 }

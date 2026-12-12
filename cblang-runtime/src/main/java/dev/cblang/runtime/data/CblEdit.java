@@ -314,6 +314,19 @@ public final class CblEdit {
     return neg && result.signum() != 0 ? result.negate() : result;
   }
 
+  public static boolean isNumericEditedInRange(
+      String edited, String mask, boolean blankWhenZero, BigDecimal low, BigDecimal high) {
+    if (edited == null) {
+      return false;
+    }
+    BigDecimal val = deeditNumeric(edited, mask);
+    String canonical = formatNumericEdited(val, mask, blankWhenZero);
+    if (CblData.cmpAlpha(edited, canonical) != 0) {
+      return false;
+    }
+    return (low == null || val.compareTo(low) >= 0) && (high == null || val.compareTo(high) <= 0);
+  }
+
   private record ParsedMask(
       char[] slots,
       int intDigits,

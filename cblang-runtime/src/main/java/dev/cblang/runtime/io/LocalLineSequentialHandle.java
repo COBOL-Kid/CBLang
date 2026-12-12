@@ -185,6 +185,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
         writer.write('\n');
       }
       atFreshLine = afterAdv > 0;
+      afterCarriageReturn = false;
       needCloseNewline = !atFreshLine;
       return "00";
     } catch (IOException e) {

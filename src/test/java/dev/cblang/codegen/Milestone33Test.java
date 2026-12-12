@@ -809,6 +809,12 @@ class Milestone33Test {
             ELSE
                 DISPLAY "NEZZ-BLANK-OK"
             END-IF.
+            MOVE "XXXX" TO WS-NE-GRP.
+            IF NE-ZZ-RNG
+                DISPLAY "NEZZ-GARBAGE-BAD"
+            ELSE
+                DISPLAY "NEZZ-GARBAGE-OK"
+            END-IF.
             DISPLAY "[" WS-CONV "][" WS-COMP-N "|" WS-REST "]["
                     WS-ALPH-MV "][" WS-AE-MV "][" WS-IG-STR "]".
             STOP RUN.
@@ -822,7 +828,39 @@ class Milestone33Test {
             + "NEZZ-INIT-OK\n"
             + "NEZZ-5-OK\n"
             + "NEZZ-BLANK-OK\n"
+            + "NEZZ-GARBAGE-OK\n"
             + "[XXYXXYZ ][1234|HI  ][123  ][12 3  ][45  ]\n",
         res.stdout());
+
+    String singleReadCobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-NE-SINGLE-READ.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-I PIC 9 VALUE 1.
+        01 WS-TBL.
+           05 WS-ITEM PIC ZZZ9 OCCURS 2 TIMES.
+              88 ITEM-RNG VALUE 0 THRU 10.
+        PROCEDURE DIVISION.
+            MOVE 5 TO WS-ITEM(WS-I).
+            IF ITEM-RNG(WS-I)
+                DISPLAY "OK"
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre = FixedFormatPreprocessor.preprocess("ne_sr.cbl", singleReadCobol, bag);
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(pre, bag), bag), bag);
+    assertFalse(bag.hasErrors(), () -> bag.all().toString());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    String src = gen.sourceCode();
+    int idx = src.indexOf("CblEdit.isNumericEditedInRange(");
+    assertTrue(idx > 0, () -> "Expected CblEdit.isNumericEditedInRange in:\n" + src);
+    int secondGetAlpha =
+        src.indexOf("CblCodec.getAlpha(", src.indexOf("CblCodec.getAlpha(", idx) + 1);
+    assertEquals(-1, secondGetAlpha, () -> "Expected single parent read in:\n" + src);
   }
 }
