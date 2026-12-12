@@ -261,6 +261,7 @@ public final class LocalFileBackend implements CblFileBackend {
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
           String loadStatus = handle.loadFromDisk();
           if (!"00".equals(loadStatus)) {
+            handle.closeQuietly();
             return OpenResult.error(loadStatus);
           }
           return OpenResult.ok("00", handle);
@@ -298,7 +299,12 @@ public final class LocalFileBackend implements CblFileBackend {
           }
           String loadStatus = handle.loadFromDisk();
           if (!"00".equals(loadStatus)) {
+            handle.closeQuietly();
             return OpenResult.error(loadStatus);
+          }
+          if (!handle.ensureWritableChannel()) {
+            handle.closeQuietly();
+            return OpenResult.error("30");
           }
           return OpenResult.ok("00", handle);
         }

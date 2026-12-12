@@ -214,10 +214,21 @@ final class LocalIndexedHandle implements CblFileHandle {
     } catch (IOException e) {
       return "39";
     }
-    if (upgradeFromV1 && !compact()) {
-      return "30";
+    if (upgradeFromV1) {
+      try (FileChannel ignored = FileChannel.open(path, StandardOpenOption.WRITE)) {
+      } catch (IOException e) {
+        return "30";
+      }
+      if (!compact()) {
+        return "30";
+      }
     }
     return "00";
+  }
+
+  private boolean isValidStoredRecordLength(int len) {
+    return LocalFileBackend.isValidRecordLength(spec, len, spec.recordLength())
+        && (spec.isVariableLength() || len == spec.recordLength());
   }
 
   private String loadV1FromDisk(DataInputStream in) throws IOException {
@@ -228,14 +239,7 @@ final class LocalIndexedHandle implements CblFileHandle {
     int altCount = altSpecsOrdered.size();
     for (int i = 0; i < count; i++) {
       int len = in.readInt();
-      if (len < 0 || len > spec.recordLength()) {
-        return "39";
-      }
-      if (spec.isVariableLength()) {
-        if (len < spec.minRecordLength() || len > spec.maxRecordLength()) {
-          return "39";
-        }
-      } else if (len != spec.recordLength()) {
+      if (!isValidStoredRecordLength(len)) {
         return "39";
       }
       byte[] rec = in.readNBytes(len);
@@ -279,6 +283,7 @@ final class LocalIndexedHandle implements CblFileHandle {
       return "39";
     }
     int altCount = altSpecsOrdered.size();
+    boolean hasJournalOps = false;
     while (true) {
       int op = in.read();
       if (op == -1) {
@@ -287,56 +292,103 @@ final class LocalIndexedHandle implements CblFileHandle {
       switch (op) {
         case OP_SNAPSHOT -> {
           int id = in.readInt();
+          if (id <= 0 || id == Integer.MAX_VALUE || records.containsKey(id)) {
+            return "39";
+          }
           long[] seqs = new long[altCount];
+          long maxSeq = 0L;
           for (int k = 0; k < altCount; k++) {
-            seqs[k] = in.readLong();
-            if (seqs[k] >= nextAltSeq) {
-              nextAltSeq = seqs[k] + 1L;
+            long seq = in.readLong();
+            if (seq < 0L || seq == Long.MAX_VALUE) {
+              return "39";
+            }
+            seqs[k] = seq;
+            if (seq > maxSeq) {
+              maxSeq = seq;
             }
           }
           int len = in.readInt();
-          if (len < 0 || len > spec.recordLength()) {
+          if (!isValidStoredRecordLength(len)) {
             return "39";
           }
           byte[] rec = in.readNBytes(len);
           if (rec.length != len) {
             return "39";
           }
+          ByteKey pk = extractKey(rec, primarySpec);
+          if (primaryIndex.containsKey(pk)) {
+            return "39";
+          }
+          List<ByteKey> altKeys = new ArrayList<>(altCount);
+          for (int k = 0; k < altCount; k++) {
+            CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
+            ByteKey ak = extractKey(rec, ks);
+            altKeys.add(ak);
+            if (!ks.withDuplicates()) {
+              List<AltEntry> existing = altIndexes.get(altNamesOrdered.get(k)).get(ak);
+              if (existing != null && !existing.isEmpty()) {
+                return "39";
+              }
+            }
+          }
           records.put(id, rec);
-          primaryIndex.put(extractKey(rec, primarySpec), id);
+          primaryIndex.put(pk, id);
           altSeqsByRecord.put(id, seqs);
           for (int k = 0; k < altCount; k++) {
-            ByteKey ak = extractKey(rec, altSpecsOrdered.get(k));
             altIndexes
                 .get(altNamesOrdered.get(k))
-                .computeIfAbsent(ak, x -> new ArrayList<>())
+                .computeIfAbsent(altKeys.get(k), x -> new ArrayList<>())
                 .add(new AltEntry(seqs[k], id));
           }
           if (id >= nextRecordId) {
             nextRecordId = id + 1;
           }
+          if (maxSeq >= nextAltSeq) {
+            nextAltSeq = maxSeq + 1L;
+          }
         }
         case OP_INSERT -> {
           int id = in.readInt();
+          if (id <= 0 || id == Integer.MAX_VALUE || records.containsKey(id)) {
+            return "39";
+          }
           long seq = in.readLong();
+          if (seq < 0L || seq == Long.MAX_VALUE) {
+            return "39";
+          }
           int len = in.readInt();
-          if (len < 0 || len > spec.recordLength()) {
+          if (!isValidStoredRecordLength(len)) {
             return "39";
           }
           byte[] rec = in.readNBytes(len);
           if (rec.length != len) {
             return "39";
           }
+          ByteKey pk = extractKey(rec, primarySpec);
+          if (primaryIndex.containsKey(pk)) {
+            return "39";
+          }
+          List<ByteKey> altKeys = new ArrayList<>(altCount);
+          for (int k = 0; k < altCount; k++) {
+            CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
+            ByteKey ak = extractKey(rec, ks);
+            altKeys.add(ak);
+            if (!ks.withDuplicates()) {
+              List<AltEntry> existing = altIndexes.get(altNamesOrdered.get(k)).get(ak);
+              if (existing != null && !existing.isEmpty()) {
+                return "39";
+              }
+            }
+          }
           long[] seqs = new long[altCount];
           Arrays.fill(seqs, seq);
           records.put(id, rec);
-          primaryIndex.put(extractKey(rec, primarySpec), id);
+          primaryIndex.put(pk, id);
           altSeqsByRecord.put(id, seqs);
           for (int k = 0; k < altCount; k++) {
-            ByteKey ak = extractKey(rec, altSpecsOrdered.get(k));
             altIndexes
                 .get(altNamesOrdered.get(k))
-                .computeIfAbsent(ak, x -> new ArrayList<>())
+                .computeIfAbsent(altKeys.get(k), x -> new ArrayList<>())
                 .add(new AltEntry(seq, id));
           }
           if (id >= nextRecordId) {
@@ -345,15 +397,19 @@ final class LocalIndexedHandle implements CblFileHandle {
           if (seq >= nextAltSeq) {
             nextAltSeq = seq + 1L;
           }
-          if (mode == CblOpenMode.IO) {
-            needsCompaction = true;
-          }
+          hasJournalOps = true;
         }
         case OP_REWRITE -> {
           int id = in.readInt();
+          if (id <= 0 || id == Integer.MAX_VALUE) {
+            return "39";
+          }
           long rewriteSeq = in.readLong();
+          if (rewriteSeq < 0L || rewriteSeq == Long.MAX_VALUE) {
+            return "39";
+          }
           int len = in.readInt();
-          if (len < 0 || len > spec.recordLength()) {
+          if (!isValidStoredRecordLength(len)) {
             return "39";
           }
           byte[] newRec = in.readNBytes(len);
@@ -367,14 +423,35 @@ final class LocalIndexedHandle implements CblFileHandle {
           }
           ByteKey oldPk = extractKey(oldRec, primarySpec);
           ByteKey newPk = extractKey(newRec, primarySpec);
+          if (!oldPk.equals(newPk) && primaryIndex.containsKey(newPk)) {
+            return "39";
+          }
+          List<ByteKey> oldAltKeys = new ArrayList<>(altCount);
+          List<ByteKey> newAltKeys = new ArrayList<>(altCount);
+          for (int k = 0; k < altCount; k++) {
+            CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
+            ByteKey oldAk = extractKey(oldRec, ks);
+            ByteKey newAk = extractKey(newRec, ks);
+            oldAltKeys.add(oldAk);
+            newAltKeys.add(newAk);
+            if (!ks.withDuplicates()) {
+              List<AltEntry> existing = altIndexes.get(altNamesOrdered.get(k)).get(newAk);
+              if (existing != null) {
+                for (AltEntry entry : existing) {
+                  if (entry.recordId() != id) {
+                    return "39";
+                  }
+                }
+              }
+            }
+          }
           if (!oldPk.equals(newPk)) {
             primaryIndex.remove(oldPk);
             primaryIndex.put(newPk, id);
           }
           for (int k = 0; k < altCount; k++) {
-            CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
-            ByteKey oldAk = extractKey(oldRec, ks);
-            ByteKey newAk = extractKey(newRec, ks);
+            ByteKey oldAk = oldAltKeys.get(k);
+            ByteKey newAk = newAltKeys.get(k);
             if (!oldAk.equals(newAk)) {
               TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(altNamesOrdered.get(k));
               removeAltEntry(idx, oldAk, id);
@@ -386,29 +463,33 @@ final class LocalIndexedHandle implements CblFileHandle {
           if (rewriteSeq >= nextAltSeq) {
             nextAltSeq = rewriteSeq + 1L;
           }
-          if (mode == CblOpenMode.IO) {
-            needsCompaction = true;
-          }
+          hasJournalOps = true;
         }
         case OP_DELETE -> {
           int id = in.readInt();
-          byte[] oldRec = records.remove(id);
+          if (id <= 0 || id == Integer.MAX_VALUE) {
+            return "39";
+          }
+          byte[] oldRec = records.get(id);
+          if (oldRec == null) {
+            return "39";
+          }
+          records.remove(id);
           altSeqsByRecord.remove(id);
-          if (oldRec != null) {
-            primaryIndex.remove(extractKey(oldRec, primarySpec));
-            for (int k = 0; k < altCount; k++) {
-              ByteKey oldAk = extractKey(oldRec, altSpecsOrdered.get(k));
-              removeAltEntry(altIndexes.get(altNamesOrdered.get(k)), oldAk, id);
-            }
+          primaryIndex.remove(extractKey(oldRec, primarySpec));
+          for (int k = 0; k < altCount; k++) {
+            ByteKey oldAk = extractKey(oldRec, altSpecsOrdered.get(k));
+            removeAltEntry(altIndexes.get(altNamesOrdered.get(k)), oldAk, id);
           }
-          if (mode == CblOpenMode.IO) {
-            needsCompaction = true;
-          }
+          hasJournalOps = true;
         }
         default -> {
           return "39";
         }
       }
+    }
+    if (hasJournalOps && mode == CblOpenMode.IO) {
+      needsCompaction = true;
     }
     return "00";
   }
@@ -453,14 +534,37 @@ final class LocalIndexedHandle implements CblFileHandle {
     return appendJournalFrame(buf.array());
   }
 
+  boolean ensureWritableChannel() {
+    if (channel != null) {
+      return true;
+    }
+    FileChannel opened = null;
+    try {
+      // Avoid APPEND so appendJournalFrame can roll back failed writes via truncate/position.
+      opened = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+      opened.position(opened.size());
+      this.channel = opened;
+      return true;
+    } catch (IOException e) {
+      // Clear pending compaction when OPEN I-O fails so closeQuietly() never rewrites the file.
+      needsCompaction = false;
+      if (opened != null) {
+        try {
+          opened.close();
+        } catch (IOException ignored) {
+        }
+      }
+      return false;
+    }
+  }
+
   private boolean appendJournalFrame(byte[] frame) {
+    if (!ensureWritableChannel()) {
+      return false;
+    }
     FileChannel ch;
     long posBefore;
     try {
-      if (channel == null) {
-        channel = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-        channel.position(channel.size());
-      }
       ch = channel;
       posBefore = ch.position();
     } catch (IOException e) {
@@ -848,6 +952,9 @@ final class LocalIndexedHandle implements CblFileHandle {
 
     int id = nextRecordId;
     long opSeq = nextAltSeq;
+    if (id <= 0 || id == Integer.MAX_VALUE || opSeq < 0L || opSeq == Long.MAX_VALUE) {
+      return "30";
+    }
     if (!appendRecordFrame(OP_INSERT, id, opSeq, rec)) {
       return "30";
     }
@@ -876,7 +983,29 @@ final class LocalIndexedHandle implements CblFileHandle {
 
   @Override
   public String rewrite(byte[] buf) {
-    return rewrite(buf, spec.recordLength());
+    if (mode != CblOpenMode.IO) {
+      return "49";
+    }
+    if (!spec.isVariableLength()) {
+      return rewrite(buf, spec.recordLength());
+    }
+    if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL) {
+      int writeLen =
+          lastReadRecordId >= 0 && records.containsKey(lastReadRecordId)
+              ? records.get(lastReadRecordId).length
+              : spec.maxRecordLength();
+      return rewrite(buf, writeLen);
+    }
+    if (buf == null) {
+      return "44";
+    }
+    // Preserve target record length in DYNAMIC/RANDOM mode regardless of prior reads.
+    Integer targetId = primaryIndex.get(extractKey(buf, primarySpec));
+    int writeLen =
+        targetId != null && records.containsKey(targetId)
+            ? records.get(targetId).length
+            : Math.min(buf.length, spec.maxRecordLength());
+    return rewrite(buf, writeLen);
   }
 
   @Override
@@ -884,7 +1013,12 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (mode != CblOpenMode.IO) {
       return "49";
     }
-    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+    // Check missing prior read ("43") before record length validation ("44") in SEQUENTIAL mode.
+    if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL
+        && (lastReadRecordId < 0 || !records.containsKey(lastReadRecordId))) {
+      return "43";
+    }
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
       return "44";
     }
 
@@ -899,9 +1033,6 @@ final class LocalIndexedHandle implements CblFileHandle {
 
     Integer targetId;
     if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL) {
-      if (lastReadRecordId < 0 || !records.containsKey(lastReadRecordId)) {
-        return "43";
-      }
       ByteKey oldPk = extractKey(records.get(lastReadRecordId), primarySpec);
       if (!oldPk.equals(newPk)) {
         return "21";
@@ -940,6 +1071,9 @@ final class LocalIndexedHandle implements CblFileHandle {
         anyAltChanged = true;
         break;
       }
+    }
+    if (anyAltChanged && (nextAltSeq < 0L || nextAltSeq == Long.MAX_VALUE)) {
+      return "30";
     }
     long rewriteSeq = anyAltChanged ? nextAltSeq : 0L;
     if (!appendRecordFrame(OP_REWRITE, targetId, rewriteSeq, newRec)) {

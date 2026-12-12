@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -195,8 +196,8 @@ public record CblangConfig(
 
     List<String> mergedCopybookPaths =
         prof.copybookPaths() != null ? prof.copybookPaths() : copybooks.paths();
-    Map<String, String> mergedCopybookLibs = new LinkedHashMap<>(copybooks.libraries());
-    mergedCopybookLibs.putAll(prof.copybookLibraries());
+    Map<String, String> mergedCopybookLibs =
+        mergeMapCaseInsensitive(copybooks.libraries(), prof.copybookLibraries());
     CopybooksConfig mergedCopybooks = new CopybooksConfig(mergedCopybookPaths, mergedCopybookLibs);
 
     List<String> mergedClasspath =
@@ -209,8 +210,8 @@ public record CblangConfig(
     if (prof.runtime() == null) {
       mergedRuntime = runtime;
     } else {
-      Map<String, String> mergedFiles = new LinkedHashMap<>(runtime.files());
-      mergedFiles.putAll(prof.runtime().files());
+      Map<String, String> mergedFiles =
+          mergeMapCaseInsensitive(runtime.files(), prof.runtime().files());
       mergedRuntime =
           new RuntimeConfig(
               firstNonNull(prof.runtime().fileBackend(), runtime.fileBackend()), mergedFiles);
@@ -218,6 +219,138 @@ public record CblangConfig(
 
     return new CblangConfig(
         mergedProject, mergedCompiler, mergedCopybooks, mergedLibraries, mergedRuntime, profiles);
+  }
+
+  /**
+   * Serializes this configuration deterministically to valid TOML round-trippable via {@link
+   * #parse(String)}.
+   */
+  public String toToml() {
+    StringBuilder sb = new StringBuilder();
+
+    if (project.name() != null || project.entrypoint() != null || !project.sources().isEmpty()) {
+      appendSectionHeader(sb, "project");
+      if (project.name() != null) {
+        appendStringEntry(sb, "name", project.name());
+      }
+      if (project.entrypoint() != null) {
+        appendStringEntry(sb, "entrypoint", project.entrypoint());
+      }
+      if (!project.sources().isEmpty()) {
+        appendStringArrayEntry(sb, "sources", project.sources());
+      }
+    }
+
+    if (compiler.format() != null
+        || compiler.packageName() != null
+        || compiler.outputDir() != null) {
+      appendSectionHeader(sb, "compiler");
+      appendCompilerEntries(sb, compiler);
+    }
+
+    if (!copybooks.paths().isEmpty()) {
+      appendSectionHeader(sb, "copybooks");
+      appendStringArrayEntry(sb, "paths", copybooks.paths());
+    }
+    if (!copybooks.libraries().isEmpty()) {
+      appendSectionHeader(sb, "copybooks.libraries");
+      appendSortedStringEntries(sb, copybooks.libraries());
+    }
+
+    if (!libraries.classpath().isEmpty() || !libraries.libDirs().isEmpty()) {
+      appendSectionHeader(sb, "libraries");
+      if (!libraries.classpath().isEmpty()) {
+        appendStringArrayEntry(sb, "classpath", libraries.classpath());
+      }
+      if (!libraries.libDirs().isEmpty()) {
+        appendStringArrayEntry(sb, "lib-dirs", libraries.libDirs());
+      }
+    }
+
+    if (runtime.fileBackend() != null) {
+      appendSectionHeader(sb, "runtime");
+      appendStringEntry(sb, "file-backend", runtime.fileBackend());
+    }
+    if (!runtime.files().isEmpty()) {
+      appendSectionHeader(sb, "runtime.files");
+      appendSortedStringEntries(sb, runtime.files());
+    }
+
+    if (!profiles.isEmpty()) {
+      List<Map.Entry<String, ProfileConfig>> sortedProfiles =
+          profiles.entrySet().stream().sorted(Map.Entry.comparingByKey()).toList();
+      for (Map.Entry<String, ProfileConfig> entry : sortedProfiles) {
+        String profileName = entry.getKey();
+        ProfileConfig p = entry.getValue();
+        String profPrefix = "profile." + formatKeySegment(profileName);
+        boolean emittedSubsection = false;
+
+        if (p.projectName() != null
+            || p.projectEntrypoint() != null
+            || p.projectSources() != null) {
+          emittedSubsection = true;
+          appendSectionHeader(sb, profPrefix + ".project");
+          if (p.projectName() != null) {
+            appendStringEntry(sb, "name", p.projectName());
+          }
+          if (p.projectEntrypoint() != null) {
+            appendStringEntry(sb, "entrypoint", p.projectEntrypoint());
+          }
+          if (p.projectSources() != null) {
+            appendStringArrayEntry(sb, "sources", p.projectSources());
+          }
+        }
+
+        if (p.compiler() != null) {
+          emittedSubsection = true;
+          appendSectionHeader(sb, profPrefix + ".compiler");
+          appendCompilerEntries(sb, p.compiler());
+        }
+
+        if (p.copybookPaths() != null) {
+          emittedSubsection = true;
+          appendSectionHeader(sb, profPrefix + ".copybooks");
+          appendStringArrayEntry(sb, "paths", p.copybookPaths());
+        }
+        if (!p.copybookLibraries().isEmpty()) {
+          emittedSubsection = true;
+          appendSectionHeader(sb, profPrefix + ".copybooks.libraries");
+          appendSortedStringEntries(sb, p.copybookLibraries());
+        }
+
+        if (p.librariesClasspath() != null || p.librariesLibDirs() != null) {
+          emittedSubsection = true;
+          appendSectionHeader(sb, profPrefix + ".libraries");
+          if (p.librariesClasspath() != null) {
+            appendStringArrayEntry(sb, "classpath", p.librariesClasspath());
+          }
+          if (p.librariesLibDirs() != null) {
+            appendStringArrayEntry(sb, "lib-dirs", p.librariesLibDirs());
+          }
+        }
+
+        if (p.runtime() != null) {
+          emittedSubsection = true;
+          RuntimeConfig rt = p.runtime();
+          if (rt.fileBackend() != null || rt.files().isEmpty()) {
+            appendSectionHeader(sb, profPrefix + ".runtime");
+            if (rt.fileBackend() != null) {
+              appendStringEntry(sb, "file-backend", rt.fileBackend());
+            }
+          }
+          if (!rt.files().isEmpty()) {
+            appendSectionHeader(sb, profPrefix + ".runtime.files");
+            appendSortedStringEntries(sb, rt.files());
+          }
+        }
+
+        if (!emittedSubsection) {
+          appendSectionHeader(sb, profPrefix);
+        }
+      }
+    }
+
+    return sb.toString();
   }
 
   /**
@@ -369,6 +502,114 @@ public record CblangConfig(
       }
     }
     return true;
+  }
+
+  private static Map<String, String> mergeMapCaseInsensitive(
+      Map<String, String> base, Map<String, String> overlay) {
+    Map<String, String> merged = new LinkedHashMap<>(base);
+    for (Map.Entry<String, String> entry : overlay.entrySet()) {
+      String key = entry.getKey();
+      // Evict prior case-variants so exact-first lookups in CopybookResolver and CblRuntimeContext
+      // always see the profile override rather than a shadowed base key.
+      merged
+          .keySet()
+          .removeIf(existing ->
+              key == null
+                  ? existing == null
+                  : (existing != null && existing.equalsIgnoreCase(key)));
+      merged.put(key, entry.getValue());
+    }
+    return merged;
+  }
+
+  private static void appendSectionHeader(StringBuilder sb, String header) {
+    if (!sb.isEmpty()) {
+      sb.append('\n');
+    }
+    sb.append('[').append(header).append("]\n");
+  }
+
+  private static void appendCompilerEntries(StringBuilder sb, CompilerConfig comp) {
+    if (comp.format() != null) {
+      appendStringEntry(sb, "format", comp.format());
+    }
+    if (comp.packageName() != null) {
+      appendStringEntry(sb, "package", comp.packageName());
+    }
+    if (comp.outputDir() != null) {
+      appendStringEntry(sb, "output-dir", comp.outputDir());
+    }
+  }
+
+  private static void appendSortedStringEntries(StringBuilder sb, Map<String, String> entries) {
+    entries.entrySet().stream()
+        .sorted(Map.Entry.comparingByKey())
+        .forEach(entry -> appendStringEntry(sb, entry.getKey(), entry.getValue()));
+  }
+
+  private static void appendStringEntry(StringBuilder sb, String key, String value) {
+    sb.append(formatKeySegment(key)).append(" = ").append(quoteString(value)).append('\n');
+  }
+
+  private static void appendStringArrayEntry(StringBuilder sb, String key, List<String> values) {
+    sb.append(formatKeySegment(key)).append(" = [");
+    for (int i = 0; i < values.size(); i++) {
+      if (i > 0) {
+        sb.append(", ");
+      }
+      sb.append(quoteString(values.get(i)));
+    }
+    sb.append("]\n");
+  }
+
+  private static String formatKeySegment(String key) {
+    if (!key.isEmpty()) {
+      boolean bare = true;
+      for (int i = 0; i < key.length(); i++) {
+        if (!isBareKeyChar(key.charAt(i))) {
+          bare = false;
+          break;
+        }
+      }
+      if (bare) {
+        return key;
+      }
+    }
+    return quoteString(key);
+  }
+
+  private static boolean isBareKeyChar(char c) {
+    return (c >= 'A' && c <= 'Z')
+        || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c == '-';
+  }
+
+  private static String quoteString(String value) {
+    StringBuilder sb = new StringBuilder(value.length() + 2);
+    sb.append('"');
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      switch (c) {
+        case '"' -> sb.append("\\\"");
+        case '\\' -> sb.append("\\\\");
+        case '\b' -> sb.append("\\b");
+        case '\t' -> sb.append("\\t");
+        case '\n' -> sb.append("\\n");
+        case '\f' -> sb.append("\\f");
+        case '\r' -> sb.append("\\r");
+        default -> {
+          if (c < 0x20 || c == 0x7F) {
+            sb.append(String.format(Locale.ROOT, "\\u%04X", (int) c));
+          } else {
+            sb.append(c);
+          }
+        }
+      }
+    }
+    sb.append('"');
+    return sb.toString();
   }
 
   private static String firstNonNull(String a, String b) {

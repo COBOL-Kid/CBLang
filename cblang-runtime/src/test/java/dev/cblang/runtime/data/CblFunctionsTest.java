@@ -54,4 +54,51 @@ class CblFunctionsTest {
     assertEquals(21, dt.length());
     assertTrue(dt.matches("\\d{16}[+-]\\d{4}"));
   }
+
+  @Test
+  void integerDecArbitraryPrecisionAndBoundaries() {
+    assertEquals(new BigDecimal("3"), CblFunctions.integerDec(new BigDecimal("3.7")));
+    assertEquals(new BigDecimal("-4"), CblFunctions.integerDec(new BigDecimal("-3.2")));
+    assertEquals(new BigDecimal("-1"), CblFunctions.integerDec(new BigDecimal("-0.01")));
+    assertEquals(new BigDecimal("-3"), CblFunctions.integerDec(new BigDecimal("-3.00")));
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("0.00")));
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("-0.00")));
+
+    assertEquals(
+        new BigDecimal("10000000000000000000000000"),
+        CblFunctions.integerDec(new BigDecimal("1E+25")));
+    assertEquals(new BigDecimal("-1"), CblFunctions.integerDec(new BigDecimal("-1E-30")));
+
+    assertEquals(
+        new BigDecimal("123456789012345678901234567890"),
+        CblFunctions.integerDec(new BigDecimal("123456789012345678901234567890.99")));
+    assertEquals(
+        new BigDecimal("-123456789012345678901234567891"),
+        CblFunctions.integerDec(new BigDecimal("-123456789012345678901234567890.01")));
+    assertEquals(
+        new BigDecimal("-12345678901234567890"),
+        CblFunctions.integerDec(new BigDecimal("-12345678901234567890.00")));
+
+    assertEquals(
+        new BigDecimal("9223372036854775807"),
+        CblFunctions.integerDec(new BigDecimal("9223372036854775807.9")));
+    assertEquals(
+        new BigDecimal("9223372036854775808"),
+        CblFunctions.integerDec(new BigDecimal("9223372036854775808.1")));
+    assertEquals(
+        new BigDecimal("-9223372036854775808"),
+        CblFunctions.integerDec(new BigDecimal("-9223372036854775808.0")));
+    assertEquals(
+        new BigDecimal("-9223372036854775809"),
+        CblFunctions.integerDec(new BigDecimal("-9223372036854775808.1")));
+
+    assertEquals(Long.MAX_VALUE, CblFunctions.integer(new BigDecimal("9223372036854775807.9")));
+    assertEquals(Long.MIN_VALUE, CblFunctions.integer(new BigDecimal("-9223372036854775808.0")));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblFunctions.integer(new BigDecimal("9223372036854775808.1")));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblFunctions.integer(new BigDecimal("-9223372036854775808.1")));
+  }
 }

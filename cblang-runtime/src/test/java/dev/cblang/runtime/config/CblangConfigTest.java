@@ -1,9 +1,15 @@
 package dev.cblang.runtime.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -172,5 +178,268 @@ class CblangConfigTest {
     assertEquals("main.cbl", resolvedDotBase.project().entrypoint());
     assertEquals(".", resolvedDotBase.compiler().outputDir());
     assertEquals(List.of("."), resolvedDotBase.copybooks().paths());
+  }
+
+  @Test
+  void withProfileMergesCopybookLibrariesAndRuntimeFilesCaseInsensitively() {
+    CblangConfig base =
+        CblangConfig.parse(
+            """
+            [copybooks.libraries]
+            PAYLIB = "copybooks/base-pay"
+            COMMON = "copybooks/common"
+
+            [runtime]
+            file-backend = "local"
+
+            [runtime.files]
+            INFILE = "data/base-in.dat"
+            OUTFILE = "data/base-out.dat"
+
+            [profile.zos.copybooks.libraries]
+            paylib = "copybooks/zos-pay"
+
+            [profile.zos.runtime]
+            file-backend = "jzos"
+
+            [profile.zos.runtime.files]
+            infile = "//DD:INFILE"
+            """);
+
+    assertThrows(IllegalArgumentException.class, () -> base.withProfile("ZOS"));
+
+    CblangConfig zos = base.withProfile("zos");
+    assertEquals(2, zos.copybooks().libraries().size());
+    assertFalse(zos.copybooks().libraries().containsKey("PAYLIB"));
+    assertEquals("copybooks/zos-pay", zos.copybooks().libraries().get("paylib"));
+    assertEquals("copybooks/common", zos.copybooks().libraries().get("COMMON"));
+
+    assertEquals(2, zos.runtime().files().size());
+    assertFalse(zos.runtime().files().containsKey("INFILE"));
+    assertEquals("//DD:INFILE", zos.runtime().files().get("infile"));
+    assertEquals("data/base-out.dat", zos.runtime().files().get("OUTFILE"));
+
+    CblRuntimeContext ctx = CblRuntimeContext.builder().config(zos).build();
+    assertEquals("//DD:INFILE", ctx.resolveFileTarget("INFILE", true));
+    assertEquals("data/base-out.dat", ctx.resolveFileTarget("outfile", true));
+  }
+
+  @Test
+  void toTomlRoundTripsFullAndDefaultConfigsDeterministically() {
+    assertEquals("", CblangConfig.defaults().toToml());
+    assertEquals(CblangConfig.defaults(), CblangConfig.parse(CblangConfig.defaults().toToml()));
+
+    CblangConfig full =
+        CblangConfig.parse(
+            """
+            [project]
+            name = "payroll"
+            entrypoint = "src/MAIN.cbl"
+            sources = ["src/MAIN.cbl", "src/UTIL.cbl"]
+
+            [compiler]
+            format = "fixed"
+            package = "com.acme.payroll"
+            output-dir = "build/gen"
+
+            [copybooks]
+            paths = ["copybooks/z", "copybooks/a"]
+
+            [copybooks.libraries]
+            ZLIB = "libs/z"
+            ALIB = "libs/a"
+
+            [libraries]
+            classpath = ["jars/b.jar", "jars/a.jar"]
+            lib-dirs = ["lib2", "lib1"]
+
+            [runtime]
+            file-backend = "local"
+
+            [runtime.files]
+            ZOUT = "out.dat"
+            AIN = "in.dat"
+
+            [profile.prod.project]
+            name = "payroll-prod"
+
+            [profile.prod.runtime]
+            file-backend = "jzos"
+
+            [profile.prod.runtime.files]
+            ZOUT = "//DD:ZOUT"
+            AIN = "//DD:AIN"
+
+            [profile.alpha.compiler]
+            format = "free"
+            """);
+
+    String serialized = full.toToml();
+    assertEquals(full, CblangConfig.parse(serialized));
+
+    Map<String, String> reversedCbLibs = new LinkedHashMap<>();
+    reversedCbLibs.put("ALIB", "libs/a");
+    reversedCbLibs.put("ZLIB", "libs/z");
+    Map<String, String> reversedFiles = new LinkedHashMap<>();
+    reversedFiles.put("AIN", "in.dat");
+    reversedFiles.put("ZOUT", "out.dat");
+    Map<String, String> reversedProdFiles = new LinkedHashMap<>();
+    reversedProdFiles.put("AIN", "//DD:AIN");
+    reversedProdFiles.put("ZOUT", "//DD:ZOUT");
+    Map<String, CblangConfig.ProfileConfig> reversedProfiles = new LinkedHashMap<>();
+    reversedProfiles.put(
+        "alpha",
+        new CblangConfig.ProfileConfig(
+            new CblangConfig.CompilerConfig("free", null, null), null, Map.of(), null, null, null));
+    reversedProfiles.put(
+        "prod",
+        new CblangConfig.ProfileConfig(
+            "payroll-prod",
+            null,
+            null,
+            null,
+            null,
+            Map.of(),
+            null,
+            null,
+            new CblangConfig.RuntimeConfig("jzos", reversedProdFiles)));
+
+    CblangConfig reordered =
+        new CblangConfig(
+            full.project(),
+            full.compiler(),
+            new CblangConfig.CopybooksConfig(List.of("copybooks/z", "copybooks/a"), reversedCbLibs),
+            new CblangConfig.LibrariesConfig(
+                List.of("jars/b.jar", "jars/a.jar"), List.of("lib2", "lib1")),
+            new CblangConfig.RuntimeConfig("local", reversedFiles),
+            reversedProfiles);
+
+    Locale previous = Locale.getDefault();
+    try {
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+      assertEquals(serialized, reordered.toToml());
+    } finally {
+      Locale.setDefault(previous);
+    }
+
+    CblangConfig roundTripped = CblangConfig.parse(serialized);
+    assertEquals(List.of("src/MAIN.cbl", "src/UTIL.cbl"), roundTripped.project().sources());
+    assertEquals(List.of("copybooks/z", "copybooks/a"), roundTripped.copybooks().paths());
+    assertEquals(List.of("jars/b.jar", "jars/a.jar"), roundTripped.libraries().classpath());
+    assertEquals(List.of("lib2", "lib1"), roundTripped.libraries().libDirs());
+  }
+
+  @Test
+  void toTomlPreservesProfileNullVsEmptySemantics() {
+    Map<String, CblangConfig.ProfileConfig> profiles = new LinkedHashMap<>();
+    profiles.put(
+        "clear",
+        new CblangConfig.ProfileConfig(
+            null,
+            null,
+            List.of(),
+            CblangConfig.CompilerConfig.EMPTY,
+            List.of(),
+            Map.of(),
+            List.of(),
+            List.of(),
+            CblangConfig.RuntimeConfig.EMPTY));
+    profiles.put(
+        "empty",
+        new CblangConfig.ProfileConfig(null, null, null, null, null, Map.of(), null, null, null));
+    profiles.put(
+        "files-only",
+        new CblangConfig.ProfileConfig(
+            null,
+            null,
+            null,
+            null,
+            null,
+            Map.of("LIB", "copy/lib"),
+            null,
+            null,
+            new CblangConfig.RuntimeConfig(null, Map.of("LOG", "out.log"))));
+
+    CblangConfig cfg =
+        new CblangConfig(
+            new CblangConfig.ProjectConfig("app", "MAIN.cbl", List.of("MAIN.cbl")),
+            new CblangConfig.CompilerConfig("fixed", "pkg", "out"),
+            new CblangConfig.CopybooksConfig(List.of("copy"), Map.of()),
+            new CblangConfig.LibrariesConfig(List.of("a.jar"), List.of("libs")),
+            new CblangConfig.RuntimeConfig("local", Map.of()),
+            profiles);
+
+    String toml = cfg.toToml();
+    CblangConfig parsed = CblangConfig.parse(toml);
+    assertEquals(cfg, parsed);
+
+    CblangConfig cleared = parsed.withProfile("clear");
+    assertTrue(cleared.project().sources().isEmpty());
+    assertTrue(cleared.copybooks().paths().isEmpty());
+    assertTrue(cleared.libraries().classpath().isEmpty());
+    assertTrue(cleared.libraries().libDirs().isEmpty());
+    assertEquals("fixed", cleared.compiler().format());
+    assertEquals("local", cleared.runtime().fileBackend());
+
+    CblangConfig emptyApplied = parsed.withProfile("empty");
+    assertEquals(List.of("MAIN.cbl"), emptyApplied.project().sources());
+    assertNull(parsed.profiles().get("empty").compiler());
+    assertNull(parsed.profiles().get("empty").runtime());
+
+    CblangConfig filesOnly = parsed.withProfile("files-only");
+    assertEquals("local", filesOnly.runtime().fileBackend());
+    assertEquals("out.log", filesOnly.runtime().files().get("LOG"));
+    assertEquals("copy/lib", filesOnly.copybooks().libraries().get("LIB"));
+    assertEquals(List.of("copy"), filesOnly.copybooks().paths());
+  }
+
+  @Test
+  void toTomlQuotesSpecialKeysEscapesCharactersAndPreservesRebasedPaths() {
+    String specialValue = "C:\\work\\in\"q\"\b\t\n\f\r\u0001\u007Fcaf\u00e9-\ud83d\ude00";
+    Map<String, CblangConfig.ProfileConfig> profiles = new LinkedHashMap<>();
+    profiles.put(
+        "foo.bar",
+        new CblangConfig.ProfileConfig(
+            null,
+            null,
+            null,
+            new CblangConfig.CompilerConfig(null, null, "gen/foo.bar"),
+            null,
+            Map.of("MY KEY", "copy/my"),
+            null,
+            null,
+            new CblangConfig.RuntimeConfig("jzos", Map.of("DD.1", "//DD:INFILE", "", "empty"))));
+    profiles.put(
+        "",
+        new CblangConfig.ProfileConfig(null, null, null, null, null, Map.of(), null, null, null));
+
+    CblangConfig cfg =
+        new CblangConfig(
+            new CblangConfig.ProjectConfig(specialValue, "src/MAIN.cbl", List.of("src/MAIN.cbl")),
+            CblangConfig.CompilerConfig.EMPTY,
+            new CblangConfig.CopybooksConfig(
+                List.of("copy"), Map.of("a.b", "copy/ab", "", "copy/blank")),
+            CblangConfig.LibrariesConfig.EMPTY,
+            new CblangConfig.RuntimeConfig(
+                "local",
+                Map.of(
+                    "DDFILE", "//DD:BASE",
+                    "URIFILE", "file:///tmp/data.bin",
+                    "RELFILE", "data/in.dat")),
+            profiles);
+
+    CblangConfig parsed = CblangConfig.parse(cfg.toToml());
+    assertEquals(cfg, parsed);
+    assertEquals(specialValue, parsed.project().name());
+
+    CblangConfig rebased = cfg.resolveRelativePaths(Path.of("sub"));
+    CblangConfig rebasedRoundTrip = CblangConfig.parse(rebased.toToml());
+    assertEquals(rebased, rebasedRoundTrip);
+    assertEquals("sub/src/MAIN.cbl", rebasedRoundTrip.project().entrypoint());
+    assertEquals("//DD:BASE", rebasedRoundTrip.runtime().files().get("DDFILE"));
+    assertEquals("file:///tmp/data.bin", rebasedRoundTrip.runtime().files().get("URIFILE"));
+    assertEquals("sub/data/in.dat", rebasedRoundTrip.runtime().files().get("RELFILE"));
+    assertEquals(
+        "sub/gen/foo.bar", rebasedRoundTrip.profiles().get("foo.bar").compiler().outputDir());
   }
 }

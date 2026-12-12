@@ -1,5 +1,6 @@
 package dev.cblang.runtime.io;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -7,9 +8,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
 import dev.cblang.runtime.data.CblCodec;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Arrays;
 import java.util.List;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -704,5 +712,1040 @@ class LocalFileBackendTest {
     CblCodec.putAlpha(idxBuf, 0, 10, "0010GAMMA ");
     assertEquals("00", idx.write(10));
     assertEquals("00", idx.close());
+  }
+
+  @Test
+  void relativeKeyOverflowAndBoundarySafety() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path relFile = tempDir.resolve("overflow.rel");
+    byte[] buf = new byte[15];
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            15,
+            0,
+            0,
+            null,
+            List.of());
+
+    CblFile f = new CblFile(ctx, spec, buf);
+    assertEquals("00", f.open(CblOpenMode.OUTPUT, relFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 15, "SLOT-0000000001");
+    assertEquals("00", f.writeRelative(15, 1L));
+    assertEquals("00", f.close());
+
+    long expectedSize = 16L + (1L + 4L + 15L); // header + 1 slot (slotStride = 20)
+    assertEquals(expectedSize, Files.size(relFile));
+
+    // Keys covering exact mod-2^64 header wrap (16 + (k - 1)*20 == 0 mod 2^64), slot-end
+    // Long.MAX_VALUE crossing (offset = Long.MAX_VALUE - 11), max PIC 9(18), Long.MAX_VALUE, and
+    // non-positive values including Long.MIN_VALUE.
+    long[] badKeys = {
+      922_337_203_685_477_581L,
+      461_168_601_842_738_790L,
+      999_999_999_999_999_999L,
+      Long.MAX_VALUE,
+      0L,
+      -1L,
+      Long.MIN_VALUE
+    };
+
+    assertEquals("00", f.open(CblOpenMode.IO, relFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 15, "CORRUPT-ATTEMPT");
+    for (long key : badKeys) {
+      assertEquals("24", f.writeRelative(15, key));
+      assertEquals("24", f.writeRelative(0, key));
+      assertEquals("23", f.rewriteRelative(15, key));
+      assertEquals("44", f.rewriteRelative(0, key));
+      assertEquals("23", f.deleteRelative(key));
+      assertEquals("23", f.readRelative(key));
+      assertEquals("46", f.read());
+      assertEquals("46", f.readPrevious());
+    }
+    assertEquals(expectedSize, Files.size(relFile));
+
+    assertEquals("23", f.startRelative(Long.MAX_VALUE, CblStartOp.EQUAL));
+    assertEquals("23", f.startRelative(Long.MAX_VALUE, CblStartOp.GREATER));
+    assertEquals("23", f.startRelative(Long.MAX_VALUE, CblStartOp.GREATER_EQUAL));
+    assertEquals("00", f.startRelative(Long.MAX_VALUE, CblStartOp.LESS));
+    assertEquals("00", f.readPrevious());
+    assertEquals("SLOT-0000000001", CblCodec.getAlpha(buf, 0, 15));
+    assertEquals("00", f.startRelative(Long.MAX_VALUE, CblStartOp.LESS_EQUAL));
+    assertEquals("00", f.readPrevious());
+    assertEquals("SLOT-0000000001", CblCodec.getAlpha(buf, 0, 15));
+
+    assertEquals("23", f.startRelative(Long.MIN_VALUE, CblStartOp.EQUAL));
+    assertEquals("23", f.startRelative(Long.MIN_VALUE, CblStartOp.LESS));
+    assertEquals("23", f.startRelative(Long.MIN_VALUE, CblStartOp.LESS_EQUAL));
+    assertEquals("00", f.startRelative(Long.MIN_VALUE, CblStartOp.GREATER));
+    assertEquals("00", f.read());
+    assertEquals("SLOT-0000000001", CblCodec.getAlpha(buf, 0, 15));
+    assertEquals("00", f.startRelative(Long.MIN_VALUE, CblStartOp.GREATER_EQUAL));
+    assertEquals("00", f.read());
+    assertEquals("SLOT-0000000001", CblCodec.getAlpha(buf, 0, 15));
+    assertEquals("00", f.close());
+
+    // Reopening confirms CBLR header and slot 1 remained completely uncorrupted.
+    assertEquals("00", f.open(CblOpenMode.IO, relFile.toString(), false));
+    assertEquals("00", f.readRelative(1L));
+    assertEquals("SLOT-0000000001", CblCodec.getAlpha(buf, 0, 15));
+    assertEquals("00", f.close());
+    assertEquals(expectedSize, Files.size(relFile));
+  }
+
+  @Test
+  void variableLengthZeroArgRewritePreservesReadLength() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+
+    // 1. Variable-length RELATIVE 0-arg rewrite preserves lastReadLength without leaking tail
+    // bytes.
+    Path relFile = tempDir.resolve("var-rel.dat");
+    byte[] relBuf = new byte[20];
+    CblFileSpec relSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            20,
+            4,
+            16,
+            null,
+            List.of());
+    CblFile rel = new CblFile(ctx, relSpec, relBuf);
+    assertEquals("00", rel.open(CblOpenMode.OUTPUT, relFile.toString(), false));
+    CblCodec.putAlpha(relBuf, 0, 20, "SHORT1");
+    assertEquals("00", rel.writeRelative(6, 1L));
+    assertEquals("00", rel.close());
+
+    assertEquals("00", rel.open(CblOpenMode.IO, relFile.toString(), false));
+    assertEquals("00", rel.read());
+    assertEquals(6, rel.lastReadLength());
+    Arrays.fill(relBuf, (byte) 'Z');
+    CblCodec.putAlpha(relBuf, 0, 6, "UPD001");
+    assertEquals("00", rel.rewrite());
+    assertEquals("00", rel.close());
+
+    assertEquals("00", rel.open(CblOpenMode.INPUT, relFile.toString(), false));
+    Arrays.fill(relBuf, (byte) 'X');
+    assertEquals("00", rel.read());
+    assertEquals(6, rel.lastReadLength());
+    assertEquals("UPD001", CblCodec.getAlpha(relBuf, 0, 6));
+    assertEquals("              ", CblCodec.getAlpha(relBuf, 6, 14));
+    assertEquals("00", rel.close());
+
+    // Short buffer passed to 1-arg handle.rewrite(byte[]) must fail with "44".
+    LocalFileBackend backend = new LocalFileBackend();
+    CblFileBackend.OpenResult relOpen =
+        backend.open(relSpec, CblOpenMode.IO, relFile.toString(), ctx);
+    assertEquals("00", relOpen.status());
+    try {
+      assertEquals("00", relOpen.handle().read(relBuf));
+      assertEquals("44", relOpen.handle().rewrite(new byte[4]));
+    } finally {
+      relOpen.handle().closeQuietly();
+    }
+
+    // 2. Variable-length INDEXED (SEQUENTIAL and DYNAMIC) 0-arg rewrite preserves lastReadLength.
+    Path idxFile = tempDir.resolve("var-idx.dat");
+    byte[] idxBuf = new byte[20];
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec.KeySpec dept = new CblFileSpec.KeySpec("DEPT", 4, 2, true);
+    CblFileSpec seqIdxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            20,
+            6,
+            16,
+            pk,
+            List.of(dept));
+    CblFileSpec dynIdxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            20,
+            6,
+            16,
+            pk,
+            List.of(dept));
+
+    CblFile idxInit = new CblFile(ctx, seqIdxSpec, idxBuf);
+    assertEquals("00", idxInit.open(CblOpenMode.OUTPUT, idxFile.toString(), false));
+    CblCodec.putAlpha(idxBuf, 0, 8, "0100D1AB");
+    assertEquals("00", idxInit.write(8));
+    CblCodec.putAlpha(idxBuf, 0, 12, "0200D2EFGHIJ");
+    assertEquals("00", idxInit.write(12));
+    assertEquals("00", idxInit.close());
+
+    // SEQUENTIAL read() -> 0-arg rewrite() preserves 8-byte length.
+    CblFile idxSeq = new CblFile(ctx, seqIdxSpec, idxBuf);
+    assertEquals("00", idxSeq.open(CblOpenMode.IO, idxFile.toString(), false));
+    assertEquals("00", idxSeq.read());
+    assertEquals(8, idxSeq.lastReadLength());
+    Arrays.fill(idxBuf, (byte) 'Z');
+    CblCodec.putAlpha(idxBuf, 0, 8, "0100D1XY");
+    assertEquals("00", idxSeq.rewrite());
+    assertEquals("00", idxSeq.close());
+
+    // DYNAMIC readByKey() -> 0-arg rewrite() preserves 12-byte length; verify 0100 stayed 8 bytes.
+    CblFile idxDyn = new CblFile(ctx, dynIdxSpec, idxBuf);
+    assertEquals("00", idxDyn.open(CblOpenMode.IO, idxFile.toString(), false));
+    Arrays.fill(idxBuf, (byte) 'X');
+    assertEquals("00", idxDyn.read());
+    assertEquals(8, idxDyn.lastReadLength());
+    assertEquals("0100D1XY", CblCodec.getAlpha(idxBuf, 0, 8));
+    assertEquals("            ", CblCodec.getAlpha(idxBuf, 8, 12));
+
+    CblCodec.putAlpha(idxBuf, 0, 4, "0200");
+    assertEquals("00", idxDyn.readByKey(null));
+    assertEquals(12, idxDyn.lastReadLength());
+    Arrays.fill(idxBuf, (byte) 'Q');
+    CblCodec.putAlpha(idxBuf, 0, 12, "0200D2UVWXYZ");
+    assertEquals("00", idxDyn.rewrite());
+    assertEquals("00", idxDyn.close());
+
+    assertEquals("00", idxDyn.open(CblOpenMode.INPUT, idxFile.toString(), false));
+    Arrays.fill(idxBuf, (byte) 'X');
+    CblCodec.putAlpha(idxBuf, 0, 4, "0200");
+    assertEquals("00", idxDyn.readByKey(null));
+    assertEquals(12, idxDyn.lastReadLength());
+    assertEquals("0200D2UVWXYZ", CblCodec.getAlpha(idxBuf, 0, 12));
+    assertEquals("        ", CblCodec.getAlpha(idxBuf, 12, 8));
+    assertEquals("00", idxDyn.close());
+
+    CblFileBackend.OpenResult idxOpen =
+        backend.open(seqIdxSpec, CblOpenMode.IO, idxFile.toString(), ctx);
+    assertEquals("00", idxOpen.status());
+    try {
+      assertEquals("00", idxOpen.handle().read(idxBuf));
+      assertEquals("44", idxOpen.handle().rewrite(new byte[6]));
+    } finally {
+      idxOpen.handle().closeQuietly();
+    }
+  }
+
+  @Test
+  void indexedOneArgRewritePrecedenceAndLengthIsolation() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    LocalFileBackend backend = new LocalFileBackend();
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec.KeySpec dept = new CblFileSpec.KeySpec("DEPT", 4, 2, true);
+
+    // 1. Fixed-length INDEXED SEQUENTIAL enforces "43" before "44" and preserves lastReadLength().
+    Path fixedPath = tempDir.resolve("idx-seq-fixed-43.dat");
+    byte[] fixedBuf = new byte[10];
+    CblFileSpec fixedSeqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            10,
+            0,
+            0,
+            pk,
+            List.of(dept));
+    CblFile fixedSeed = new CblFile(ctx, fixedSeqSpec, fixedBuf);
+    assertEquals("00", fixedSeed.open(CblOpenMode.OUTPUT, fixedPath.toString(), false));
+    CblCodec.putAlpha(fixedBuf, 0, 10, "0100D1FIXD");
+    assertEquals("00", fixedSeed.write(10));
+    assertEquals("00", fixedSeed.close());
+
+    CblFileBackend.OpenResult fixedIo =
+        backend.open(fixedSeqSpec, CblOpenMode.IO, fixedPath.toString(), ctx);
+    assertEquals("00", fixedIo.status());
+    try {
+      CblFileHandle h = fixedIo.handle();
+      assertEquals("43", h.rewrite(new byte[4]));
+      assertEquals("43", h.rewrite(null));
+      assertEquals("00", h.read(fixedBuf));
+      assertEquals(10, h.lastReadLength());
+      assertEquals("44", h.rewrite(new byte[4]));
+      assertEquals("44", h.rewrite(null));
+      CblCodec.putAlpha(fixedBuf, 0, 10, "0100D1FIX2");
+      assertEquals("00", h.rewrite(fixedBuf));
+      assertEquals(10, h.lastReadLength());
+      assertEquals("43", h.rewrite(fixedBuf));
+    } finally {
+      fixedIo.handle().closeQuietly();
+    }
+
+    // 2. Variable-length INDEXED across both maxRecordLength < recordLength (20) and == (16).
+    for (int recLen : new int[] {20, 16}) {
+      CblFileSpec seqSpec =
+          new CblFileSpec(
+              CblFileSpec.Organization.INDEXED,
+              CblFileSpec.AccessMode.SEQUENTIAL,
+              false,
+              recLen,
+              6,
+              16,
+              pk,
+              List.of(dept));
+      CblFileSpec dynSpec =
+          new CblFileSpec(
+              CblFileSpec.Organization.INDEXED,
+              CblFileSpec.AccessMode.DYNAMIC,
+              false,
+              recLen,
+              6,
+              16,
+              pk,
+              List.of(dept));
+      CblFileSpec rndSpec =
+          new CblFileSpec(
+              CblFileSpec.Organization.INDEXED,
+              CblFileSpec.AccessMode.RANDOM,
+              false,
+              recLen,
+              6,
+              16,
+              pk,
+              List.of(dept));
+
+      // A. SEQUENTIAL: "43" before "44", retry after "44", post-EOF "43", and lastReadLength
+      // parity.
+      Path seqPath = tempDir.resolve("idx-seq-var-" + recLen + ".dat");
+      byte[] buf = new byte[recLen];
+      CblFile seed = new CblFile(ctx, seqSpec, buf);
+      assertEquals("00", seed.open(CblOpenMode.OUTPUT, seqPath.toString(), false));
+      CblCodec.putAlpha(buf, 0, 8, "0100D1AB");
+      assertEquals("00", seed.write(8));
+      CblCodec.putAlpha(buf, 0, 12, "0200D2EFGHIJ");
+      assertEquals("00", seed.write(12));
+      CblCodec.putAlpha(buf, 0, 14, "0300D3KLMNOPQR");
+      assertEquals("00", seed.write(14));
+      assertEquals("00", seed.close());
+
+      CblFile seqFile = new CblFile(ctx, seqSpec, buf);
+      assertEquals("00", seqFile.open(CblOpenMode.IO, seqPath.toString(), false));
+      assertEquals("43", seqFile.rewrite());
+      assertEquals("00", seqFile.read());
+      assertEquals(8, seqFile.lastReadLength());
+      Arrays.fill(buf, (byte) 'Z');
+      CblCodec.putAlpha(buf, 0, 8, "0100D1XY");
+      assertEquals("00", seqFile.rewrite());
+      assertEquals(8, seqFile.lastReadLength());
+      assertEquals("43", seqFile.rewrite());
+      assertEquals("00", seqFile.read());
+      assertEquals(12, seqFile.lastReadLength());
+      assertEquals("00", seqFile.delete());
+      assertEquals(12, seqFile.lastReadLength());
+      assertEquals("43", seqFile.rewrite());
+      assertEquals("00", seqFile.close());
+      assertIndexedRecord(ctx, dynSpec, seqPath, "0100", "0100D1XY");
+
+      // Direct CblFileHandle SEQUENTIAL checks (short buffer, null, retry, post-EOF).
+      Path seqHandlePath = tempDir.resolve("idx-seq-handle-" + recLen + ".dat");
+      seed = new CblFile(ctx, seqSpec, buf);
+      assertEquals("00", seed.open(CblOpenMode.OUTPUT, seqHandlePath.toString(), false));
+      CblCodec.putAlpha(buf, 0, 8, "0100D1AB");
+      assertEquals("00", seed.write(8));
+      CblCodec.putAlpha(buf, 0, 12, "0200D2EFGHIJ");
+      assertEquals("00", seed.write(12));
+      assertEquals("00", seed.close());
+
+      CblFileBackend.OpenResult seqOpen =
+          backend.open(seqSpec, CblOpenMode.IO, seqHandlePath.toString(), ctx);
+      assertEquals("00", seqOpen.status());
+      try {
+        CblFileHandle h = seqOpen.handle();
+        assertEquals("43", h.rewrite(new byte[4]));
+        assertEquals("43", h.rewrite(new byte[4], 4));
+        assertEquals("43", h.rewrite(null));
+        assertEquals("00", h.read(buf));
+        assertEquals(8, h.lastReadLength());
+        assertEquals("44", h.rewrite(new byte[4]));
+        assertEquals("44", h.rewrite(null));
+        assertEquals(8, h.lastReadLength());
+        Arrays.fill(buf, (byte) 'Z');
+        CblCodec.putAlpha(buf, 0, 8, "0100D1UV");
+        assertEquals("00", h.rewrite(buf));
+        assertEquals(8, h.lastReadLength());
+        assertEquals("43", h.rewrite(buf));
+        assertEquals("00", h.read(buf));
+        assertEquals("10", h.read(buf));
+        assertEquals("43", h.rewrite(new byte[8]));
+        assertEquals("43", h.rewrite(null));
+      } finally {
+        assertEquals("00", seqOpen.handle().close());
+      }
+      assertIndexedRecord(ctx, dynSpec, seqHandlePath, "0100", "0100D1UV");
+
+      // B. DYNAMIC and RANDOM with no prior read().
+      for (CblFileSpec modeSpec : List.of(dynSpec, rndSpec)) {
+        String tag = modeSpec.accessMode().name().toLowerCase(java.util.Locale.ROOT);
+        Path noReadPath = tempDir.resolve("idx-" + tag + "-noread-" + recLen + ".dat");
+        seed = new CblFile(ctx, seqSpec, buf);
+        assertEquals("00", seed.open(CblOpenMode.OUTPUT, noReadPath.toString(), false));
+        CblCodec.putAlpha(buf, 0, 8, "0100D1AB");
+        assertEquals("00", seed.write(8));
+        CblCodec.putAlpha(buf, 0, 12, "0200D2EFGHIJ");
+        assertEquals("00", seed.write(12));
+        assertEquals("00", seed.close());
+
+        CblFileBackend.OpenResult inOpen =
+            backend.open(modeSpec, CblOpenMode.INPUT, noReadPath.toString(), ctx);
+        assertEquals("00", inOpen.status());
+        try {
+          assertEquals("49", inOpen.handle().rewrite(new byte[4]));
+          assertEquals("49", inOpen.handle().rewrite(null));
+        } finally {
+          inOpen.handle().closeQuietly();
+        }
+
+        // CblFile no-prior-read existing 8-byte key & missing 9999 in full-width buffer.
+        CblFile cf = new CblFile(ctx, modeSpec, buf);
+        assertEquals("00", cf.open(CblOpenMode.IO, noReadPath.toString(), false));
+        Arrays.fill(buf, (byte) 'Z');
+        CblCodec.putAlpha(buf, 0, 8, "0100D1AA");
+        assertEquals("00", cf.rewrite());
+        Arrays.fill(buf, (byte) 'Z');
+        CblCodec.putAlpha(buf, 0, 8, "9999D9MM");
+        assertEquals("23", cf.rewrite());
+        assertEquals("00", cf.close());
+        assertIndexedRecord(ctx, dynSpec, noReadPath, "0100", "0100D1AA");
+
+        // Direct handle no-prior-read checks with 10-byte, 4-byte, and null buffers.
+        CblFileBackend.OpenResult ioOpen =
+            backend.open(modeSpec, CblOpenMode.IO, noReadPath.toString(), ctx);
+        assertEquals("00", ioOpen.status());
+        try {
+          CblFileHandle h = ioOpen.handle();
+          byte[] midBuf = new byte[10];
+          CblCodec.putAlpha(midBuf, 0, 10, "9999D9MM00");
+          assertEquals("23", h.rewrite(midBuf));
+          CblCodec.putAlpha(midBuf, 0, 10, "0200D21234");
+          assertEquals("44", h.rewrite(midBuf));
+          CblCodec.putAlpha(midBuf, 0, 10, "0100D1BB00");
+          assertEquals("00", h.rewrite(midBuf));
+          byte[] shortExisting = "0100".getBytes(StandardCharsets.ISO_8859_1);
+          assertEquals("44", h.rewrite(shortExisting));
+          byte[] shortMissing = "9999".getBytes(StandardCharsets.ISO_8859_1);
+          assertEquals("44", h.rewrite(shortMissing));
+          assertEquals("44", h.rewrite(null));
+        } finally {
+          assertEquals("00", ioOpen.handle().close());
+        }
+        assertIndexedRecord(ctx, dynSpec, noReadPath, "0100", "0100D1BB");
+      }
+
+      // C. DYNAMIC stale-lastReadLength transitions.
+      Path stalePath = tempDir.resolve("idx-dyn-stale-" + recLen + ".dat");
+      seed = new CblFile(ctx, seqSpec, buf);
+      assertEquals("00", seed.open(CblOpenMode.OUTPUT, stalePath.toString(), false));
+      CblCodec.putAlpha(buf, 0, 8, "0100D1AB");
+      assertEquals("00", seed.write(8));
+      CblCodec.putAlpha(buf, 0, 12, "0200D2EFGHIJ");
+      assertEquals("00", seed.write(12));
+      CblCodec.putAlpha(buf, 0, 14, "0300D3KLMNOPQR");
+      assertEquals("00", seed.write(14));
+      CblCodec.putAlpha(buf, 0, 12, "0500D5TWELVE");
+      assertEquals("00", seed.write(12));
+      assertEquals("00", seed.close());
+
+      CblFile dyn = new CblFile(ctx, dynSpec, buf);
+      assertEquals("00", dyn.open(CblOpenMode.IO, stalePath.toString(), false));
+
+      // 1) readByKey(0100, len 8) -> rewrite 0200 (len 12) stays 12.
+      CblCodec.putAlpha(buf, 0, 4, "0100");
+      assertEquals("00", dyn.readByKey(null));
+      assertEquals(8, dyn.lastReadLength());
+      Arrays.fill(buf, (byte) 'Z');
+      CblCodec.putAlpha(buf, 0, 12, "0200D2TRANS1");
+      assertEquals("00", dyn.rewrite());
+      assertIndexedRecord(ctx, dynSpec, stalePath, "0200", "0200D2TRANS1");
+
+      // 2) readByKey(0300, len 14) -> failed readByKey(9999) -> rewrite 0100 (len 8) stays 8.
+      CblCodec.putAlpha(buf, 0, 4, "0300");
+      assertEquals("00", dyn.readByKey(null));
+      assertEquals(14, dyn.lastReadLength());
+      CblCodec.putAlpha(buf, 0, 4, "9999");
+      assertEquals("23", dyn.readByKey(null));
+      assertEquals(14, dyn.lastReadLength());
+      Arrays.fill(buf, (byte) 'Z');
+      CblCodec.putAlpha(buf, 0, 8, "0100D1N1");
+      assertEquals("00", dyn.rewrite());
+      assertIndexedRecord(ctx, dynSpec, stalePath, "0100", "0100D1N1");
+
+      // 3) readByKey(0100, len 8) -> write(14) 0400 -> rewrite 0400 stays 14.
+      CblCodec.putAlpha(buf, 0, 4, "0100");
+      assertEquals("00", dyn.readByKey(null));
+      CblCodec.putAlpha(buf, 0, 14, "0400D4NEW14REC");
+      assertEquals("00", dyn.write(14));
+      Arrays.fill(buf, (byte) 'Z');
+      CblCodec.putAlpha(buf, 0, 14, "0400D4UPD14REC");
+      assertEquals("00", dyn.rewrite());
+
+      // 4) readByKey(0100, len 8) -> startIndexed(0300, EQUAL) -> rewrite 0300 stays 14.
+      CblCodec.putAlpha(buf, 0, 4, "0100");
+      assertEquals("00", dyn.readByKey(null));
+      CblCodec.putAlpha(buf, 0, 4, "0300");
+      assertEquals("00", dyn.startIndexed(null, CblStartOp.EQUAL));
+      Arrays.fill(buf, (byte) 'Z');
+      CblCodec.putAlpha(buf, 0, 14, "0300D3UPD14REC");
+      assertEquals("00", dyn.rewrite());
+
+      // 5) readByKey(0100, len 8) -> delete 0100 -> rewrite 0500 (len 12) stays 12.
+      CblCodec.putAlpha(buf, 0, 4, "0100");
+      assertEquals("00", dyn.readByKey(null));
+      assertEquals("00", dyn.delete());
+      assertEquals(8, dyn.lastReadLength());
+      Arrays.fill(buf, (byte) 'Z');
+      CblCodec.putAlpha(buf, 0, 12, "0500D5DEL12B");
+      assertEquals("00", dyn.rewrite());
+
+      // 6) readByKey(0100, len 8) -> 2-arg rewrite(12) -> 1-arg rewrite() 0100 stays 12.
+      CblCodec.putAlpha(buf, 0, 8, "0100D1AB");
+      assertEquals("00", dyn.write(8));
+      CblCodec.putAlpha(buf, 0, 4, "0100");
+      assertEquals("00", dyn.readByKey(null));
+      assertEquals(8, dyn.lastReadLength());
+      CblCodec.putAlpha(buf, 0, 12, "0100D1GROW01");
+      assertEquals("00", dyn.rewrite(12));
+      Arrays.fill(buf, (byte) 'Z');
+      CblCodec.putAlpha(buf, 0, 12, "0100D1GROW02");
+      assertEquals("00", dyn.rewrite());
+      assertEquals("00", dyn.close());
+
+      assertIndexedRecord(ctx, dynSpec, stalePath, "0100", "0100D1GROW02");
+      assertIndexedRecord(ctx, dynSpec, stalePath, "0200", "0200D2TRANS1");
+      assertIndexedRecord(ctx, dynSpec, stalePath, "0300", "0300D3UPD14REC");
+      assertIndexedRecord(ctx, dynSpec, stalePath, "0400", "0400D4UPD14REC");
+      assertIndexedRecord(ctx, dynSpec, stalePath, "0500", "0500D5DEL12B");
+    }
+  }
+
+  private static void assertIndexedRecord(
+      CblRuntimeContext ctx, CblFileSpec spec, Path file, String key, String expected) {
+    byte[] readBuf = new byte[spec.recordLength()];
+    Arrays.fill(readBuf, (byte) 'X');
+    CblFile reader = new CblFile(ctx, spec, readBuf);
+    assertEquals("00", reader.open(CblOpenMode.INPUT, file.toString(), false));
+    CblCodec.putAlpha(readBuf, 0, spec.primaryKey().byteLength(), key);
+    assertEquals("00", reader.readByKey(null));
+    assertEquals(expected.length(), reader.lastReadLength());
+    assertEquals(expected, CblCodec.getAlpha(readBuf, 0, expected.length()));
+    int trailing = spec.recordLength() - expected.length();
+    if (trailing > 0) {
+      assertEquals(" ".repeat(trailing), CblCodec.getAlpha(readBuf, expected.length(), trailing));
+    }
+    assertEquals("00", reader.close());
+  }
+
+  @Test
+  void readOnlyIndexedOpenIoAndPrecedence() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            10,
+            0,
+            0,
+            pk,
+            List.of());
+    byte[] buf = new byte[10];
+
+    // 1. Valid compacted v2 read-only file succeeds on INPUT and fails immediately with "30" on IO.
+    Path v2Compacted = tempDir.resolve("ro-v2-compacted.idx");
+    CblFile writer = new CblFile(ctx, spec, buf);
+    assertEquals("00", writer.open(CblOpenMode.OUTPUT, v2Compacted.toString(), false));
+    CblCodec.putAlpha(buf, 0, 10, "0001ALPHA ");
+    assertEquals("00", writer.write(10));
+    assertEquals("00", writer.close());
+
+    makeReadOnly(v2Compacted);
+    try {
+      CblFile reader = new CblFile(ctx, spec, buf);
+      assertEquals("00", reader.open(CblOpenMode.INPUT, v2Compacted.toString(), false));
+      assertEquals("00", reader.read());
+      assertEquals("0001ALPHA ", CblCodec.getAlpha(buf, 0, 10));
+      assertEquals("00", reader.close());
+
+      CblFile ioAttempt = new CblFile(ctx, spec, buf);
+      assertEquals("30", ioAttempt.open(CblOpenMode.IO, v2Compacted.toString(), false));
+    } finally {
+      restoreWritable(v2Compacted);
+    }
+
+    // 2. Uncompacted v2 read-only file fails immediately with "30" and is not rewritten on disk.
+    Path v2Uncompacted = tempDir.resolve("ro-v2-journal.idx");
+    writeV2File(
+        v2Uncompacted,
+        spec,
+        out -> {
+          writeInsertFrame(out, 1, 1L, "0001ALPHA ".getBytes(StandardCharsets.ISO_8859_1));
+        });
+    byte[] uncompactedBefore = Files.readAllBytes(v2Uncompacted);
+    makeReadOnly(v2Uncompacted);
+    try {
+      CblFile ioAttempt = new CblFile(ctx, spec, buf);
+      assertEquals("30", ioAttempt.open(CblOpenMode.IO, v2Uncompacted.toString(), false));
+      assertArrayEquals(uncompactedBefore, Files.readAllBytes(v2Uncompacted));
+    } finally {
+      restoreWritable(v2Uncompacted);
+    }
+
+    // 3. Valid CBLI v1 read-only file fails immediately with "30" and remains v1 on disk.
+    Path v1ReadOnly = tempDir.resolve("ro-v1.idx");
+    try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(v1ReadOnly))) {
+      out.writeInt(LocalFileBackend.INDEXED_MAGIC);
+      out.writeInt(1);
+      out.writeInt(1);
+      out.writeInt(10);
+      out.write("0001ALPHA ".getBytes(StandardCharsets.ISO_8859_1));
+    }
+    byte[] v1Before = Files.readAllBytes(v1ReadOnly);
+    makeReadOnly(v1ReadOnly);
+    try {
+      CblFile ioAttempt = new CblFile(ctx, spec, buf);
+      assertEquals("30", ioAttempt.open(CblOpenMode.IO, v1ReadOnly.toString(), false));
+      assertArrayEquals(v1Before, Files.readAllBytes(v1ReadOnly));
+      try (DataInputStream in = new DataInputStream(Files.newInputStream(v1ReadOnly))) {
+        assertEquals(LocalFileBackend.INDEXED_MAGIC, in.readInt());
+        assertEquals(1, in.readInt());
+      }
+    } finally {
+      restoreWritable(v1ReadOnly);
+    }
+
+    // 4. Layout-mismatched / corrupt read-only v2 and v1 files return "39" (precedence over "30").
+    CblFileSpec mismatchSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            16,
+            0,
+            0,
+            pk,
+            List.of());
+    makeReadOnly(v2Compacted);
+    try {
+      assertEquals(
+          "39",
+          new CblFile(ctx, mismatchSpec, new byte[16])
+              .open(CblOpenMode.IO, v2Compacted.toString(), false));
+    } finally {
+      restoreWritable(v2Compacted);
+    }
+
+    Path v2CorruptRo = tempDir.resolve("ro-v2-corrupt.idx");
+    writeV2File(
+        v2CorruptRo,
+        spec,
+        out -> writeInsertFrame(out, 0, 1L, "0001ALPHA ".getBytes(StandardCharsets.ISO_8859_1)));
+    makeReadOnly(v2CorruptRo);
+    try {
+      assertEquals(
+          "39", new CblFile(ctx, spec, buf).open(CblOpenMode.IO, v2CorruptRo.toString(), false));
+    } finally {
+      restoreWritable(v2CorruptRo);
+    }
+
+    Path v1CorruptRo = tempDir.resolve("ro-v1-corrupt.idx");
+    try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(v1CorruptRo))) {
+      out.writeInt(LocalFileBackend.INDEXED_MAGIC);
+      out.writeInt(1);
+      out.writeInt(1);
+      out.writeInt(10);
+      out.write("SHORT".getBytes(StandardCharsets.ISO_8859_1));
+    }
+    makeReadOnly(v1CorruptRo);
+    try {
+      assertEquals(
+          "39", new CblFile(ctx, spec, buf).open(CblOpenMode.IO, v1CorruptRo.toString(), false));
+    } finally {
+      restoreWritable(v1CorruptRo);
+    }
+  }
+
+  @Test
+  void corruptedIndexedV2JournalValidationAndOverflowGuards() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec.KeySpec dept = new CblFileSpec.KeySpec("DEPT", 4, 2, true);
+    CblFileSpec.KeySpec code = new CblFileSpec.KeySpec("CODE", 6, 4, false);
+
+    CblFileSpec fixedSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            16,
+            0,
+            0,
+            pk,
+            List.of(dept, code));
+    CblFileSpec varSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            20,
+            6,
+            16,
+            pk,
+            List.of(dept, code));
+
+    byte[] rec1 = "0100D1C001ALPHA ".getBytes(StandardCharsets.ISO_8859_1);
+    byte[] rec2 = "0200D2C002BETA  ".getBytes(StandardCharsets.ISO_8859_1);
+    byte[] recDupPk = "0100D3C003GAMMA ".getBytes(StandardCharsets.ISO_8859_1);
+    byte[] recDupUniqueAlt = "0300D3C001DELTA ".getBytes(StandardCharsets.ISO_8859_1);
+
+    // Unknown opcode and truncated frame -> "39".
+    assertCorruptV2(fixedSpec, "unknown-op.idx", out -> out.writeByte(99));
+    assertCorruptV2(
+        fixedSpec,
+        "truncated.idx",
+        out -> {
+          out.writeByte(2); // OP_INSERT
+          out.writeInt(1);
+          out.writeLong(1L);
+          out.writeInt(16);
+          out.write(rec1, 0, 8);
+        });
+
+    // OP_SNAPSHOT validation: len bounds, id, seq, dup id, dup PK, unique alt collision.
+    assertCorruptV2(
+        fixedSpec,
+        "snap-neg-len.idx",
+        out -> writeSnapshotFrameRaw(out, 1, new long[] {1L, 1L}, -1, new byte[0]));
+    assertCorruptV2(
+        fixedSpec,
+        "snap-zero-len-fixed.idx",
+        out -> writeSnapshotFrameRaw(out, 1, new long[] {1L, 1L}, 0, new byte[0]));
+    assertCorruptV2(
+        fixedSpec,
+        "snap-short-fixed.idx",
+        out ->
+            writeSnapshotFrameRaw(
+                out,
+                1,
+                new long[] {1L, 1L},
+                12,
+                "0100D1C001AB".getBytes(StandardCharsets.ISO_8859_1)));
+    assertCorruptV2(
+        varSpec,
+        "snap-var-under-min.idx",
+        out ->
+            writeSnapshotFrameRaw(
+                out, 1, new long[] {1L, 1L}, 4, "0100".getBytes(StandardCharsets.ISO_8859_1)));
+    assertCorruptV2(
+        varSpec,
+        "snap-var-over-max.idx",
+        out ->
+            writeSnapshotFrameRaw(
+                out,
+                1,
+                new long[] {1L, 1L},
+                17,
+                "0100D1C001ALPHAAA".getBytes(StandardCharsets.ISO_8859_1)));
+    assertCorruptV2(
+        fixedSpec,
+        "snap-id-zero.idx",
+        out -> writeSnapshotFrame(out, 0, new long[] {1L, 1L}, rec1));
+    assertCorruptV2(
+        fixedSpec,
+        "snap-id-neg.idx",
+        out -> writeSnapshotFrame(out, -1, new long[] {1L, 1L}, rec1));
+    assertCorruptV2(
+        fixedSpec,
+        "snap-id-max.idx",
+        out -> writeSnapshotFrame(out, Integer.MAX_VALUE, new long[] {1L, 1L}, rec1));
+    assertCorruptV2(
+        fixedSpec,
+        "snap-seq-neg.idx",
+        out -> writeSnapshotFrame(out, 1, new long[] {1L, -1L}, rec1));
+    assertCorruptV2(
+        fixedSpec,
+        "snap-seq-max.idx",
+        out -> writeSnapshotFrame(out, 1, new long[] {Long.MAX_VALUE, 1L}, rec1));
+    assertCorruptV2(
+        fixedSpec,
+        "snap-dup-id.idx",
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {1L, 1L}, rec1);
+          writeSnapshotFrame(out, 1, new long[] {2L, 2L}, rec2);
+        });
+    assertCorruptV2(
+        fixedSpec,
+        "snap-dup-pk.idx",
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {1L, 1L}, rec1);
+          writeSnapshotFrame(out, 2, new long[] {2L, 2L}, recDupPk);
+        });
+    assertCorruptV2(
+        fixedSpec,
+        "snap-dup-unique-alt.idx",
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {1L, 1L}, rec1);
+          writeSnapshotFrame(out, 2, new long[] {2L, 2L}, recDupUniqueAlt);
+        });
+
+    // OP_INSERT validation.
+    assertCorruptV2(
+        fixedSpec,
+        "ins-short-fixed.idx",
+        out ->
+            writeInsertFrameRaw(
+                out, 1, 1L, 12, "0100D1C001AB".getBytes(StandardCharsets.ISO_8859_1)));
+    assertCorruptV2(
+        varSpec,
+        "ins-var-under-min.idx",
+        out -> writeInsertFrameRaw(out, 1, 1L, 4, "0100".getBytes(StandardCharsets.ISO_8859_1)));
+    assertCorruptV2(
+        varSpec,
+        "ins-var-over-max.idx",
+        out ->
+            writeInsertFrameRaw(
+                out, 1, 1L, 17, "0100D1C001ALPHAAA".getBytes(StandardCharsets.ISO_8859_1)));
+    assertCorruptV2(fixedSpec, "ins-id-zero.idx", out -> writeInsertFrame(out, 0, 1L, rec1));
+    assertCorruptV2(fixedSpec, "ins-id-neg.idx", out -> writeInsertFrame(out, -1, 1L, rec1));
+    assertCorruptV2(
+        fixedSpec, "ins-id-max.idx", out -> writeInsertFrame(out, Integer.MAX_VALUE, 1L, rec1));
+    assertCorruptV2(fixedSpec, "ins-seq-neg.idx", out -> writeInsertFrame(out, 1, -1L, rec1));
+    assertCorruptV2(
+        fixedSpec, "ins-seq-max.idx", out -> writeInsertFrame(out, 1, Long.MAX_VALUE, rec1));
+    assertCorruptV2(
+        fixedSpec,
+        "ins-dup-id.idx",
+        out -> {
+          writeInsertFrame(out, 1, 1L, rec1);
+          writeInsertFrame(out, 1, 2L, rec2);
+        });
+    assertCorruptV2(
+        fixedSpec,
+        "ins-dup-pk.idx",
+        out -> {
+          writeInsertFrame(out, 1, 1L, rec1);
+          writeInsertFrame(out, 2, 2L, recDupPk);
+        });
+    assertCorruptV2(
+        fixedSpec,
+        "ins-dup-unique-alt.idx",
+        out -> {
+          writeInsertFrame(out, 1, 1L, rec1);
+          writeInsertFrame(out, 2, 2L, recDupUniqueAlt);
+        });
+
+    // OP_REWRITE validation.
+    assertCorruptV2(
+        fixedSpec,
+        "rew-short-fixed.idx",
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {1L, 1L}, rec1);
+          writeRewriteFrameRaw(
+              out, 1, 0L, 12, "0100D1C001AB".getBytes(StandardCharsets.ISO_8859_1));
+        });
+    assertCorruptV2(
+        varSpec,
+        "rew-var-over-max.idx",
+        out -> {
+          writeSnapshotFrame(
+              out, 1, new long[] {1L, 1L}, "0100D1C001AB".getBytes(StandardCharsets.ISO_8859_1));
+          writeRewriteFrameRaw(
+              out, 1, 0L, 17, "0100D1C001ALPHAAA".getBytes(StandardCharsets.ISO_8859_1));
+        });
+    assertCorruptV2(fixedSpec, "rew-id-zero.idx", out -> writeRewriteFrame(out, 0, 0L, rec1));
+    assertCorruptV2(
+        fixedSpec, "rew-id-max.idx", out -> writeRewriteFrame(out, Integer.MAX_VALUE, 0L, rec1));
+    assertCorruptV2(
+        fixedSpec,
+        "rew-seq-neg.idx",
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {1L, 1L}, rec1);
+          writeRewriteFrame(out, 1, -1L, rec1);
+        });
+    assertCorruptV2(
+        fixedSpec,
+        "rew-seq-max.idx",
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {1L, 1L}, rec1);
+          writeRewriteFrame(out, 1, Long.MAX_VALUE, rec1);
+        });
+    assertCorruptV2(fixedSpec, "rew-missing-id.idx", out -> writeRewriteFrame(out, 99, 0L, rec1));
+    assertCorruptV2(
+        fixedSpec,
+        "rew-dup-pk.idx",
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {1L, 1L}, rec1);
+          writeSnapshotFrame(out, 2, new long[] {2L, 2L}, rec2);
+          writeRewriteFrame(out, 2, 3L, "0100D9C009COLLID".getBytes(StandardCharsets.ISO_8859_1));
+        });
+    assertCorruptV2(
+        fixedSpec,
+        "rew-dup-unique-alt.idx",
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {1L, 1L}, rec1);
+          writeSnapshotFrame(out, 2, new long[] {2L, 2L}, rec2);
+          writeRewriteFrame(out, 2, 3L, "0200D2C001COLLID".getBytes(StandardCharsets.ISO_8859_1));
+        });
+
+    // OP_DELETE validation.
+    assertCorruptV2(fixedSpec, "del-id-zero.idx", out -> writeDeleteFrame(out, 0));
+    assertCorruptV2(fixedSpec, "del-id-neg.idx", out -> writeDeleteFrame(out, -1));
+    assertCorruptV2(fixedSpec, "del-id-max.idx", out -> writeDeleteFrame(out, Integer.MAX_VALUE));
+    assertCorruptV2(fixedSpec, "del-missing-id.idx", out -> writeDeleteFrame(out, 1));
+    assertCorruptV2(
+        fixedSpec,
+        "del-twice.idx",
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {1L, 1L}, rec1);
+          writeDeleteFrame(out, 1);
+          writeDeleteFrame(out, 1);
+        });
+
+    // seq == 0L MUST remain valid in both OP_SNAPSHOT and !anyAltChanged OP_REWRITE.
+    Path validZeroSeq = tempDir.resolve("valid-zero-seq.idx");
+    byte[] rec1UpdatedSameAlt = "0100D1C001ALPH2 ".getBytes(StandardCharsets.ISO_8859_1);
+    writeV2File(
+        validZeroSeq,
+        fixedSpec,
+        out -> {
+          writeSnapshotFrame(out, 1, new long[] {0L, 0L}, rec1);
+          writeRewriteFrame(out, 1, 0L, rec1UpdatedSameAlt);
+        });
+    byte[] buf = new byte[16];
+    CblFile zeroSeqFile = new CblFile(ctx, fixedSpec, buf);
+    assertEquals("00", zeroSeqFile.open(CblOpenMode.IO, validZeroSeq.toString(), false));
+    assertEquals("00", zeroSeqFile.read());
+    assertEquals("0100D1C001ALPH2 ", CblCodec.getAlpha(buf, 0, 16));
+    assertEquals("00", zeroSeqFile.close());
+
+    // Overflow guard on write() / alt-changing rewrite() at Integer.MAX_VALUE - 1 / Long.MAX_VALUE
+    // - 1.
+    Path maxIdFile = tempDir.resolve("max-id-boundary.idx");
+    writeV2File(
+        maxIdFile,
+        fixedSpec,
+        out -> writeSnapshotFrame(out, Integer.MAX_VALUE - 1, new long[] {1L, 1L}, rec1));
+    CblFile maxIdHandle = new CblFile(ctx, fixedSpec, buf);
+    assertEquals("00", maxIdHandle.open(CblOpenMode.IO, maxIdFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 16, "0200D2C002BETA  ");
+    assertEquals("30", maxIdHandle.write(16));
+    assertEquals("00", maxIdHandle.close());
+
+    Path maxSeqFile = tempDir.resolve("max-seq-boundary.idx");
+    writeV2File(
+        maxSeqFile,
+        fixedSpec,
+        out -> writeSnapshotFrame(out, 1, new long[] {Long.MAX_VALUE - 1L, 1L}, rec1));
+    CblFile maxSeqHandle = new CblFile(ctx, fixedSpec, buf);
+    assertEquals("00", maxSeqHandle.open(CblOpenMode.IO, maxSeqFile.toString(), false));
+    CblCodec.putAlpha(buf, 0, 16, "0200D2C002BETA  ");
+    assertEquals("30", maxSeqHandle.write(16));
+    CblCodec.putAlpha(buf, 0, 16, "0100D9C001ALPHA ");
+    assertEquals("30", maxSeqHandle.rewrite(16));
+    CblCodec.putAlpha(buf, 0, 16, "0100D1C001ALPH3 ");
+    assertEquals("00", maxSeqHandle.rewrite(16));
+    assertEquals("00", maxSeqHandle.close());
+  }
+
+  private interface FrameWriter {
+    void write(DataOutputStream out) throws IOException;
+  }
+
+  private void assertCorruptV2(CblFileSpec spec, String fileName, FrameWriter frameWriter)
+      throws IOException {
+    Path file = tempDir.resolve(fileName);
+    writeV2File(file, spec, frameWriter);
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    byte[] buf = new byte[spec.recordLength()];
+    assertEquals("39", new CblFile(ctx, spec, buf).open(CblOpenMode.INPUT, file.toString(), false));
+    assertEquals("39", new CblFile(ctx, spec, buf).open(CblOpenMode.IO, file.toString(), false));
+  }
+
+  private static void writeV2File(Path path, CblFileSpec spec, FrameWriter frameWriter)
+      throws IOException {
+    try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(path))) {
+      out.writeInt(LocalFileBackend.INDEXED_MAGIC);
+      out.writeInt(LocalFileBackend.INDEXED_FORMAT_VERSION);
+      out.writeInt(spec.recordLength());
+      out.writeBoolean(spec.isVariableLength());
+      out.writeInt(spec.minRecordLength());
+      out.writeInt(spec.maxRecordLength());
+      out.writeInt(spec.primaryKey().byteOffset());
+      out.writeInt(spec.primaryKey().byteLength());
+      out.writeInt(spec.alternateKeys().size());
+      for (CblFileSpec.KeySpec alt : spec.alternateKeys()) {
+        out.writeInt(alt.byteOffset());
+        out.writeInt(alt.byteLength());
+        out.writeBoolean(alt.withDuplicates());
+      }
+      frameWriter.write(out);
+    }
+  }
+
+  private static void writeSnapshotFrame(DataOutputStream out, int id, long[] seqs, byte[] rec)
+      throws IOException {
+    writeSnapshotFrameRaw(out, id, seqs, rec.length, rec);
+  }
+
+  private static void writeSnapshotFrameRaw(
+      DataOutputStream out, int id, long[] seqs, int len, byte[] rec) throws IOException {
+    out.writeByte(1);
+    out.writeInt(id);
+    for (long seq : seqs) {
+      out.writeLong(seq);
+    }
+    out.writeInt(len);
+    out.write(rec);
+  }
+
+  private static void writeInsertFrame(DataOutputStream out, int id, long seq, byte[] rec)
+      throws IOException {
+    writeInsertFrameRaw(out, id, seq, rec.length, rec);
+  }
+
+  private static void writeInsertFrameRaw(
+      DataOutputStream out, int id, long seq, int len, byte[] rec) throws IOException {
+    out.writeByte(2);
+    out.writeInt(id);
+    out.writeLong(seq);
+    out.writeInt(len);
+    out.write(rec);
+  }
+
+  private static void writeRewriteFrame(DataOutputStream out, int id, long seq, byte[] rec)
+      throws IOException {
+    writeRewriteFrameRaw(out, id, seq, rec.length, rec);
+  }
+
+  private static void writeRewriteFrameRaw(
+      DataOutputStream out, int id, long seq, int len, byte[] rec) throws IOException {
+    out.writeByte(3);
+    out.writeInt(id);
+    out.writeLong(seq);
+    out.writeInt(len);
+    out.write(rec);
+  }
+
+  private static void writeDeleteFrame(DataOutputStream out, int id) throws IOException {
+    out.writeByte(4);
+    out.writeInt(id);
+  }
+
+  private static void makeReadOnly(Path path) throws IOException {
+    try {
+      Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("r--r--r--"));
+    } catch (UnsupportedOperationException ignored) {
+      assertTrue(path.toFile().setReadOnly());
+    }
+    Assumptions.assumeFalse(Files.isWritable(path));
+  }
+
+  private static void restoreWritable(Path path) {
+    try {
+      Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-r--r--"));
+    } catch (UnsupportedOperationException | IOException ignored) {
+      path.toFile().setWritable(true, false);
+    }
   }
 }

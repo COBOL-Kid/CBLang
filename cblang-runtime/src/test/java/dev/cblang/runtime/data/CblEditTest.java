@@ -114,4 +114,82 @@ class CblEditTest {
     assertFalse(
         CblEdit.isNumericEditedInRange(null, "ZZZ9", false, BigDecimal.ZERO, BigDecimal.TEN));
   }
+
+  @Test
+  void afterDecimalFloatingInsertionAndRoundTrip() {
+    assertEquals(".$25", CblEdit.formatNumericEdited(new BigDecimal("0.25"), ".$$$", false));
+    assertEquals(".$05", CblEdit.formatNumericEdited(new BigDecimal("0.05"), ".$$$", false));
+    assertEquals(".$25", CblEdit.formatNumericEdited(new BigDecimal("-0.25"), ".$$$", false));
+    assertEquals(".$34", CblEdit.formatNumericEdited(new BigDecimal("12.34"), ".$$$", false));
+    assertEquals("    ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".$$$", false));
+    assertEquals("    ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".$$$", true));
+    assertEquals("    ", CblEdit.formatNumericEdited(new BigDecimal("1.00"), ".$$$", false));
+
+    assertEquals(".$25", CblEdit.formatNumericEdited(new BigDecimal("0.25"), ".$$9", false));
+    assertEquals(".$05", CblEdit.formatNumericEdited(new BigDecimal("0.05"), ".$$9", false));
+    assertEquals(".$00", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".$$9", false));
+    assertEquals("    ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".$$9", true));
+
+    assertEquals(".+25", CblEdit.formatNumericEdited(new BigDecimal("0.25"), ".+++", false));
+    assertEquals(".-25", CblEdit.formatNumericEdited(new BigDecimal("-0.25"), ".+++", false));
+    assertEquals(".+05", CblEdit.formatNumericEdited(new BigDecimal("0.05"), ".+++", false));
+    assertEquals("    ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".+++", false));
+
+    assertEquals(". 25", CblEdit.formatNumericEdited(new BigDecimal("0.25"), ".---", false));
+    assertEquals(".-25", CblEdit.formatNumericEdited(new BigDecimal("-0.25"), ".---", false));
+    assertEquals(". 05", CblEdit.formatNumericEdited(new BigDecimal("0.05"), ".---", false));
+    assertEquals("    ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".---", false));
+
+    assertEquals("$25", CblEdit.formatNumericEdited(new BigDecimal("0.25"), "V$$$", false));
+    assertEquals("$05", CblEdit.formatNumericEdited(new BigDecimal("0.05"), "V$$$", false));
+    assertEquals("   ", CblEdit.formatNumericEdited(BigDecimal.ZERO, "V$$$", false));
+    assertEquals("$25", CblEdit.formatNumericEdited(new BigDecimal("0.25"), "V$$9", false));
+    assertEquals("$00", CblEdit.formatNumericEdited(BigDecimal.ZERO, "V$$9", false));
+    assertEquals("   ", CblEdit.formatNumericEdited(BigDecimal.ZERO, "V$$9", true));
+
+    assertEquals(".$25CR", CblEdit.formatNumericEdited(new BigDecimal("-0.25"), ".$$$CR", false));
+    assertEquals(".$25  ", CblEdit.formatNumericEdited(new BigDecimal("0.25"), ".$$$CR", false));
+    assertEquals("      ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".$$$CR", false));
+    assertEquals("$.25", CblEdit.formatNumericEdited(new BigDecimal("0.25"), "$.$$", false));
+    assertEquals("$.05", CblEdit.formatNumericEdited(new BigDecimal("0.05"), "$.$$", false));
+    assertEquals("    ", CblEdit.formatNumericEdited(BigDecimal.ZERO, "$.$$", false));
+    assertEquals(".0$25", CblEdit.formatNumericEdited(new BigDecimal("0.25"), ".0$$$", false));
+    assertEquals("     ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".0$$$", false));
+
+    assertEquals(new BigDecimal("0.25"), CblEdit.deeditNumeric(".$25", ".$$$"));
+    assertEquals(new BigDecimal("0.05"), CblEdit.deeditNumeric(".$05", ".$$9"));
+    assertEquals(new BigDecimal("-0.25"), CblEdit.deeditNumeric(".-25", ".+++"));
+    assertEquals(new BigDecimal("0.25"), CblEdit.deeditNumeric(". 25", ".---"));
+    assertEquals(new BigDecimal("0.25"), CblEdit.deeditNumeric("$25", "V$$$"));
+    assertEquals(new BigDecimal("-0.25"), CblEdit.deeditNumeric(".$25CR", ".$$$CR"));
+    assertEquals(new BigDecimal("0.25"), CblEdit.deeditNumeric(".0$25", ".0$$$"));
+    assertEquals(BigDecimal.ZERO, CblEdit.deeditNumeric("    ", ".$$$"));
+
+    assertTrue(
+        CblEdit.isNumericEditedInRange(".$25", ".$$$", false, BigDecimal.ZERO, BigDecimal.ONE));
+    assertTrue(
+        CblEdit.isNumericEditedInRange("    ", ".$$$", false, BigDecimal.ZERO, BigDecimal.ONE));
+    assertFalse(
+        CblEdit.isNumericEditedInRange(".$00", ".$$$", false, BigDecimal.ZERO, BigDecimal.ONE));
+    assertTrue(
+        CblEdit.isNumericEditedInRange(".$00", ".$$9", false, BigDecimal.ZERO, BigDecimal.ONE));
+    assertFalse(
+        CblEdit.isNumericEditedInRange("    ", ".$$9", false, BigDecimal.ZERO, BigDecimal.ONE));
+    assertTrue(
+        CblEdit.isNumericEditedInRange("    ", ".$$9", true, BigDecimal.ZERO, BigDecimal.ONE));
+    assertTrue(
+        CblEdit.isNumericEditedInRange("$25", "V$$$", false, BigDecimal.ZERO, BigDecimal.ONE));
+    assertTrue(
+        CblEdit.isNumericEditedInRange(
+            ".-25", ".+++", false, new BigDecimal("-1"), BigDecimal.ZERO));
+    assertTrue(
+        CblEdit.isNumericEditedInRange(". 25", ".---", false, BigDecimal.ZERO, BigDecimal.ONE));
+    assertTrue(
+        CblEdit.isNumericEditedInRange(
+            ".$25CR", ".$$$CR", false, new BigDecimal("-1"), BigDecimal.ZERO));
+    assertTrue(
+        CblEdit.isNumericEditedInRange("$.25", "$.$$", false, BigDecimal.ZERO, BigDecimal.ONE));
+    assertTrue(
+        CblEdit.isNumericEditedInRange(".0$25", ".0$$$", false, BigDecimal.ZERO, BigDecimal.ONE));
+  }
 }

@@ -89,13 +89,23 @@ public final class CblData {
   }
 
   public static int cmpAlphaFigurative(String figPattern, String value) {
-    String fig = repeatToLength(figPattern, Math.max(1, value.length()));
+    int patLen = figPattern == null ? 0 : figPattern.length();
+    String fig = repeatToLength(figPattern, Math.max(Math.max(1, patLen), value.length()));
     return cmpAlpha(fig, value);
   }
 
   public static int cmpAlphaToFigurative(String value, String figPattern) {
-    String fig = repeatToLength(figPattern, Math.max(1, value.length()));
+    int patLen = figPattern == null ? 0 : figPattern.length();
+    String fig = repeatToLength(figPattern, Math.max(Math.max(1, patLen), value.length()));
     return cmpAlpha(value, fig);
+  }
+
+  public static int cmpFigurativeToFigurative(String leftPattern, String rightPattern) {
+    int leftLen = Math.max(1, leftPattern == null ? 0 : leftPattern.length());
+    int rightLen = Math.max(1, rightPattern == null ? 0 : rightPattern.length());
+    // Product width guarantees mismatch detection for any two distinct periodic patterns.
+    int width = Math.multiplyExact(leftLen, rightLen);
+    return cmpAlpha(repeatToLength(leftPattern, width), repeatToLength(rightPattern, width));
   }
 
   public static int cmpDouble(double a, double b) {

@@ -3,6 +3,7 @@ package dev.cblang.runtime.data;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import org.junit.jupiter.api.Test;
@@ -109,5 +110,43 @@ class CblDataTest {
         CblControlFlowSignal.class, CblStopRun.INSTANCE);
     org.junit.jupiter.api.Assertions.assertInstanceOf(
         CblControlFlowSignal.class, CblExitSection.INSTANCE);
+  }
+
+  @Test
+  void figurativeComparisonExpandsPatternAndHandlesFigToFig() {
+    assertTrue(CblData.cmpAlphaFigurative(" A", "") > 0);
+    assertTrue(CblData.cmpAlphaToFigurative("", " A") < 0);
+    assertEquals(CblData.cmpAlphaFigurative(" A", ""), -CblData.cmpAlphaToFigurative("", " A"));
+
+    assertTrue(CblData.cmpAlphaFigurative("AB", "A") > 0);
+    assertEquals(CblData.cmpAlphaFigurative("AB", "A"), -CblData.cmpAlphaToFigurative("A", "AB"));
+
+    assertTrue(CblData.cmpAlphaFigurative("ABA", "AB") > 0);
+    assertEquals(
+        CblData.cmpAlphaFigurative("ABA", "AB"), -CblData.cmpAlphaToFigurative("AB", "ABA"));
+
+    assertEquals(0, CblData.cmpAlphaFigurative("A ", "A"));
+    assertEquals(0, CblData.cmpAlphaToFigurative("A", "A "));
+    assertEquals(0, CblData.cmpAlphaFigurative("  ", ""));
+    assertEquals(0, CblData.cmpAlphaToFigurative("", "  "));
+    assertEquals(0, CblData.cmpAlphaFigurative("AB", "ABABA"));
+    assertTrue(CblData.cmpAlphaFigurative("ABABAB", "ABAB") > 0);
+    assertEquals(0, CblData.cmpAlphaFigurative("", ""));
+    assertEquals(0, CblData.cmpAlphaFigurative(null, ""));
+    assertTrue(CblData.cmpAlphaFigurative(null, "A") < 0);
+    assertEquals(CblData.cmpAlphaFigurative(null, "A"), -CblData.cmpAlphaToFigurative("A", null));
+
+    assertEquals(0, CblData.cmpFigurativeToFigurative("0", "00"));
+    assertEquals(0, CblData.cmpFigurativeToFigurative(" ", "  "));
+    assertTrue(CblData.cmpFigurativeToFigurative(" ", " A") < 0);
+    assertEquals(
+        CblData.cmpFigurativeToFigurative(" ", " A"),
+        -CblData.cmpFigurativeToFigurative(" A", " "));
+    assertEquals('B' - 'A', CblData.cmpFigurativeToFigurative("AB", "ABA"));
+    assertEquals(0, CblData.cmpFigurativeToFigurative("AB", "ABAB"));
+    assertEquals(0, CblData.cmpFigurativeToFigurative("\"", "\"\"\""));
+    assertTrue(CblData.cmpFigurativeToFigurative("", " A") < 0);
+    assertEquals(0, CblData.cmpFigurativeToFigurative("", null));
+    assertTrue(CblData.cmpFigurativeToFigurative("\u0000", "\u00ff\u00ff") < 0);
   }
 }

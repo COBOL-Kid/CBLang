@@ -202,7 +202,18 @@ public final class CblEdit {
         }
       } else {
         // After decimal point
-        if (s == '9' || s == 'Z' || s == '*' || (pm.floatingChar != 0 && s == pm.floatingChar)) {
+        if (pm.floatingChar != 0 && s == pm.floatingChar && !seenFirstFloat) {
+          seenFirstFloat = true;
+          lastFloatPos = outIdx;
+          out[outIdx++] = ' ';
+        } else if (s == '9'
+            || s == 'Z'
+            || s == '*'
+            || (pm.floatingChar != 0 && s == pm.floatingChar)) {
+          if (pm.floatingChar != 0 && !floatPlaced && lastFloatPos >= 0) {
+            out[lastFloatPos] = floatSym;
+            floatPlaced = true;
+          }
           out[outIdx++] = unscaled.charAt(digitIdx++);
         } else if (s == '+') {
           out[outIdx++] = neg ? '-' : '+';

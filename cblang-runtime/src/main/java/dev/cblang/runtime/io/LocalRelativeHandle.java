@@ -29,7 +29,15 @@ final class LocalRelativeHandle implements CblFileHandle {
   }
 
   private long slotOffset(long slot) {
-    return LocalFileBackend.RELATIVE_HEADER_BYTES + (slot - 1L) * slotStride;
+    if (slot <= 0L) {
+      throw new ArithmeticException("Relative slot must be positive: " + slot);
+    }
+    long offset =
+        Math.addExact(
+            LocalFileBackend.RELATIVE_HEADER_BYTES, Math.multiplyExact(slot - 1L, slotStride));
+    // Ensure the slot's end offset does not overflow Long.MAX_VALUE / RandomAccessFile.length().
+    Math.addExact(offset, slotStride);
+    return offset;
   }
 
   private long slotCount() throws IOException {
@@ -155,12 +163,16 @@ final class LocalRelativeHandle implements CblFileHandle {
     pendingStartSlot = -1L;
     lastReadSlot = -1L;
     try {
+      slotOffset(relKey);
       if (!isSlotOccupied(relKey)) {
         atEof = true;
         return "23";
       }
       atEof = false;
       return loadSlot(relKey, buf);
+    } catch (ArithmeticException e) {
+      atEof = true;
+      return "23";
     } catch (IOException e) {
       return "30";
     }
@@ -176,10 +188,13 @@ final class LocalRelativeHandle implements CblFileHandle {
     }
     lastReadSlot = -1L;
     try {
-      long slot = nextWriteSlot++;
+      long slot = nextWriteSlot;
       storeSlot(slot, buf, writeLen);
+      nextWriteSlot = slot + 1L;
       lastRelativeKey = slot;
       return "00";
+    } catch (ArithmeticException e) {
+      return "24";
     } catch (IOException e) {
       return "30";
     }
@@ -190,7 +205,9 @@ final class LocalRelativeHandle implements CblFileHandle {
     if (mode != CblOpenMode.OUTPUT && mode != CblOpenMode.IO) {
       return "48";
     }
-    if (relKey <= 0L) {
+    try {
+      slotOffset(relKey);
+    } catch (ArithmeticException e) {
       return "24";
     }
     if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
@@ -204,6 +221,8 @@ final class LocalRelativeHandle implements CblFileHandle {
       storeSlot(relKey, buf, writeLen);
       lastRelativeKey = relKey;
       return "00";
+    } catch (ArithmeticException e) {
+      return "24";
     } catch (IOException e) {
       return "30";
     }
@@ -211,7 +230,8 @@ final class LocalRelativeHandle implements CblFileHandle {
 
   @Override
   public String rewrite(byte[] buf) {
-    return rewrite(buf, slotRecLen);
+    return rewrite(
+        buf, spec.isVariableLength() && lastReadLength >= 0 ? lastReadLength : slotRecLen);
   }
 
   @Override
@@ -244,11 +264,14 @@ final class LocalRelativeHandle implements CblFileHandle {
     }
     lastReadSlot = -1L;
     try {
+      slotOffset(relKey);
       if (!isSlotOccupied(relKey)) {
         return "23";
       }
       storeSlot(relKey, buf, writeLen);
       return "00";
+    } catch (ArithmeticException e) {
+      return "23";
     } catch (IOException e) {
       return "30";
     }
@@ -279,12 +302,15 @@ final class LocalRelativeHandle implements CblFileHandle {
     }
     lastReadSlot = -1L;
     try {
+      slotOffset(relKey);
       if (!isSlotOccupied(relKey)) {
         return "23";
       }
       raf.seek(slotOffset(relKey));
       raf.writeByte(0);
       return "00";
+    } catch (ArithmeticException e) {
+      return "23";
     } catch (IOException e) {
       return "30";
     }

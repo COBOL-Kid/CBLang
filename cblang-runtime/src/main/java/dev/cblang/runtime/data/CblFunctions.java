@@ -149,8 +149,12 @@ public final class CblFunctions {
         offMins);
   }
 
+  public static BigDecimal integerDec(BigDecimal value) {
+    return value.setScale(0, RoundingMode.FLOOR);
+  }
+
   public static long integer(BigDecimal v) {
-    return v.setScale(0, RoundingMode.FLOOR).longValueExact();
+    return integerDec(v).longValueExact();
   }
 
   public static long integer(double v) {
