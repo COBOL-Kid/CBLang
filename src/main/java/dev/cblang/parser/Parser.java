@@ -339,15 +339,11 @@ public final class Parser {
       if (at(TokenType.PROGRAM_ID)) {
         parseProgramIdClause();
       } else if (isIdMetadataParagraphStart()) {
-        checkAreaA(peek());
+        Token paraTok = peek();
+        checkAreaA(paraTok);
         advance(); // paragraph name
-        match(TokenType.PERIOD);
-        while (!at(TokenType.EOF)
-            && !isDivisionStart()
-            && !at(TokenType.PROGRAM_ID)
-            && !isEndProgramStart()
-            && !(isIdMetadataParagraphStart() && startsNewLine(pos))) {
-          advance();
+        if (!match(TokenType.PERIOD)) {
+          diagnostics.error(peek().span(), "Expected '.' after '" + paraTok.lexeme() + "'");
         }
       } else {
         diagnostics.error(

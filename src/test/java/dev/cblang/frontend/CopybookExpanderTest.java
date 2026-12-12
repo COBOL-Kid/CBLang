@@ -486,4 +486,550 @@ class CopybookExpanderTest {
     SemanticAnalyzer.analyze(ast, diag);
     assertFalse(diag.hasErrors(), () -> "Unexpected semantic errors: " + diag.all());
   }
+
+  @Test
+  void contextualPseudoDelimitersHandleRelationalAdjacencyMultiEqualsAndUnterminatedErrors()
+      throws Exception {
+    Path incDir = Files.createDirectories(tempDir.resolve("pseudo-inc"));
+    writeFile(incDir.resolve("P.cpy"), "01 WS-A PIC 9.\n");
+
+    String cobol =
+        """
+               IDENTIFICATION DIVISION.
+               PROGRAM-ID. PSEUDO-ADJ.
+               DATA DIVISION.
+               WORKING-STORAGE SECTION.
+               01 A PIC 9 VALUE 1.
+               01 B PIC 9 VALUE 2.
+               01 C PIC 9 VALUE 2.
+               01 X PIC 9 VALUE 3.
+               01 Y PIC 9 VALUE 3.
+               PROCEDURE DIVISION.
+                   REPLACE ==A== BY ==<====B== BY ==C==.
+                   IF 1 A 2 AND B = C
+                       DISPLAY "ADJ1"
+                   END-IF.
+                   REPLACE OFF.
+                   REPLACE ==X== BY =======B== BY ==Y==.
+                   IF 9 X B
+                       DISPLAY Y
+                   END-IF.
+                   REPLACE OFF.
+                   REPLACE ==:LT:== BY ==<==
+                           ==:LE:== BY ==<===
+                           ==:GT:== BY ==>==
+                           ==:GE:== BY ==>===
+                           ==:EQ:== BY =====.
+                   IF 1 :LT: 2 AND 2 :LE: 2 AND 4 :GT: 3 AND 3 :GE: 3
+                           AND 4 :EQ: 4
+                       DISPLAY "REL-OK"
+                   END-IF.
+                   REPLACE OFF.
+                   REPLACE ==P== BY ==A=====B== BY ==Q==.
+                   IF P 1 AND B = 2
+                       DISPLAY "MULTI-EQ"
+                   END-IF.
+                   REPLACE OFF.
+                   REPLACE ==<=== BY ==LE-OP==.
+                   IF 1 <= 2
+                       DISPLAY "LE-MATCH"
+                   END-IF.
+                   REPLACE OFF.
+                   STOP RUN.
+        """;
+
+    DiagnosticBag diag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand("pseudo_adj.cbl", cobol, SourceFormat.FIXED, null, null, diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+    String text = expanded.text();
+    assertTrue(text.contains("IF 1 < 2 AND C = C"), text);
+    assertTrue(text.contains("IF 9 = Y"), text);
+    assertTrue(
+        text.contains(
+                "IF 1 < 2 AND 2 <= 2 AND 4 > 3 AND 3 >= 3\n                           AND 4 = 4")
+            || text.contains("IF 1 < 2 AND 2 <= 2 AND 4 > 3 AND 3 >= 3")
+                && text.contains("AND 4 = 4"),
+        text);
+    assertTrue(text.contains("IF A= 1 AND Q = 2"), text);
+    assertTrue(text.contains("IF 1 LE-OP 2"), text);
+
+    // Odd-parity unmatched =====B== reports clean REPLACE error without crashing.
+    DiagnosticBag oddErrBag = new DiagnosticBag();
+    CopybookExpander.expand(
+        "odd_err.cbl", "REPLACE ==X== BY =====B==.\n", SourceFormat.FREE, null, null, oddErrBag);
+    assertTrue(oddErrBag.hasErrors());
+    assertTrue(
+        oddErrBag.errors().stream()
+            .anyMatch(d -> d.message().contains("REPLACE statement requires '==pseudo-text=='")),
+        () -> "Got: " + oddErrBag.errors());
+
+    // Unterminated == in both REPLACE and COPY ... REPLACING reports clean pseudo-text error.
+    DiagnosticBag repUntermBag = new DiagnosticBag();
+    CopybookExpander.expand(
+        "unterm.cbl",
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNTERM.
+        PROCEDURE DIVISION.
+            REPLACE ==ABC
+        """,
+        SourceFormat.FIXED,
+        null,
+        null,
+        repUntermBag);
+    assertTrue(
+        repUntermBag.errors().stream()
+            .anyMatch(d -> d.message().contains("Unterminated pseudo-text delimiter '=='")),
+        () -> "Got: " + repUntermBag.errors());
+    assertFalse(
+        repUntermBag.errors().stream()
+            .anyMatch(d -> d.message().contains("Invalid indicator character")),
+        () -> "Unexpected indicator error: " + repUntermBag.errors());
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+    DiagnosticBag copyUntermBag = new DiagnosticBag();
+    CopybookExpander.expand(
+        "copy_unterm.cbl",
+        "COPY P REPLACING ==ABC\n",
+        SourceFormat.FREE,
+        null,
+        resolver,
+        copyUntermBag);
+    assertTrue(
+        copyUntermBag.errors().stream()
+            .anyMatch(d -> d.message().contains("Unterminated pseudo-text delimiter '=='")),
+        () -> "Got: " + copyUntermBag.errors());
+  }
+
+  @Test
+  void unsignedNumericRulesPreserveUnarySignedLiteralsAndSpacedSignRules() throws Exception {
+    Path incDir = Files.createDirectories(tempDir.resolve("num-inc"));
+    writeFile(
+        incDir.resolve("NUM.cpy"),
+        """
+        01 U-NEG PIC S9(3) VALUE -1.
+        01 U-POS PIC S9(3) VALUE +1.
+        COMPUTE R = (-1).
+        ADD 10 -1 TO R.
+        COMPUTE R = FUNCTION MAX(-5 -1).
+        COMPUTE R = A+-1.
+        COMPUTE R = 2**-1.
+        COMPUTE R = A -1.
+        COMPUTE R = (A)-1.
+        COMPUTE R = A - 1.
+        COMPUTE R = 1 - 1.
+        """);
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+
+    // 1. Unsigned numeric rule: must NOT touch contiguous unary -1/+1, MUST replace binary/spaced
+    // 1.
+    DiagnosticBag unsignedBag = new DiagnosticBag();
+    PreprocessedSource unsignedOut =
+        CopybookExpander.expand(
+            "u.cbl",
+            "COPY NUM REPLACING ==1== BY ==-5==.\n",
+            SourceFormat.FREE,
+            null,
+            resolver,
+            unsignedBag);
+    assertFalse(unsignedBag.hasErrors(), () -> "Errors: " + unsignedBag.all());
+    String uText = unsignedOut.text();
+    assertTrue(uText.contains("VALUE -1."), uText);
+    assertTrue(uText.contains("VALUE +1."), uText);
+    assertTrue(uText.contains("COMPUTE R = (-1)."), uText);
+    assertTrue(uText.contains("ADD 10 -1 TO R."), uText);
+    assertTrue(uText.contains("FUNCTION MAX(-5 -1)."), uText);
+    assertTrue(uText.contains("COMPUTE R = A+-1."), uText);
+    assertTrue(uText.contains("COMPUTE R = 2**-1."), uText);
+    assertTrue(uText.contains("COMPUTE R = A -1."), uText);
+    assertTrue(uText.contains("COMPUTE R = (A)--5."), uText);
+    assertTrue(uText.contains("COMPUTE R = A - -5."), uText);
+    assertTrue(uText.contains("COMPUTE R = -5 - -5."), uText);
+
+    // 2. Spaced sign + number rule: must NOT match contiguous unary -1, MUST match spaced/binary.
+    DiagnosticBag spacedBag = new DiagnosticBag();
+    PreprocessedSource spacedOut =
+        CopybookExpander.expand(
+            "sp.cbl",
+            """
+            REPLACE == - 1 == BY == - 9 ==.
+            MOVE -1 TO X.
+            COMPUTE R = (-1).
+            COMPUTE R = A -1.
+            COMPUTE R = A - 1.
+            COMPUTE R = (A)-1.
+            """,
+            SourceFormat.FREE,
+            null,
+            null,
+            spacedBag);
+    assertFalse(spacedBag.hasErrors(), () -> "Errors: " + spacedBag.all());
+    String spText = spacedOut.text();
+    assertTrue(spText.contains("MOVE -1 TO X."), spText);
+    assertTrue(spText.contains("COMPUTE R = (-1)."), spText);
+    assertTrue(spText.contains("COMPUTE R = A -1."), spText);
+    assertTrue(spText.contains("COMPUTE R = A - 9."), spText);
+    assertTrue(spText.contains("COMPUTE R = (A)- 9."), spText);
+
+    // 3. Contiguous signed literal rule: matches unary -1, does NOT match binary (A)-1 or A - 1.
+    DiagnosticBag signedBag = new DiagnosticBag();
+    PreprocessedSource signedOut =
+        CopybookExpander.expand(
+            "sig.cbl",
+            "COPY NUM REPLACING -1 BY 5.\n",
+            SourceFormat.FREE,
+            null,
+            resolver,
+            signedBag);
+    assertFalse(signedBag.hasErrors(), () -> "Errors: " + signedBag.all());
+    String sigText = signedOut.text();
+    assertTrue(sigText.contains("VALUE 5."), sigText);
+    assertTrue(sigText.contains("COMPUTE R = (5)."), sigText);
+    assertTrue(sigText.contains("ADD 10 5 TO R."), sigText);
+    assertTrue(sigText.contains("FUNCTION MAX(-5 5)."), sigText);
+    assertTrue(sigText.contains("COMPUTE R = A+5."), sigText);
+    assertTrue(sigText.contains("COMPUTE R = 2**5."), sigText);
+    assertTrue(sigText.contains("COMPUTE R = A 5."), sigText);
+    assertTrue(sigText.contains("COMPUTE R = (A)-1."), sigText);
+    assertTrue(sigText.contains("COMPUTE R = A - 1."), sigText);
+
+    // 4. Non-numeric identifier rule keeps unary '-' glued cleanly without inserting a space.
+    DiagnosticBag identBag = new DiagnosticBag();
+    PreprocessedSource identOut =
+        CopybookExpander.expand(
+            "id_neg.cbl",
+            """
+            REPLACE ==WSX== BY ==WSY==.
+            COMPUTE R = -WSX.
+            """,
+            SourceFormat.FREE,
+            null,
+            null,
+            identBag);
+    assertFalse(identBag.hasErrors(), () -> "Errors: " + identBag.all());
+    assertTrue(identOut.text().contains("COMPUTE R = -WSY."), identOut.text());
+    assertFalse(identOut.text().contains("- WSY"), identOut.text());
+  }
+
+  @Test
+  void preservesNestedReplaceFixedAreaProvenanceTrailingSeparatorsAndRescansSingleWord()
+      throws Exception {
+    Path incDir = Files.createDirectories(tempDir.resolve("m2-inc"));
+    writeFile(
+        incDir.resolve("INNER_REP.cpy"),
+        String.join(
+            "\n",
+            "000100     REPLACE ==INNER-X== BY ==OUTER-X==.",
+            "000200     DISPLAY INNER-X.",
+            "000300     REPLACE OFF.",
+            "000400     DISPLAY INNER-X."));
+    writeFile(
+        incDir.resolve("CALC.cpy"),
+        String.join(
+            "\n",
+            "000100     COMPUTE WS-RES = :TAG:-B.",
+            "000200     COMPUTE WS-NEG-RES = :NEG:X."));
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+
+    // Nested REPLACE header preserved + singleWordResult re-scanned + trailing ,/; spacing + Area B
+    // warning.
+    String cobol =
+        String.join(
+            "\n",
+            "000100 IDENTIFICATION DIVISION.",
+            "000200 PROGRAM-ID. M2-PROVENANCE.",
+            "000300 DATA DIVISION.",
+            "000400 WORKING-STORAGE SECTION.",
+            "000500 01 WS-A       PIC S9(4) VALUE 10.",
+            "000600 01 WS-C       PIC S9(4) VALUE 30.",
+            "000700 01 WSY        PIC S9(4) VALUE 5.",
+            "000800 01 WS-RES     PIC S9(4) VALUE 0.",
+            "000900 01 WS-NEG-RES PIC S9(4) VALUE 0.",
+            "001000 01 OUTER-X    PIC X(5) VALUE \"OUTER\".",
+            "001100 01 INNER-X    PIC X(5) VALUE \"INNER\".",
+            "001200 01 ALT-X      PIC X(5) VALUE \"ALT  \".",
+            "001300 PROCEDURE DIVISION.",
+            "001400     COPY INNER_REP REPLACING ==OUTER-X== BY ==ALT-X==.",
+            "001500     REPLACE ==WS-B== BY ==WS-C== ==WSX== BY ==WSY==.",
+            "001600     COPY CALC REPLACING",
+            "001700         ==:TAG:-== BY ==WS-A + WS-==",
+            "001800         LEADING ==:NEG:== BY ==-WS==.",
+            "001900     REPLACE OFF.",
+            "002000     REPLACE ==TAGC== BY ==WS-RES, ==",
+            "002100             ==TAGS== BY ==WS-NEG-RES; ==.",
+            "002200     DISPLAY TAGC.",
+            "002300     DISPLAY TAGS.",
+            "002400     DISPLAY TAGC, WS-A.",
+            "002500     IF (TAGC) = (TAGS) CONTINUE END-IF.",
+            "002600     REPLACE OFF.",
+            "002700     REPLACE ==MULTI-LINE== BY ==DISPLAY \"L1\"",
+            "002800     DISPLAY \"L2\"==.",
+            "002900     MULTI-LINE.",
+            "003000     REPLACE OFF.",
+            "003100     REPLACE ==BAD-AREA== BY ==DISPLAY \"WARN-AREA-OK\"==.",
+            "003200 BAD-AREA.",
+            "003300     REPLACE OFF.",
+            "003400     STOP RUN.");
+
+    DiagnosticBag diag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand("prov.cbl", cobol, SourceFormat.FIXED, null, resolver, diag);
+    assertFalse(diag.hasErrors(), () -> "Expand errors: " + diag.all());
+    String text = expanded.text();
+    assertTrue(text.contains("DISPLAY OUTER-X."), text);
+    assertTrue(text.contains("COMPUTE WS-RES = WS-A + WS-C."), text);
+    assertTrue(text.contains("COMPUTE WS-NEG-RES = -WSY."), text);
+    assertTrue(text.contains("DISPLAY WS-RES, ."), text);
+    assertTrue(text.contains("DISPLAY WS-NEG-RES; ."), text);
+    assertTrue(text.contains("DISPLAY WS-RES, , WS-A."), text);
+    assertTrue(text.contains("IF (WS-RES, ) = (WS-NEG-RES; )"), text);
+
+    int l2Idx = text.indexOf("DISPLAY \"L2\"");
+    assertTrue(l2Idx >= 0, text);
+    assertFalse(expanded.isFreeFormatAt(l2Idx));
+    assertEquals(12, expanded.columnAt(l2Idx));
+
+    int badDispIdx = text.indexOf("DISPLAY \"WARN-AREA-OK\"");
+    assertTrue(badDispIdx >= 0, text);
+    assertFalse(expanded.isFreeFormatAt(badDispIdx), "Fixed replacement must remain fixed format");
+    assertEquals(new SourcePosition("prov.cbl", 32, 8), expanded.positionAt(badDispIdx));
+
+    List<Token> tokens = Lexer.tokenize(expanded, diag);
+    var ast = Parser.parse(tokens, diag);
+    SemanticAnalyzer.analyze(ast, diag);
+    assertFalse(diag.hasErrors(), () -> "Parse/semantic errors: " + diag.all());
+    assertEquals(1, diag.warnings().size(), () -> "Warnings: " + diag.warnings());
+    assertEquals(new SourcePosition("prov.cbl", 32, 8), diag.warnings().get(0).position());
+  }
+
+  @Test
+  void expandsCopyAndReplaceInsideIdDivisionCommentParagraphsWithStrayPseudoAndQuotes()
+      throws Exception {
+    Path incDir = Files.createDirectories(tempDir.resolve("id-inc"));
+    writeFile(
+        incDir.resolve("IDAUTH.cpy"), "000100     REPLACE ==AUTH-TAG== BY ==\"AUTH-OK\"==.\n");
+    writeFile(
+        incDir.resolve("IDCOPY.cpy"),
+        String.join(
+            "\n",
+            "000100 REMARKS. Copied remark ' $ 2026- ==",
+            "000200     continued remark ' $ 2026- ==."));
+    writeFile(incDir.resolve("IDAFTER.cpy"), "000100 01 WS-FROM-ID PIC X(7) VALUE \"ID-COPY\".\n");
+
+    String cobol =
+        String.join(
+            "\n",
+            "000100 IDENTIFICATION DIVISION.",
+            "000200 PROGRAM-ID. SECURITY.",
+            "000300 AUTHOR. Alice's $100 2026- == comment",
+            "000400     continued author Area B ' $ 2026- ==.",
+            "000500     COPY IDAUTH.",
+            "000600 INSTALLATION. Lab 'A' $50",
+            "000700     2026- == still installation.",
+            "000800 DATE-WRITTEN. 2026-12-12 ' $ ==.",
+            "000900 DATE-COMPILED. Today ' $ 2026- ==.",
+            "001000 SECURITY. Restricted's $0 2026- ==",
+            "001100     COPY IDCOPY.",
+            "001200     REPLACE ALSO ==ID-TAG== BY ==\"ID-OK\"==.",
+            "001300 DATA DIVISION.",
+            "001400 WORKING-STORAGE SECTION.",
+            "001500 COPY IDAFTER.",
+            "001600 PROCEDURE DIVISION.",
+            "001700     DISPLAY WS-FROM-ID \"|\" ID-TAG \"|\" AUTH-TAG.",
+            "001800     STOP RUN.");
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+    DiagnosticBag diag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand("id_sec.cbl", cobol, SourceFormat.FIXED, null, resolver, diag);
+    assertFalse(diag.hasErrors(), () -> "Expand errors: " + diag.all());
+    assertTrue(expanded.text().contains("REMARKS. Copied remark"), expanded.text());
+    assertTrue(expanded.text().contains("01 WS-FROM-ID PIC X(7)"), expanded.text());
+    assertTrue(expanded.text().contains("\"ID-OK\" \"|\" \"AUTH-OK\""), expanded.text());
+
+    List<Token> tokens = Lexer.tokenize(expanded, diag);
+    var ast = Parser.parse(tokens, diag);
+    SemanticAnalyzer.analyze(ast, diag);
+    assertFalse(diag.hasErrors(), () -> "Parse/semantic errors: " + diag.all());
+    assertFalse(diag.hasWarnings(), () -> "Unexpected warnings: " + diag.warnings());
+    assertEquals("SECURITY", ast.programId());
+  }
+
+  @Test
+  void degluesLeftBoundaryReplacementsWithoutSpacesWhilePreservingUnaryMinusAndEmptyDeletes()
+      throws Exception {
+    Path incDir = Files.createDirectories(tempDir.resolve("left-glue-inc"));
+    writeFile(
+        incDir.resolve("LEFT_GLUE.cpy"),
+        """
+        01 X.TAG WS-NEXT PIC 9 VALUE 1.
+        01 WSX PIC S9 VALUE 2.
+        01 WS-CPY-R PIC S9 VALUE 0.
+        IF A=B AND A<=B
+            DISPLAY "A"
+        END-IF.
+        MOVE -WSX TO WS-CPY-R.
+        """);
+
+    String replaceCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LEFT-GLUE-REP.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        REPLACE ==TAG== BY ==01==.
+        01 A PIC 9 VALUE 1.TAG B PIC 9 VALUE 2.
+        REPLACE OFF.
+        01 X PIC 9 VALUE 0.
+        01 C PIC 9 VALUE 3.
+        01 WSX PIC S9 VALUE 4.
+        01 WSY PIC S9 VALUE 5.
+        01 R PIC S9 VALUE 0.
+        PROCEDURE DIVISION.
+            REPLACE ===== BY ==EQUAL TO==.
+            IF A=B
+                DISPLAY "EQ-OK"
+            END-IF.
+            REPLACE OFF.
+            REPLACE ==<=== BY ==LE-OP==.
+            IF A<=B
+                DISPLAY "LE-OK"
+            END-IF.
+            REPLACE OFF.
+            REPLACE ==<== BY ==LT==.
+            IF A<B
+                DISPLAY "LT-OK"
+            END-IF.
+            REPLACE OFF.
+            REPLACE ===== BY =="X"==.
+            DISPLAY "A"=B.
+            REPLACE OFF.
+            REPLACE ==WSX== BY ==WSY==.
+            COMPUTE R = -WSX.
+            REPLACE OFF.
+            STOP RUN.
+        """;
+
+    DiagnosticBag repDiag = new DiagnosticBag();
+    PreprocessedSource repExpanded =
+        CopybookExpander.expand(
+            "rep_glue.cbl", replaceCobol, SourceFormat.FREE, null, null, repDiag);
+    assertFalse(repDiag.hasErrors(), () -> "Unexpected errors: " + repDiag.all());
+    String repText = repExpanded.text();
+    assertTrue(repText.contains("01 A PIC 9 VALUE 1. 01 B PIC 9 VALUE 2."), repText);
+    assertTrue(repText.contains("IF A EQUAL TO B"), repText);
+    assertTrue(repText.contains("IF A LE-OP B"), repText);
+    assertTrue(repText.contains("IF A LT B"), repText);
+    assertTrue(repText.contains("DISPLAY \"A\" \"X\" B."), repText);
+    assertTrue(repText.contains("COMPUTE R = -WSY."), repText);
+    assertFalse(repText.contains("- WSY"), repText);
+
+    // Verify full compile-safe program parses cleanly.
+    String validCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LEFT-GLUE-VALID.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        REPLACE ==TAG== BY ==01==.
+        01 A PIC 9 VALUE 1.TAG B PIC 9 VALUE 1.
+        REPLACE OFF.
+        01 WSY PIC S9 VALUE 5.
+        01 R PIC S9 VALUE 0.
+        PROCEDURE DIVISION.
+            REPLACE ===== BY ==EQUAL TO==.
+            IF A=B
+                DISPLAY "EQ-OK"
+            END-IF.
+            REPLACE OFF.
+            REPLACE ==WSX== BY ==WSY==.
+            COMPUTE R = -WSX.
+            REPLACE OFF.
+            STOP RUN.
+        """;
+    DiagnosticBag validDiag = new DiagnosticBag();
+    PreprocessedSource validExpanded =
+        CopybookExpander.expand(
+            "valid_glue.cbl", validCobol, SourceFormat.FREE, null, null, validDiag);
+    var validTokens = Lexer.tokenize(validExpanded, validDiag);
+    var validAst = Parser.parse(validTokens, validDiag);
+    SemanticAnalyzer.analyze(validAst, validDiag);
+    assertFalse(validDiag.hasErrors(), () -> "Unexpected compile errors: " + validDiag.all());
+
+    // Direct COPY ... REPLACING and empty replacement checks (including MOVE 1 TO X.TAG -> X. 5).
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+    String copyMain =
+        """
+        COPY LEFT_GLUE REPLACING
+            ==TAG== BY ==5==
+            ===== BY ==EQUAL TO==
+            ==<=== BY ==LE-OP==
+            ==WSX== BY ==WSY==.
+        """;
+    DiagnosticBag copyDiag = new DiagnosticBag();
+    PreprocessedSource copyExpanded =
+        CopybookExpander.expand(
+            "copy_glue.cbl", copyMain, SourceFormat.FREE, null, resolver, copyDiag);
+    assertFalse(copyDiag.hasErrors(), () -> "Unexpected errors: " + copyDiag.all());
+    String copyText = copyExpanded.text();
+    assertTrue(copyText.contains("01 X. 5 WS-NEXT"), copyText);
+    assertTrue(copyText.contains("IF A EQUAL TO B AND A LE-OP B"), copyText);
+    assertTrue(copyText.contains("MOVE -WSY TO WS-CPY-R."), copyText);
+    assertFalse(copyText.contains("- WSY"), copyText);
+
+    // Check MOVE 1 TO X.TAG -> MOVE 1 TO X. 5 and DISPLAY "A"=B. -> DISPLAY "A" "X" B. in COPY
+    // REPLACING, plus empty replacement ==== without extra space.
+    writeFile(
+        incDir.resolve("STMT_GLUE.cpy"),
+        """
+        MOVE 1 TO X.TAG
+        DISPLAY "A"=B.
+        IF A<C
+            CONTINUE
+        END-IF.
+        """);
+    DiagnosticBag stmtDiag = new DiagnosticBag();
+    PreprocessedSource stmtExpanded =
+        CopybookExpander.expand(
+            "stmt_glue.cbl",
+            """
+            COPY STMT_GLUE REPLACING
+                ==TAG== BY ==5==
+                ===== BY =="X"==
+                ==C== BY ====.
+            REPLACE ==TAG== BY ==5==.
+            MOVE 1 TO X.TAG
+            REPLACE OFF.
+            REPLACE ==<== BY ==LT== ==B== BY ==== ==C== BY ==D==.
+            IF A<B
+                CONTINUE
+            END-IF.
+            REPLACE ===== BY ==== ==C== BY ==D==.
+            IF A=C
+                CONTINUE
+            END-IF.
+            REPLACE ===== BY ====.
+            DISPLAY "A"=.
+            """,
+            SourceFormat.FREE,
+            null,
+            resolver,
+            stmtDiag);
+    assertFalse(stmtDiag.hasErrors(), () -> "Unexpected errors: " + stmtDiag.all());
+    String stmtText = stmtExpanded.text();
+    assertTrue(stmtText.contains("MOVE 1 TO X. 5"), stmtText);
+    assertTrue(stmtText.contains("DISPLAY \"A\" \"X\" B."), stmtText);
+    assertTrue(stmtText.contains("IF A LT\n"), stmtText);
+    assertTrue(stmtText.contains("IF A D\n"), stmtText);
+    assertTrue(stmtText.contains("DISPLAY \"A\"."), stmtText);
+  }
 }

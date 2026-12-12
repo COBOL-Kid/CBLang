@@ -151,6 +151,19 @@ public final class Lexer {
     AFTER_PIC_IS
   }
 
+  private enum IdDivState {
+    NONE,
+    IN_ID_DIV,
+    SAW_PROGRAM_ID,
+    SAW_PROGRAM_ID_NAME
+  }
+
+  private enum FixedContResult {
+    STOPPED,
+    FREE_LINE_START,
+    FREE_MID_LINE
+  }
+
   private final PreprocessedSource source;
   private final DiagnosticBag diagnostics;
   private final int length;
@@ -158,7 +171,7 @@ public final class Lexer {
   private int pos;
   private PicState picState = PicState.NONE;
   private boolean pendingComma = false;
-  private boolean inIdentificationDivision = false;
+  private IdDivState idDivState = IdDivState.NONE;
 
   private Lexer(PreprocessedSource source, DiagnosticBag diagnostics) {
     this.source = source;
@@ -227,31 +240,56 @@ public final class Lexer {
     }
     String upper = raw.toUpperCase(Locale.ROOT);
     TokenType type = KEYWORDS.getOrDefault(upper, TokenType.IDENT);
-    if (type == TokenType.IDENTIFICATION) {
-      inIdentificationDivision = true;
-    } else if (type == TokenType.ENVIRONMENT
-        || type == TokenType.DATA
-        || type == TokenType.PROCEDURE) {
-      inIdentificationDivision = false;
+    Token prev = tokens.isEmpty() ? null : tokens.get(tokens.size() - 1);
+    boolean checkCommentEntry = false;
+    if (type == TokenType.DIVISION && prev != null) {
+      if (prev.type() == TokenType.IDENTIFICATION
+          || (prev.type() == TokenType.IDENT && prev.lexeme().equalsIgnoreCase("ID"))) {
+        idDivState = IdDivState.IN_ID_DIV;
+      } else if (prev.type() == TokenType.ENVIRONMENT
+          || prev.type() == TokenType.DATA
+          || prev.type() == TokenType.PROCEDURE) {
+        idDivState = IdDivState.NONE;
+      } else if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+        idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
+      }
+    } else if (type == TokenType.IDENT
+        && upper.equals("PROGRAM")
+        && prev != null
+        && prev.type() == TokenType.IDENT
+        && prev.lexeme().equalsIgnoreCase("END")) {
+      idDivState = IdDivState.NONE;
+    } else if (type == TokenType.PROGRAM_ID) {
+      if (idDivState == IdDivState.IN_ID_DIV || idDivState == IdDivState.SAW_PROGRAM_ID_NAME) {
+        idDivState = IdDivState.SAW_PROGRAM_ID;
+      }
+    } else if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+      idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
+    } else if (idDivState == IdDivState.IN_ID_DIV
+        && type == TokenType.IDENT
+        && isIdMetadataParagraphName(upper)) {
+      checkCommentEntry = true;
     }
+
     emit(type, raw, start, pos);
     if (type == TokenType.PIC || type == TokenType.PICTURE) {
       picState = PicState.AFTER_PIC;
-    } else if (inIdentificationDivision
-        && type == TokenType.IDENT
-        && (upper.equals("AUTHOR")
-            || upper.equals("INSTALLATION")
-            || upper.equals("DATE-WRITTEN")
-            || upper.equals("DATE-COMPILED")
-            || upper.equals("SECURITY")
-            || upper.equals("REMARKS"))
-        && !eof()
-        && peek() == '.') {
-      int dotStart = pos;
-      pos++;
-      emit(TokenType.PERIOD, ".", dotStart, pos);
-      while (!eof() && peek() != '\n' && peek() != '\r') {
-        pos++;
+    } else if (checkCommentEntry) {
+      boolean isFree = source.isFreeFormatAt(start);
+      int dotPos = findHorizontalPeriodAfter(pos, isFree);
+      if (dotPos >= 0) {
+        if (isFree) {
+          pos = dotPos + 1;
+          emit(TokenType.PERIOD, ".", dotPos, pos);
+          skipFreeIdCommentEntry();
+        } else {
+          int col = source.columnAt(start);
+          if (col >= SourcePreprocessor.AREA_A_START && col <= SourcePreprocessor.AREA_A_END) {
+            pos = dotPos + 1;
+            emit(TokenType.PERIOD, ".", dotPos, pos);
+            skipFixedIdCommentEntry();
+          }
+        }
       }
     }
   }
@@ -280,6 +318,9 @@ public final class Lexer {
                 + "': hyphenated COBOL identifiers must contain at least one letter");
         return;
       }
+      if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+        idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
+      }
       emit(TokenType.IDENT, raw, start, pos);
       return;
     }
@@ -290,6 +331,9 @@ public final class Lexer {
       } while (!eof() && isAsciiDigit(peek()));
       finishDecimalNumber(start);
       return;
+    }
+    if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+      idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
     }
     emit(TokenType.NUMBER, source.substring(start, pos), start, pos);
   }
@@ -305,6 +349,9 @@ public final class Lexer {
       return;
     }
     pos++;
+    if (idDivState == IdDivState.SAW_PROGRAM_ID_NAME) {
+      idDivState = IdDivState.IN_ID_DIV;
+    }
     emit(TokenType.PERIOD, ".", start, pos);
   }
 
@@ -317,6 +364,9 @@ public final class Lexer {
       String raw = source.substring(start, pos);
       diagnostics.error(source.positionAt(start), "Invalid numeric literal '" + raw + "'");
       return;
+    }
+    if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+      idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
     }
     emit(TokenType.NUMBER, source.substring(start, pos), start, pos);
   }
@@ -350,6 +400,9 @@ public final class Lexer {
         pos = savedPos;
         break;
       }
+    }
+    if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+      idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
     }
     tokens.add(
         new Token(
@@ -532,6 +585,209 @@ public final class Lexer {
       return false;
     }
     return index + 1 >= length || isWhitespace(source.charAt(index + 1));
+  }
+
+  private static boolean isIdMetadataParagraphName(String upper) {
+    return upper.equals("AUTHOR")
+        || upper.equals("INSTALLATION")
+        || upper.equals("DATE-WRITTEN")
+        || upper.equals("DATE-COMPILED")
+        || upper.equals("SECURITY")
+        || upper.equals("REMARKS");
+  }
+
+  private int findHorizontalPeriodAfter(int idx, boolean expectedFree) {
+    int scan = idx;
+    while (scan < length
+        && source.isFreeFormatAt(scan) == expectedFree
+        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
+      scan++;
+    }
+    if (scan < length
+        && source.isFreeFormatAt(scan) == expectedFree
+        && source.charAt(scan) == '.'
+        && !hasDigitAt(scan + 1)) {
+      return scan;
+    }
+    return -1;
+  }
+
+  private void skipFixedIdCommentEntry() {
+    while (!eof() && peek() != '\n' && peek() != '\r') {
+      // Stop if a mid-line COPY splices non-whitespace free content or a fixed Area A line.
+      if (peek() != ' '
+          && peek() != '\t'
+          && (source.isFreeFormatAt(pos)
+              || source.columnAt(pos) <= SourcePreprocessor.AREA_A_END)) {
+        return;
+      }
+      pos++;
+    }
+    consumeLineTerminator();
+    skipFixedIdCommentContinuations();
+  }
+
+  private FixedContResult skipFixedIdCommentContinuations() {
+    while (!eof()) {
+      // Skip all horizontal whitespace regardless of format (deleted REPLACE directives leave
+      // spaces).
+      while (!eof() && (peek() == ' ' || peek() == '\t')) {
+        pos++;
+      }
+      if (eof()) {
+        return FixedContResult.STOPPED;
+      }
+      if (peek() == '\n' || peek() == '\r') {
+        consumeLineTerminator();
+        continue;
+      }
+      if (source.isFreeFormatAt(pos)) {
+        return FixedContResult.FREE_LINE_START;
+      }
+      if (source.columnAt(pos) <= SourcePreprocessor.AREA_A_END) {
+        return FixedContResult.STOPPED;
+      }
+      while (!eof() && peek() != '\n' && peek() != '\r') {
+        if (peek() != ' ' && peek() != '\t') {
+          if (source.isFreeFormatAt(pos)) {
+            return FixedContResult.FREE_MID_LINE;
+          }
+          if (source.columnAt(pos) <= SourcePreprocessor.AREA_A_END) {
+            return FixedContResult.STOPPED;
+          }
+        }
+        pos++;
+      }
+      consumeLineTerminator();
+    }
+    return FixedContResult.STOPPED;
+  }
+
+  private void consumeLineTerminator() {
+    if (!eof() && peek() == '\r') {
+      pos++;
+    }
+    if (!eof() && peek() == '\n') {
+      pos++;
+    }
+  }
+
+  private void skipFreeIdCommentEntry() {
+    boolean atLineStart = false;
+    while (!eof()) {
+      if (!source.isFreeFormatAt(pos)) {
+        if (atLineStart) {
+          FixedContResult res = skipFixedIdCommentContinuations();
+          if (res == FixedContResult.STOPPED) {
+            return;
+          }
+          atLineStart = (res == FixedContResult.FREE_LINE_START);
+          continue;
+        }
+        while (!eof() && (peek() == ' ' || peek() == '\t')) {
+          pos++;
+        }
+        if (eof()) {
+          return;
+        }
+        if (source.isFreeFormatAt(pos)) {
+          continue;
+        }
+        if (peek() == '\n' || peek() == '\r') {
+          consumeLineTerminator();
+          atLineStart = true;
+          continue;
+        }
+        if (source.columnAt(pos) <= SourcePreprocessor.AREA_A_END) {
+          return;
+        }
+        while (!eof() && peek() != '\n' && peek() != '\r') {
+          if (peek() != ' ' && peek() != '\t') {
+            if (source.isFreeFormatAt(pos)) {
+              break;
+            }
+            if (source.columnAt(pos) <= SourcePreprocessor.AREA_A_END) {
+              return;
+            }
+          }
+          pos++;
+        }
+        if (!eof() && (peek() == '\n' || peek() == '\r')) {
+          consumeLineTerminator();
+          atLineStart = true;
+        }
+        continue;
+      }
+      char ch = peek();
+      if (ch == '\n' || ch == '\r') {
+        atLineStart = true;
+        pos++;
+        continue;
+      }
+      if (ch == ' ' || ch == '\t') {
+        pos++;
+        continue;
+      }
+      // Scan full digit-led words so tokens like "2026-AUTHOR." never match a paragraph header.
+      if (isAsciiDigit(ch)) {
+        while (!eof() && source.isFreeFormatAt(pos) && isWordChar(peek())) {
+          pos++;
+        }
+        atLineStart = false;
+        continue;
+      }
+      if (!isAsciiLetter(ch)) {
+        atLineStart = false;
+        pos++;
+        continue;
+      }
+      int wordStart = pos;
+      while (!eof() && source.isFreeFormatAt(pos) && isWordChar(peek())) {
+        pos++;
+      }
+      String upper = source.substring(wordStart, pos).toUpperCase(Locale.ROOT);
+      if (upper.equals("PROGRAM-ID")
+          || ((upper.equals("IDENTIFICATION")
+                  || upper.equals("ID")
+                  || upper.equals("ENVIRONMENT")
+                  || upper.equals("DATA")
+                  || upper.equals("PROCEDURE"))
+              && nextFreeWordEquals(pos, "DIVISION"))
+          || (upper.equals("END") && nextFreeWordEquals(pos, "PROGRAM"))
+          || (atLineStart && isIdMetadataParagraphName(upper) && hasFreePeriodAfter(pos))) {
+        pos = wordStart;
+        return;
+      }
+      atLineStart = false;
+    }
+  }
+
+  private boolean nextFreeWordEquals(int idx, String expectedUpper) {
+    int scan = idx;
+    while (scan < length && source.isFreeFormatAt(scan) && isWhitespace(source.charAt(scan))) {
+      scan++;
+    }
+    if (scan >= length || !source.isFreeFormatAt(scan) || !isAsciiLetter(source.charAt(scan))) {
+      return false;
+    }
+    int wordStart = scan;
+    while (scan < length && source.isFreeFormatAt(scan) && isWordChar(source.charAt(scan))) {
+      scan++;
+    }
+    return source.substring(wordStart, scan).equalsIgnoreCase(expectedUpper);
+  }
+
+  private boolean hasFreePeriodAfter(int idx) {
+    int scan = idx;
+    while (scan < length
+        && source.isFreeFormatAt(scan)
+        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
+      scan++;
+    }
+    return scan < length
+        && source.isFreeFormatAt(scan)
+        && source.charAt(scan) == '.'
+        && !hasDigitAt(scan + 1);
   }
 
   private boolean hasDigitAt(int index) {

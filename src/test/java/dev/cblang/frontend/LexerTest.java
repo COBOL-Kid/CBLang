@@ -8,10 +8,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourcePosition;
 import dev.cblang.diagnostic.SourceSpan;
+import dev.cblang.parser.Parser;
+import dev.cblang.semantic.SemanticAnalyzer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class LexerTest {
 
@@ -619,5 +625,558 @@ class LexerTest {
       assertEquals(2, tokens.size());
       assertEquals(TokenType.IDENT, tokens.get(0).type(), "Expected IDENT for " + word);
     }
+  }
+
+  @Test
+  void lexesIdentificationAndIdDivisionCommentParagraphsInFixedAndFreeFormats() {
+    // 1. Fixed Area A comment entries across all 6 headers + Area B prose (' $ 2026- ==) + blank
+    // lines + PROGRAM-ID. SECURITY. + format transition mid-comment.
+    String fixedCobol =
+        String.join(
+            "\n",
+            fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+            fixedLine("000200", ' ', "PROGRAM-ID. SECURITY."),
+            fixedLine("000300", ' ', "AUTHOR. Alice's $100 2026- == comment"),
+            fixedLine("000400", ' ', "    continued author Area B ' $ 2026- == ; ,"),
+            fixedLine("000500", ' ', "    "),
+            fixedLine("000600", ' ', "INSTALLATION. Lab 'A' $50"),
+            fixedLine("000700", ' ', "    2026- == still installation."),
+            fixedLine("000800", ' ', "DATE-WRITTEN. 2026-12-12 ' $ ==."),
+            fixedLine("000900", ' ', "DATE-COMPILED. Today ' $ 2026- ==."),
+            fixedLine("001000", ' ', "SECURITY. Restricted's $0 2026- =="),
+            fixedLine("001100", ' ', "REMARKS. Copied remark ' $ 2026- =="),
+            fixedLine("001200", ' ', "    continued remark ' $ 2026- ==."),
+            ">>SOURCE FORMAT FREE",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 AUTHOR PIC X(4) VALUE \"OK\".",
+            "PROCEDURE DIVISION.",
+            "    DISPLAY AUTHOR.",
+            "    STOP RUN.",
+            "END PROGRAM SECURITY.");
+    DiagnosticBag fixedBag = new DiagnosticBag();
+    PreprocessedSource fixedPre =
+        SourcePreprocessor.preprocess("fixed_id.cbl", fixedCobol, SourceFormat.FIXED, fixedBag);
+    List<Token> fixedTokens = Lexer.tokenize(fixedPre, fixedBag);
+    assertFalse(fixedBag.hasErrors(), () -> "Errors: " + fixedBag.errors());
+    assertEquals(
+        List.of(
+            TokenType.IDENTIFICATION,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.PROGRAM_ID,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.DATA,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.WORKING_STORAGE,
+            TokenType.SECTION,
+            TokenType.PERIOD,
+            TokenType.NUMBER,
+            TokenType.IDENT,
+            TokenType.PIC,
+            TokenType.PIC_STRING,
+            TokenType.VALUE,
+            TokenType.STRING,
+            TokenType.PERIOD,
+            TokenType.PROCEDURE,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.DISPLAY,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.STOP,
+            TokenType.RUN,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.IDENT,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.EOF),
+        types(fixedTokens));
+
+    // 2. Fixed Area B AUTHOR. (col 12) must NOT trigger comment-entry skipping.
+    String areaBAuthor =
+        String.join(
+            "\n",
+            fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+            fixedLine("000200", ' ', "PROGRAM-ID. AUTHOR."),
+            fixedLine("000300", ' ', "    AUTHOR. PROSE."),
+            fixedLine("000400", ' ', "DATA DIVISION."));
+    DiagnosticBag areaBBag = new DiagnosticBag();
+    List<Token> areaBTokens =
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("areab.cbl", areaBAuthor, SourceFormat.FIXED, areaBBag),
+            areaBBag);
+    assertFalse(areaBBag.hasErrors(), () -> "Errors: " + areaBBag.errors());
+    assertTrue(
+        areaBTokens.stream()
+            .anyMatch(t -> t.type() == TokenType.IDENT && t.lexeme().equals("PROSE")));
+
+    // 3. Single-line --free with PROGRAM-ID. SECURITY. and IS INITIAL stops before PROCEDURE
+    // DIVISION.
+    String singleFree =
+        "ID DIVISION. PROGRAM-ID. SECURITY IS INITIAL. AUTHOR. Alice ' $ 2026- ==."
+            + " PROCEDURE DIVISION. DISPLAY \"OK\". STOP RUN.";
+    DiagnosticBag singleFreeBag = new DiagnosticBag();
+    List<Token> singleFreeTokens =
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("sf.cbl", singleFree, SourceFormat.FREE, singleFreeBag),
+            singleFreeBag);
+    assertFalse(singleFreeBag.hasErrors(), () -> "Errors: " + singleFreeBag.errors());
+    assertEquals(
+        List.of(
+            TokenType.IDENT,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.PROGRAM_ID,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.IS,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.PROCEDURE,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.DISPLAY,
+            TokenType.STRING,
+            TokenType.PERIOD,
+            TokenType.STOP,
+            TokenType.RUN,
+            TokenType.PERIOD,
+            TokenType.EOF),
+        types(singleFreeTokens));
+    assertEquals("ID", singleFreeTokens.get(0).lexeme());
+
+    // 4. Multi-line --free word-boundary and new-line metadata paragraph rules.
+    String multiFree =
+        String.join(
+            "\n",
+            "ID DIVISION.",
+            "PROGRAM-ID. BOUND.",
+            "AUTHOR. 2026-AUTHOR. MY-SECURITY. mid-line SECURITY. END OF DATA",
+            "    security team in 2026.",
+            "    SECURITY. Bob's $10 2026- ==",
+            "PROCEDURE DIVISION.",
+            "    STOP RUN.");
+    DiagnosticBag multiFreeBag = new DiagnosticBag();
+    List<Token> multiFreeTokens =
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("mf.cbl", multiFree, SourceFormat.FREE, multiFreeBag),
+            multiFreeBag);
+    assertFalse(multiFreeBag.hasErrors(), () -> "Errors: " + multiFreeBag.errors());
+    assertEquals(
+        List.of(
+            TokenType.IDENT,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.PROGRAM_ID,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.PROCEDURE,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.STOP,
+            TokenType.RUN,
+            TokenType.PERIOD,
+            TokenType.EOF),
+        types(multiFreeTokens));
+    assertEquals("AUTHOR", multiFreeTokens.get(7).lexeme());
+    assertEquals("SECURITY", multiFreeTokens.get(9).lexeme());
+  }
+
+  @Test
+  void lexesCrossFormatCopyAndFormatSwitchesInIdCommentParagraphs(@TempDir Path tempDir)
+      throws Exception {
+    Path incDir = Files.createDirectories(tempDir.resolve("cross-inc"));
+    Files.writeString(
+        incDir.resolve("FIXED_REP.cpy"),
+        String.join("\n", ">>SOURCE FORMAT FIXED", "000100     REPLACE ==TAG2== BY ==\"OK2\"==.")
+            + "\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        incDir.resolve("FREE_INDENT_REP.cpy"),
+        """
+        >>SOURCE FORMAT FREE
+            REPLACE ==TAG1== BY =="OK1"==.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        incDir.resolve("CONT_COL12.cpy"), "000100     Area B prose.\n", StandardCharsets.UTF_8);
+    Files.writeString(
+        incDir.resolve("FREE_DATA.cpy"),
+        """
+        >>SOURCE FORMAT FREE
+        DATA DIVISION.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        incDir.resolve("FIXED_DATA_WS.cpy"),
+        String.join("\n", "000100 DATA DIVISION.", "000200 WORKING-STORAGE SECTION.") + "\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        incDir.resolve("FIXED_REMARKS.cpy"),
+        String.join("\n", "000100 REMARKS. Copied remark", "000200     continued remark.") + "\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        incDir.resolve("FIXED_AREA_B.cpy"),
+        String.join("\n", ">>SOURCE FORMAT FIXED", "000100     Fixed Area B prose"),
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        incDir.resolve("FIXED_DATA_WITH_FMT.cpy"),
+        String.join("\n", ">>SOURCE FORMAT FIXED", "000100 DATA DIVISION.") + "\n",
+        StandardCharsets.UTF_8);
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+
+    // 1. FREE AUTHOR./REMARKS. with cross-format fixed COPY FIXED_REP. on both new line and same
+    // line.
+    String freeWithFixedCopy =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIX-FREE.
+        AUTHOR. Free prose
+            COPY FIXED_REP.
+            More free prose after new-line copybook.
+        REMARKS. Same-line prose COPY FIXED_REP.
+            More free prose after same-line copybook.
+        PROCEDURE DIVISION.
+            DISPLAY TAG2.
+            STOP RUN.
+        """;
+    DiagnosticBag mixFreeBag = new DiagnosticBag();
+    PreprocessedSource mixFreePre =
+        CopybookExpander.expand(
+            "mix_free.cbl", freeWithFixedCopy, SourceFormat.FREE, null, resolver, mixFreeBag);
+    assertFalse(mixFreeBag.hasErrors(), () -> "Errors: " + mixFreeBag.all());
+    List<Token> mixFreeTokens = Lexer.tokenize(mixFreePre, mixFreeBag);
+    var mixFreeAst = Parser.parse(mixFreeTokens, mixFreeBag);
+    SemanticAnalyzer.analyze(mixFreeAst, mixFreeBag);
+    assertFalse(mixFreeBag.hasErrors(), () -> "Errors: " + mixFreeBag.all());
+    assertFalse(mixFreeBag.hasWarnings(), () -> "Warnings: " + mixFreeBag.all());
+    assertTrue(mixFreePre.text().contains("DISPLAY \"OK2\"."), mixFreePre.text());
+
+    // 2. FREE -> FIXED Area B -> FREE switch continuing prose and stopping on SECURITY.
+    String freeFixedFreeContinue =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SW-CONT.
+        AUTHOR. Free prose
+        >>SOURCE FORMAT FIXED
+        000500     Fixed Area B prose
+        >>SOURCE FORMAT FREE
+            More free prose after switch back to FREE.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag swContBag = new DiagnosticBag();
+    PreprocessedSource swContPre =
+        CopybookExpander.expand(
+            "sw_cont.cbl", freeFixedFreeContinue, SourceFormat.FIXED, null, null, swContBag);
+    List<Token> swContTokens = Lexer.tokenize(swContPre, swContBag);
+    var swContAst = Parser.parse(swContTokens, swContBag);
+    SemanticAnalyzer.analyze(swContAst, swContBag);
+    assertFalse(swContBag.hasErrors(), () -> "Errors: " + swContBag.all());
+    assertFalse(swContBag.hasWarnings(), () -> "Warnings: " + swContBag.all());
+
+    String freeFixedFreeStopSec =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SW-SEC.
+        AUTHOR. Free prose
+        >>SOURCE FORMAT FIXED
+        000500     Fixed Area B prose
+        >>SOURCE FORMAT FREE
+            More free prose
+            SECURITY. Sec prose
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag swSecBag = new DiagnosticBag();
+    PreprocessedSource swSecPre =
+        CopybookExpander.expand(
+            "sw_sec.cbl", freeFixedFreeStopSec, SourceFormat.FIXED, null, null, swSecBag);
+    List<Token> swSecTokens = Lexer.tokenize(swSecPre, swSecBag);
+    var swSecAst = Parser.parse(swSecTokens, swSecBag);
+    SemanticAnalyzer.analyze(swSecAst, swSecBag);
+    assertFalse(swSecBag.hasErrors(), () -> "Errors: " + swSecBag.all());
+    assertEquals(
+        List.of(
+            TokenType.IDENTIFICATION,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.PROGRAM_ID,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.PROCEDURE,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.STOP,
+            TokenType.RUN,
+            TokenType.PERIOD,
+            TokenType.EOF),
+        types(swSecTokens));
+    assertEquals("SECURITY", swSecTokens.get(9).lexeme());
+
+    // 3. FIXED AUTHOR. with indented free COPY FREE_INDENT_REP. + Area B prose + same-line COPY
+    // CONT_COL12.
+    String fixedWithFreeCopy =
+        String.join(
+            "\n",
+            fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+            fixedLine("000200", ' ', "PROGRAM-ID. MIX-FIXED."),
+            fixedLine("000300", ' ', "AUTHOR. COPY FREE_INDENT_REP."),
+            fixedLine("000400", ' ', "    COPY FREE_INDENT_REP. COPY CONT_COL12."),
+            fixedLine("000500", ' ', "    Fixed Area B continuation after copybook."),
+            fixedLine("000600", ' ', "PROCEDURE DIVISION."),
+            fixedLine("000700", ' ', "    DISPLAY TAG1."),
+            fixedLine("000800", ' ', "    STOP RUN."));
+    DiagnosticBag mixFixedBag = new DiagnosticBag();
+    PreprocessedSource mixFixedPre =
+        CopybookExpander.expand(
+            "mix_fixed.cbl", fixedWithFreeCopy, SourceFormat.FIXED, null, resolver, mixFixedBag);
+    List<Token> mixFixedTokens = Lexer.tokenize(mixFixedPre, mixFixedBag);
+    var mixFixedAst = Parser.parse(mixFixedTokens, mixFixedBag);
+    SemanticAnalyzer.analyze(mixFixedAst, mixFixedBag);
+    assertFalse(mixFixedBag.hasErrors(), () -> "Errors: " + mixFixedBag.all());
+    assertFalse(mixFixedBag.hasWarnings(), () -> "Warnings: " + mixFixedBag.all());
+    assertTrue(mixFixedPre.text().contains("DISPLAY \"OK1\"."), mixFixedPre.text());
+
+    // 4. FIXED AUTHOR. still stops when actual non-whitespace FREE content appears.
+    String fixedToFreeStop =
+        String.join(
+            "\n",
+            fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+            fixedLine("000200", ' ', "PROGRAM-ID. FIX-STOP."),
+            fixedLine("000300", ' ', "AUTHOR. Fixed prose"),
+            fixedLine("000400", ' ', "    COPY FREE_INDENT_REP."),
+            ">>SOURCE FORMAT FREE",
+            "    SECURITY. Free security prose",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "PROCEDURE DIVISION.",
+            "    STOP RUN.");
+    DiagnosticBag fixStopBag = new DiagnosticBag();
+    PreprocessedSource fixStopPre =
+        CopybookExpander.expand(
+            "fix_stop.cbl", fixedToFreeStop, SourceFormat.FIXED, null, resolver, fixStopBag);
+    List<Token> fixStopTokens = Lexer.tokenize(fixStopPre, fixStopBag);
+    var fixStopAst = Parser.parse(fixStopTokens, fixStopBag);
+    SemanticAnalyzer.analyze(fixStopAst, fixStopBag);
+    assertFalse(fixStopBag.hasErrors(), () -> "Errors: " + fixStopBag.all());
+    assertTrue(
+        fixStopTokens.stream()
+            .anyMatch(t -> t.type() == TokenType.IDENT && t.lexeme().equals("SECURITY")));
+    assertTrue(fixStopTokens.stream().anyMatch(t -> t.type() == TokenType.DATA));
+
+    // Also verify FIXED AUTHOR. stops on non-whitespace FREE text on header line (COPY FREE_DATA.)
+    // and rejects unexpected non-header free text after >>SOURCE FORMAT FREE.
+    String fixedHeaderToFree =
+        String.join(
+            "\n",
+            fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+            fixedLine("000200", ' ', "PROGRAM-ID. FIX-HDR."),
+            fixedLine("000300", ' ', "AUTHOR. COPY FREE_DATA."),
+            ">>SOURCE FORMAT FREE",
+            "WORKING-STORAGE SECTION.",
+            "PROCEDURE DIVISION.",
+            "    STOP RUN.");
+    DiagnosticBag hdrBag = new DiagnosticBag();
+    PreprocessedSource hdrPre =
+        CopybookExpander.expand(
+            "fix_hdr.cbl", fixedHeaderToFree, SourceFormat.FIXED, null, resolver, hdrBag);
+    List<Token> hdrTokens = Lexer.tokenize(hdrPre, hdrBag);
+    var hdrAst = Parser.parse(hdrTokens, hdrBag);
+    SemanticAnalyzer.analyze(hdrAst, hdrBag);
+    assertFalse(hdrBag.hasErrors(), () -> "Errors: " + hdrBag.all());
+    assertTrue(hdrTokens.stream().anyMatch(t -> t.type() == TokenType.DATA));
+
+    String fixedFreeBogus =
+        String.join(
+            "\n",
+            fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+            fixedLine("000200", ' ', "PROGRAM-ID. FIX-BOGUS."),
+            fixedLine("000300", ' ', "AUTHOR. Fixed prose"),
+            ">>SOURCE FORMAT FREE",
+            "    BogusFreeToken.",
+            "PROCEDURE DIVISION.",
+            "    STOP RUN.");
+    DiagnosticBag bogusBag = new DiagnosticBag();
+    PreprocessedSource bogusPre =
+        CopybookExpander.expand(
+            "fix_bogus.cbl", fixedFreeBogus, SourceFormat.FIXED, null, null, bogusBag);
+    Parser.parse(Lexer.tokenize(bogusPre, bogusBag), bogusBag);
+    assertTrue(
+        bogusBag.errors().stream()
+            .anyMatch(d -> d.message().contains("Unexpected 'BogusFreeToken'")),
+        () -> "Expected Unexpected 'BogusFreeToken' error, got: " + bogusBag.errors());
+
+    // 5. Mid-line COPY splicing fixed Area A lines stops comment skipping across all three loops
+    // while same-line fixed Area B copybooks (CONT_COL12) continue skipping cleanly.
+    String fixedHeaderSameLineAreaB =
+        String.join(
+            "\n",
+            fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+            fixedLine("000200", ' ', "PROGRAM-ID. HDR-AREA-B."),
+            fixedLine("000300", ' ', "AUTHOR. COPY CONT_COL12."),
+            fixedLine("000400", ' ', "PROCEDURE DIVISION."),
+            fixedLine("000500", ' ', "    STOP RUN."));
+    DiagnosticBag hdrAreaBBag = new DiagnosticBag();
+    PreprocessedSource hdrAreaBPre =
+        CopybookExpander.expand(
+            "hdr_areab.cbl",
+            fixedHeaderSameLineAreaB,
+            SourceFormat.FIXED,
+            null,
+            resolver,
+            hdrAreaBBag);
+    List<Token> hdrAreaBTokens = Lexer.tokenize(hdrAreaBPre, hdrAreaBBag);
+    SemanticAnalyzer.analyze(Parser.parse(hdrAreaBTokens, hdrAreaBBag), hdrAreaBBag);
+    assertFalse(hdrAreaBBag.hasErrors(), () -> "Errors: " + hdrAreaBBag.all());
+    assertFalse(hdrAreaBBag.hasWarnings(), () -> "Warnings: " + hdrAreaBBag.all());
+    assertFalse(
+        hdrAreaBTokens.stream()
+            .anyMatch(t -> t.type() == TokenType.IDENT && t.lexeme().equals("Area")));
+
+    String fixedHeaderMidLineAreaA =
+        String.join(
+            "\n",
+            fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+            fixedLine("000200", ' ', "PROGRAM-ID. HDR-AREA-A."),
+            fixedLine("000300", ' ', "AUTHOR. Fixed prose COPY FIXED_DATA_WS."),
+            fixedLine("000400", ' ', "PROCEDURE DIVISION."),
+            fixedLine("000500", ' ', "    STOP RUN."));
+    DiagnosticBag hdrAreaABag = new DiagnosticBag();
+    PreprocessedSource hdrAreaAPre =
+        CopybookExpander.expand(
+            "hdr_areaa.cbl",
+            fixedHeaderMidLineAreaA,
+            SourceFormat.FIXED,
+            null,
+            resolver,
+            hdrAreaABag);
+    List<Token> hdrAreaATokens = Lexer.tokenize(hdrAreaAPre, hdrAreaABag);
+    SemanticAnalyzer.analyze(Parser.parse(hdrAreaATokens, hdrAreaABag), hdrAreaABag);
+    assertFalse(hdrAreaABag.hasErrors(), () -> "Errors: " + hdrAreaABag.all());
+    assertFalse(hdrAreaABag.hasWarnings(), () -> "Warnings: " + hdrAreaABag.all());
+    assertTrue(hdrAreaATokens.stream().anyMatch(t -> t.type() == TokenType.DATA));
+
+    List<String> fixedContAreaACases =
+        List.of(
+            String.join(
+                "\n",
+                fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+                fixedLine("000200", ' ', "PROGRAM-ID. CONT-DATA."),
+                fixedLine("000300", ' ', "AUTHOR. Fixed prose"),
+                fixedLine("000400", ' ', "    COPY CONT_COL12. COPY FIXED_DATA_WS."),
+                fixedLine("000500", ' ', "PROCEDURE DIVISION."),
+                fixedLine("000600", ' ', "    STOP RUN.")),
+            String.join(
+                "\n",
+                fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+                fixedLine("000200", ' ', "PROGRAM-ID. CONT-MIX-DATA."),
+                fixedLine("000300", ' ', "AUTHOR. Fixed prose"),
+                fixedLine(
+                    "000400",
+                    ' ',
+                    "    COPY CONT_COL12. COPY FREE_INDENT_REP. COPY FIXED_DATA_WS."),
+                fixedLine("000500", ' ', "PROCEDURE DIVISION."),
+                fixedLine("000600", ' ', "    DISPLAY TAG1."),
+                fixedLine("000700", ' ', "    STOP RUN.")));
+    for (int idx = 0; idx < fixedContAreaACases.size(); idx++) {
+      DiagnosticBag contDataBag = new DiagnosticBag();
+      PreprocessedSource contDataPre =
+          CopybookExpander.expand(
+              "cont_data_" + idx + ".cbl",
+              fixedContAreaACases.get(idx),
+              SourceFormat.FIXED,
+              null,
+              resolver,
+              contDataBag);
+      List<Token> contDataTokens = Lexer.tokenize(contDataPre, contDataBag);
+      SemanticAnalyzer.analyze(Parser.parse(contDataTokens, contDataBag), contDataBag);
+      assertFalse(contDataBag.hasErrors(), () -> "Errors: " + contDataBag.all());
+      assertFalse(contDataBag.hasWarnings(), () -> "Warnings: " + contDataBag.all());
+      assertTrue(contDataTokens.stream().anyMatch(t -> t.type() == TokenType.DATA));
+    }
+
+    String fixedContRemarks =
+        String.join(
+            "\n",
+            fixedLine("000100", ' ', "IDENTIFICATION DIVISION."),
+            fixedLine("000200", ' ', "PROGRAM-ID. CONT-REM."),
+            fixedLine("000300", ' ', "AUTHOR. Fixed prose"),
+            fixedLine("000400", ' ', "    COPY CONT_COL12. COPY FIXED_REMARKS."),
+            fixedLine("000500", ' ', "PROCEDURE DIVISION."),
+            fixedLine("000600", ' ', "    STOP RUN."));
+    DiagnosticBag contRemBag = new DiagnosticBag();
+    PreprocessedSource contRemPre =
+        CopybookExpander.expand(
+            "cont_rem.cbl", fixedContRemarks, SourceFormat.FIXED, null, resolver, contRemBag);
+    List<Token> contRemTokens = Lexer.tokenize(contRemPre, contRemBag);
+    SemanticAnalyzer.analyze(Parser.parse(contRemTokens, contRemBag), contRemBag);
+    assertFalse(contRemBag.hasErrors(), () -> "Errors: " + contRemBag.all());
+    assertFalse(contRemBag.hasWarnings(), () -> "Warnings: " + contRemBag.all());
+    assertTrue(
+        contRemTokens.stream()
+            .anyMatch(t -> t.type() == TokenType.IDENT && t.lexeme().equals("REMARKS")));
+    assertFalse(
+        contRemTokens.stream()
+            .anyMatch(t -> t.type() == TokenType.IDENT && t.lexeme().equals("Copied")));
+
+    String freeThenFixedAreaBThenFixedData =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FREE-FIX-BA.
+        AUTHOR. Free prose COPY FIXED_AREA_B. COPY FIXED_DATA_WITH_FMT.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC 9 VALUE 1.
+        PROCEDURE DIVISION.
+            DISPLAY WS-X.
+            STOP RUN.
+        """;
+    DiagnosticBag freeFixBag = new DiagnosticBag();
+    PreprocessedSource freeFixPre =
+        CopybookExpander.expand(
+            "free_fix_ba.cbl",
+            freeThenFixedAreaBThenFixedData,
+            SourceFormat.FREE,
+            null,
+            resolver,
+            freeFixBag);
+    List<Token> freeFixTokens = Lexer.tokenize(freeFixPre, freeFixBag);
+    SemanticAnalyzer.analyze(Parser.parse(freeFixTokens, freeFixBag), freeFixBag);
+    assertFalse(freeFixBag.hasErrors(), () -> "Errors: " + freeFixBag.all());
+    assertFalse(freeFixBag.hasWarnings(), () -> "Warnings: " + freeFixBag.all());
+    assertTrue(freeFixTokens.stream().anyMatch(t -> t.type() == TokenType.DATA));
   }
 }

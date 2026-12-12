@@ -2448,4 +2448,95 @@ class ParserTest {
     assertInstanceOf(RewriteStmt.class, prog.statements().get(7));
     assertInstanceOf(DeleteStmt.class, prog.statements().get(8));
   }
+
+  @Test
+  void parsesIdentificationDivisionCommentParagraphsAndReportsAreaOrPeriodErrors() {
+    // 1. Valid FIXED Area A metadata paragraphs with multi-line Area B prose and PROGRAM-ID.
+    // SECURITY.
+    DiagnosticBag fixedBag = new DiagnosticBag();
+    Program fixedProg =
+        parseCobol(
+            fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. SECURITY."),
+                areaA("AUTHOR. Alice's $100 2026- == comment"),
+                areaB("continued author ' $ 2026- ==."),
+                areaA("REMARKS. Note ' $ ==."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN.")),
+            fixedBag);
+    assertFalse(fixedBag.hasErrors(), () -> "Errors: " + fixedBag.errors());
+    assertFalse(fixedBag.hasWarnings(), () -> "Warnings: " + fixedBag.warnings());
+    assertEquals("SECURITY", fixedProg.programId());
+
+    // 2. Single-line FREE format comment entry does not swallow PROCEDURE DIVISION.
+    String freeSrc =
+        "IDENTIFICATION DIVISION. PROGRAM-ID. SINGLE-FREE. AUTHOR. Alice ' $ 2026- ==."
+            + " PROCEDURE DIVISION. DISPLAY \"OK\". STOP RUN.";
+    DiagnosticBag freeBag = new DiagnosticBag();
+    Program freeProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("free_id.cbl", freeSrc, SourceFormat.FREE, freeBag),
+                freeBag),
+            freeBag);
+    assertFalse(freeBag.hasErrors(), () -> "Errors: " + freeBag.errors());
+    assertFalse(freeBag.hasWarnings(), () -> "Warnings: " + freeBag.warnings());
+    assertEquals("SINGLE-FREE", freeProg.programId());
+    assertEquals(2, freeProg.statements().size());
+
+    // 3. Area B AUTHOR. (no prose) emits Area A warning at col 12 and 0 errors.
+    DiagnosticBag warnOnlyBag = new DiagnosticBag();
+    Program warnOnly =
+        parseCobol(
+            fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. AUTHOR."),
+                areaB("AUTHOR."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN.")),
+            warnOnlyBag);
+    assertFalse(warnOnlyBag.hasErrors(), () -> "Errors: " + warnOnlyBag.errors());
+    assertEquals(
+        List.of(new SourcePosition("test.cbl", 3, 12)),
+        warnOnlyBag.warnings().stream().map(Diagnostic::position).toList());
+    assertEquals("AUTHOR", warnOnly.programId());
+
+    // 4. Area B AUTHOR. SOME PROSE. emits both Area A warning and unexpected-token error.
+    DiagnosticBag areaBProseBag = new DiagnosticBag();
+    parseCobol(
+        fixedLines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. AREAB-PROSE."),
+            areaB("AUTHOR. SOME PROSE."),
+            areaA("PROCEDURE DIVISION."),
+            areaB("STOP RUN.")),
+        areaBProseBag);
+    assertEquals(
+        List.of(new SourcePosition("test.cbl", 3, 12)),
+        areaBProseBag.warnings().stream().map(Diagnostic::position).toList());
+    assertTrue(
+        hasErrorContaining(areaBProseBag, "Unexpected 'SOME' in IDENTIFICATION DIVISION"),
+        () -> "Errors: " + areaBProseBag.errors());
+
+    // 5. Missing '.' after AUTHOR emits explicit period error without swallowing DATA DIVISION.
+    DiagnosticBag missingDotBag = new DiagnosticBag();
+    Program missingDot =
+        parseCobol(
+            fixedLines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. NO-DOT-META."),
+                areaA("AUTHOR"),
+                areaA("DATA DIVISION."),
+                areaA("WORKING-STORAGE SECTION."),
+                areaA("01 WS-X PIC 9."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN.")),
+            missingDotBag);
+    assertTrue(
+        hasErrorContaining(missingDotBag, "Expected '.' after 'AUTHOR'"),
+        () -> "Errors: " + missingDotBag.errors());
+    assertEquals(1, missingDot.workingStorage().size());
+    assertEquals(1, missingDot.statements().size());
+  }
 }

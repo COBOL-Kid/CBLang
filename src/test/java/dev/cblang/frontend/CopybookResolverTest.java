@@ -219,4 +219,100 @@ class CopybookResolverTest {
           () -> "Expected public type for " + component.getName() + ": " + component.getType());
     }
   }
+
+  @Test
+  void rejectsPathTraversalAbsoluteAndDrivePathsWhileNormalizingRelativePaths() throws Exception {
+    Path outsideSecret = tempDir.resolve("secret.cpy");
+    writeFile(outsideSecret, "OUTSIDE-SECRET");
+    writeFile(tempDir.resolve("SECRET.cpy"), "OUTSIDE-UPPER-SECRET");
+
+    Path incDir = Files.createDirectories(tempDir.resolve("inc"));
+    Path subDir = Files.createDirectories(incDir.resolve("sub"));
+    Path libDir = Files.createDirectories(incDir.resolve("LIB"));
+    writeFile(subDir.resolve("leaf1.cpy"), "FS-LEAF-1");
+    writeFile(subDir.resolve("leaf2.cpy"), "FS-LEAF-2");
+    writeFile(libDir.resolve("item.cpy"), "FS-LIB-ITEM");
+
+    Path jarPath = tempDir.resolve("norm.jar");
+    writeJar(
+        jarPath,
+        Map.of(
+            "META-INF/cblang/secret.cpy", "JAR-OUTSIDE-SECRET",
+            "META-INF/cblang/copybooks/SUB/JARLEAF.cpy", "JAR-LEAF",
+            "META-INF/cblang/copybooks/LIB/JITEM.cpy", "JAR-LIB-ITEM"));
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of(jarPath));
+
+    String absSecretForward = outsideSecret.toAbsolutePath().toString().replace('\\', '/');
+    List<String> rejectedNames =
+        List.of(
+            "",
+            "   ",
+            ".",
+            "./.",
+            "..",
+            "sub/..",
+            "sub/.",
+            "sub/",
+            "sub\\",
+            "../secret.cpy",
+            "sub/../../secret.cpy",
+            "..\\secret.cpy",
+            "/secret.cpy",
+            "\\secret.cpy",
+            "/sub/leaf1.cpy",
+            "\\sub\\leaf1.cpy",
+            absSecretForward,
+            "C:secret.cpy",
+            "C:\\secret.cpy",
+            "c:/sub/leaf1.cpy",
+            "/SUB/JARLEAF.cpy");
+    for (String badName : rejectedNames) {
+      CopybookResolver.NotFound nf =
+          assertInstanceOf(
+              CopybookResolver.NotFound.class,
+              resolver.resolve(badName, null, incDir),
+              "Expected NotFound for copybookName='" + badName + "'");
+      assertEquals(badName, nf.copybookName());
+    }
+
+    // Traversal / drive / empty library names must also fail across filesystem and JAR tiers.
+    for (String badLib : List.of("", "   ", ".", "/", "..", "../inc", "LIB/..", "C:\\lib")) {
+      CopybookResolver.NotFound nf =
+          assertInstanceOf(
+              CopybookResolver.NotFound.class,
+              resolver.resolve("secret", badLib, incDir),
+              "Expected NotFound for libraryName='" + badLib + "'");
+      assertEquals(badLib, nf.libraryName());
+    }
+    assertInstanceOf(CopybookResolver.NotFound.class, resolver.resolve("JARLEAF", "..", null));
+
+    // Tier 4 JarInclude must not allow escaping META-INF/cblang/copybooks/.
+    CopybookResolver.ResolvedWithContext jarEsc =
+        resolver.resolveWithContext(
+            "../secret.cpy",
+            null,
+            new CopybookResolver.JarInclude(jarPath, "META-INF/cblang/copybooks/SUB/"));
+    assertInstanceOf(CopybookResolver.NotFound.class, jarEsc.result());
+
+    // Positive safe relative normalization (./ and \) on filesystem and JAR + /LIB/ normalization.
+    assertFoundContent("FS-LEAF-1", resolver.resolve("./sub/leaf1.cpy", null, null));
+    assertFoundContent("FS-LEAF-2", resolver.resolve("sub\\leaf2.cpy", null, null));
+    assertFoundContent("FS-LEAF-1", resolver.resolve("sub/./leaf1.cpy", null, null));
+    assertFoundContent("FS-LIB-ITEM", resolver.resolve("item", "/LIB/", null));
+    assertFoundContent("JAR-LEAF", resolver.resolve("./SUB/JARLEAF.cpy", null, null));
+    assertFoundContent("JAR-LEAF", resolver.resolve("SUB\\JARLEAF.cpy", null, null));
+    assertFoundContent("JAR-LIB-ITEM", resolver.resolve("jitem", "/LIB/", null));
+
+    // Relative base directory (e.g. cwd-relativized or '.') still enforces containment cleanly.
+    Path relInc = Path.of("").toAbsolutePath().normalize().relativize(incDir.toAbsolutePath());
+    CopybookResolver relResolver =
+        new CopybookResolver(List.of(relInc), Map.of(), List.of(), k -> null, List.of());
+    assertFoundContent("FS-LEAF-1", relResolver.resolve("./sub/leaf1.cpy", null, null));
+    assertInstanceOf(
+        CopybookResolver.NotFound.class, relResolver.resolve("../secret.cpy", null, null));
+    assertInstanceOf(
+        CopybookResolver.NotFound.class, resolver.resolve("MISSING_REL", null, Path.of(".")));
+  }
 }
