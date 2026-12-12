@@ -185,18 +185,14 @@ final class MoveArithmeticEmitter {
         ResolvedDataItem dst = targets.get(i);
         IdentifierRef dstRef = targetRefs.get(i);
         if (dstRef.hasRefMod()) {
-          String strVal = fnNumeric ? fnExpr + ".toPlainString()" : fnExpr;
+          String strVal = fnNumeric ? fnExpr + ".abs().toPlainString()" : fnExpr;
           em.line(indent, em.emitWriteStmt(dstRef, strVal));
         } else if (fnNumeric) {
           if (dst.isNumeric() || dst.isNumericEdited()) {
             assignFromBigDecimal(dstRef, dst, fnExpr, false, null, false, indent);
           } else {
-            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-            String s =
-                dst.isJustifiedRight()
-                    ? "CblData.fixAlphaRight(" + fnExpr + ".toPlainString(), " + dst.length() + ")"
-                    : "CblData.fixAlpha(" + fnExpr + ".toPlainString(), " + dst.length() + ")";
-            em.line(indent, em.emitWriteStmt(dstRef, s));
+            String dstOff = em.emitOffsetExpr(dst, dstRef.subscripts());
+            emitMoveStringExprToTarget(fnExpr + ".abs().toPlainString()", dst, dstOff, indent);
           }
         } else {
           String dstOff = em.emitOffsetExpr(dst, dstRef.subscripts());
@@ -316,7 +312,7 @@ final class MoveArithmeticEmitter {
                 case FigurativeLiteral f ->
                     f.kind() == FigurativeKind.SPACE
                         ? "\"\""
-                        : em.emitFigurativeForWidth(f, target.length());
+                        : em.emitFigurativeForWidth(f, target.storageByteLength());
               };
           em.line(indent, em.emitWriteStmt(dstRef, strExpr));
         } else {
@@ -2856,7 +2852,7 @@ final class MoveArithmeticEmitter {
                     item, offExpr, fitFromBigDecimal(item, snap.fnNumericExpr(), false, false)));
           } else {
             emitMoveStringExprToTarget(
-                snap.fnNumericExpr() + ".toPlainString()", item, offExpr, indent);
+                snap.fnNumericExpr() + ".abs().toPlainString()", item, offExpr, indent);
           }
         } else if (snap.fnAlphaExpr() != null) {
           emitMoveStringExprToTarget(snap.fnAlphaExpr(), item, offExpr, indent);

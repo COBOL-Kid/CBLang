@@ -11,6 +11,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
   private final CblOpenMode mode;
   private boolean atEof;
   private boolean atFreshLine;
+  private boolean afterCarriageReturn;
   private boolean needCloseNewline;
   private int lastReadLength = -1;
   private BufferedReader reader;
@@ -76,24 +77,26 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       CblAdvancing adv = advancing == null ? CblAdvancing.NONE : advancing;
       switch (adv) {
         case NONE -> {
-          if (!atFreshLine) {
+          if (!atFreshLine && !afterCarriageReturn) {
             writer.write('\n');
           }
           writeLineBytes(buf, end);
           atFreshLine = false;
+          afterCarriageReturn = false;
           needCloseNewline = true;
         }
         case BEFORE_PAGE -> {
-          if (!atFreshLine) {
+          if (!atFreshLine && !afterCarriageReturn) {
             writer.write('\n');
           }
           writeLineBytes(buf, end);
           writer.write('\f');
           atFreshLine = true;
+          afterCarriageReturn = false;
           needCloseNewline = false;
         }
         case BEFORE_LINES -> {
-          if (!atFreshLine) {
+          if (!atFreshLine && !afterCarriageReturn) {
             writer.write('\n');
           }
           writeLineBytes(buf, end);
@@ -101,25 +104,31 @@ final class LocalLineSequentialHandle implements CblFileHandle {
           if (n == 0) {
             writer.write('\r');
             atFreshLine = false;
+            afterCarriageReturn = true;
             needCloseNewline = true;
           } else {
             for (int i = 0; i < n; i++) {
               writer.write('\n');
             }
             atFreshLine = true;
+            afterCarriageReturn = false;
             needCloseNewline = false;
           }
         }
         case AFTER_PAGE -> {
+          if (!atFreshLine && !afterCarriageReturn) {
+            writer.write('\n');
+          }
           writer.write('\f');
           writeLineBytes(buf, end);
           atFreshLine = false;
+          afterCarriageReturn = false;
           needCloseNewline = true;
         }
         case AFTER_LINES -> {
           int n = Math.max(0, lines);
           if (n == 0) {
-            if (!atFreshLine) {
+            if (!atFreshLine && !afterCarriageReturn) {
               writer.write('\r');
             }
           } else {
@@ -130,6 +139,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
           }
           writeLineBytes(buf, end);
           atFreshLine = false;
+          afterCarriageReturn = false;
           needCloseNewline = true;
         }
       }

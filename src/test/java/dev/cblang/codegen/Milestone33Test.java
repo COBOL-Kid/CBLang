@@ -739,4 +739,90 @@ class Milestone33Test {
     RunResult res = compileAndRun(cobol);
     assertEquals("AUTH\nBLNK|JUST|INDX\nSTRV\n[AB  ]\n42|00|00|42\n", res.stdout());
   }
+
+  @Test
+  void inspectAllUnstringCompNegativeFnMovesDynamicFigurativeAndNumericEdited88() throws Exception {
+    String cobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-REG.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CONV      PIC X(8) VALUE "AABCCDZ ".
+        01 WS-UNSTR-SRC PIC X(10) VALUE "1234,HI   ".
+        01 WS-COMP-GRP.
+           05 WS-COMP-N PIC 9(4) COMP VALUE 0.
+           05 WS-REST   PIC X(4) VALUE SPACES.
+        01 WS-ALPH-MV   PIC X(5) VALUE SPACES.
+        01 WS-AE-MV     PIC XXBXXX VALUE SPACES.
+        01 WS-INIT-GRP.
+           05 WS-IG-STR PIC X(4) VALUE "XXXX".
+        01 WS-DYN       PIC X(4) VALUE "AB  ".
+        01 WS-HI        PIC X(3) VALUE HIGH-VALUES.
+        01 WS-ZEROS     PIC X(3) VALUE "000".
+        01 WS-NE-99     PIC 99 VALUE 0.
+           88 NE-OVER-99 VALUE 100.
+           88 NE-ZERO-99 VALUE 0.
+        01 WS-NE-GRP.
+           05 WS-NE-ZZ  PIC ZZZ9.
+              88 NE-ZZ-RNG VALUE 0 THRU 10.
+        PROCEDURE DIVISION.
+            INSPECT WS-CONV CONVERTING FUNCTION TRIM("ABCD ") TO ALL "XY".
+            UNSTRING WS-UNSTR-SRC DELIMITED BY ","
+                INTO WS-COMP-N WS-REST.
+            MOVE FUNCTION MIN(-123, 5) TO WS-ALPH-MV WS-AE-MV.
+            INITIALIZE WS-INIT-GRP REPLACING ALPHANUMERIC DATA BY FUNCTION MIN(-45, 9).
+            IF FUNCTION TRIM("   ") = HIGH-VALUE
+                DISPLAY "TRIM-HI-BAD"
+            ELSE
+                DISPLAY "TRIM-HI-OK"
+            END-IF.
+            EVALUATE HIGH-VALUE
+                WHEN FUNCTION TRIM("   ")
+                    DISPLAY "EVAL-TRIM-BAD"
+                WHEN WS-HI(1:3)
+                    DISPLAY "EVAL-HI-OK"
+            END-EVALUATE.
+            EVALUATE ZERO
+                WHEN WS-ZEROS(1:3)
+                    DISPLAY "EVAL-Z-OK"
+            END-EVALUATE.
+            IF NE-OVER-99
+                DISPLAY "NE99-BAD"
+            END-IF.
+            IF NE-ZERO-99
+                DISPLAY "NE99-ZERO-OK"
+            END-IF.
+            IF NE-ZZ-RNG
+                DISPLAY "NEZZ-INIT-BAD"
+            ELSE
+                DISPLAY "NEZZ-INIT-OK"
+            END-IF.
+            MOVE 5 TO WS-NE-ZZ.
+            IF NE-ZZ-RNG
+                DISPLAY "NEZZ-5-OK"
+            END-IF.
+            MOVE SPACES TO WS-NE-GRP.
+            IF NE-ZZ-RNG
+                DISPLAY "NEZZ-BLANK-BAD"
+            ELSE
+                DISPLAY "NEZZ-BLANK-OK"
+            END-IF.
+            DISPLAY "[" WS-CONV "][" WS-COMP-N "|" WS-REST "]["
+                    WS-ALPH-MV "][" WS-AE-MV "][" WS-IG-STR "]".
+            STOP RUN.
+        """;
+    RunResult res = compileAndRun(cobol);
+    assertEquals(
+        "TRIM-HI-OK\n"
+            + "EVAL-HI-OK\n"
+            + "EVAL-Z-OK\n"
+            + "NE99-ZERO-OK\n"
+            + "NEZZ-INIT-OK\n"
+            + "NEZZ-5-OK\n"
+            + "NEZZ-BLANK-OK\n"
+            + "[XXYXXYZ ][1234|HI  ][123  ][12 3  ][45  ]\n",
+        res.stdout());
+  }
 }

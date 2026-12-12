@@ -782,6 +782,18 @@ public final class SemanticAnalyzer {
     return item.isNumeric() && !item.isFloatingPoint() && item.fractionalDigits() == 0;
   }
 
+  static boolean isNumericRef(IdentifierRef ref, ResolvedDataItem item) {
+    return item != null && !ref.hasRefMod() && item.isNumeric();
+  }
+
+  static boolean isIntegerNumericRef(IdentifierRef ref, ResolvedDataItem item) {
+    return item != null && !ref.hasRefMod() && isIntegerNumeric(item);
+  }
+
+  static boolean isAlphanumericLikeRef(IdentifierRef ref, ResolvedDataItem item) {
+    return item != null && (ref.hasRefMod() || item.isString() || item.isGroup());
+  }
+
   static boolean isAlphabeticString(String value) {
     for (int i = 0; i < value.length(); i++) {
       char ch = value.charAt(i);

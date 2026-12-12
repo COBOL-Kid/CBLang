@@ -131,13 +131,7 @@ final class LocalIndexedHandle implements CblFileHandle {
     }
   }
 
-  private boolean isValidHeaderAndLayout(DataInputStream in) throws IOException {
-    int magic = in.readInt();
-    int version = in.readInt();
-    if (magic != LocalFileBackend.INDEXED_MAGIC
-        || version != LocalFileBackend.INDEXED_FORMAT_VERSION) {
-      return false;
-    }
+  private boolean isValidV2Layout(DataInputStream in) throws IOException {
     int recLen = in.readInt();
     boolean varLen = in.readBoolean();
     int minLen = in.readInt();
@@ -188,143 +182,27 @@ final class LocalIndexedHandle implements CblFileHandle {
   }
 
   String loadFromDisk() {
+    boolean upgradeFromV1 = false;
     try (DataInputStream in =
         new DataInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
-      if (!isValidHeaderAndLayout(in)) {
+      int magic = in.readInt();
+      int version = in.readInt();
+      if (magic != LocalFileBackend.INDEXED_MAGIC) {
         return "39";
       }
-      int altCount = altSpecsOrdered.size();
-      while (true) {
-        int op = in.read();
-        if (op == -1) {
-          break;
+      if (version == 1) {
+        String v1Status = loadV1FromDisk(in);
+        if (!"00".equals(v1Status)) {
+          return v1Status;
         }
-        switch (op) {
-          case OP_SNAPSHOT -> {
-            int id = in.readInt();
-            long[] seqs = new long[altCount];
-            for (int k = 0; k < altCount; k++) {
-              seqs[k] = in.readLong();
-              if (seqs[k] >= nextAltSeq) {
-                nextAltSeq = seqs[k] + 1L;
-              }
-            }
-            int len = in.readInt();
-            if (len < 0 || len > spec.recordLength()) {
-              return "39";
-            }
-            byte[] rec = in.readNBytes(len);
-            if (rec.length != len) {
-              return "39";
-            }
-            records.put(id, rec);
-            primaryIndex.put(extractKey(rec, primarySpec), id);
-            altSeqsByRecord.put(id, seqs);
-            for (int k = 0; k < altCount; k++) {
-              ByteKey ak = extractKey(rec, altSpecsOrdered.get(k));
-              altIndexes
-                  .get(altNamesOrdered.get(k))
-                  .computeIfAbsent(ak, x -> new ArrayList<>())
-                  .add(new AltEntry(seqs[k], id));
-            }
-            if (id >= nextRecordId) {
-              nextRecordId = id + 1;
-            }
-          }
-          case OP_INSERT -> {
-            int id = in.readInt();
-            long seq = in.readLong();
-            int len = in.readInt();
-            if (len < 0 || len > spec.recordLength()) {
-              return "39";
-            }
-            byte[] rec = in.readNBytes(len);
-            if (rec.length != len) {
-              return "39";
-            }
-            long[] seqs = new long[altCount];
-            Arrays.fill(seqs, seq);
-            records.put(id, rec);
-            primaryIndex.put(extractKey(rec, primarySpec), id);
-            altSeqsByRecord.put(id, seqs);
-            for (int k = 0; k < altCount; k++) {
-              ByteKey ak = extractKey(rec, altSpecsOrdered.get(k));
-              altIndexes
-                  .get(altNamesOrdered.get(k))
-                  .computeIfAbsent(ak, x -> new ArrayList<>())
-                  .add(new AltEntry(seq, id));
-            }
-            if (id >= nextRecordId) {
-              nextRecordId = id + 1;
-            }
-            if (seq >= nextAltSeq) {
-              nextAltSeq = seq + 1L;
-            }
-            if (mode == CblOpenMode.IO) {
-              needsCompaction = true;
-            }
-          }
-          case OP_REWRITE -> {
-            int id = in.readInt();
-            long rewriteSeq = in.readLong();
-            int len = in.readInt();
-            if (len < 0 || len > spec.recordLength()) {
-              return "39";
-            }
-            byte[] newRec = in.readNBytes(len);
-            if (newRec.length != len) {
-              return "39";
-            }
-            byte[] oldRec = records.get(id);
-            long[] seqs = altSeqsByRecord.get(id);
-            if (oldRec == null || seqs == null || seqs.length != altCount) {
-              return "39";
-            }
-            ByteKey oldPk = extractKey(oldRec, primarySpec);
-            ByteKey newPk = extractKey(newRec, primarySpec);
-            if (!oldPk.equals(newPk)) {
-              primaryIndex.remove(oldPk);
-              primaryIndex.put(newPk, id);
-            }
-            for (int k = 0; k < altCount; k++) {
-              CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
-              ByteKey oldAk = extractKey(oldRec, ks);
-              ByteKey newAk = extractKey(newRec, ks);
-              if (!oldAk.equals(newAk)) {
-                TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(altNamesOrdered.get(k));
-                removeAltEntry(idx, oldAk, id);
-                idx.computeIfAbsent(newAk, x -> new ArrayList<>())
-                    .add(new AltEntry(rewriteSeq, id));
-                seqs[k] = rewriteSeq;
-              }
-            }
-            records.put(id, newRec);
-            if (rewriteSeq >= nextAltSeq) {
-              nextAltSeq = rewriteSeq + 1L;
-            }
-            if (mode == CblOpenMode.IO) {
-              needsCompaction = true;
-            }
-          }
-          case OP_DELETE -> {
-            int id = in.readInt();
-            byte[] oldRec = records.remove(id);
-            altSeqsByRecord.remove(id);
-            if (oldRec != null) {
-              primaryIndex.remove(extractKey(oldRec, primarySpec));
-              for (int k = 0; k < altCount; k++) {
-                ByteKey oldAk = extractKey(oldRec, altSpecsOrdered.get(k));
-                removeAltEntry(altIndexes.get(altNamesOrdered.get(k)), oldAk, id);
-              }
-            }
-            if (mode == CblOpenMode.IO) {
-              needsCompaction = true;
-            }
-          }
-          default -> {
-            return "39";
-          }
+        upgradeFromV1 = (mode == CblOpenMode.IO);
+      } else if (version == LocalFileBackend.INDEXED_FORMAT_VERSION) {
+        String v2Status = loadV2FromDisk(in);
+        if (!"00".equals(v2Status)) {
+          return v2Status;
         }
+      } else {
+        return "39";
       }
       for (TreeMap<ByteKey, List<AltEntry>> idx : altIndexes.values()) {
         for (List<AltEntry> list : idx.values()) {
@@ -333,10 +211,206 @@ final class LocalIndexedHandle implements CblFileHandle {
           }
         }
       }
-      return "00";
     } catch (IOException e) {
       return "39";
     }
+    if (upgradeFromV1 && !compact()) {
+      return "30";
+    }
+    return "00";
+  }
+
+  private String loadV1FromDisk(DataInputStream in) throws IOException {
+    int count = in.readInt();
+    if (count < 0) {
+      return "39";
+    }
+    int altCount = altSpecsOrdered.size();
+    for (int i = 0; i < count; i++) {
+      int len = in.readInt();
+      if (len < 0 || len > spec.recordLength()) {
+        return "39";
+      }
+      if (spec.isVariableLength()) {
+        if (len < spec.minRecordLength() || len > spec.maxRecordLength()) {
+          return "39";
+        }
+      } else if (len != spec.recordLength()) {
+        return "39";
+      }
+      byte[] rec = in.readNBytes(len);
+      if (rec.length != len) {
+        return "39";
+      }
+      ByteKey pk = extractKey(rec, primarySpec);
+      if (primaryIndex.containsKey(pk)) {
+        return "39";
+      }
+      for (int k = 0; k < altCount; k++) {
+        CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
+        if (!ks.withDuplicates()) {
+          ByteKey ak = extractKey(rec, ks);
+          List<AltEntry> existing = altIndexes.get(altNamesOrdered.get(k)).get(ak);
+          if (existing != null && !existing.isEmpty()) {
+            return "39";
+          }
+        }
+      }
+      int id = nextRecordId++;
+      long seq = nextAltSeq++;
+      long[] seqs = new long[altCount];
+      Arrays.fill(seqs, seq);
+      records.put(id, rec);
+      primaryIndex.put(pk, id);
+      altSeqsByRecord.put(id, seqs);
+      for (int k = 0; k < altCount; k++) {
+        ByteKey ak = extractKey(rec, altSpecsOrdered.get(k));
+        altIndexes
+            .get(altNamesOrdered.get(k))
+            .computeIfAbsent(ak, x -> new ArrayList<>())
+            .add(new AltEntry(seq, id));
+      }
+    }
+    return in.read() == -1 ? "00" : "39";
+  }
+
+  private String loadV2FromDisk(DataInputStream in) throws IOException {
+    if (!isValidV2Layout(in)) {
+      return "39";
+    }
+    int altCount = altSpecsOrdered.size();
+    while (true) {
+      int op = in.read();
+      if (op == -1) {
+        break;
+      }
+      switch (op) {
+        case OP_SNAPSHOT -> {
+          int id = in.readInt();
+          long[] seqs = new long[altCount];
+          for (int k = 0; k < altCount; k++) {
+            seqs[k] = in.readLong();
+            if (seqs[k] >= nextAltSeq) {
+              nextAltSeq = seqs[k] + 1L;
+            }
+          }
+          int len = in.readInt();
+          if (len < 0 || len > spec.recordLength()) {
+            return "39";
+          }
+          byte[] rec = in.readNBytes(len);
+          if (rec.length != len) {
+            return "39";
+          }
+          records.put(id, rec);
+          primaryIndex.put(extractKey(rec, primarySpec), id);
+          altSeqsByRecord.put(id, seqs);
+          for (int k = 0; k < altCount; k++) {
+            ByteKey ak = extractKey(rec, altSpecsOrdered.get(k));
+            altIndexes
+                .get(altNamesOrdered.get(k))
+                .computeIfAbsent(ak, x -> new ArrayList<>())
+                .add(new AltEntry(seqs[k], id));
+          }
+          if (id >= nextRecordId) {
+            nextRecordId = id + 1;
+          }
+        }
+        case OP_INSERT -> {
+          int id = in.readInt();
+          long seq = in.readLong();
+          int len = in.readInt();
+          if (len < 0 || len > spec.recordLength()) {
+            return "39";
+          }
+          byte[] rec = in.readNBytes(len);
+          if (rec.length != len) {
+            return "39";
+          }
+          long[] seqs = new long[altCount];
+          Arrays.fill(seqs, seq);
+          records.put(id, rec);
+          primaryIndex.put(extractKey(rec, primarySpec), id);
+          altSeqsByRecord.put(id, seqs);
+          for (int k = 0; k < altCount; k++) {
+            ByteKey ak = extractKey(rec, altSpecsOrdered.get(k));
+            altIndexes
+                .get(altNamesOrdered.get(k))
+                .computeIfAbsent(ak, x -> new ArrayList<>())
+                .add(new AltEntry(seq, id));
+          }
+          if (id >= nextRecordId) {
+            nextRecordId = id + 1;
+          }
+          if (seq >= nextAltSeq) {
+            nextAltSeq = seq + 1L;
+          }
+          if (mode == CblOpenMode.IO) {
+            needsCompaction = true;
+          }
+        }
+        case OP_REWRITE -> {
+          int id = in.readInt();
+          long rewriteSeq = in.readLong();
+          int len = in.readInt();
+          if (len < 0 || len > spec.recordLength()) {
+            return "39";
+          }
+          byte[] newRec = in.readNBytes(len);
+          if (newRec.length != len) {
+            return "39";
+          }
+          byte[] oldRec = records.get(id);
+          long[] seqs = altSeqsByRecord.get(id);
+          if (oldRec == null || seqs == null || seqs.length != altCount) {
+            return "39";
+          }
+          ByteKey oldPk = extractKey(oldRec, primarySpec);
+          ByteKey newPk = extractKey(newRec, primarySpec);
+          if (!oldPk.equals(newPk)) {
+            primaryIndex.remove(oldPk);
+            primaryIndex.put(newPk, id);
+          }
+          for (int k = 0; k < altCount; k++) {
+            CblFileSpec.KeySpec ks = altSpecsOrdered.get(k);
+            ByteKey oldAk = extractKey(oldRec, ks);
+            ByteKey newAk = extractKey(newRec, ks);
+            if (!oldAk.equals(newAk)) {
+              TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(altNamesOrdered.get(k));
+              removeAltEntry(idx, oldAk, id);
+              idx.computeIfAbsent(newAk, x -> new ArrayList<>()).add(new AltEntry(rewriteSeq, id));
+              seqs[k] = rewriteSeq;
+            }
+          }
+          records.put(id, newRec);
+          if (rewriteSeq >= nextAltSeq) {
+            nextAltSeq = rewriteSeq + 1L;
+          }
+          if (mode == CblOpenMode.IO) {
+            needsCompaction = true;
+          }
+        }
+        case OP_DELETE -> {
+          int id = in.readInt();
+          byte[] oldRec = records.remove(id);
+          altSeqsByRecord.remove(id);
+          if (oldRec != null) {
+            primaryIndex.remove(extractKey(oldRec, primarySpec));
+            for (int k = 0; k < altCount; k++) {
+              ByteKey oldAk = extractKey(oldRec, altSpecsOrdered.get(k));
+              removeAltEntry(altIndexes.get(altNamesOrdered.get(k)), oldAk, id);
+            }
+          }
+          if (mode == CblOpenMode.IO) {
+            needsCompaction = true;
+          }
+        }
+        default -> {
+          return "39";
+        }
+      }
+    }
+    return "00";
   }
 
   private static void removeAltEntry(
@@ -455,6 +529,12 @@ final class LocalIndexedHandle implements CblFileHandle {
       if (!closeChannel()) {
         Files.deleteIfExists(tmp);
         return false;
+      }
+      if (Files.exists(abs)) {
+        try {
+          Files.setPosixFilePermissions(tmp, Files.getPosixFilePermissions(abs));
+        } catch (UnsupportedOperationException | IOException ignored) {
+        }
       }
       try {
         Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);

@@ -341,7 +341,8 @@ public record CblangConfig(
       if (p.isAbsolute()) {
         return raw;
       }
-      return baseDir.resolve(p).normalize().toString();
+      String normalized = baseDir.resolve(p).normalize().toString();
+      return normalized.isEmpty() ? "." : normalized;
     } catch (InvalidPathException e) {
       return raw;
     }

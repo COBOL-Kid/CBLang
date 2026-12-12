@@ -76,4 +76,20 @@ class CblEditTest {
     assertEquals("   /05", CblEdit.formatNumericEdited(5L, "ZZZ/99", false));
     assertEquals("123/45", CblEdit.formatNumericEdited(12345L, "ZZZ/99", false));
   }
+
+  @Test
+  void commaSuppressionWithLeadingSuppressionAndFloatingSigns() {
+    assertEquals("    0", CblEdit.formatNumericEdited(0L, "Z,ZZ9", false));
+    assertEquals("  123", CblEdit.formatNumericEdited(123L, "Z,ZZ9", false));
+    assertEquals("1,234", CblEdit.formatNumericEdited(1234L, "Z,ZZ9", false));
+    assertEquals("     ", CblEdit.formatNumericEdited(0L, "Z,ZZZ", false));
+    assertEquals("****5", CblEdit.formatNumericEdited(5L, "*,**9", false));
+    assertEquals(
+        "    $5.00", CblEdit.formatNumericEdited(new BigDecimal("5.00"), "$$,$$9.99", false));
+    assertEquals("    +5", CblEdit.formatNumericEdited(5L, "++,++9", false));
+    assertEquals("    -5", CblEdit.formatNumericEdited(-5L, "--,--9", false));
+    assertEquals("     5", CblEdit.formatNumericEdited(5L, "--,--9", false));
+    assertEquals("0,000", CblEdit.formatNumericEdited(0L, "0,009", false));
+    assertEquals("      0", CblEdit.formatNumericEdited(0L, "ZZ0,ZZ9", false));
+  }
 }

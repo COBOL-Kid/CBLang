@@ -547,6 +547,24 @@ final class DataDivisionValidator {
               markNodeInvalid(node, invalidSymbols);
               continue;
             }
+            if (pic.category() == DataCategory.NUMERIC && (pic.signed() || item.sign() != null)) {
+              diagnostics.error(
+                  item.span(),
+                  "BLANK WHEN ZERO on '"
+                      + item.displayName()
+                      + "' cannot be combined with signed PIC or SIGN clause");
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
+            if (pic.category() == DataCategory.NUMERIC && pic.scalingPositions() != 0) {
+              diagnostics.error(
+                  item.span(),
+                  "BLANK WHEN ZERO on '"
+                      + item.displayName()
+                      + "' cannot be combined with 'P' scaling");
+              markNodeInvalid(node, invalidSymbols);
+              continue;
+            }
           }
           if (pic.category() == DataCategory.NUMERIC
               && pic.totalDigits() > SemanticAnalyzer.MAX_NUMERIC_PIC_DIGITS) {
@@ -1129,9 +1147,32 @@ final class DataDivisionValidator {
         validateInitialValue(cond.parent(), cv.low(), diagnostics);
         if (cv.isRange()) {
           validateInitialValue(cond.parent(), cv.high(), diagnostics);
+          if (cond.parent().isNumericEdited()
+              && isValidNumericEditedLiteral(cv.low())
+              && isValidNumericEditedLiteral(cv.high())
+              && isNumericEditedNumericLiteral(cv.low())
+                  != isNumericEditedNumericLiteral(cv.high())) {
+            diagnostics.error(
+                cv.low().span(),
+                "Level 88 THRU range on numeric-edited item '"
+                    + cond.parent().cobolName()
+                    + "' cannot mix numeric and alphanumeric literals");
+          }
         }
       }
     }
+  }
+
+  private static boolean isValidNumericEditedLiteral(Literal lit) {
+    return lit instanceof NumericLiteral
+        || lit instanceof StringLiteral
+        || (lit instanceof FigurativeLiteral fig
+            && (fig.kind() == FigurativeKind.ZERO || fig.kind() == FigurativeKind.SPACE));
+  }
+
+  private static boolean isNumericEditedNumericLiteral(Literal lit) {
+    return lit instanceof NumericLiteral
+        || (lit instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.ZERO);
   }
 
   void resolveOdoDimensions(List<ResolvedDataItem> allItems) {
@@ -1235,6 +1276,12 @@ final class DataDivisionValidator {
                 "OBJECT REFERENCE item '"
                     + found.cobolName()
                     + "' cannot be used as an OCCURS KEY");
+            continue;
+          }
+          if (found.isUsageIndex()) {
+            sem.diagnostics.error(
+                keySpec.span(),
+                "USAGE INDEX item '" + found.cobolName() + "' cannot be used as an OCCURS KEY");
             continue;
           }
           resolvedKeys.add(new OccursDimension.ResolvedOccursKey(keySpec.ascending(), found));

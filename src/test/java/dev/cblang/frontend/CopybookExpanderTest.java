@@ -347,4 +347,49 @@ class CopybookExpanderTest {
     assertTrue(pseudoRes.text().contains("IF A > B"), pseudoRes.text());
     assertTrue(pseudoRes.text().contains("IF \"A\" = \"A\""), pseudoRes.text());
   }
+
+  @Test
+  void expandsAfterSecurityProgramIdTrimmedPseudoTextSignedNumbersAndComparisonOperators()
+      throws Exception {
+    Path incDir = Files.createDirectories(tempDir.resolve("reg-inc"));
+    Files.writeString(
+        incDir.resolve("ITEM.cpy"),
+        """
+        01 :TAG:-VAL PIC S9(4) VALUE -1.
+        01 :TAG:-1   PIC 9(4) VALUE 9.
+        """,
+        StandardCharsets.UTF_8);
+
+    String mainSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SECURITY.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        COPY ITEM REPLACING == :TAG: == BY == WS == == -1 == BY == -2 ==.
+        01 WS-CMP PIC X(10) VALUE "<== >== OK".
+        PROCEDURE DIVISION.
+            REPLACE == -2 == BY == -3 ==.
+            IF WS-VAL = -2
+                DISPLAY WS-VAL "|" WS-1 "|" WS-CMP
+            END-IF.
+            STOP RUN.
+        """;
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+    DiagnosticBag diag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand("sec-prog.cbl", mainSrc, SourceFormat.FREE, null, resolver, diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected expand errors: " + diag.all());
+    assertTrue(expanded.text().contains("01 WS-VAL PIC S9(4) VALUE -2."), expanded.text());
+    assertTrue(expanded.text().contains("01 WS-1   PIC 9(4) VALUE 9."), expanded.text());
+    assertTrue(expanded.text().contains("IF WS-VAL = -3"), expanded.text());
+    assertTrue(expanded.text().contains("<== >== OK"), expanded.text());
+
+    var tokens = Lexer.tokenize(expanded, diag);
+    var ast = Parser.parse(tokens, diag);
+    SemanticAnalyzer.analyze(ast, diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected semantic errors: " + diag.all());
+  }
 }

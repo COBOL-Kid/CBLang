@@ -406,6 +406,9 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   public static int scoreArg(CobolArg arg, Class<?> paramType) {
+    if (!isAccessibleReturnType(paramType)) {
+      return -1;
+    }
     return switch (arg.kind()) {
       case ALPHA -> {
         if (paramType == String.class) yield 0;

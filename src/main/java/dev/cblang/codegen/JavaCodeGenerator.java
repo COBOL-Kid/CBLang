@@ -60,6 +60,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.IntConsumer;
 
 public final class JavaCodeGenerator {
   static final String IMPORT_ARRAYS = "java.util.Arrays";
@@ -182,20 +183,13 @@ public final class JavaCodeGenerator {
       }
 
       boolean hasFiles = !files.isEmpty();
+      boolean hasInvokes = !program.resolvedInvokes().isEmpty();
       switch (mode) {
-        case FLAT -> {
-          if (hasFiles) {
-            line(2, "try {");
-            emitStatements(program.ast().statements(), 3);
-            line(2, "} finally {");
-            line(3, "_cblCloseAll();");
-            line(2, "}");
-          } else {
-            emitStatements(program.ast().statements(), 2);
-          }
-        }
-        case STRUCTURED -> emitStructuredProcedures(hasFiles);
-        case DISPATCHER -> emitDispatcherProcedures(hasFiles);
+        case FLAT ->
+            emitRunTryWrapper(
+                hasInvokes, hasFiles, indent -> emitStatements(program.ast().statements(), indent));
+        case STRUCTURED -> emitStructuredProcedures(hasFiles, hasInvokes);
+        case DISPATCHER -> emitDispatcherProcedures(hasFiles, hasInvokes);
       }
 
       if (hasFiles) {
@@ -287,25 +281,16 @@ public final class JavaCodeGenerator {
       currentBuf = prev;
     }
 
-    private void emitStructuredProcedures(boolean hasFiles) {
-      // Emit all procedure unit methods first so we know whether CblStopRun / CblExitSection
-      // are actually reachable before emitting run().
-      currentBuf = methodsBuf;
-      for (ProcedureTable.ProcedureUnit unit : procedures.units()) {
-        methodsBuf.append('\n');
-        line(1, "private void " + unit.javaMethodName() + "() {");
-        emitStatements(unit.statements(), 2);
-        line(1, "}");
+    private void emitRunTryWrapper(boolean catchStop, boolean hasFiles, IntConsumer emitBody) {
+      if (catchStop) {
+        useImport(IMPORT_CBL_STOP_RUN);
       }
-      currentBuf = bodyBuf;
-
-      boolean catchStop = emittedStopRun;
       boolean wrapTry = catchStop || hasFiles;
       int baseIndent = wrapTry ? 3 : 2;
       if (wrapTry) {
         line(2, "try {");
       }
-      emitStructuredCallRange(0, procedures.units().size() - 1, baseIndent);
+      emitBody.accept(baseIndent);
       if (catchStop && hasFiles) {
         line(2, "} catch (CblStopRun _stop) {");
         line(3, "return;");
@@ -321,6 +306,24 @@ public final class JavaCodeGenerator {
         line(3, "_cblCloseAll();");
         line(2, "}");
       }
+    }
+
+    private void emitStructuredProcedures(boolean hasFiles, boolean hasInvokes) {
+      // Emit all procedure unit methods first so we know whether CblStopRun / CblExitSection
+      // are actually reachable before emitting run().
+      currentBuf = methodsBuf;
+      for (ProcedureTable.ProcedureUnit unit : procedures.units()) {
+        methodsBuf.append('\n');
+        line(1, "private void " + unit.javaMethodName() + "() {");
+        emitStatements(unit.statements(), 2);
+        line(1, "}");
+      }
+      currentBuf = bodyBuf;
+
+      emitRunTryWrapper(
+          emittedStopRun || hasInvokes,
+          hasFiles,
+          indent -> emitStructuredCallRange(0, procedures.units().size() - 1, indent));
     }
 
     void emitStructuredCallRange(int startPc, int endPc, int indent) {
@@ -347,7 +350,7 @@ public final class JavaCodeGenerator {
       }
     }
 
-    private void emitDispatcherProcedures(boolean hasFiles) {
+    private void emitDispatcherProcedures(boolean hasFiles, boolean hasInvokes) {
       List<ProcedureTable.ProcedureUnit> units = procedures.units();
       currentBuf = methodsBuf;
       for (ProcedureTable.ProcedureUnit unit : units) {
@@ -417,15 +420,10 @@ public final class JavaCodeGenerator {
 
       currentBuf = bodyBuf;
       if (!units.isEmpty()) {
-        if (hasFiles) {
-          line(2, "try {");
-          line(3, "_cblExec(0, " + (units.size() - 1) + ");");
-          line(2, "} finally {");
-          line(3, "_cblCloseAll();");
-          line(2, "}");
-        } else {
-          line(2, "_cblExec(0, " + (units.size() - 1) + ");");
-        }
+        emitRunTryWrapper(
+            hasInvokes,
+            hasFiles,
+            indent -> line(indent, "_cblExec(0, " + (units.size() - 1) + ");"));
       }
     }
 

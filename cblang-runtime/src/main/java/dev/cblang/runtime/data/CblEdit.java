@@ -177,12 +177,12 @@ public final class CblEdit {
           out[outIdx++] = neg ? '-' : ' ';
         } else if (s == ',' || s == 'B' || s == '0' || s == '/') {
           boolean enclosedInFloat =
-              pm.floatingChar != 0 && i > pm.firstFloatBeforeDec && i < pm.lastFloatBeforeDec;
+              pm.floatingChar != 0 && i > pm.firstFloatBeforeDec && i <= pm.lastFloatBeforeDec;
           boolean enclosedInSuppress =
               pm.floatingChar == 0
                   && pm.firstSuppressBeforeDec >= 0
                   && i > pm.firstSuppressBeforeDec
-                  && i < pm.lastSuppressBeforeDec;
+                  && i <= pm.lastSuppressBeforeDec;
           boolean precedesSuppress =
               pm.floatingChar == 0
                   && pm.firstSuppressBeforeDec >= 0
@@ -387,10 +387,12 @@ public final class CblEdit {
     int lastFloatBeforeDec = -1;
     int firstSuppressBeforeDec = -1;
     int lastSuppressBeforeDec = -1;
+    int decimalIdx = slots.length;
 
     for (int i = 0; i < slots.length; i++) {
       char s = slots[i];
       if (s == '.' || s == 'V') {
+        decimalIdx = i;
         afterDec = true;
         continue;
       }
@@ -430,6 +432,18 @@ public final class CblEdit {
           }
         }
       }
+    }
+
+    // Grouping commas immediately following Z/* or floating strings suppress until significant.
+    while (lastFloatBeforeDec >= 0
+        && lastFloatBeforeDec + 1 < decimalIdx
+        && slots[lastFloatBeforeDec + 1] == ',') {
+      lastFloatBeforeDec++;
+    }
+    while (lastSuppressBeforeDec >= 0
+        && lastSuppressBeforeDec + 1 < decimalIdx
+        && slots[lastSuppressBeforeDec + 1] == ',') {
+      lastSuppressBeforeDec++;
     }
 
     boolean allDigitsSuppressible = hasSuppress && !hasNine;

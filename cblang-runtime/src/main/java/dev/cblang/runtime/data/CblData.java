@@ -88,6 +88,16 @@ public final class CblData {
     return 0;
   }
 
+  public static int cmpAlphaFigurative(String figPattern, String value) {
+    String fig = repeatToLength(figPattern, Math.max(1, value.length()));
+    return cmpAlpha(fig, value);
+  }
+
+  public static int cmpAlphaToFigurative(String value, String figPattern) {
+    String fig = repeatToLength(figPattern, Math.max(1, value.length()));
+    return cmpAlpha(value, fig);
+  }
+
   public static int cmpDouble(double a, double b) {
     return a < b ? -1 : (a > b ? 1 : 0);
   }

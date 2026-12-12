@@ -130,6 +130,11 @@ public final class CopybookExpander {
     int len = text.length();
     List<TextToken> tokens = new ArrayList<>();
     boolean inPseudo = false;
+    boolean inIdDivision = false;
+    boolean inIdCommentParagraph = false;
+    boolean pendingIdMetaPara = false;
+    int programIdStage = 0; // 1 = saw PROGRAM-ID, 2 = saw dot after PROGRAM-ID, 3 = saw name
+    String prevNonTriviaWordUpper = null;
     int i = 0;
     while (i < len) {
       char ch = text.charAt(i);
@@ -158,13 +163,24 @@ public final class CopybookExpander {
           }
         }
         tokens.add(new TextToken(TextTokenKind.STRING_LITERAL, start, i, text.substring(start, i)));
+        if (!inPseudo) {
+          pendingIdMetaPara = false;
+          if (programIdStage == 1 || programIdStage == 2) {
+            programIdStage = 3;
+          }
+          prevNonTriviaWordUpper = null;
+        }
       } else if (ch == '=' && countEquals(text, i) >= 2) {
-        if (inPseudo && countEquals(text, i) == 3) {
+        if (!inIdCommentParagraph && inPseudo && countEquals(text, i) == 3) {
           tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 1, "="));
           i++;
         } else {
           tokens.add(new TextToken(TextTokenKind.PSEUDO_DELIM, i, i + 2, "=="));
-          inPseudo = !inPseudo;
+          if (!inIdCommentParagraph) {
+            inPseudo = !inPseudo;
+            pendingIdMetaPara = false;
+            prevNonTriviaWordUpper = null;
+          }
           i += 2;
         }
       } else if ((ch == ',' || ch == ';') && isSeparatorEnd(text, i + 1)) {
@@ -173,17 +189,37 @@ public final class CopybookExpander {
       } else if (ch == '.' && !isAsciiDigitAt(text, i + 1)) {
         tokens.add(new TextToken(TextTokenKind.PERIOD, i, i + 1, "."));
         i++;
+        if (!inPseudo) {
+          if (pendingIdMetaPara) {
+            inIdCommentParagraph = true;
+            pendingIdMetaPara = false;
+          }
+          if (programIdStage == 1) {
+            programIdStage = 2;
+          } else if (programIdStage == 2 || programIdStage == 3) {
+            programIdStage = 0;
+          }
+          prevNonTriviaWordUpper = null;
+        }
       } else if ((ch == '<' || ch == '>') && i + 1 < len && text.charAt(i + 1) == '=') {
-        if (inPseudo && countEquals(text, i + 1) == 2) {
+        if (countEquals(text, i + 1) == 2) {
           tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 1, text.substring(i, i + 1)));
           i++;
         } else {
           tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 2, text.substring(i, i + 2)));
           i += 2;
         }
+        if (!inPseudo) {
+          pendingIdMetaPara = false;
+          prevNonTriviaWordUpper = null;
+        }
       } else if (ch == '*' && i + 1 < len && text.charAt(i + 1) == '*') {
         tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 2, "**"));
         i += 2;
+        if (!inPseudo) {
+          pendingIdMetaPara = false;
+          prevNonTriviaWordUpper = null;
+        }
       } else if (ch == ':') {
         int tagEnd = matchColonTagEnd(text, i);
         if (tagEnd > i) {
@@ -194,13 +230,53 @@ public final class CopybookExpander {
           tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 1, ":"));
           i++;
         }
+        if (!inPseudo) {
+          pendingIdMetaPara = false;
+          prevNonTriviaWordUpper = null;
+        }
       } else if (ch == '-' || isSinglePunctChar(ch)) {
         tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 1, text.substring(i, i + 1)));
         i++;
+        if (!inPseudo) {
+          pendingIdMetaPara = false;
+          prevNonTriviaWordUpper = null;
+        }
       } else {
         int start = i;
         i = continueWordScan(text, i);
-        tokens.add(new TextToken(TextTokenKind.WORD, start, i, text.substring(start, i)));
+        String word = text.substring(start, i);
+        tokens.add(new TextToken(TextTokenKind.WORD, start, i, word));
+        if (!inPseudo) {
+          pendingIdMetaPara = false;
+          String upper = word.toUpperCase(java.util.Locale.ROOT);
+          if ("DIVISION".equals(upper) && prevNonTriviaWordUpper != null) {
+            if ("IDENTIFICATION".equals(prevNonTriviaWordUpper)
+                || "ID".equals(prevNonTriviaWordUpper)) {
+              inIdDivision = true;
+              inIdCommentParagraph = false;
+              programIdStage = 0;
+            } else if ("ENVIRONMENT".equals(prevNonTriviaWordUpper)
+                || "DATA".equals(prevNonTriviaWordUpper)
+                || "PROCEDURE".equals(prevNonTriviaWordUpper)) {
+              inIdDivision = false;
+              inIdCommentParagraph = false;
+              programIdStage = 0;
+            }
+          } else if ("PROGRAM-ID".equals(upper)) {
+            inIdCommentParagraph = false;
+            programIdStage = 1;
+          } else if ("PROGRAM".equals(upper) && "END".equals(prevNonTriviaWordUpper)) {
+            inIdCommentParagraph = false;
+            programIdStage = 0;
+          } else {
+            if (programIdStage == 1 || programIdStage == 2) {
+              programIdStage = 3;
+            } else if (programIdStage == 0 && inIdDivision && isIdMetadataParagraph(upper)) {
+              pendingIdMetaPara = true;
+            }
+          }
+          prevNonTriviaWordUpper = upper;
+        }
       }
     }
     return tokens;
@@ -379,23 +455,36 @@ public final class CopybookExpander {
     boolean inPseudoText = false;
     boolean inIdDivision = false;
     boolean inIdCommentParagraph = false;
+    int programIdDotsRemaining = 0;
     int i = 0;
     while (i < tokens.size()) {
       TextToken tok = tokens.get(i);
       if (!inIdCommentParagraph && tok.kind() == TextTokenKind.PSEUDO_DELIM) {
         inPseudoText = !inPseudoText;
       }
-      if (!inPseudoText && tok.kind() == TextTokenKind.WORD) {
-        String upper = tok.text().toUpperCase(java.util.Locale.ROOT);
-        if (isDivisionHeaderStartTokens(tokens, i, upper)) {
-          inIdDivision = upper.equals("IDENTIFICATION") || upper.equals("ID");
-          inIdCommentParagraph = false;
-        } else if (upper.equals("PROGRAM-ID") || isEndProgramStartTokens(tokens, i, upper)) {
-          inIdCommentParagraph = false;
-        } else if (inIdDivision
-            && isIdMetadataParagraph(upper)
-            && isFollowedByPeriodTokens(tokens, i)) {
-          inIdCommentParagraph = true;
+      if (!inPseudoText) {
+        if (tok.kind() == TextTokenKind.PERIOD) {
+          if (programIdDotsRemaining > 0) {
+            programIdDotsRemaining--;
+          }
+        } else if (tok.kind() == TextTokenKind.WORD) {
+          String upper = tok.text().toUpperCase(java.util.Locale.ROOT);
+          if (isDivisionHeaderStartTokens(tokens, i, upper)) {
+            inIdDivision = upper.equals("IDENTIFICATION") || upper.equals("ID");
+            inIdCommentParagraph = false;
+            programIdDotsRemaining = 0;
+          } else if (upper.equals("PROGRAM-ID")) {
+            inIdCommentParagraph = false;
+            programIdDotsRemaining = isFollowedByPeriodTokens(tokens, i) ? 2 : 1;
+          } else if (isEndProgramStartTokens(tokens, i, upper)) {
+            inIdCommentParagraph = false;
+            programIdDotsRemaining = 0;
+          } else if (inIdDivision
+              && programIdDotsRemaining == 0
+              && isIdMetadataParagraph(upper)
+              && isFollowedByPeriodTokens(tokens, i)) {
+            inIdCommentParagraph = true;
+          }
         }
       }
       if (!inPseudoText
@@ -533,7 +622,7 @@ public final class CopybookExpander {
   }
 
   private static boolean isFollowedByPeriodTokens(List<TextToken> tokens, int index) {
-    int next = index + 1;
+    int next = skipTriviaTokens(tokens, index + 1);
     return next < tokens.size() && tokens.get(next).kind() == TextTokenKind.PERIOD;
   }
 
@@ -732,7 +821,8 @@ public final class CopybookExpander {
         return new RuleParseResult<>(false, null, closeIdx + 1);
       }
       partialWord =
-          extractContiguousPseudoWord(oldTokens, containsTriviaTokens(tokens, idx + 1, closeIdx));
+          extractContiguousPseudoWord(
+              oldTokens, containsInternalTriviaTokens(tokens, idx + 1, closeIdx));
       if (mode != MatchMode.EXACT) {
         if (partialWord == null) {
           diagnostics.error(
@@ -755,6 +845,12 @@ public final class CopybookExpander {
       OperandScanResult<MatchToken> op = scanNonPseudoIdentifierTokens(tokens, idx);
       oldTokens = op.items();
       idx = skipTriviaTokens(tokens, op.nextIndex());
+    } else if (isAdjacentSignedNumber(tokens, idx)) {
+      oldTokens =
+          List.of(
+              new MatchToken(TextTokenKind.PUNCT, firstOld.text()),
+              new MatchToken(TextTokenKind.WORD, tokens.get(idx + 1).text()));
+      idx = skipTriviaTokens(tokens, idx + 2);
     } else {
       diagnostics.error(
           src.positionAt(firstOld.start()).withIncludedFrom(includedFrom),
@@ -795,7 +891,7 @@ public final class CopybookExpander {
       List<MatchToken> newMatchTokens = extractMatchTokensFromTokens(tokens, idx + 1, closeIdx);
       String newSingleWord =
           extractContiguousPseudoWord(
-              newMatchTokens, containsTriviaTokens(tokens, idx + 1, closeIdx));
+              newMatchTokens, containsInternalTriviaTokens(tokens, idx + 1, closeIdx));
       if (mode != MatchMode.EXACT && !newMatchTokens.isEmpty() && newSingleWord == null) {
         diagnostics.error(
             src.positionAt(firstNew.start()).withIncludedFrom(includedFrom),
@@ -816,6 +912,9 @@ public final class CopybookExpander {
       OperandScanResult<MatchToken> op = scanNonPseudoIdentifierTokens(tokens, idx);
       newRawText = joinRawTokens(tokens, idx, op.nextIndex());
       idx = op.nextIndex();
+    } else if (isAdjacentSignedNumber(tokens, idx)) {
+      newRawText = firstNew.text() + tokens.get(idx + 1).text();
+      idx = idx + 2;
     } else {
       diagnostics.error(
           src.positionAt(firstNew.start()).withIncludedFrom(includedFrom),
@@ -827,13 +926,73 @@ public final class CopybookExpander {
         true, new ReplaceRule(mode, pseudoText, oldTokens, newRawText, partialWord), idx);
   }
 
-  private static boolean containsTriviaTokens(List<TextToken> tokens, int start, int endExclusive) {
-    for (int i = start; i < endExclusive; i++) {
+  private static boolean containsInternalTriviaTokens(
+      List<TextToken> tokens, int start, int endExclusive) {
+    int first = skipTriviaTokens(tokens, start);
+    if (first >= endExclusive) {
+      return false;
+    }
+    int last = endExclusive - 1;
+    while (last > first && tokens.get(last).isTrivia()) {
+      last--;
+    }
+    for (int i = first + 1; i < last; i++) {
       if (tokens.get(i).isTrivia()) {
         return true;
       }
     }
     return false;
+  }
+
+  private static boolean isAdjacentSignedNumber(List<TextToken> tokens, int idx) {
+    if (idx + 1 >= tokens.size()) {
+      return false;
+    }
+    TextToken signTok = tokens.get(idx);
+    TextToken nextTok = tokens.get(idx + 1);
+    return signTok.kind() == TextTokenKind.PUNCT
+        && (signTok.text().equals("-") || signTok.text().equals("+"))
+        && nextTok.kind() == TextTokenKind.WORD
+        && nextTok.start() == signTok.end()
+        && isUnsignedNumericWord(nextTok.text());
+  }
+
+  private static boolean isUnsignedNumericWord(String text) {
+    if (text == null || text.isEmpty()) {
+      return false;
+    }
+    int len = text.length();
+    int i = 0;
+    boolean sawDigit = false;
+    while (i < len && text.charAt(i) >= '0' && text.charAt(i) <= '9') {
+      sawDigit = true;
+      i++;
+    }
+    if (i < len && text.charAt(i) == '.') {
+      i++;
+      while (i < len && text.charAt(i) >= '0' && text.charAt(i) <= '9') {
+        sawDigit = true;
+        i++;
+      }
+    }
+    if (!sawDigit) {
+      return false;
+    }
+    if (i < len && (text.charAt(i) == 'e' || text.charAt(i) == 'E')) {
+      i++;
+      if (i < len && (text.charAt(i) == '+' || text.charAt(i) == '-')) {
+        i++;
+      }
+      boolean sawExpDigit = false;
+      while (i < len && text.charAt(i) >= '0' && text.charAt(i) <= '9') {
+        sawExpDigit = true;
+        i++;
+      }
+      if (!sawExpDigit) {
+        return false;
+      }
+    }
+    return i == len;
   }
 
   private record OperandScanResult<T>(List<T> items, int nextIndex) {}
@@ -972,25 +1131,38 @@ public final class CopybookExpander {
     boolean inPseudoText = false;
     boolean inIdDivision = false;
     boolean inIdCommentParagraph = false;
+    int programIdDotsRemaining = 0;
     boolean checkGlue = false;
     int i = 0;
     while (i < pieces.size()) {
       ExpandedPiece piece = pieces.get(i);
-      if (piece.kind() == TextTokenKind.PSEUDO_DELIM) {
+      if (!inIdCommentParagraph && piece.kind() == TextTokenKind.PSEUDO_DELIM) {
         inPseudoText = !inPseudoText;
       }
 
-      if (!inPseudoText && piece.kind() == TextTokenKind.WORD) {
-        String upper = piece.text().toUpperCase(java.util.Locale.ROOT);
-        if (isDivisionHeaderStartPieces(pieces, i, upper)) {
-          inIdDivision = upper.equals("IDENTIFICATION") || upper.equals("ID");
-          inIdCommentParagraph = false;
-        } else if (upper.equals("PROGRAM-ID") || isEndProgramStartPieces(pieces, i, upper)) {
-          inIdCommentParagraph = false;
-        } else if (inIdDivision
-            && isIdMetadataParagraph(upper)
-            && isFollowedByPeriodPieces(pieces, i)) {
-          inIdCommentParagraph = true;
+      if (!inPseudoText) {
+        if (piece.kind() == TextTokenKind.PERIOD) {
+          if (programIdDotsRemaining > 0) {
+            programIdDotsRemaining--;
+          }
+        } else if (piece.kind() == TextTokenKind.WORD) {
+          String upper = piece.text().toUpperCase(java.util.Locale.ROOT);
+          if (isDivisionHeaderStartPieces(pieces, i, upper)) {
+            inIdDivision = upper.equals("IDENTIFICATION") || upper.equals("ID");
+            inIdCommentParagraph = false;
+            programIdDotsRemaining = 0;
+          } else if (upper.equals("PROGRAM-ID")) {
+            inIdCommentParagraph = false;
+            programIdDotsRemaining = isFollowedByPeriodPieces(pieces, i) ? 2 : 1;
+          } else if (isEndProgramStartPieces(pieces, i, upper)) {
+            inIdCommentParagraph = false;
+            programIdDotsRemaining = 0;
+          } else if (inIdDivision
+              && programIdDotsRemaining == 0
+              && isIdMetadataParagraph(upper)
+              && isFollowedByPeriodPieces(pieces, i)) {
+            inIdCommentParagraph = true;
+          }
         }
       }
 
@@ -1081,7 +1253,7 @@ public final class CopybookExpander {
   }
 
   private static boolean isFollowedByPeriodPieces(List<ExpandedPiece> pieces, int index) {
-    int next = index + 1;
+    int next = skipTriviaPieces(pieces, index + 1);
     return next < pieces.size() && pieces.get(next).kind() == TextTokenKind.PERIOD;
   }
 
@@ -1219,7 +1391,8 @@ public final class CopybookExpander {
       return new RuleParseResult<>(false, null, closeOld + 1);
     }
     String oldSingleWord =
-        extractContiguousPseudoWord(oldTokens, containsTriviaPieces(pieces, idx + 1, closeOld));
+        extractContiguousPseudoWord(
+            oldTokens, containsInternalTriviaPieces(pieces, idx + 1, closeOld));
     if (mode != MatchMode.EXACT) {
       if (oldSingleWord == null) {
         diagnostics.error(
@@ -1256,7 +1429,8 @@ public final class CopybookExpander {
     }
     List<MatchToken> newTokens = extractMatchTokensFromPieces(pieces, idx + 1, closeNew);
     String newSingleWord =
-        extractContiguousPseudoWord(newTokens, containsTriviaPieces(pieces, idx + 1, closeNew));
+        extractContiguousPseudoWord(
+            newTokens, containsInternalTriviaPieces(pieces, idx + 1, closeNew));
     if (mode != MatchMode.EXACT && !newTokens.isEmpty() && newSingleWord == null) {
       diagnostics.error(
           firstNew.startPosition(),
@@ -1284,9 +1458,17 @@ public final class CopybookExpander {
     return null;
   }
 
-  private static boolean containsTriviaPieces(
+  private static boolean containsInternalTriviaPieces(
       List<ExpandedPiece> pieces, int start, int endExclusive) {
-    for (int i = start; i < endExclusive; i++) {
+    int first = skipTriviaPieces(pieces, start);
+    if (first >= endExclusive) {
+      return false;
+    }
+    int last = endExclusive - 1;
+    while (last > first && pieces.get(last).isTrivia()) {
+      last--;
+    }
+    for (int i = first + 1; i < last; i++) {
       if (pieces.get(i).isTrivia()) {
         return true;
       }
@@ -1511,8 +1693,15 @@ public final class CopybookExpander {
   }
 
   private static boolean isPartialWordEligible(String oldWord) {
-    return oldWord.length() > 1
-        && (oldWord.indexOf(':') >= 0 || oldWord.startsWith("-") || oldWord.endsWith("-"));
+    if (oldWord.length() <= 1) {
+      return false;
+    }
+    if (oldWord.startsWith("-")
+        && !oldWord.endsWith("-")
+        && isUnsignedNumericWord(oldWord.substring(1))) {
+      return false;
+    }
+    return oldWord.indexOf(':') >= 0 || oldWord.startsWith("-") || oldWord.endsWith("-");
   }
 
   private static String replacePartialWord(String text, String target, String replacement) {

@@ -607,4 +607,88 @@ class LocalFileBackendTest {
     assertEquals(
         "FIRST\rOVER\n", Files.readString(lsFile, java.nio.charset.StandardCharsets.ISO_8859_1));
   }
+
+  @Test
+  void beforeZeroFollowedByAfterPageIndexedV1UpgradeAndEmptyIoInit() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+
+    // 1. BEFORE ADVANCING 0 LINES followed by AFTER ADVANCING PAGE avoids blank line before '\f'.
+    Path pageFile = tempDir.resolve("overprint-page.txt");
+    byte[] lsBuf = new byte[10];
+    CblFile fPage = new CblFile(ctx, CblFileSpec.lineSequential(10), lsBuf);
+    assertEquals("00", fPage.open(CblOpenMode.OUTPUT, pageFile.toString(), false));
+    CblCodec.putAlpha(lsBuf, 0, 10, "REC1");
+    assertEquals("00", fPage.write(10, CblAdvancing.BEFORE_LINES, 0));
+    CblCodec.putAlpha(lsBuf, 0, 10, "REC2");
+    assertEquals("00", fPage.write(10, CblAdvancing.AFTER_PAGE, 1));
+    assertEquals("00", fPage.close());
+    assertEquals(
+        "REC1\r\fREC2\n", Files.readString(pageFile, java.nio.charset.StandardCharsets.ISO_8859_1));
+
+    // 2. Legacy CBLI v1 indexed file opens INPUT and upgrades to v2 on OPEN I-O.
+    Path v1File = tempDir.resolve("legacy-v1.idx");
+    try (var out = new java.io.DataOutputStream(Files.newOutputStream(v1File))) {
+      out.writeInt(LocalFileBackend.INDEXED_MAGIC);
+      out.writeInt(1);
+      out.writeInt(2);
+      out.writeInt(10);
+      out.write("0001ALPHA ".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+      out.writeInt(10);
+      out.write("0002BETA  ".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+    }
+    byte[] idxBuf = new byte[10];
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec idxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            10,
+            0,
+            0,
+            pk,
+            List.of());
+    CblFile v1 = new CblFile(ctx, idxSpec, idxBuf);
+    assertEquals("00", v1.open(CblOpenMode.INPUT, v1File.toString(), false));
+    assertEquals("00", v1.read());
+    assertEquals("0001ALPHA ", CblCodec.getAlpha(idxBuf, 0, 10));
+    assertEquals("00", v1.read());
+    assertEquals("0002BETA  ", CblCodec.getAlpha(idxBuf, 0, 10));
+    assertEquals("00", v1.close());
+
+    assertEquals("00", v1.open(CblOpenMode.IO, v1File.toString(), false));
+    try (var in = new java.io.DataInputStream(Files.newInputStream(v1File))) {
+      assertEquals(LocalFileBackend.INDEXED_MAGIC, in.readInt());
+      assertEquals(LocalFileBackend.INDEXED_FORMAT_VERSION, in.readInt());
+    }
+    assertEquals("00", v1.close());
+
+    // 3. Pre-existing 0-byte RELATIVE and INDEXED files open cleanly in OPEN I-O mode.
+    Path emptyRel = Files.createFile(tempDir.resolve("empty.rel"));
+    byte[] relBuf = new byte[8];
+    CblFile rel =
+        new CblFile(
+            ctx,
+            new CblFileSpec(
+                CblFileSpec.Organization.RELATIVE,
+                CblFileSpec.AccessMode.DYNAMIC,
+                false,
+                8,
+                0,
+                0,
+                null,
+                List.of()),
+            relBuf);
+    assertEquals("00", rel.open(CblOpenMode.IO, emptyRel.toString(), false));
+    CblCodec.putAlpha(relBuf, 0, 8, "SLOT1   ");
+    assertEquals("00", rel.writeRelative(8, 1));
+    assertEquals("00", rel.close());
+
+    Path emptyIdx = Files.createFile(tempDir.resolve("empty.idx"));
+    CblFile idx = new CblFile(ctx, idxSpec, idxBuf);
+    assertEquals("00", idx.open(CblOpenMode.IO, emptyIdx.toString(), false));
+    CblCodec.putAlpha(idxBuf, 0, 10, "0010GAMMA ");
+    assertEquals("00", idx.write(10));
+    assertEquals("00", idx.close());
+  }
 }

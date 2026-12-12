@@ -196,7 +196,9 @@ public final class LocalFileBackend implements CblFileBackend {
               return OpenResult.error("30");
             }
             raf = new RandomAccessFile(p.toFile(), "rw");
-            if (!validateRelativeHeader(raf, slotRecLen, flags)) {
+            if (raf.length() == 0L) {
+              writeRelativeHeader(raf, slotRecLen, flags);
+            } else if (!validateRelativeHeader(raf, slotRecLen, flags)) {
               closeSilently(null, null, raf);
               return OpenResult.error("39");
             }
@@ -290,6 +292,12 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
+          if (Files.size(p) == 0L) {
+            if (!handle.createEmptyOnDisk()) {
+              return OpenResult.error("30");
+            }
+            return OpenResult.ok("00", handle);
+          }
           String loadStatus = handle.loadFromDisk();
           if (!"00".equals(loadStatus)) {
             return OpenResult.error(loadStatus);
@@ -300,7 +308,7 @@ public final class LocalFileBackend implements CblFileBackend {
           return OpenResult.error("30");
         }
       }
-    } catch (IllegalArgumentException e) {
+    } catch (IOException | IllegalArgumentException e) {
       return OpenResult.error("30");
     }
   }

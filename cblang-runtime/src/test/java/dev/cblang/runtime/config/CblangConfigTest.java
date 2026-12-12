@@ -148,4 +148,29 @@ class CblangConfigTest {
     assertEquals("src/batch.cbl", prod.project().entrypoint());
     assertEquals(java.util.List.of("src/batch.cbl", "src/helper.cbl"), prod.project().sources());
   }
+
+  @Test
+  void resolveRelativePathsPreservesCurrentDirectoryDot() {
+    CblangConfig cfg =
+        CblangConfig.parse(
+            """
+            [project]
+            entrypoint = "main.cbl"
+
+            [compiler]
+            output-dir = "."
+
+            [copybooks]
+            paths = ["."]
+            """);
+    CblangConfig resolvedEmptyBase = cfg.resolveRelativePaths(java.nio.file.Path.of(""));
+    assertEquals("main.cbl", resolvedEmptyBase.project().entrypoint());
+    assertEquals(".", resolvedEmptyBase.compiler().outputDir());
+    assertEquals(List.of("."), resolvedEmptyBase.copybooks().paths());
+
+    CblangConfig resolvedDotBase = cfg.resolveRelativePaths(java.nio.file.Path.of("."));
+    assertEquals("main.cbl", resolvedDotBase.project().entrypoint());
+    assertEquals(".", resolvedDotBase.compiler().outputDir());
+    assertEquals(List.of("."), resolvedDotBase.copybooks().paths());
+  }
 }

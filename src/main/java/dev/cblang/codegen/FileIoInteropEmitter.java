@@ -26,7 +26,6 @@ import dev.cblang.semantic.ResolvedAssign;
 import dev.cblang.semantic.ResolvedDataItem;
 import dev.cblang.semantic.ResolvedFile;
 import dev.cblang.semantic.ResolvedInvoke;
-import dev.cblang.semantic.ResolvedRef;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -223,25 +222,18 @@ final class FileIoInteropEmitter {
       case INT -> "((int) (" + emitOperandAsLong(op) + "))";
       case LONG -> emitOperandAsLong(op);
       case BOOLEAN -> {
+        String exactLong =
+            em.controlFlowExprEmitter.tryEmitExactLong(new OperandExpr(op, op.span()));
         em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
-        if (isOperandBigDecimal(op)) {
-          yield "CblInterop.toBoolean(" + emitOperandAsBigDecimal(op) + ")";
+        if (exactLong != null) {
+          yield "CblInterop.toBoolean(" + exactLong + ")";
         }
-        yield "CblInterop.toBoolean(" + emitOperandAsLong(op) + ")";
+        yield "CblInterop.toBoolean(" + emitOperandAsBigDecimal(op) + ")";
       }
       case FLOAT -> "((float) (" + emitOperandAsDouble(op) + "))";
       case DOUBLE -> emitOperandAsDouble(op);
       case BIG_DECIMAL -> emitOperandAsBigDecimal(op);
     };
-  }
-
-  private boolean isOperandBigDecimal(Operand op) {
-    if (op instanceof IdentifierRef ref && !ref.hasRefMod()) {
-      ResolvedRef resolved = em.resolveRef(ref);
-      return resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
-          && item.javaType() == JavaTypeKind.BIG_DECIMAL;
-    }
-    return false;
   }
 
   private String emitOperandAsString(Operand op) {

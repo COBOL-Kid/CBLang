@@ -31,6 +31,7 @@ import dev.cblang.ast.IfStmt;
 import dev.cblang.ast.InitializeStmt;
 import dev.cblang.ast.InspectStmt;
 import dev.cblang.ast.InvokeStmt;
+import dev.cblang.ast.Literal;
 import dev.cblang.ast.LogicalCondition;
 import dev.cblang.ast.LogicalOp;
 import dev.cblang.ast.MoveStmt;
@@ -222,7 +223,7 @@ final class ProcedureStatementAnalyzer {
             validateIntegerOrIndexOperand(clause.from(), "PERFORM VARYING FROM", true);
             validateIntegerOrIndexOperand(clause.by(), "PERFORM VARYING BY", false);
           } else if (targetRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
-            if (!item.isNumeric()) {
+            if (!SemanticAnalyzer.isNumericRef(clause.target(), item)) {
               sem.diagnostics.error(
                   clause.target().span(),
                   "PERFORM VARYING target '" + item.cobolName() + "' must be numeric");
@@ -271,7 +272,7 @@ final class ProcedureStatementAnalyzer {
                   ref.span(),
                   "USAGE INDEX item '" + item.cobolName() + "' cannot be used in " + context);
             }
-          } else if (!SemanticAnalyzer.isIntegerNumeric(item)) {
+          } else if (!SemanticAnalyzer.isIntegerNumericRef(ref, item)) {
             sem.diagnostics.error(
                 ref.span(),
                 context + " operand '" + item.cobolName() + "' must be an integer numeric item");
@@ -312,7 +313,7 @@ final class ProcedureStatementAnalyzer {
         return;
       }
       if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
-        if (!item.isNumeric()) {
+        if (!SemanticAnalyzer.isNumericRef(ref, item)) {
           sem.diagnostics.error(
               ref.span(), context + " operand '" + item.cobolName() + "' must be numeric");
         }
@@ -334,7 +335,7 @@ final class ProcedureStatementAnalyzer {
     }
     if (stmt.dependingOn() != null) {
       ResolvedDataItem item = sem.resolveDataItemRead(stmt.dependingOn(), "GO TO DEPENDING ON");
-      if (item != null && !SemanticAnalyzer.isIntegerNumeric(item)) {
+      if (item != null && !SemanticAnalyzer.isIntegerNumericRef(stmt.dependingOn(), item)) {
         sem.diagnostics.error(
             stmt.dependingOn().span(),
             "GO TO DEPENDING ON operand '"
@@ -399,7 +400,7 @@ final class ProcedureStatementAnalyzer {
             if (resolved instanceof ResolvedRef.ConditionNameRef) {
               subjectKinds.add(new EvalSubjectKind.BooleanSubject());
             } else {
-              SemanticAnalyzer.ExprKind kind = exprKindOfResolvedRef(resolved);
+              SemanticAnalyzer.ExprKind kind = exprKindOfResolvedRef(ref, resolved);
               if (kind == SemanticAnalyzer.ExprKind.OBJECT_REF
                   || kind == SemanticAnalyzer.ExprKind.NULL_FIGURATIVE) {
                 sem.diagnostics.error(
@@ -526,7 +527,13 @@ final class ProcedureStatementAnalyzer {
     }
   }
 
-  private SemanticAnalyzer.ExprKind exprKindOfResolvedRef(ResolvedRef resolved) {
+  private SemanticAnalyzer.ExprKind exprKindOfResolvedRef(IdentifierRef ref, ResolvedRef resolved) {
+    if (resolved == null) {
+      return SemanticAnalyzer.ExprKind.UNKNOWN;
+    }
+    if (ref.hasRefMod()) {
+      return SemanticAnalyzer.ExprKind.ALPHANUMERIC;
+    }
     if (resolved instanceof ResolvedRef.IndexNameRef) {
       return SemanticAnalyzer.ExprKind.NUMERIC;
     }
@@ -1216,7 +1223,7 @@ final class ProcedureStatementAnalyzer {
             || stmt.source() == AcceptSource.COMMAND_LINE
             || stmt.source() == AcceptSource.ENVIRONMENT_VALUE
             || stmt.source() == AcceptSource.ENVIRONMENT;
-    if (!stringSource && target.isAlphabetic()) {
+    if (!stringSource && !stmt.target().hasRefMod() && target.isAlphabetic()) {
       sem.diagnostics.error(
           stmt.target().span(),
           "Cannot ACCEPT "
@@ -1264,7 +1271,7 @@ final class ProcedureStatementAnalyzer {
                 srcObjectItem = item;
               } else if (item.isUsageIndex()) {
                 srcIsIndex = true;
-              } else if (SemanticAnalyzer.isIntegerNumeric(item)) {
+              } else if (SemanticAnalyzer.isIntegerNumericRef(idRef, item)) {
                 srcIsInt = true;
               } else {
                 sem.diagnostics.error(
@@ -1366,7 +1373,7 @@ final class ProcedureStatementAnalyzer {
               sem.diagnostics.error(
                   target.span(),
                   "SET data item target '" + item.cobolName() + "' requires an index name source");
-            } else if (!SemanticAnalyzer.isIntegerNumeric(item)) {
+            } else if (!SemanticAnalyzer.isIntegerNumericRef(target, item)) {
               sem.diagnostics.error(
                   target.span(),
                   "SET target '" + item.cobolName() + "' must be an integer numeric data item");
@@ -1404,7 +1411,7 @@ final class ProcedureStatementAnalyzer {
           case IdentifierRef idRef -> {
             ResolvedRef dRef = sem.resolveRef(idRef);
             if (dRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
-              if (!SemanticAnalyzer.isIntegerNumeric(item)) {
+              if (!SemanticAnalyzer.isIntegerNumericRef(idRef, item)) {
                 sem.diagnostics.error(
                     idRef.span(),
                     "SET ... BY operand '"
@@ -1524,6 +1531,12 @@ final class ProcedureStatementAnalyzer {
               + "' cannot be used in INITIALIZE REPLACING");
       return;
     }
+    if (value instanceof IdentifierRef && valItem != null && valItem.isUsageIndex()) {
+      sem.diagnostics.error(
+          span,
+          "USAGE INDEX item '" + valItem.cobolName() + "' cannot be used in INITIALIZE REPLACING");
+      return;
+    }
     switch (category) {
       case NUMERIC, NUMERIC_EDITED -> {
         switch (value) {
@@ -1562,8 +1575,10 @@ final class ProcedureStatementAnalyzer {
       }
       case ALPHANUMERIC, ALPHANUMERIC_EDITED -> {
         switch (value) {
-          case IdentifierRef ignored -> {
-            if (valItem.isNumeric() && !SemanticAnalyzer.isIntegerNumeric(valItem)) {
+          case IdentifierRef idRef -> {
+            if (!idRef.hasRefMod()
+                && valItem.isNumeric()
+                && !SemanticAnalyzer.isIntegerNumeric(valItem)) {
               sem.diagnostics.error(
                   span,
                   "INITIALIZE REPLACING "
@@ -1589,8 +1604,8 @@ final class ProcedureStatementAnalyzer {
       }
       case ALPHABETIC -> {
         switch (value) {
-          case IdentifierRef ignored -> {
-            if (valItem.isNumeric()) {
+          case IdentifierRef idRef -> {
+            if (!idRef.hasRefMod() && valItem.isNumeric()) {
               sem.diagnostics.error(
                   span,
                   "INITIALIZE REPLACING ALPHABETIC BY cannot use numeric item '"
@@ -1637,7 +1652,7 @@ final class ProcedureStatementAnalyzer {
         sem.diagnostics.error(
             stmt.intoTarget().span(),
             "USAGE INDEX item '" + intoItem.cobolName() + "' cannot be used in STRING INTO");
-      } else if (!intoItem.isString() && !intoItem.isGroup()) {
+      } else if (!SemanticAnalyzer.isAlphanumericLikeRef(stmt.intoTarget(), intoItem)) {
         sem.diagnostics.error(
             stmt.intoTarget().span(),
             "STRING INTO target '" + intoItem.cobolName() + "' must be alphanumeric or group");
@@ -1655,7 +1670,7 @@ final class ProcedureStatementAnalyzer {
     }
     if (stmt.pointer() != null) {
       ResolvedDataItem ptrItem = sem.resolveDataItemWrite(stmt.pointer(), "STRING POINTER");
-      if (ptrItem != null && !SemanticAnalyzer.isIntegerNumeric(ptrItem)) {
+      if (ptrItem != null && !SemanticAnalyzer.isIntegerNumericRef(stmt.pointer(), ptrItem)) {
         sem.diagnostics.error(
             stmt.pointer().span(),
             "STRING POINTER '" + ptrItem.cobolName() + "' must be an integer numeric item");
@@ -1667,7 +1682,7 @@ final class ProcedureStatementAnalyzer {
 
   private void analyzeUnstring(UnstringStmt stmt) {
     ResolvedDataItem srcItem = sem.resolveDataItemRead(stmt.source(), "UNSTRING");
-    if (srcItem != null && !srcItem.isString() && !srcItem.isGroup()) {
+    if (srcItem != null && !SemanticAnalyzer.isAlphanumericLikeRef(stmt.source(), srcItem)) {
       sem.diagnostics.error(
           stmt.source().span(),
           "UNSTRING source '" + srcItem.cobolName() + "' must be alphanumeric or group");
@@ -1693,7 +1708,9 @@ final class ProcedureStatementAnalyzer {
               t.delimiterIn().span(), "UNSTRING DELIMITER IN requires a DELIMITED BY clause");
         }
         ResolvedDataItem dItem = sem.resolveDataItemWrite(t.delimiterIn(), "UNSTRING DELIMITER IN");
-        if (dItem != null && ((!dItem.isString() && !dItem.isGroup()) || dItem.isNumericEdited())) {
+        if (dItem != null
+            && (!SemanticAnalyzer.isAlphanumericLikeRef(t.delimiterIn(), dItem)
+                || (!t.delimiterIn().hasRefMod() && dItem.isNumericEdited()))) {
           sem.diagnostics.error(
               t.delimiterIn().span(),
               "UNSTRING DELIMITER IN '" + dItem.cobolName() + "' must be alphanumeric");
@@ -1701,7 +1718,7 @@ final class ProcedureStatementAnalyzer {
       }
       if (t.countIn() != null) {
         ResolvedDataItem cItem = sem.resolveDataItemWrite(t.countIn(), "UNSTRING COUNT IN");
-        if (cItem != null && !SemanticAnalyzer.isIntegerNumeric(cItem)) {
+        if (cItem != null && !SemanticAnalyzer.isIntegerNumericRef(t.countIn(), cItem)) {
           sem.diagnostics.error(
               t.countIn().span(),
               "UNSTRING COUNT IN '" + cItem.cobolName() + "' must be an integer numeric item");
@@ -1710,7 +1727,7 @@ final class ProcedureStatementAnalyzer {
     }
     if (stmt.pointer() != null) {
       ResolvedDataItem ptrItem = sem.resolveDataItemWrite(stmt.pointer(), "UNSTRING POINTER");
-      if (ptrItem != null && !SemanticAnalyzer.isIntegerNumeric(ptrItem)) {
+      if (ptrItem != null && !SemanticAnalyzer.isIntegerNumericRef(stmt.pointer(), ptrItem)) {
         sem.diagnostics.error(
             stmt.pointer().span(),
             "UNSTRING POINTER '" + ptrItem.cobolName() + "' must be an integer numeric item");
@@ -1718,7 +1735,7 @@ final class ProcedureStatementAnalyzer {
     }
     if (stmt.tallying() != null) {
       ResolvedDataItem talItem = sem.resolveDataItemWrite(stmt.tallying(), "UNSTRING TALLYING");
-      if (talItem != null && !SemanticAnalyzer.isIntegerNumeric(talItem)) {
+      if (talItem != null && !SemanticAnalyzer.isIntegerNumericRef(stmt.tallying(), talItem)) {
         sem.diagnostics.error(
             stmt.tallying().span(),
             "UNSTRING TALLYING '" + talItem.cobolName() + "' must be an integer numeric item");
@@ -1734,14 +1751,14 @@ final class ProcedureStatementAnalyzer {
         mutating
             ? sem.resolveDataItemWrite(stmt.target(), "INSPECT")
             : sem.resolveDataItemRead(stmt.target(), "INSPECT");
-    if (target != null && !target.isString() && !target.isGroup()) {
+    if (target != null && !SemanticAnalyzer.isAlphanumericLikeRef(stmt.target(), target)) {
       sem.diagnostics.error(
           stmt.target().span(),
           "INSPECT target '" + target.cobolName() + "' must be alphanumeric, alphabetic, or group");
     }
     for (InspectStmt.TallyClause clause : stmt.tallies()) {
       ResolvedDataItem cnt = sem.resolveDataItemWrite(clause.counter(), "INSPECT TALLYING");
-      if (cnt != null && !cnt.isNumeric()) {
+      if (cnt != null && !SemanticAnalyzer.isNumericRef(clause.counter(), cnt)) {
         sem.diagnostics.error(
             clause.counter().span(),
             "INSPECT TALLYING counter '" + cnt.cobolName() + "' must be numeric");
@@ -1773,8 +1790,7 @@ final class ProcedureStatementAnalyzer {
         Integer replLen = staticOperandLength(rule.replacement());
         if (patLen != null
             && replLen != null
-            && !(rule.replacement() instanceof FigurativeLiteral fig
-                && Integer.valueOf(1).equals(staticOperandLength(fig)))
+            && !(rule.replacement() instanceof FigurativeLiteral)
             && !patLen.equals(replLen)) {
           sem.diagnostics.error(
               rule.span(),
@@ -1797,8 +1813,7 @@ final class ProcedureStatementAnalyzer {
       Integer toLen = staticOperandLength(conv.to());
       if (fromLen != null
           && toLen != null
-          && !(conv.to() instanceof FigurativeLiteral fig
-              && Integer.valueOf(1).equals(staticOperandLength(fig)))
+          && !(conv.to() instanceof FigurativeLiteral)
           && !fromLen.equals(toLen)) {
         sem.diagnostics.error(
             conv.span(),
@@ -1855,6 +1870,10 @@ final class ProcedureStatementAnalyzer {
   }
 
   private void analyzeSearch(SearchStmt stmt) {
+    if (stmt.table().hasRefMod()) {
+      sem.diagnostics.error(
+          stmt.table().refMod().span(), "SEARCH target cannot be reference-modified");
+    }
     for (Expr sub : stmt.table().subscripts()) {
       SemanticAnalyzer.ExprKind k = analyzeExpr(sub);
       if (k != SemanticAnalyzer.ExprKind.UNKNOWN && !SemanticAnalyzer.isNumericOrZero(k)) {
@@ -1912,7 +1931,8 @@ final class ProcedureStatementAnalyzer {
         if (vRef instanceof ResolvedRef.IndexNameRef) {
           // valid
         } else if (vRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem vItem)) {
-          if (!vItem.isUsageIndex() && !SemanticAnalyzer.isIntegerNumeric(vItem)) {
+          if (!vItem.isUsageIndex()
+              && !SemanticAnalyzer.isIntegerNumericRef(stmt.varying(), vItem)) {
             sem.diagnostics.error(
                 stmt.varying().span(),
                 "SEARCH VARYING '"
@@ -1965,30 +1985,39 @@ final class ProcedureStatementAnalyzer {
                 hasConjunctError = true;
                 continue;
               }
-              boolean[] leftErr = new boolean[1];
-              boolean[] rightErr = new boolean[1];
-              ResolvedDataItem leftKey =
-                  extractSearchKeyItem(
-                      cmp.left(), tableItem, stmt.table().subscripts(), primaryIndex, leftErr);
-              ResolvedDataItem rightKey =
-                  extractSearchKeyItem(
-                      cmp.right(), tableItem, stmt.table().subscripts(), primaryIndex, rightErr);
-              if (leftErr[0] || rightErr[0]) {
+              SearchKeyCandidate leftCand =
+                  classifySearchKeyCandidate(
+                      cmp.left(), tableItem, stmt.table().subscripts(), primaryIndex);
+              SearchKeyCandidate rightCand =
+                  classifySearchKeyCandidate(
+                      cmp.right(), tableItem, stmt.table().subscripts(), primaryIndex);
+              ResolvedDataItem matchedKey;
+              Expr valExpr;
+              if (leftCand.validKey() != null && rightCand.validKey() == null) {
+                matchedKey = leftCand.validKey();
+                valExpr = cmp.right();
+              } else if (rightCand.validKey() != null && leftCand.validKey() == null) {
+                matchedKey = rightCand.validKey();
+                valExpr = cmp.left();
+              } else {
+                if (leftCand.errorMessage() != null) {
+                  sem.diagnostics.error(leftCand.errorSpan(), leftCand.errorMessage());
+                } else if (rightCand.errorMessage() != null) {
+                  sem.diagnostics.error(rightCand.errorSpan(), rightCand.errorMessage());
+                } else if (!leftCand.invalidTableRef() && !rightCand.invalidTableRef()) {
+                  sem.diagnostics.error(
+                      cmp.span(),
+                      "SEARCH ALL WHEN comparison must compare a table KEY item against a search value");
+                }
                 hasConjunctError = true;
                 continue;
               }
-              ResolvedDataItem matchedKey;
-              Expr valExpr;
-              if (leftKey != null && rightKey == null) {
-                matchedKey = leftKey;
-                valExpr = cmp.right();
-              } else if (rightKey != null && leftKey == null) {
-                matchedKey = rightKey;
-                valExpr = cmp.left();
-              } else {
+              if (primaryIndex != null && exprReferencesIndex(valExpr, primaryIndex)) {
                 sem.diagnostics.error(
-                    cmp.span(),
-                    "SEARCH ALL WHEN comparison must compare a table KEY item against a search value");
+                    valExpr.span(),
+                    "SEARCH ALL WHEN search value cannot reference table index '"
+                        + primaryIndex.cobolName()
+                        + "'");
                 hasConjunctError = true;
                 continue;
               }
@@ -2060,43 +2089,47 @@ final class ProcedureStatementAnalyzer {
     return false;
   }
 
-  private ResolvedDataItem extractSearchKeyItem(
+  private record SearchKeyCandidate(
+      ResolvedDataItem validKey,
+      SourceSpan errorSpan,
+      String errorMessage,
+      boolean invalidTableRef) {}
+
+  private SearchKeyCandidate classifySearchKeyCandidate(
       Expr expr,
       ResolvedDataItem tableItem,
       List<Expr> outerSubscripts,
-      ResolvedIndexName primaryIndex,
-      boolean[] reportedError) {
+      ResolvedIndexName primaryIndex) {
     if (!(expr instanceof OperandExpr(IdentifierRef ref, SourceSpan ignored))) {
-      return null;
+      return new SearchKeyCandidate(null, null, null, false);
     }
     ResolvedRef r = sem.resolvedRefs.get(ref);
     if (!(r instanceof ResolvedRef.DataItemRef(ResolvedDataItem item))
         || !DataDivisionValidator.isAncestorOrSelf(tableItem, item)) {
-      return null;
+      return new SearchKeyCandidate(null, null, null, false);
     }
     if (ref.hasRefMod()) {
-      sem.diagnostics.error(
+      return new SearchKeyCandidate(
+          null,
           ref.refMod().span(),
-          "SEARCH ALL WHEN key '" + item.cobolName() + "' cannot be reference-modified");
-      reportedError[0] = true;
-      return null;
+          "SEARCH ALL WHEN key '" + item.cobolName() + "' cannot be reference-modified",
+          true);
     }
     int expectedSubscripts = outerSubscripts.size() + 1;
     if (ref.subscripts().size() != expectedSubscripts) {
-      reportedError[0] = true;
-      return null;
+      return new SearchKeyCandidate(null, null, null, true);
     }
     for (int i = 0; i < outerSubscripts.size(); i++) {
       if (!exprsStructurallyEqual(ref.subscripts().get(i), outerSubscripts.get(i))) {
-        sem.diagnostics.error(
+        return new SearchKeyCandidate(
+            null,
             ref.subscripts().get(i).span(),
             "SEARCH ALL WHEN key '"
                 + item.cobolName()
                 + "' outer subscript must match searched table '"
                 + tableItem.cobolName()
-                + "'");
-        reportedError[0] = true;
-        return null;
+                + "'",
+            true);
       }
     }
     if (primaryIndex != null) {
@@ -2109,18 +2142,68 @@ final class ProcedureStatementAnalyzer {
                   instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)
               && idx == primaryIndex;
       if (!matchesPrimaryIndex) {
-        sem.diagnostics.error(
+        return new SearchKeyCandidate(
+            null,
             idxSub.span(),
             "SEARCH ALL WHEN key '"
                 + item.cobolName()
                 + "' must be subscripted by primary index '"
                 + primaryIndex.cobolName()
-                + "'");
-        reportedError[0] = true;
-        return null;
+                + "'",
+            true);
       }
     }
-    return item;
+    return new SearchKeyCandidate(item, null, null, false);
+  }
+
+  private boolean exprReferencesIndex(Expr expr, ResolvedIndexName index) {
+    return switch (expr) {
+      case OperandExpr(Operand op, SourceSpan ignored) -> operandReferencesIndex(op, index);
+      case UnaryExpr(UnaryOp ignoredOp, Expr inner, SourceSpan ignoredSpan) ->
+          exprReferencesIndex(inner, index);
+      case BinaryExpr(Expr left, BinaryOp ignoredOp, Expr right, SourceSpan ignoredSpan) ->
+          exprReferencesIndex(left, index) || exprReferencesIndex(right, index);
+    };
+  }
+
+  private boolean operandReferencesIndex(Operand op, ResolvedIndexName index) {
+    return switch (op) {
+      case IdentifierRef ref -> {
+        if (sem.resolvedRefs.get(ref) instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)
+            && idx == index) {
+          yield true;
+        }
+        for (Expr sub : ref.subscripts()) {
+          if (exprReferencesIndex(sub, index)) {
+            yield true;
+          }
+        }
+        if (ref.hasRefMod()) {
+          IdentifierRef.RefMod rm = ref.refMod();
+          if (exprReferencesIndex(rm.start(), index)
+              || (rm.length() != null && exprReferencesIndex(rm.length(), index))) {
+            yield true;
+          }
+        }
+        yield false;
+      }
+      case FunctionCall fn -> {
+        for (Expr arg : fn.arguments()) {
+          if (exprReferencesIndex(arg, index)) {
+            yield true;
+          }
+        }
+        if (fn.hasRefMod()) {
+          IdentifierRef.RefMod rm = fn.refMod();
+          if (exprReferencesIndex(rm.start(), index)
+              || (rm.length() != null && exprReferencesIndex(rm.length(), index))) {
+            yield true;
+          }
+        }
+        yield false;
+      }
+      case Literal ignored -> false;
+    };
   }
 
   private static boolean exprsStructurallyEqual(Expr a, Expr b) {
@@ -2328,6 +2411,51 @@ final class ProcedureStatementAnalyzer {
           "Reference modification is not allowed on numeric FUNCTION " + fn.name());
     }
     return resultKind;
+  }
+
+  boolean isLongRangeIntegerFunctionCall(FunctionCall fn) {
+    if (fn.hasRefMod()) {
+      return false;
+    }
+    return switch (fn.name().toUpperCase(Locale.ROOT)) {
+      case "LENGTH", "INTEGER" -> true;
+      case "MOD", "MAX", "MIN" -> fn.arguments().stream().allMatch(this::isLongRangeIntegerExpr);
+      default -> false;
+    };
+  }
+
+  private boolean isLongRangeIntegerExpr(Expr expr) {
+    return switch (expr) {
+      case OperandExpr(Operand op, SourceSpan ignored) ->
+          switch (op) {
+            case NumericLiteral lit -> isLongRangeNumericLiteral(lit);
+            case FigurativeLiteral fig -> fig.kind() == FigurativeKind.ZERO;
+            case StringLiteral ignoredStr -> false;
+            case IdentifierRef ref -> {
+              ResolvedRef resolved = sem.resolvedRefs.get(ref);
+              yield switch (resolved) {
+                case ResolvedRef.IndexNameRef ignoredIdx -> true;
+                case ResolvedRef.DataItemRef(ResolvedDataItem item) ->
+                    item.isUsageIndex()
+                        || (SemanticAnalyzer.isIntegerNumericRef(ref, item)
+                            && item.javaType() != JavaTypeKind.BIG_DECIMAL);
+                case null, default -> false;
+              };
+            }
+            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner);
+          };
+      case UnaryExpr(UnaryOp ignoredOp, Expr inner, SourceSpan ignoredSpan) ->
+          isLongRangeIntegerExpr(inner);
+      case BinaryExpr ignored -> false;
+    };
+  }
+
+  private static boolean isLongRangeNumericLiteral(NumericLiteral lit) {
+    try {
+      return lit.value().longValueExact() > Long.MIN_VALUE;
+    } catch (ArithmeticException e) {
+      return false;
+    }
   }
 
   boolean isIntegerFunctionCall(FunctionCall fn) {
@@ -2559,7 +2687,7 @@ final class ProcedureStatementAnalyzer {
           return;
         }
         if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
-            && !item.isNumeric()) {
+            && !SemanticAnalyzer.isNumericRef(ref, item)) {
           sem.diagnostics.error(
               ref.span(), statementName + " operand '" + ref.name() + "' must be numeric");
         }
@@ -2594,7 +2722,7 @@ final class ProcedureStatementAnalyzer {
 
   private void validateNumericTarget(IdentifierRef target, String statementName) {
     ResolvedDataItem item = sem.resolveDataItemWrite(target, statementName);
-    if (item != null && !item.isNumeric()) {
+    if (item != null && !SemanticAnalyzer.isNumericRef(target, item)) {
       sem.diagnostics.error(
           target.span(), statementName + " target '" + target.name() + "' must be numeric");
     }
@@ -2602,7 +2730,7 @@ final class ProcedureStatementAnalyzer {
 
   private void validateNumericOrEditedTarget(IdentifierRef target, String statementName) {
     ResolvedDataItem item = sem.resolveDataItemWrite(target, statementName);
-    if (item != null && !item.isNumeric() && !item.isNumericEdited()) {
+    if (item != null && (target.hasRefMod() || (!item.isNumeric() && !item.isNumericEdited()))) {
       sem.diagnostics.error(
           target.span(),
           statementName + " target '" + target.name() + "' must be numeric or numeric-edited");

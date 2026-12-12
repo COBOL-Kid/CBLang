@@ -741,4 +741,154 @@ class Milestone34Test {
     assertEquals("TO-CONSOLE:cust\n", capturedOut);
     assertEquals("ERR-LINE\n", capturedErr);
   }
+
+  @Test
+  void invokeStopRunMarshalingAndFloatAbs(@TempDir Path tempDir) throws Exception {
+    Path cpDir = Files.createDirectories(tempDir.resolve("cp"));
+    Path helperPkg = Files.createDirectories(cpDir.resolve("reghelper"));
+    Path helperSrc = helperPkg.resolve("InvokeEdge.java");
+    Files.writeString(
+        helperSrc,
+        """
+        package reghelper;
+        import dev.cblang.runtime.data.CblStopRun;
+        import java.math.BigDecimal;
+        public class InvokeEdge {
+          public static void halt() { throw CblStopRun.INSTANCE; }
+          public static String acceptBool(boolean b) { return b ? "T" : "F"; }
+          public static String acceptDec(BigDecimal d) { return d.toPlainString(); }
+        }
+        """,
+        StandardCharsets.UTF_8);
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "-cp",
+            RuntimeClasspath.runtimeEntry().toString(),
+            "-d",
+            cpDir.toString(),
+            helperSrc.toString());
+    assertEquals(0, rc);
+
+    // 1. FLAT program where INVOKE throws CblStopRun terminates cleanly preserving RETURN-CODE.
+    String flatStopCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FLAT-STOP-INVOKE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS IEDGE IS "reghelper.InvokeEdge".
+        PROCEDURE DIVISION.
+            MOVE 33 TO RETURN-CODE.
+            INVOKE IEDGE "halt".
+            DISPLAY "AFTER-FLAT".
+        """;
+
+    // 2. DISPATCHER program (with backward GO TO) where INVOKE throws CblStopRun terminates
+    // cleanly.
+    String dispStopCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DISP-STOP-INVOKE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS IEDGE IS "reghelper.InvokeEdge".
+        PROCEDURE DIVISION.
+        P-START.
+            MOVE 44 TO RETURN-CODE.
+            GO TO P-CALL.
+        P-BACK.
+            INVOKE IEDGE "halt".
+            DISPLAY "AFTER-DISP".
+        P-CALL.
+            GO TO P-BACK.
+        """;
+
+    // 3. Large >18-digit literal/FUNCTION MAX to boolean & BigDecimal + COMP-1/COMP-2 to
+    // BigDecimal.
+    String marshalCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MARSHAL-FLOAT-TO-DEC.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS IEDGE IS "reghelper.InvokeEdge".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-F1   USAGE COMP-1 VALUE -3.5.
+        01 WS-F2   USAGE COMP-2 VALUE -7.25.
+        01 WS-M1   PIC 9V9 VALUE 0.
+        01 WS-B1   PIC X(2) VALUE SPACES.
+        01 WS-B2   PIC X(2) VALUE SPACES.
+        01 WS-D1   PIC X(30) VALUE SPACES.
+        01 WS-D2   PIC X(30) VALUE SPACES.
+        01 WS-D3   PIC X(10) VALUE SPACES.
+        01 WS-D4   PIC X(10) VALUE SPACES.
+        PROCEDURE DIVISION.
+            COMPUTE WS-M1 = FUNCTION MOD(WS-F1, 2).
+            INVOKE IEDGE "acceptDec" USING BY VALUE WS-F1 RETURNING WS-D3.
+            INVOKE IEDGE "acceptDec" USING BY VALUE WS-F2 RETURNING WS-D4.
+            INVOKE IEDGE "acceptBool" USING BY VALUE 9223372036854775808 RETURNING WS-B1.
+            INVOKE IEDGE "acceptBool" USING BY VALUE FUNCTION MAX(9999999999999999999, 1)
+                RETURNING WS-B2.
+            INVOKE IEDGE "acceptDec" USING BY VALUE FUNCTION MAX(9999999999999999999, 1)
+                RETURNING WS-D1.
+            INVOKE IEDGE "acceptDec" USING BY VALUE FUNCTION MOD(9999999999999999999, 10)
+                RETURNING WS-D2.
+            DISPLAY WS-M1 "|" FUNCTION TRIM(WS-D3) "|" FUNCTION TRIM(WS-D4) "|"
+                    WS-B1 "|" WS-B2 "|"
+                    FUNCTION TRIM(WS-D1) "|" FUNCTION TRIM(WS-D2).
+            STOP RUN.
+        """;
+
+    List<Path> extraCp = List.of(cpDir);
+    for (var spec :
+        List.of(
+            java.util.Map.entry(flatStopCobol, java.util.Map.entry(33, "")),
+            java.util.Map.entry(dispStopCobol, java.util.Map.entry(44, "")),
+            java.util.Map.entry(
+                marshalCobol,
+                java.util.Map.entry(0, "0.5|-3.5|-7.25|T |T |9999999999999999999|9\n")))) {
+      DiagnosticBag diag = new DiagnosticBag();
+      AnalyzedProgram analyzed = analyzeFree(spec.getKey(), extraCp, diag);
+      assertNotNull(analyzed);
+      assertFalse(diag.hasErrors(), () -> diag.all().toString());
+      if (spec.getKey() == dispStopCobol) {
+        assertEquals(dev.cblang.semantic.ControlFlowMode.DISPATCHER, analyzed.controlFlowMode());
+      } else if (spec.getKey() == flatStopCobol) {
+        assertEquals(dev.cblang.semantic.ControlFlowMode.FLAT, analyzed.controlFlowMode());
+      }
+      GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+      Path classesDir = tempDir.resolve(gen.className() + "_cls");
+      Files.createDirectories(classesDir);
+      compileStrictXlint(gen, classesDir, extraCp);
+
+      java.net.URL[] urls = {
+        classesDir.toUri().toURL(),
+        cpDir.toUri().toURL(),
+        RuntimeClasspath.runtimeEntry().toUri().toURL()
+      };
+      var outBuf = new java.io.ByteArrayOutputStream();
+      var prevOut = System.out;
+      try (var loader = new java.net.URLClassLoader(urls, getClass().getClassLoader())) {
+        Class<?> cls = Class.forName(gen.fqcn(), true, loader);
+        var ctx = dev.cblang.runtime.config.CblRuntimeContext.builder().build();
+        Object prog =
+            cls.getConstructor(dev.cblang.runtime.config.CblRuntimeContext.class).newInstance(ctx);
+        System.setOut(new java.io.PrintStream(outBuf, true, StandardCharsets.UTF_8));
+        cls.getMethod("run").invoke(prog);
+        assertEquals(spec.getValue().getKey(), cls.getMethod("getReturnCode").invoke(prog));
+      } finally {
+        System.setOut(prevOut);
+      }
+      assertEquals(spec.getValue().getValue(), outBuf.toString(StandardCharsets.UTF_8));
+    }
+  }
 }

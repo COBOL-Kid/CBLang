@@ -1,6 +1,7 @@
 package dev.cblang.codegen;
 
 import dev.cblang.ast.Expr;
+import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
 import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.IdentifierRef;
@@ -95,16 +96,21 @@ final class StringTableEmitter {
     List<String> lenExprs = new ArrayList<>();
     for (UnstringStmt.IntoTarget t : stmt.intoTargets()) {
       ResolvedDataItem item = em.resolve(t.target());
-      int itemWidth = item.isBufferBacked() ? item.byteLength() : item.length();
       if (t.target().hasRefMod()) {
+        int refModBaseWidth = item.storageByteLength();
         IdentifierRef.RefMod rm = t.target().refMod();
         if (rm.length() != null) {
           lenExprs.add("(int) (" + em.emitSubscriptLongExpr(rm.length()) + ")");
         } else {
           lenExprs.add(
-              "(int) (" + itemWidth + "L - (" + em.emitSubscriptLongExpr(rm.start()) + ") + 1L)");
+              "(int) ("
+                  + refModBaseWidth
+                  + "L - ("
+                  + em.emitSubscriptLongExpr(rm.start())
+                  + ") + 1L)");
         }
       } else {
+        int itemWidth = item.isGroup() ? item.byteLength() : item.length();
         lenExprs.add(Integer.toString(Math.max(1, itemWidth)));
       }
     }
@@ -420,7 +426,23 @@ final class StringTableEmitter {
     if (stmt.converting() != null) {
       InspectStmt.ConvertingClause conv = stmt.converting();
       String fromExpr = emitStringOperand(conv.from());
-      String toExpr = emitStringOperand(conv.to());
+      String toExpr;
+      if (conv.to() instanceof FigurativeLiteral fig
+          && fig.kind() == FigurativeKind.ALL
+          && fig.allLiteral().length() > 1) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        String fromVar = em.nextTemp();
+        em.line(indent, "String " + fromVar + " = " + fromExpr + ";");
+        fromExpr = fromVar;
+        toExpr =
+            "CblData.repeatToLength("
+                + CodegenHelpers.escapeJavaString(fig.allLiteral())
+                + ", "
+                + fromVar
+                + ".length())";
+      } else {
+        toExpr = emitStringOperand(conv.to());
+      }
       String beforeExpr = emitInspectBound(conv.bounds(), InspectStmt.BoundKind.BEFORE);
       String afterExpr = emitInspectBound(conv.bounds(), InspectStmt.BoundKind.AFTER);
       em.line(

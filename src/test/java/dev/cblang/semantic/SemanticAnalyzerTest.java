@@ -1628,4 +1628,173 @@ class SemanticAnalyzerTest {
                 + " 'com.example'"),
         () -> bag.all().toString());
   }
+
+  @Test
+  void rejectsRefModNumericInIntegerAndNumericContextsAndWriteRecord() {
+    DiagnosticBag bag = new DiagnosticBag();
+    String ws =
+        fixedLines(
+            areaA("01 WS-NUM PIC 9(4) VALUE 1234."),
+            areaA("01 WS-IDX USAGE INDEX."),
+            areaA("01 WS-ALPHA PIC A(4) VALUE \"ABCD\"."));
+    String proc =
+        fixedLines(
+            areaB("PERFORM WS-NUM(1:2) TIMES"),
+            areaB("    CONTINUE"),
+            areaB("END-PERFORM."),
+            areaB("ADD 1 TO WS-NUM(1:2)."),
+            areaB("GO TO P-ONE DEPENDING ON WS-NUM(1:2)."),
+            areaB("SET WS-IDX UP BY WS-NUM(1:2)."),
+            areaB("ACCEPT WS-ALPHA(1:2) FROM DATE."),
+            areaA("P-ONE."),
+            areaB("STOP RUN."));
+    analyzeWithWs("REFMOD-NUM", ws, proc, bag);
+    assertEquals(4, bag.errors().size(), () -> bag.all().toString());
+
+    DiagnosticBag writeBag = new DiagnosticBag();
+    String writeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WRITE-REFMOD.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-OUT ASSIGN TO "out.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-OUT.
+        01 F-REC PIC X(8).
+        PROCEDURE DIVISION.
+            OPEN OUTPUT F-OUT.
+            WRITE F-REC(1:4).
+            CLOSE F-OUT.
+            STOP RUN.
+        """;
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("write.cbl", writeSrc, SourceFormat.FREE, writeBag);
+    Program prog = Parser.parse(Lexer.tokenize(pre, writeBag), writeBag);
+    SemanticAnalyzer.analyze(prog, writeBag);
+    assertTrue(writeBag.hasErrors(), () -> writeBag.all().toString());
+  }
+
+  @Test
+  void rejectsInvalidBlankWhenZeroOccursIndexKeyAndMixedLevel88Thru() {
+    DiagnosticBag bag = new DiagnosticBag();
+    String ws =
+        fixedLines(
+            areaA("01 WS-SIGNED-BWZ PIC S9(4) BLANK WHEN ZERO."),
+            areaA("01 WS-PSCALED-BWZ PIC 99PPP BLANK WHEN ZERO."),
+            areaA("01 WS-NE PIC ZZ9."),
+            areaB("88 NE-BAD VALUE 1 THRU \"9\"."),
+            areaA("01 WS-TBL."),
+            areaB("05 TBL-ROW OCCURS 5 TIMES"),
+            areaB("   ASCENDING KEY IS K-IDX"),
+            areaB("   INDEXED BY T-IDX."),
+            areaB("   10 K-IDX USAGE INDEX."));
+    String proc = fixedLines(areaB("STOP RUN."));
+    analyzeWithWs("DATA-RULES", ws, proc, bag);
+    assertTrue(
+        hasErrorContaining(bag, "BLANK WHEN ZERO") && hasErrorContaining(bag, "signed"),
+        () -> bag.all().toString());
+    assertTrue(
+        hasErrorContaining(bag, "cannot mix numeric and alphanumeric"), () -> bag.all().toString());
+    assertTrue(bag.errors().size() >= 4, () -> bag.all().toString());
+  }
+
+  @Test
+  void validatesSearchVaryingRefModAndSearchAllTableCellComparands() {
+    DiagnosticBag okBag = new DiagnosticBag();
+    String ws =
+        fixedLines(
+            areaA("01 WS-VAR PIC 9(4) VALUE 1."),
+            areaA("01 WS-TBL."),
+            areaB("05 TBL-ROW OCCURS 5 TIMES"),
+            areaB("   ASCENDING KEY IS K-CODE"),
+            areaB("   INDEXED BY T-IDX."),
+            areaB("   10 K-CODE PIC 9(4)."),
+            areaB("   10 OTHER-COL PIC 9(4)."));
+    String okProc =
+        fixedLines(
+            areaB("SEARCH ALL TBL-ROW"),
+            areaB("    WHEN K-CODE(T-IDX) = K-CODE(1)"),
+            areaB("        CONTINUE"),
+            areaB("END-SEARCH."),
+            areaB("SEARCH ALL TBL-ROW"),
+            areaB("    WHEN K-CODE(T-IDX) = OTHER-COL(1)"),
+            areaB("        CONTINUE"),
+            areaB("END-SEARCH."),
+            areaB("STOP RUN."));
+    analyzeWithWs("SEARCH-OK", ws, okProc, okBag);
+    assertFalse(okBag.hasErrors(), () -> okBag.all().toString());
+
+    DiagnosticBag badBag = new DiagnosticBag();
+    String badProc =
+        fixedLines(
+            areaB("SEARCH TBL-ROW(1:4) VARYING WS-VAR(1:2)"),
+            areaB("    WHEN K-CODE(T-IDX) = 1"),
+            areaB("        CONTINUE"),
+            areaB("END-SEARCH."),
+            areaB("SEARCH ALL TBL-ROW"),
+            areaB("    WHEN K-CODE(T-IDX) = OTHER-COL(T-IDX)"),
+            areaB("        CONTINUE"),
+            areaB("END-SEARCH."),
+            areaB("SEARCH ALL TBL-ROW"),
+            areaB("    WHEN K-CODE(T-IDX) = K-CODE(T-IDX + 1)"),
+            areaB("        CONTINUE"),
+            areaB("END-SEARCH."),
+            areaB("STOP RUN."));
+    analyzeWithWs("SEARCH-BAD", ws, badProc, badBag);
+    assertTrue(badBag.errors().size() >= 4, () -> badBag.all().toString());
+  }
+
+  @Test
+  void classpathResolverSkipsInaccessibleOverloadParameterTypes(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path cpDir) throws java.io.IOException {
+    java.nio.file.Path pkgDir = cpDir.resolve("p");
+    java.nio.file.Files.createDirectories(pkgDir);
+    java.nio.file.Path secretSrc = pkgDir.resolve("SecretArg.java");
+    java.nio.file.Path apiSrc = pkgDir.resolve("OverloadApi.java");
+    java.nio.file.Files.writeString(
+        secretSrc, "package p; class SecretArg {}\n", java.nio.charset.StandardCharsets.UTF_8);
+    java.nio.file.Files.writeString(
+        apiSrc,
+        """
+        package p;
+        public class OverloadApi {
+          public static int pick(SecretArg hidden) { return 1; }
+          public static int pick(String visible) { return 2; }
+        }
+        """,
+        java.nio.charset.StandardCharsets.UTF_8);
+    javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+    int rc =
+        compiler.run(
+            null, null, null, "-d", cpDir.toString(), secretSrc.toString(), apiSrc.toString());
+    assertEquals(0, rc);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INACCESSIBLE-OVERLOAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS OAPI IS "p.OverloadApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RES PIC S9(9) VALUE 0.
+        PROCEDURE DIVISION.
+            INVOKE OAPI "pick" USING BY VALUE NULL RETURNING WS-RES.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    var pre = SourcePreprocessor.preprocess("api.cbl", cobol, SourceFormat.FREE, bag);
+    var ast = Parser.parse(Lexer.tokenize(pre, bag), bag);
+    AnalyzedProgram analyzed = SemanticAnalyzer.analyze(ast, bag, List.of(cpDir));
+    assertFalse(bag.hasErrors(), () -> bag.all().toString());
+    assertEquals(1, analyzed.resolvedInvokes().size());
+    assertEquals(
+        "java.lang.String",
+        analyzed.resolvedInvokes().values().iterator().next().args().get(0).targetJavaTypeName());
+  }
 }

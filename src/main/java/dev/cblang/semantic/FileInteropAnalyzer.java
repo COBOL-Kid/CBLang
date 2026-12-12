@@ -346,7 +346,9 @@ final class FileInteropAnalyzer {
             ClasspathResolver.CobolArgKind intKind =
                 "LENGTH".equalsIgnoreCase(fn.name())
                     ? ClasspathResolver.CobolArgKind.INT_32
-                    : ClasspathResolver.CobolArgKind.INT_64;
+                    : (sem.stmtAnalyzer.isLongRangeIntegerFunctionCall(fn)
+                        ? ClasspathResolver.CobolArgKind.INT_64
+                        : ClasspathResolver.CobolArgKind.DECIMAL_UNSCALED);
             yield ClasspathResolver.CobolArg.of(intKind);
           }
           yield ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.DECIMAL_SCALED);
@@ -694,6 +696,11 @@ final class FileInteropAnalyzer {
   }
 
   void analyzeWrite(WriteStmt stmt) {
+    if (stmt.recordName().hasRefMod()) {
+      sem.diagnostics.error(
+          stmt.recordName().refMod().span(),
+          "WRITE target '" + stmt.recordName().name() + "' cannot be reference-modified");
+    }
     ResolvedDataItem recItem = sem.resolveDataItemRead(stmt.recordName(), "WRITE");
     ResolvedFile file = null;
     if (recItem != null) {
@@ -754,6 +761,11 @@ final class FileInteropAnalyzer {
   }
 
   void analyzeRewrite(RewriteStmt stmt) {
+    if (stmt.recordName().hasRefMod()) {
+      sem.diagnostics.error(
+          stmt.recordName().refMod().span(),
+          "REWRITE target '" + stmt.recordName().name() + "' cannot be reference-modified");
+    }
     ResolvedDataItem recItem = sem.resolveDataItemRead(stmt.recordName(), "REWRITE");
     ResolvedFile file = null;
     if (recItem != null) {
