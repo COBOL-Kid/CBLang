@@ -3,142 +3,147 @@ package dev.cblang.frontend;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourceSpan;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
 public final class Lexer {
-  private static final Map<String, TokenType> KEYWORDS =
-      Map.ofEntries(
-          // Structure (10)
-          Map.entry("IDENTIFICATION", TokenType.IDENTIFICATION),
-          Map.entry("ENVIRONMENT", TokenType.ENVIRONMENT),
-          Map.entry("DATA", TokenType.DATA),
-          Map.entry("PROCEDURE", TokenType.PROCEDURE),
-          Map.entry("DIVISION", TokenType.DIVISION),
-          Map.entry("SECTION", TokenType.SECTION),
-          Map.entry("PROGRAM-ID", TokenType.PROGRAM_ID),
-          Map.entry("WORKING-STORAGE", TokenType.WORKING_STORAGE),
-          Map.entry("CONFIGURATION", TokenType.CONFIGURATION),
-          Map.entry("INPUT-OUTPUT", TokenType.INPUT_OUTPUT),
-          // Data / Usage / Value (18)
-          Map.entry("PIC", TokenType.PIC),
-          Map.entry("PICTURE", TokenType.PICTURE),
-          Map.entry("IS", TokenType.IS),
-          Map.entry("USAGE", TokenType.USAGE),
-          Map.entry("DISPLAY", TokenType.DISPLAY),
-          Map.entry("COMP", TokenType.COMP),
-          Map.entry("COMP-1", TokenType.COMP_1),
-          Map.entry("COMP-2", TokenType.COMP_2),
-          Map.entry("COMP-3", TokenType.COMP_3),
-          Map.entry("COMP-4", TokenType.COMP_4),
-          Map.entry("BINARY", TokenType.BINARY),
-          Map.entry("PACKED-DECIMAL", TokenType.PACKED_DECIMAL),
-          Map.entry("VALUE", TokenType.VALUE),
-          Map.entry("FILLER", TokenType.FILLER),
-          Map.entry("REDEFINES", TokenType.REDEFINES),
-          Map.entry("OCCURS", TokenType.OCCURS),
-          Map.entry("SIGN", TokenType.SIGN),
-          Map.entry("TIMES", TokenType.TIMES),
-          // Figurative (14)
-          Map.entry("SPACE", TokenType.SPACE),
-          Map.entry("SPACES", TokenType.SPACES),
-          Map.entry("ZERO", TokenType.ZERO),
-          Map.entry("ZEROS", TokenType.ZEROS),
-          Map.entry("ZEROES", TokenType.ZEROES),
-          Map.entry("HIGH-VALUE", TokenType.HIGH_VALUE),
-          Map.entry("HIGH-VALUES", TokenType.HIGH_VALUES),
-          Map.entry("LOW-VALUE", TokenType.LOW_VALUE),
-          Map.entry("LOW-VALUES", TokenType.LOW_VALUES),
-          Map.entry("QUOTE", TokenType.QUOTE),
-          Map.entry("QUOTES", TokenType.QUOTES),
-          Map.entry("ALL", TokenType.ALL),
-          Map.entry("NULL", TokenType.NULL),
-          Map.entry("NULLS", TokenType.NULLS),
-          // Statements / Clauses (73)
-          Map.entry("WITH", TokenType.WITH),
-          Map.entry("NO", TokenType.NO),
-          Map.entry("ADVANCING", TokenType.ADVANCING),
-          Map.entry("MOVE", TokenType.MOVE),
-          Map.entry("TO", TokenType.TO),
-          Map.entry("ADD", TokenType.ADD),
-          Map.entry("GIVING", TokenType.GIVING),
-          Map.entry("SUBTRACT", TokenType.SUBTRACT),
-          Map.entry("FROM", TokenType.FROM),
-          Map.entry("MULTIPLY", TokenType.MULTIPLY),
-          Map.entry("BY", TokenType.BY),
-          Map.entry("DIVIDE", TokenType.DIVIDE),
-          Map.entry("INTO", TokenType.INTO),
-          Map.entry("REMAINDER", TokenType.REMAINDER),
-          Map.entry("COMPUTE", TokenType.COMPUTE),
-          Map.entry("ROUNDED", TokenType.ROUNDED),
-          Map.entry("IF", TokenType.IF),
-          Map.entry("THEN", TokenType.THEN),
-          Map.entry("ELSE", TokenType.ELSE),
-          Map.entry("END-IF", TokenType.END_IF),
-          Map.entry("END-ADD", TokenType.END_ADD),
-          Map.entry("END-SUBTRACT", TokenType.END_SUBTRACT),
-          Map.entry("END-MULTIPLY", TokenType.END_MULTIPLY),
-          Map.entry("END-DIVIDE", TokenType.END_DIVIDE),
-          Map.entry("END-COMPUTE", TokenType.END_COMPUTE),
-          Map.entry("END-DISPLAY", TokenType.END_DISPLAY),
-          Map.entry("CONTINUE", TokenType.CONTINUE),
-          Map.entry("ACCEPT", TokenType.ACCEPT),
-          Map.entry("SET", TokenType.SET),
-          Map.entry("UP", TokenType.UP),
-          Map.entry("DOWN", TokenType.DOWN),
-          Map.entry("TRUE", TokenType.TRUE),
-          Map.entry("FALSE", TokenType.FALSE),
-          Map.entry("INITIALIZE", TokenType.INITIALIZE),
-          Map.entry("REPLACING", TokenType.REPLACING),
-          Map.entry("OF", TokenType.OF),
-          Map.entry("IN", TokenType.IN),
-          Map.entry("THRU", TokenType.THRU),
-          Map.entry("THROUGH", TokenType.THROUGH),
-          Map.entry("PERFORM", TokenType.PERFORM),
-          Map.entry("END-PERFORM", TokenType.END_PERFORM),
-          Map.entry("VARYING", TokenType.VARYING),
-          Map.entry("AFTER", TokenType.AFTER),
-          Map.entry("UNTIL", TokenType.UNTIL),
-          Map.entry("TEST", TokenType.TEST),
-          Map.entry("BEFORE", TokenType.BEFORE),
-          Map.entry("EVALUATE", TokenType.EVALUATE),
-          Map.entry("END-EVALUATE", TokenType.END_EVALUATE),
-          Map.entry("WHEN", TokenType.WHEN),
-          Map.entry("OTHER", TokenType.OTHER),
-          Map.entry("ALSO", TokenType.ALSO),
-          Map.entry("ANY", TokenType.ANY),
-          Map.entry("EXIT", TokenType.EXIT),
-          Map.entry("STOP", TokenType.STOP),
-          Map.entry("RUN", TokenType.RUN),
-          Map.entry("GOBACK", TokenType.GOBACK),
-          Map.entry("OPEN", TokenType.OPEN),
-          Map.entry("CLOSE", TokenType.CLOSE),
-          Map.entry("READ", TokenType.READ),
-          Map.entry("WRITE", TokenType.WRITE),
-          Map.entry("REWRITE", TokenType.REWRITE),
-          Map.entry("END-READ", TokenType.END_READ),
-          Map.entry("END-WRITE", TokenType.END_WRITE),
-          Map.entry("END-REWRITE", TokenType.END_REWRITE),
-          Map.entry("END-START", TokenType.END_START),
-          Map.entry("END-DELETE", TokenType.END_DELETE),
-          Map.entry("UNSTRING", TokenType.UNSTRING),
-          Map.entry("INSPECT", TokenType.INSPECT),
-          Map.entry("END-STRING", TokenType.END_STRING),
-          Map.entry("END-UNSTRING", TokenType.END_UNSTRING),
-          Map.entry("SEARCH", TokenType.SEARCH),
-          Map.entry("END-SEARCH", TokenType.END_SEARCH),
-          Map.entry("INVOKE", TokenType.INVOKE),
-          Map.entry("END-INVOKE", TokenType.END_INVOKE),
-          // Relational / Logical (7)
-          Map.entry("EQUAL", TokenType.EQUAL),
-          Map.entry("GREATER", TokenType.GREATER),
-          Map.entry("THAN", TokenType.THAN),
-          Map.entry("LESS", TokenType.LESS),
-          Map.entry("OR", TokenType.OR),
-          Map.entry("AND", TokenType.AND),
-          Map.entry("NOT", TokenType.NOT));
+  private static final Map<String, TokenType> KEYWORDS;
+
+  static {
+    Map<String, TokenType> kw = new HashMap<>(160);
+    // Structure (10)
+    kw.put("IDENTIFICATION", TokenType.IDENTIFICATION);
+    kw.put("ENVIRONMENT", TokenType.ENVIRONMENT);
+    kw.put("DATA", TokenType.DATA);
+    kw.put("PROCEDURE", TokenType.PROCEDURE);
+    kw.put("DIVISION", TokenType.DIVISION);
+    kw.put("SECTION", TokenType.SECTION);
+    kw.put("PROGRAM-ID", TokenType.PROGRAM_ID);
+    kw.put("WORKING-STORAGE", TokenType.WORKING_STORAGE);
+    kw.put("CONFIGURATION", TokenType.CONFIGURATION);
+    kw.put("INPUT-OUTPUT", TokenType.INPUT_OUTPUT);
+    // Data / Usage / Value (18)
+    kw.put("PIC", TokenType.PIC);
+    kw.put("PICTURE", TokenType.PICTURE);
+    kw.put("IS", TokenType.IS);
+    kw.put("USAGE", TokenType.USAGE);
+    kw.put("DISPLAY", TokenType.DISPLAY);
+    kw.put("COMP", TokenType.COMP);
+    kw.put("COMP-1", TokenType.COMP_1);
+    kw.put("COMP-2", TokenType.COMP_2);
+    kw.put("COMP-3", TokenType.COMP_3);
+    kw.put("COMP-4", TokenType.COMP_4);
+    kw.put("BINARY", TokenType.BINARY);
+    kw.put("PACKED-DECIMAL", TokenType.PACKED_DECIMAL);
+    kw.put("VALUE", TokenType.VALUE);
+    kw.put("FILLER", TokenType.FILLER);
+    kw.put("REDEFINES", TokenType.REDEFINES);
+    kw.put("OCCURS", TokenType.OCCURS);
+    kw.put("SIGN", TokenType.SIGN);
+    kw.put("TIMES", TokenType.TIMES);
+    // Figurative (14)
+    kw.put("SPACE", TokenType.SPACE);
+    kw.put("SPACES", TokenType.SPACES);
+    kw.put("ZERO", TokenType.ZERO);
+    kw.put("ZEROS", TokenType.ZEROS);
+    kw.put("ZEROES", TokenType.ZEROES);
+    kw.put("HIGH-VALUE", TokenType.HIGH_VALUE);
+    kw.put("HIGH-VALUES", TokenType.HIGH_VALUES);
+    kw.put("LOW-VALUE", TokenType.LOW_VALUE);
+    kw.put("LOW-VALUES", TokenType.LOW_VALUES);
+    kw.put("QUOTE", TokenType.QUOTE);
+    kw.put("QUOTES", TokenType.QUOTES);
+    kw.put("ALL", TokenType.ALL);
+    kw.put("NULL", TokenType.NULL);
+    kw.put("NULLS", TokenType.NULLS);
+    // Statements / Clauses (73)
+    kw.put("WITH", TokenType.WITH);
+    kw.put("NO", TokenType.NO);
+    kw.put("ADVANCING", TokenType.ADVANCING);
+    kw.put("MOVE", TokenType.MOVE);
+    kw.put("TO", TokenType.TO);
+    kw.put("ADD", TokenType.ADD);
+    kw.put("GIVING", TokenType.GIVING);
+    kw.put("SUBTRACT", TokenType.SUBTRACT);
+    kw.put("FROM", TokenType.FROM);
+    kw.put("MULTIPLY", TokenType.MULTIPLY);
+    kw.put("BY", TokenType.BY);
+    kw.put("DIVIDE", TokenType.DIVIDE);
+    kw.put("INTO", TokenType.INTO);
+    kw.put("REMAINDER", TokenType.REMAINDER);
+    kw.put("COMPUTE", TokenType.COMPUTE);
+    kw.put("ROUNDED", TokenType.ROUNDED);
+    kw.put("IF", TokenType.IF);
+    kw.put("THEN", TokenType.THEN);
+    kw.put("ELSE", TokenType.ELSE);
+    kw.put("END-IF", TokenType.END_IF);
+    kw.put("END-ADD", TokenType.END_ADD);
+    kw.put("END-SUBTRACT", TokenType.END_SUBTRACT);
+    kw.put("END-MULTIPLY", TokenType.END_MULTIPLY);
+    kw.put("END-DIVIDE", TokenType.END_DIVIDE);
+    kw.put("END-COMPUTE", TokenType.END_COMPUTE);
+    kw.put("END-DISPLAY", TokenType.END_DISPLAY);
+    kw.put("CONTINUE", TokenType.CONTINUE);
+    kw.put("ACCEPT", TokenType.ACCEPT);
+    kw.put("SET", TokenType.SET);
+    kw.put("UP", TokenType.UP);
+    kw.put("DOWN", TokenType.DOWN);
+    kw.put("TRUE", TokenType.TRUE);
+    kw.put("FALSE", TokenType.FALSE);
+    kw.put("INITIALIZE", TokenType.INITIALIZE);
+    kw.put("REPLACING", TokenType.REPLACING);
+    kw.put("OF", TokenType.OF);
+    kw.put("IN", TokenType.IN);
+    kw.put("THRU", TokenType.THRU);
+    kw.put("THROUGH", TokenType.THROUGH);
+    kw.put("PERFORM", TokenType.PERFORM);
+    kw.put("END-PERFORM", TokenType.END_PERFORM);
+    kw.put("VARYING", TokenType.VARYING);
+    kw.put("AFTER", TokenType.AFTER);
+    kw.put("UNTIL", TokenType.UNTIL);
+    kw.put("TEST", TokenType.TEST);
+    kw.put("BEFORE", TokenType.BEFORE);
+    kw.put("EVALUATE", TokenType.EVALUATE);
+    kw.put("END-EVALUATE", TokenType.END_EVALUATE);
+    kw.put("WHEN", TokenType.WHEN);
+    kw.put("OTHER", TokenType.OTHER);
+    kw.put("ALSO", TokenType.ALSO);
+    kw.put("ANY", TokenType.ANY);
+    kw.put("EXIT", TokenType.EXIT);
+    kw.put("STOP", TokenType.STOP);
+    kw.put("RUN", TokenType.RUN);
+    kw.put("GOBACK", TokenType.GOBACK);
+    kw.put("OPEN", TokenType.OPEN);
+    kw.put("CLOSE", TokenType.CLOSE);
+    kw.put("READ", TokenType.READ);
+    kw.put("WRITE", TokenType.WRITE);
+    kw.put("REWRITE", TokenType.REWRITE);
+    kw.put("END-READ", TokenType.END_READ);
+    kw.put("END-WRITE", TokenType.END_WRITE);
+    kw.put("END-REWRITE", TokenType.END_REWRITE);
+    kw.put("END-START", TokenType.END_START);
+    kw.put("END-DELETE", TokenType.END_DELETE);
+    kw.put("UNSTRING", TokenType.UNSTRING);
+    kw.put("INSPECT", TokenType.INSPECT);
+    kw.put("END-STRING", TokenType.END_STRING);
+    kw.put("END-UNSTRING", TokenType.END_UNSTRING);
+    kw.put("SEARCH", TokenType.SEARCH);
+    kw.put("END-SEARCH", TokenType.END_SEARCH);
+    kw.put("INVOKE", TokenType.INVOKE);
+    kw.put("END-INVOKE", TokenType.END_INVOKE);
+    // Relational / Logical (7)
+    kw.put("EQUAL", TokenType.EQUAL);
+    kw.put("GREATER", TokenType.GREATER);
+    kw.put("THAN", TokenType.THAN);
+    kw.put("LESS", TokenType.LESS);
+    kw.put("OR", TokenType.OR);
+    kw.put("AND", TokenType.AND);
+    kw.put("NOT", TokenType.NOT);
+    KEYWORDS = Map.copyOf(kw);
+  }
 
   private enum PicState {
     NONE,
@@ -280,9 +285,9 @@ public final class Lexer {
     }
     if (!eof() && peek() == '.' && hasDigitAt(pos + 1)) {
       pos++;
-      while (!eof() && isAsciiDigit(peek())) {
+      do {
         pos++;
-      }
+      } while (!eof() && isAsciiDigit(peek()));
       finishDecimalNumber(start);
       return;
     }
@@ -293,9 +298,9 @@ public final class Lexer {
     int start = pos;
     if (hasDigitAt(pos + 1)) {
       pos++;
-      while (!eof() && isAsciiDigit(peek())) {
+      do {
         pos++;
-      }
+      } while (!eof() && isAsciiDigit(peek()));
       finishDecimalNumber(start);
       return;
     }

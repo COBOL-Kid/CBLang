@@ -137,16 +137,8 @@ public final class SemanticAnalyzer {
     Objects.requireNonNull(extraClasspath, "extraClasspath");
     String effectivePackage = targetPackage == null ? "" : targetPackage;
 
-    ClasspathResolver[] resolverHolder = new ClasspathResolver[1];
-    Supplier<ClasspathResolver> resolverSupplier =
-        () -> {
-          if (resolverHolder[0] == null) {
-            resolverHolder[0] = ClasspathResolver.create(extraClasspath);
-          }
-          return resolverHolder[0];
-        };
-
-    try {
+    try (ClasspathResolver lazyResolver = ClasspathResolver.createLazy(extraClasspath)) {
+      Supplier<ClasspathResolver> resolverSupplier = () -> lazyResolver;
       String javaClassName;
       if (program.programId().isBlank()) {
         diagnostics.error(program.programIdSpan(), "PROGRAM-ID must not be blank");
@@ -401,10 +393,6 @@ public final class SemanticAnalyzer {
           resolvedClasses,
           analyzer.resolvedInvokes,
           analyzer.usesExceptionObject);
-    } finally {
-      if (resolverHolder[0] != null) {
-        resolverHolder[0].close();
-      }
     }
   }
 
@@ -426,7 +414,7 @@ public final class SemanticAnalyzer {
       usedMethodNames.add(methodName);
       units.add(
           new ProcedureTable.ProcedureUnit(
-              units.size(),
+              0,
               ProcedureTable.UnitKind.PROGRAM_LEADING,
               null,
               methodName,

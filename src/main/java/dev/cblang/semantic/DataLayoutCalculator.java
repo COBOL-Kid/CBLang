@@ -166,11 +166,9 @@ final class DataLayoutCalculator {
               && !isRefModDisplayNumeric(base);
       if (isPlain) {
         ResolvedDataItem plainItem = buildPlainItem(base);
-        if (plainItem != null) {
-          rootItems.add(plainItem);
-          allItems.add(plainItem);
-          attachConditionNames(base, plainItem);
-        }
+        rootItems.add(plainItem);
+        allItems.add(plainItem);
+        attachConditionNames(base, plainItem);
       } else {
         layoutAndBuildCluster(cluster);
       }
@@ -232,9 +230,7 @@ final class DataLayoutCalculator {
       // space-fills the shared buffer without overlapping 01 records clobbering each other.
       ResolvedDataItem resolvedRoot =
           buildBufferTree(root, buffer, null, null, List.of(), builtMap);
-      if (resolvedRoot != null) {
-        fdRecords.add(resolvedRoot);
-      }
+      fdRecords.add(resolvedRoot);
     }
     fdLayouts.put(
         NamingUtil.canonicalCobolKey(fdGroup.fileName()), new FdLayoutResult(buffer, fdRecords));
@@ -325,9 +321,7 @@ final class DataLayoutCalculator {
           root.redefinesTarget != null ? builtMap.get(root.redefinesTarget) : null;
       ResolvedDataItem resolvedRoot =
           buildBufferTree(root, buffer, null, redefTarget, List.of(), builtMap);
-      if (resolvedRoot != null) {
-        rootItems.add(resolvedRoot);
-      }
+      rootItems.add(resolvedRoot);
     }
   }
 
@@ -690,9 +684,7 @@ final class DataLayoutCalculator {
             child.redefinesTarget != null ? builtMap.get(child.redefinesTarget) : null;
         ResolvedDataItem builtChild =
             buildBufferTree(child, buffer, item, childRedef, dims, builtMap);
-        if (builtChild != null) {
-          resolvedChildren.add(builtChild);
-        }
+        resolvedChildren.add(builtChild);
       }
       item.setChildren(resolvedChildren);
     }

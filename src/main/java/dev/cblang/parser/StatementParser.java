@@ -190,7 +190,6 @@ final class StatementParser {
       p.advance(); // UPON
       if (p.isIdentAt(0, "SYSOUT")) {
         p.advance();
-        target = DisplayTarget.SYSOUT;
       } else if (p.isIdentAt(0, "SYSERR")) {
         p.advance();
         target = DisplayTarget.SYSERR;
@@ -293,7 +292,7 @@ final class StatementParser {
         valid = false;
       }
       SizeErrorResult se = parseSizeErrorClauses("ADD", TokenType.END_ADD, startTok);
-      return (valid && source != null && target != null)
+      return valid
           ? new AddStmt(
               List.of(source),
               List.of(target),
@@ -453,7 +452,7 @@ final class StatementParser {
         valid = false;
       }
       SizeErrorResult se = parseSizeErrorClauses("SUBTRACT", TokenType.END_SUBTRACT, startTok);
-      return (valid && source != null && target != null)
+      return valid
           ? new SubtractStmt(
               List.of(source),
               List.of(target),
@@ -864,7 +863,7 @@ final class StatementParser {
       }
     }
 
-    return (valid && target != null)
+    return valid
         ? new AcceptStmt(target, source, envName, Parser.span(startTok, p.lastConsumed()))
         : null;
   }
@@ -958,7 +957,7 @@ final class StatementParser {
     }
 
     OverflowResult ov = parseOverflowClauses("STRING", TokenType.END_STRING, startTok);
-    return (valid && intoTarget != null)
+    return valid
         ? new StringStmt(
             groups,
             intoTarget,
@@ -1114,7 +1113,7 @@ final class StatementParser {
     }
 
     OverflowResult ov = parseOverflowClauses("UNSTRING", TokenType.END_UNSTRING, startTok);
-    return (valid && source != null && !intoTargets.isEmpty())
+    return valid
         ? new UnstringStmt(
             source,
             delimiters,
@@ -1131,14 +1130,12 @@ final class StatementParser {
   private Statement parseInspectStmt() {
     Token startTok = p.consumeAreaB();
     boolean valid = true;
-    IdentifierRef target = null;
-    if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
-      target = p.exprParser.parseIdentifierRef();
-    } else {
+    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
       p.diagnostics.error(p.peek().span(), "Expected target identifier after INSPECT");
       p.synchronizeToStatementOrPeriod();
       return null;
     }
+    IdentifierRef target = p.exprParser.parseIdentifierRef();
 
     if (p.isIdentAt(0, "CONVERTING")) {
       Token convStart = p.advance();
@@ -1158,7 +1155,7 @@ final class StatementParser {
         valid = false;
       }
       List<InspectStmt.BoundClause> bounds = parseInspectBounds();
-      return (valid && from != null && to != null)
+      return valid
           ? new InspectStmt(
               target,
               List.of(),
@@ -1396,14 +1393,12 @@ final class StatementParser {
     Token startTok = p.consumeAreaB();
     boolean isAll = p.match(TokenType.ALL);
     boolean valid = true;
-    IdentifierRef table = null;
-    if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
-      table = p.exprParser.parseIdentifierRef();
-    } else {
+    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
       p.diagnostics.error(p.peek().span(), "Expected table identifier after SEARCH");
       p.synchronizeToStatementOrPeriod();
       return null;
     }
+    IdentifierRef table = p.exprParser.parseIdentifierRef();
 
     IdentifierRef varying = null;
     if (p.matchAreaBClause(TokenType.VARYING)) {
@@ -1807,11 +1802,10 @@ final class StatementParser {
 
       if (p.at(endToken)) {
         p.consumeAreaB();
-      } else if (p.at(TokenType.PERIOD)
-          || p.isEnclosingScopeBoundary(endToken)
-          || (p.isNotOnSizeErrorStart() && p.openSizeErrorAwaitingNot > 0)) {
+      } else if (!p.at(TokenType.PERIOD)
+          && !p.isEnclosingScopeBoundary(endToken)
+          && !(p.isNotOnSizeErrorStart() && p.openSizeErrorAwaitingNot > 0)) {
         // Leave enclosing boundary unconsumed for outer scope.
-      } else {
         p.diagnostics.error(
             startTok.span(),
             "Unterminated "

@@ -188,7 +188,6 @@ public final class CblStringOps {
           delimsFound[t] = "";
           counts[t] = srcLen - p;
           p = srcLen;
-          receivingCount++;
         } else {
           values[t] = source.substring(p, bestPos);
           String matchedDelim = delimiters[bestIdx];
@@ -200,8 +199,8 @@ public final class CblStringOps {
               p += matchedDelim.length();
             }
           }
-          receivingCount++;
         }
+        receivingCount++;
       }
     }
 
@@ -443,7 +442,7 @@ public final class CblStringOps {
     if (beforeDelim != null && !beforeDelim.isEmpty()) {
       int beforeIdx = target.indexOf(beforeDelim);
       if (beforeIdx >= 0) {
-        end = Math.min(end, beforeIdx);
+        end = beforeIdx;
       }
     }
     return new int[] {start, end};

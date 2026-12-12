@@ -3,6 +3,7 @@ package dev.cblang.e2e;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -48,8 +49,8 @@ public final class CblangCliHarness {
   private static final Pattern METHOD_DECL_PATTERN =
       Pattern.compile(
           "(?:^|[{};])\\s*+"
-              + "(?:(?:(?:public|private|protected|static|final|synchronized|strictfp)(?:\\s++|(?=@)))"
-              + "|(?:@[\\w$.]++(?:\\s*+\\([^();]*+(?:\\([^();]*+\\)[^();]*+)*+\\))?\\s*+))*+"
+              + "(?:(?:public|private|protected|static|final|synchronized|strictfp)(?:\\s++|(?=@))"
+              + "|@[\\w$.]++(?:\\s*+\\([^();]*+(?:\\([^();]*+\\)[^();]*+)*+\\))?\\s*+)*+"
               + "(?:<(?:[^<>{};]++|<[^<>{};]*+>)++>\\s*+)?"
               + "(?!new\\b|else\\b|return\\b|throw\\b|case\\b|do\\b|try\\b)"
               + "[\\w$.]++"
@@ -57,7 +58,7 @@ public final class CblangCliHarness {
               + "|(?:\\s*+\\[\\s*+\\])++\\s*+"
               + "|\\s++)"
               + "([A-Za-z_$][\\w$]*+)\\s*+"
-              + "\\(([^;{}()]*+(?:\\((?:[^;()]*+(?:\\([^;()]*+\\)[^;()]*+)*+)\\)[^;{}()]*+)*+)\\)\\s*+"
+              + "\\(([^;{}()]*+(?:\\([^;()]*+(?:\\([^;()]*+\\)[^;()]*+)*+\\)[^;{}()]*+)*+)\\)\\s*+"
               + "(?:\\[\\s*+\\]\\s*+)*+"
               + "(?:throws\\s++[\\w$,.\\s]++)?\\{");
   private static final Pattern ALLOWED_MAIN_PARAMS_PATTERN =
@@ -1066,7 +1067,7 @@ public final class CblangCliHarness {
     String fileName = Path.of(normalized).getFileName().toString();
     Path target = targetDir.resolve(fileName);
     try (InputStream in = CblangCliHarness.class.getResourceAsStream(normalized)) {
-      assertTrue(in != null, () -> "Missing test resource on classpath: " + normalized);
+      assertNotNull(in, () -> "Missing test resource on classpath: " + normalized);
       Files.createDirectories(targetDir);
       Files.write(target, in.readAllBytes());
       return target;

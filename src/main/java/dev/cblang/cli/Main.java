@@ -303,7 +303,7 @@ public final class Main {
               sourceToClass.get(
                   Path.of(config.project().entrypoint()).toAbsolutePath().normalize());
         } catch (InvalidPathException ignored) {
-          mainClass = null;
+          // Invalid entrypoint path; mainClass remains null.
         }
       }
 

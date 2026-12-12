@@ -56,7 +56,9 @@ final class MoveArithmeticEmitter {
       }
       em.line(
           indent,
-          "_cblCtx.console().setEnvironmentName(" + (expr.isEmpty() ? "\"\"" : expr) + ");");
+          "_cblCtx.console().setEnvironmentName("
+              + (expr.isEmpty() ? "\"\"" : expr.toString())
+              + ");");
       return;
     }
     boolean isErr = stmt.target() == DisplayTarget.SYSERR;

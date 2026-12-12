@@ -437,8 +437,7 @@ final class FileInteropAnalyzer {
       case DECIMAL_UNSCALED, DECIMAL_SCALED -> ResolvedInvoke.MarshalKind.BIG_DECIMAL;
       case FLOAT -> ResolvedInvoke.MarshalKind.FLOAT;
       case DOUBLE -> ResolvedInvoke.MarshalKind.DOUBLE;
-      case OBJECT_REF -> ResolvedInvoke.MarshalKind.OBJECT_REF;
-      case NULL_LITERAL -> ResolvedInvoke.MarshalKind.NULL;
+      default -> throw new IllegalStateException("Unexpected COBOL arg kind: " + arg.kind());
     };
   }
 

@@ -3,9 +3,11 @@ package dev.cblang.cli;
 import dev.cblang.compiler.JavaSourceCompiler;
 import dev.cblang.frontend.SourceFormat;
 import java.io.File;
+import java.io.Serial;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -36,7 +38,7 @@ public record CliOptions(
   }
 
   public static final class ParseException extends Exception {
-    private static final long serialVersionUID = 1L;
+    @Serial private static final long serialVersionUID = 1L;
 
     public ParseException(String message) {
       super(message);
@@ -209,9 +211,7 @@ public record CliOptions(
           throw new ParseException(
               "Option '--' (program arguments) is only supported for the 'run' command.");
         }
-        for (int j = i + 1; j < args.length; j++) {
-          programArgs.add(args[j]);
-        }
+        programArgs.addAll(Arrays.asList(args).subList(i + 1, args.length));
         break;
       } else if (arg.equals("-o")) {
         if (command == Command.RUN) {

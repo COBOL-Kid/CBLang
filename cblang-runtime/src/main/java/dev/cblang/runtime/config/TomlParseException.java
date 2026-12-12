@@ -1,8 +1,10 @@
 package dev.cblang.runtime.config;
 
+import java.io.Serial;
+
 /** Thrown when a {@code cblang.toml} document contains invalid syntax or invalid value types. */
 public class TomlParseException extends RuntimeException {
-  private static final long serialVersionUID = 1L;
+  @Serial private static final long serialVersionUID = 1L;
 
   private final int line;
 

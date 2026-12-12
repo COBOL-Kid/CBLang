@@ -73,14 +73,36 @@ public final class ClasspathResolver implements AutoCloseable {
     }
   }
 
-  private final URLClassLoader classLoader;
+  private final List<Path> extraClasspath;
+  private URLClassLoader classLoader;
 
   private ClasspathResolver(URLClassLoader classLoader) {
+    this.extraClasspath = null;
     this.classLoader = classLoader;
+  }
+
+  private ClasspathResolver(List<Path> extraClasspath) {
+    this.extraClasspath = List.copyOf(extraClasspath);
   }
 
   public static ClasspathResolver create(List<Path> extraClasspath) {
     Objects.requireNonNull(extraClasspath, "extraClasspath");
+    return new ClasspathResolver(buildClassLoader(extraClasspath));
+  }
+
+  public static ClasspathResolver createLazy(List<Path> extraClasspath) {
+    Objects.requireNonNull(extraClasspath, "extraClasspath");
+    return new ClasspathResolver(extraClasspath);
+  }
+
+  private URLClassLoader ensureClassLoader() {
+    if (classLoader == null) {
+      classLoader = buildClassLoader(extraClasspath);
+    }
+    return classLoader;
+  }
+
+  private static URLClassLoader buildClassLoader(List<Path> extraClasspath) {
     List<URL> urls = new ArrayList<>(1 + extraClasspath.size());
     try {
       urls.add(RuntimeClasspath.runtimeEntry().toUri().toURL());
@@ -92,13 +114,14 @@ public final class ClasspathResolver implements AutoCloseable {
     } catch (MalformedURLException e) {
       throw new IllegalArgumentException("Invalid classpath entry URL: " + e.getMessage(), e);
     }
-    URLClassLoader loader =
-        new URLClassLoader(urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader());
-    return new ClasspathResolver(loader);
+    return new URLClassLoader(urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader());
   }
 
   @Override
   public void close() {
+    if (classLoader == null) {
+      return;
+    }
     try {
       classLoader.close();
     } catch (IOException ignored) {
@@ -140,7 +163,7 @@ public final class ClasspathResolver implements AutoCloseable {
 
   private Optional<Class<?>> tryLoad(String binaryName) {
     try {
-      return Optional.of(Class.forName(binaryName, false, classLoader));
+      return Optional.of(Class.forName(binaryName, false, ensureClassLoader()));
     } catch (ClassNotFoundException | LinkageError e) {
       return Optional.empty();
     }

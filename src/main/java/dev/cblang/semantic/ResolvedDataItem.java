@@ -477,10 +477,11 @@ public final class ResolvedDataItem {
 
   public String effectiveEditMask() {
     if (ast.pic() == null) {
-      return null;
+      throw new IllegalStateException("Data item has no PIC edit mask: " + cobolName());
     }
-    if (ast.pic().normalizedMask() != null) {
-      return ast.pic().normalizedMask();
+    String normalized = ast.pic().normalizedMask();
+    if (normalized != null) {
+      return normalized;
     }
     if (ast.blankWhenZero() && ast.pic().category() == DataCategory.NUMERIC) {
       String intPart = "9".repeat(ast.pic().integerDigits());
@@ -488,7 +489,7 @@ public final class ResolvedDataItem {
           ast.pic().fractionalDigits() > 0 ? "V" + "9".repeat(ast.pic().fractionalDigits()) : "";
       return intPart + fracPart;
     }
-    return null;
+    throw new IllegalStateException("Data item has no edit mask: " + cobolName());
   }
 
   public boolean isJustifiedRight() {

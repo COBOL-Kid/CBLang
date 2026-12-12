@@ -51,27 +51,27 @@ public final class CblConsole {
   }
 
   public void printOut(String text) {
-    out().print(text);
+    (outOverride != null ? outOverride : System.out).print(text);
   }
 
   public void printlnOut(String text) {
-    out().println(text);
+    (outOverride != null ? outOverride : System.out).println(text);
   }
 
   public void printlnOut() {
-    out().println();
+    (outOverride != null ? outOverride : System.out).println();
   }
 
   public void printErr(String text) {
-    err().print(text);
+    (errOverride != null ? errOverride : System.err).print(text);
   }
 
   public void printlnErr(String text) {
-    err().println(text);
+    (errOverride != null ? errOverride : System.err).println(text);
   }
 
   public void printlnErr() {
-    err().println();
+    (errOverride != null ? errOverride : System.err).println();
   }
 
   /**

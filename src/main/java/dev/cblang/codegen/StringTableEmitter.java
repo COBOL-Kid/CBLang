@@ -512,9 +512,9 @@ final class StringTableEmitter {
     String foundVar = em.nextTemp();
     em.line(indent, "boolean " + foundVar + " = false;");
 
+    String idxField = rs.primaryIndex().javaFieldName();
     if (!stmt.all()) {
       // Linear SEARCH
-      String idxField = rs.primaryIndex().javaFieldName();
       boolean varyingIsSameTableIndex = false;
       ResolvedIndexName varyingIndex = null;
       ResolvedDataItem varyingItem = null;
@@ -564,7 +564,6 @@ final class StringTableEmitter {
       em.line(indent, "}");
     } else {
       // Binary SEARCH ALL
-      String idxField = rs.primaryIndex().javaFieldName();
       String loVar = em.nextTemp();
       String hiVar = em.nextTemp();
       em.line(indent, "int " + loVar + " = 1;");
@@ -576,11 +575,6 @@ final class StringTableEmitter {
       List<Expr> outerSubs = stmt.table().subscripts();
       for (AnalyzedProgram.SearchKeyMatch match : rs.keyMatches()) {
         ResolvedDataItem keyItem = match.key().keyItem();
-        List<Expr> keySubs = new ArrayList<>(outerSubs.size() + 1);
-        keySubs.addAll(outerSubs);
-        keySubs.add(
-            new OperandExpr(
-                new IdentifierRef(rs.primaryIndex().cobolName(), stmt.span()), stmt.span()));
         // Compute offset of keyItem at [outerSubs..., primaryIndex]
         String keyOff = emitSearchKeyOffsetExpr(keyItem, outerSubs, idxField);
         String keyRead = em.emitReadAtOffset(keyItem, keyOff);

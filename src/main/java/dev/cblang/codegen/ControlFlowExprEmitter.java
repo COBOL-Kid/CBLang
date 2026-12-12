@@ -89,12 +89,18 @@ final class ControlFlowExprEmitter {
       case PARAGRAPH_NOP -> false;
       case PERFORM -> {
         JavaCodeGenerator.Emitter.PerfFrame frame = em.perfFrames.peek();
+        if (frame == null) {
+          throw new IllegalStateException("EXIT PERFORM outside PERFORM frame");
+        }
         frame.emittedExit = true;
         em.line(indent, frame.exitStmt);
         yield true;
       }
       case PERFORM_CYCLE -> {
         JavaCodeGenerator.Emitter.PerfFrame frame = em.perfFrames.peek();
+        if (frame == null) {
+          throw new IllegalStateException("EXIT PERFORM CYCLE outside PERFORM frame");
+        }
         frame.emittedCycle = true;
         em.line(indent, frame.cycleStmt);
         yield true;
@@ -851,7 +857,7 @@ final class ControlFlowExprEmitter {
 
   private static String emitBoolMatch(EvalSnap snap, boolean expected) {
     if (snap instanceof EvalSnap.ConstBool(boolean val)) {
-      return val == expected ? "true" : "false";
+      return Boolean.toString(val == expected);
     }
     String varName = ((EvalSnap.BoolVar) snap).varName();
     return expected ? varName : "(!" + varName + ")";
@@ -990,11 +996,13 @@ final class ControlFlowExprEmitter {
       }
       return tmp;
     }
-    String expr = toDoubleExpr(operands.get(0));
+    StringBuilder sb = new StringBuilder();
+    sb.append("(".repeat(operands.size() - 1));
+    sb.append(toDoubleExpr(operands.get(0)));
     for (int i = 1; i < operands.size(); i++) {
-      expr = "(" + expr + " + " + toDoubleExpr(operands.get(i)) + ")";
+      sb.append(" + ").append(toDoubleExpr(operands.get(i))).append(')');
     }
-    return expr;
+    return sb.toString();
   }
 
   String toBigDecimalRef(IdentifierRef ref) {
@@ -1603,7 +1611,10 @@ final class ControlFlowExprEmitter {
     if (op instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL) {
       return "null";
     }
-    return em.emitRead((IdentifierRef) op);
+    if (op instanceof IdentifierRef ref) {
+      return em.emitRead(ref);
+    }
+    throw new IllegalArgumentException("Expected object reference or NULL operand: " + op);
   }
 
   private boolean isNumericOrZero(Expr expr) {

@@ -7,7 +7,7 @@ public interface CblFileHandle {
   String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv);
 
   default String write(byte[] buf, int writeLen, CblAdvancing advancing, int lines) {
-    if (advancing == null || advancing == CblAdvancing.NONE) {
+    if (advancing == null) {
       return write(buf, writeLen, 0, 1);
     }
     return switch (advancing) {

@@ -1710,14 +1710,13 @@ class Tier5AdversarialHardeningTest {
 
   private static List<String> continuedDisplayLiteral(String text) {
     List<String> out = new ArrayList<>();
-    int pos = 0;
     int firstMax = 72 - 20; // "           DISPLAY \"" is 20 chars -> 52 chars fit through col 72
     if (text.length() <= firstMax - 2) {
       out.add(areaB("DISPLAY \"" + text + "\"."));
       return out;
     }
     out.add("           DISPLAY \"" + text.substring(0, firstMax));
-    pos = firstMax;
+    int pos = firstMax;
     int contMax = 72 - 12; // "      -    \"" is 12 chars -> 60 chars fit through col 72
     while (pos < text.length()) {
       int remaining = text.length() - pos;

@@ -254,13 +254,12 @@ public final class Parser {
           diagnostics.error(
               peek().span(),
               "Unexpected " + describeFound(peek()) + "; expected a division header");
-          advance();
-          while (!at(TokenType.EOF)
+          do {
+            advance();
+          } while (!at(TokenType.EOF)
               && !isDivisionStart()
               && !at(TokenType.PROGRAM_ID)
-              && !isEndProgramStart()) {
-            advance();
-          }
+              && !isEndProgramStart());
         }
       }
     }
@@ -474,13 +473,12 @@ public final class Parser {
           diagnostics.error(
               peek().span(), "Unexpected " + describeFound(peek()) + " in ENVIRONMENT DIVISION");
         }
-        advance();
-        while (!at(TokenType.EOF)
+        do {
+          advance();
+        } while (!at(TokenType.EOF)
             && !isDivisionStart()
             && !at(TokenType.CONFIGURATION)
-            && !at(TokenType.INPUT_OUTPUT)) {
-          advance();
-        }
+            && !at(TokenType.INPUT_OUTPUT));
       }
     }
   }
@@ -566,15 +564,14 @@ public final class Parser {
         diagnostics.error(
             peek().span(),
             "Unexpected " + describeFound(peek()) + " in REPOSITORY paragraph; expected 'CLASS'");
-        advance();
-        while (!at(TokenType.EOF)
+        do {
+          advance();
+        } while (!at(TokenType.EOF)
             && !at(TokenType.PERIOD)
             && !isDivisionStart()
             && !at(TokenType.CONFIGURATION)
             && !at(TokenType.INPUT_OUTPUT)
-            && !isIdentAt(0, "CLASS")) {
-          advance();
-        }
+            && !isIdentAt(0, "CLASS"));
         if (match(TokenType.PERIOD)) {
           hadPeriod = true;
         }
@@ -744,12 +741,7 @@ public final class Parser {
         }
         seenRelativeKey = true;
         match(TokenType.IS);
-        IdentifierRef ref = exprParser.parseIdentifierRef();
-        if (ref != null) {
-          relativeKey = ref;
-        } else {
-          valid = false;
-        }
+        relativeKey = exprParser.parseIdentifierRef();
       } else if (isIdentAt(0, "RECORD") && isIdentAt(1, "KEY")) {
         Token recTok = advance();
         advance(); // KEY
@@ -758,12 +750,7 @@ public final class Parser {
         }
         seenRecordKey = true;
         match(TokenType.IS);
-        IdentifierRef ref = exprParser.parseIdentifierRef();
-        if (ref != null) {
-          recordKey = ref;
-        } else {
-          valid = false;
-        }
+        recordKey = exprParser.parseIdentifierRef();
       } else if (isIdentAt(0, "ALTERNATE")) {
         Token altTok = advance();
         if (isIdentAt(0, "RECORD")) {
@@ -780,10 +767,6 @@ public final class Parser {
         }
         match(TokenType.IS);
         IdentifierRef ref = exprParser.parseIdentifierRef();
-        if (ref == null) {
-          valid = false;
-          continue;
-        }
         SourceSpan altEnd = ref.span();
         boolean withDuplicates = false;
         if (at(TokenType.WITH) && isIdentAt(1, "DUPLICATES")) {
@@ -806,12 +789,7 @@ public final class Parser {
         }
         seenFileStatus = true;
         match(TokenType.IS);
-        IdentifierRef ref = exprParser.parseIdentifierRef();
-        if (ref != null) {
-          fileStatus = ref;
-        } else {
-          valid = false;
-        }
+        fileStatus = exprParser.parseIdentifierRef();
       } else {
         Token bad = advance();
         diagnostics.error(bad.span(), "Unexpected " + describeFound(bad) + " in SELECT entry");
@@ -909,12 +887,11 @@ public final class Parser {
         }
         seenWorkingStorage = true;
         parseSectionHeaderTail("WORKING-STORAGE");
-        List<DataItem> targetList = duplicate ? new ArrayList<>() : workingStorage;
         while (!at(TokenType.EOF) && !isDivisionStart() && !isDataSectionStart()) {
           int before = pos;
           DataItem item = parseDataItem();
-          if (item != null) {
-            targetList.add(item);
+          if (item != null && !duplicate) {
+            workingStorage.add(item);
           }
           if (pos == before && !at(TokenType.EOF)) {
             advance();
@@ -932,24 +909,22 @@ public final class Parser {
         }
         seenFileSection = true;
         parseSectionHeaderTail("FILE");
-        List<FileDescription> targetList = duplicate ? new ArrayList<>() : fileDescriptions;
         while (!at(TokenType.EOF) && !isDivisionStart() && !isDataSectionStart()) {
           int before = pos;
           if (isIdentAt(0, "FD")) {
             FileDescription fd = parseFileDescription();
-            if (fd != null) {
-              targetList.add(fd);
+            if (fd != null && !duplicate) {
+              fileDescriptions.add(fd);
             }
           } else {
             diagnostics.error(
                 peek().span(), "Expected 'FD' in FILE SECTION, found " + describeFound(peek()));
-            advance();
-            while (!at(TokenType.EOF)
+            do {
+              advance();
+            } while (!at(TokenType.EOF)
                 && !isDivisionStart()
                 && !isDataSectionStart()
-                && !isIdentAt(0, "FD")) {
-              advance();
-            }
+                && !isIdentAt(0, "FD"));
           }
           if (pos == before && !at(TokenType.EOF)) {
             advance();
@@ -1257,20 +1232,20 @@ public final class Parser {
     Token levelTok = advance();
     String rawLevel = levelTok.lexeme();
     int level = parseLevelNumber(rawLevel);
-    if (level == 1 || level == 77) {
-      checkAreaA(levelTok);
-    } else if ((level >= 2 && level <= 49) || level == 88) {
-      // Valid subordinate and level-88 condition items (allowed in Area A or B).
-    } else if (level == 66) {
+    if (level == 66) {
       diagnostics.error(
           levelTok.span(), "Unsupported level number '66': RENAMES (level 66) is not supported");
       recoverDataItem();
       return null;
-    } else {
+    }
+    if (level != 1 && level != 77 && !(level >= 2 && level <= 49) && level != 88) {
       diagnostics.error(
           levelTok.span(), "Invalid level number '" + rawLevel + "': expected 01-49, 77, or 88");
       recoverDataItem();
       return null;
+    }
+    if (level == 1 || level == 77) {
+      checkAreaA(levelTok);
     }
 
     String name;
@@ -1466,137 +1441,15 @@ public final class Parser {
         }
         seenUsage = true;
       } else if (at(TokenType.SIGN)) {
-        checkAreaB(peek());
-        Token signKw = advance();
-        if (seenSign) {
-          diagnostics.error(
-              signKw.span(), "Duplicate SIGN clause in data item '" + displayName + "'");
-        }
-        match(TokenType.IS);
-        SignPosition signPos = null;
-        if (isIdentAt(0, "LEADING")) {
-          advance();
-          signPos = SignPosition.LEADING;
-        } else if (isIdentAt(0, "TRAILING")) {
-          advance();
-          signPos = SignPosition.TRAILING;
-        } else {
-          diagnostics.error(
-              peek().span(),
-              "Expected LEADING or TRAILING after SIGN, found " + describeFound(peek()));
-        }
-        boolean separate = false;
-        if (isIdentAt(0, "SEPARATE")) {
-          advance();
-          separate = true;
-          if (isIdentAt(0, "CHARACTER")) {
-            advance();
-          }
-        }
-        if (!seenSign && signPos != null) {
-          sign = new SignClause(signPos, separate, span(signKw.span(), lastConsumed().span()));
+        SignClause parsed = parseSignClause(displayName, seenSign);
+        if (!seenSign && parsed != null) {
+          sign = parsed;
         }
         seenSign = true;
       } else if (at(TokenType.OCCURS)) {
-        checkAreaB(peek());
-        Token occursKw = advance();
-        if (seenOccurs) {
-          diagnostics.error(
-              occursKw.span(), "Duplicate OCCURS clause in data item '" + displayName + "'");
-        }
-        Integer firstCount = parseOccursInteger("OCCURS");
-        int minTimes = firstCount != null ? firstCount : 1;
-        int maxTimes = minTimes;
-        boolean hasToRange = false;
-        if (match(TokenType.TO)) {
-          hasToRange = true;
-          Integer secondCount = parseOccursInteger("OCCURS ... TO");
-          if (secondCount != null) {
-            maxTimes = secondCount;
-          }
-        }
-        match(TokenType.TIMES);
-        IdentifierRef dependingOn = null;
-        if (isIdentAt(0, "DEPENDING")) {
-          advance();
-          if (isIdentAt(0, "ON")) {
-            advance();
-          }
-          if (at(TokenType.IDENT) && !isDataSectionStart()) {
-            dependingOn = exprParser.parseIdentifierRef();
-          } else {
-            diagnostics.error(
-                peek().span(),
-                "Expected data item name after DEPENDING ON, found " + describeFound(peek()));
-          }
-        } else if (hasToRange) {
-          diagnostics.error(peek().span(), "OCCURS ... TO requires DEPENDING ON clause");
-        }
-        List<OccursKey> occursKeys = new ArrayList<>();
-        List<String> indexedBy = new ArrayList<>();
-        while (true) {
-          if (isIdentAt(0, "ASCENDING") || isIdentAt(0, "DESCENDING")) {
-            boolean ascending = isIdentAt(0, "ASCENDING");
-            Token dirTok = advance();
-            if (isIdentAt(0, "KEY")) {
-              advance();
-            }
-            match(TokenType.IS);
-            List<String> keyNames = new ArrayList<>();
-            while (at(TokenType.IDENT)
-                && !isDataSectionStart()
-                && !isIdentAt(0, "VALUES")
-                && !isIdentAt(0, "ASCENDING")
-                && !isIdentAt(0, "DESCENDING")
-                && !isIdentAt(0, "INDEXED")
-                && !isContextualDataClauseStart()
-                && !isMissingDataItemPeriodBoundary()) {
-              keyNames.add(advance().lexeme());
-            }
-            if (keyNames.isEmpty()) {
-              diagnostics.error(
-                  peek().span(),
-                  "Expected at least one key name after "
-                      + (ascending ? "ASCENDING" : "DESCENDING")
-                      + " KEY, found "
-                      + describeFound(peek()));
-            } else {
-              occursKeys.add(
-                  new OccursKey(ascending, keyNames, span(dirTok.span(), lastConsumed().span())));
-            }
-          } else if (isIdentAt(0, "INDEXED")) {
-            advance();
-            match(TokenType.BY);
-            int beforeCount = indexedBy.size();
-            while (at(TokenType.IDENT)
-                && !isDataSectionStart()
-                && !isIdentAt(0, "VALUES")
-                && !isIdentAt(0, "ASCENDING")
-                && !isIdentAt(0, "DESCENDING")
-                && !isIdentAt(0, "INDEXED")
-                && !isContextualDataClauseStart()
-                && !isMissingDataItemPeriodBoundary()) {
-              indexedBy.add(advance().lexeme());
-            }
-            if (indexedBy.size() == beforeCount) {
-              diagnostics.error(
-                  peek().span(),
-                  "Expected at least one index name after INDEXED BY, found "
-                      + describeFound(peek()));
-            }
-          } else {
-            break;
-          }
-        }
-        if (!seenOccurs && firstCount != null) {
-          occurs =
-              new OccursClause(
-                  minTimes,
-                  maxTimes,
-                  dependingOn,
-                  indexedBy,
-                  occursKeys,
-                  span(occursKw.span(), lastConsumed().span()));
+        OccursClause parsed = parseOccursClause(displayName, seenOccurs);
+        if (!seenOccurs) {
+          occurs = parsed;
         }
         seenOccurs = true;
       } else if (isIdentAt(0, "JUSTIFIED") || isIdentAt(0, "JUST")) {
@@ -1637,31 +1490,7 @@ public final class Parser {
               valueKw.span(), "Duplicate VALUE clause in data item '" + displayName + "'");
         }
         if (level == 88) {
-          if (!match(TokenType.IS) && isIdentAt(0, "ARE")) {
-            advance();
-          }
-          boolean parsedAny = false;
-          while (isValueLiteralStart() && !isMissingDataItemPeriodBoundary()) {
-            Literal low = parseValueLiteral();
-            if (low == null) {
-              break;
-            }
-            Literal high = null;
-            if (match(TokenType.THRU) || match(TokenType.THROUGH)) {
-              high = parseValueLiteral();
-              if (high == null) {
-                break;
-              }
-            }
-            if (!seenValue) {
-              conditionValues.add(new ConditionValue(low, high));
-            }
-            parsedAny = true;
-          }
-          if (!parsedAny) {
-            diagnostics.error(
-                peek().span(), "Expected at least one literal value in level 88 VALUE clause");
-          }
+          parseLevel88Values(seenValue, conditionValues);
         } else {
           match(TokenType.IS);
           Literal parsedLit = parseValueLiteral();
@@ -1709,6 +1538,168 @@ public final class Parser {
         objectClassAlias,
         objectClassAliasSpan,
         span(levelTok.span(), lastConsumed().span()));
+  }
+
+  private SignClause parseSignClause(String displayName, boolean seenSign) {
+    checkAreaB(peek());
+    Token signKw = advance();
+    if (seenSign) {
+      diagnostics.error(signKw.span(), "Duplicate SIGN clause in data item '" + displayName + "'");
+    }
+    match(TokenType.IS);
+    SignPosition signPos = null;
+    if (isIdentAt(0, "LEADING")) {
+      advance();
+      signPos = SignPosition.LEADING;
+    } else if (isIdentAt(0, "TRAILING")) {
+      advance();
+      signPos = SignPosition.TRAILING;
+    } else {
+      diagnostics.error(
+          peek().span(), "Expected LEADING or TRAILING after SIGN, found " + describeFound(peek()));
+    }
+    boolean separate = false;
+    if (isIdentAt(0, "SEPARATE")) {
+      advance();
+      separate = true;
+      if (isIdentAt(0, "CHARACTER")) {
+        advance();
+      }
+    }
+    if (!seenSign && signPos != null) {
+      return new SignClause(signPos, separate, span(signKw.span(), lastConsumed().span()));
+    }
+    return null;
+  }
+
+  private void parseLevel88Values(boolean seenValue, List<ConditionValue> conditionValues) {
+    if (!match(TokenType.IS) && isIdentAt(0, "ARE")) {
+      advance();
+    }
+    boolean parsedAny = false;
+    while (isValueLiteralStart() && !isMissingDataItemPeriodBoundary()) {
+      Literal low = parseValueLiteral();
+      if (low == null) {
+        break;
+      }
+      Literal high = null;
+      if (match(TokenType.THRU) || match(TokenType.THROUGH)) {
+        high = parseValueLiteral();
+        if (high == null) {
+          break;
+        }
+      }
+      if (!seenValue) {
+        conditionValues.add(new ConditionValue(low, high));
+      }
+      parsedAny = true;
+    }
+    if (!parsedAny) {
+      diagnostics.error(
+          peek().span(), "Expected at least one literal value in level 88 VALUE clause");
+    }
+  }
+
+  private OccursClause parseOccursClause(String displayName, boolean seenOccurs) {
+    checkAreaB(peek());
+    Token occursKw = advance();
+    if (seenOccurs) {
+      diagnostics.error(
+          occursKw.span(), "Duplicate OCCURS clause in data item '" + displayName + "'");
+    }
+    Integer firstCount = parseOccursInteger("OCCURS");
+    int minTimes = firstCount != null ? firstCount : 1;
+    int maxTimes = minTimes;
+    boolean hasToRange = false;
+    if (match(TokenType.TO)) {
+      hasToRange = true;
+      Integer secondCount = parseOccursInteger("OCCURS ... TO");
+      if (secondCount != null) {
+        maxTimes = secondCount;
+      }
+    }
+    match(TokenType.TIMES);
+    IdentifierRef dependingOn = null;
+    if (isIdentAt(0, "DEPENDING")) {
+      advance();
+      if (isIdentAt(0, "ON")) {
+        advance();
+      }
+      if (at(TokenType.IDENT) && !isDataSectionStart()) {
+        dependingOn = exprParser.parseIdentifierRef();
+      } else {
+        diagnostics.error(
+            peek().span(),
+            "Expected data item name after DEPENDING ON, found " + describeFound(peek()));
+      }
+    } else if (hasToRange) {
+      diagnostics.error(peek().span(), "OCCURS ... TO requires DEPENDING ON clause");
+    }
+    List<OccursKey> occursKeys = new ArrayList<>();
+    List<String> indexedBy = new ArrayList<>();
+    while (true) {
+      if (isIdentAt(0, "ASCENDING") || isIdentAt(0, "DESCENDING")) {
+        boolean ascending = isIdentAt(0, "ASCENDING");
+        Token dirTok = advance();
+        if (isIdentAt(0, "KEY")) {
+          advance();
+        }
+        match(TokenType.IS);
+        List<String> keyNames = new ArrayList<>();
+        while (at(TokenType.IDENT)
+            && !isDataSectionStart()
+            && !isIdentAt(0, "VALUES")
+            && !isIdentAt(0, "ASCENDING")
+            && !isIdentAt(0, "DESCENDING")
+            && !isIdentAt(0, "INDEXED")
+            && !isContextualDataClauseStart()
+            && !isMissingDataItemPeriodBoundary()) {
+          keyNames.add(advance().lexeme());
+        }
+        if (keyNames.isEmpty()) {
+          diagnostics.error(
+              peek().span(),
+              "Expected at least one key name after "
+                  + (ascending ? "ASCENDING" : "DESCENDING")
+                  + " KEY, found "
+                  + describeFound(peek()));
+        } else {
+          occursKeys.add(
+              new OccursKey(ascending, keyNames, span(dirTok.span(), lastConsumed().span())));
+        }
+      } else if (isIdentAt(0, "INDEXED")) {
+        advance();
+        match(TokenType.BY);
+        int beforeCount = indexedBy.size();
+        while (at(TokenType.IDENT)
+            && !isDataSectionStart()
+            && !isIdentAt(0, "VALUES")
+            && !isIdentAt(0, "ASCENDING")
+            && !isIdentAt(0, "DESCENDING")
+            && !isIdentAt(0, "INDEXED")
+            && !isContextualDataClauseStart()
+            && !isMissingDataItemPeriodBoundary()) {
+          indexedBy.add(advance().lexeme());
+        }
+        if (indexedBy.size() == beforeCount) {
+          diagnostics.error(
+              peek().span(),
+              "Expected at least one index name after INDEXED BY, found " + describeFound(peek()));
+        }
+      } else {
+        break;
+      }
+    }
+    if (!seenOccurs && firstCount != null) {
+      return new OccursClause(
+          minTimes,
+          maxTimes,
+          dependingOn,
+          indexedBy,
+          occursKeys,
+          span(occursKw.span(), lastConsumed().span()));
+    }
+    return null;
   }
 
   private Integer parseOccursInteger(String context) {

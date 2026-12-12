@@ -469,7 +469,9 @@ final class LocalIndexedHandle implements CblFileHandle {
     try {
       ByteBuffer buf = ByteBuffer.wrap(frame);
       while (buf.hasRemaining()) {
-        ch.write(buf);
+        if (ch.write(buf) <= 0) {
+          throw new IOException("Failed to write indexed journal frame");
+        }
       }
       needsCompaction = true;
       return true;
@@ -963,9 +965,7 @@ final class LocalIndexedHandle implements CblFileHandle {
         List<AltEntry> list = idx.computeIfAbsent(newAk, x -> new ArrayList<>());
         list.add(new AltEntry(rewriteSeq, targetId));
         seqs[k] = rewriteSeq;
-        if (targetId == currentRecordId
-            && activeKeyName != null
-            && altNamesOrdered.get(k).equals(activeKeyName)) {
+        if (targetId == currentRecordId && altNamesOrdered.get(k).equals(activeKeyName)) {
           pendingCurrent = false;
         }
       }

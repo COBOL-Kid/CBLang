@@ -447,9 +447,6 @@ final class ProcedureStatementAnalyzer {
   }
 
   private void validateEvaluateObject(EvaluateStmt.EvaluateObject obj, EvalSubjectKind subjKind) {
-    if (obj instanceof EvaluateStmt.EvaluateObject.Any) {
-      return;
-    }
     if (subjKind instanceof EvalSubjectKind.BooleanSubject) {
       switch (obj) {
         case EvaluateStmt.EvaluateObject.Any ignored -> {}
@@ -685,17 +682,7 @@ final class ProcedureStatementAnalyzer {
       }
       if (stmt.source() instanceof FunctionCall fn) {
         boolean dstRefMod = targetRef.refMod() != null;
-        if (targetItem.isObjectRef()) {
-          sem.diagnostics.error(
-              targetRef.span(),
-              "Cannot MOVE FUNCTION result to OBJECT REFERENCE item '"
-                  + targetItem.cobolName()
-                  + "'");
-        } else if (!dstRefMod && targetItem.isUsageIndex()) {
-          sem.diagnostics.error(
-              targetRef.span(),
-              "Cannot MOVE to USAGE INDEX item '" + targetItem.cobolName() + "'; use SET instead");
-        } else if (!dstRefMod && (targetItem.isNumeric() || targetItem.isNumericEdited())) {
+        if (!dstRefMod && (targetItem.isNumeric() || targetItem.isNumericEdited())) {
           if (fnSourceKind != SemanticAnalyzer.ExprKind.NUMERIC) {
             sem.diagnostics.error(
                 targetRef.span(),
@@ -781,6 +768,9 @@ final class ProcedureStatementAnalyzer {
       ResolvedDataItem target,
       boolean dstRefMod,
       SourceSpan targetSpan) {
+    if (source instanceof IdentifierRef && sourceItem == null) {
+      return;
+    }
     if (dstRefMod
         || target.isGroup()
         || (sourceItem != null && sourceItem.isGroup())
@@ -1251,7 +1241,6 @@ final class ProcedureStatementAnalyzer {
       }
       case SetStmt.ToValue toValue -> {
         // Resolve source operand first.
-        ResolvedRef srcRef = null;
         boolean srcIsIndex = false;
         boolean srcIsInt = false;
         boolean srcIsObjectRef = false;
@@ -1260,7 +1249,7 @@ final class ProcedureStatementAnalyzer {
         boolean srcOk = true;
         switch (toValue.value()) {
           case IdentifierRef idRef -> {
-            srcRef = sem.resolveRef(idRef);
+            ResolvedRef srcRef = sem.resolveRef(idRef);
             if (srcRef == null) {
               srcOk = false;
             } else if (srcRef instanceof ResolvedRef.IndexNameRef) {
@@ -1518,12 +1507,15 @@ final class ProcedureStatementAnalyzer {
 
   private void validateInitializeReplacingOperand(
       DataCategory category, Operand value, ResolvedDataItem valItem, SourceSpan span) {
+    if (value instanceof IdentifierRef && valItem == null) {
+      return;
+    }
     if (value instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL) {
       sem.diagnostics.error(
           span, "Figurative constant NULL cannot be used in INITIALIZE REPLACING");
       return;
     }
-    if (value instanceof IdentifierRef && valItem != null && valItem.isObjectRef()) {
+    if (value instanceof IdentifierRef && valItem.isObjectRef()) {
       sem.diagnostics.error(
           span,
           "OBJECT REFERENCE item '"
@@ -1531,7 +1523,7 @@ final class ProcedureStatementAnalyzer {
               + "' cannot be used in INITIALIZE REPLACING");
       return;
     }
-    if (value instanceof IdentifierRef && valItem != null && valItem.isUsageIndex()) {
+    if (value instanceof IdentifierRef && valItem.isUsageIndex()) {
       sem.diagnostics.error(
           span,
           "USAGE INDEX item '" + valItem.cobolName() + "' cannot be used in INITIALIZE REPLACING");
@@ -1928,9 +1920,7 @@ final class ProcedureStatementAnalyzer {
         sem.diagnostics.error(stmt.varying().span(), "VARYING is not allowed with SEARCH ALL");
       } else {
         ResolvedRef vRef = sem.resolveRef(stmt.varying());
-        if (vRef instanceof ResolvedRef.IndexNameRef) {
-          // valid
-        } else if (vRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem vItem)) {
+        if (vRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem vItem)) {
           if (!vItem.isUsageIndex()
               && !SemanticAnalyzer.isIntegerNumericRef(stmt.varying(), vItem)) {
             sem.diagnostics.error(
@@ -1939,7 +1929,7 @@ final class ProcedureStatementAnalyzer {
                     + vItem.cobolName()
                     + "' must be an index name, USAGE INDEX, or integer numeric item");
           }
-        } else if (vRef != null) {
+        } else if (vRef != null && !(vRef instanceof ResolvedRef.IndexNameRef)) {
           sem.diagnostics.error(
               stmt.varying().span(),
               "SEARCH VARYING '" + stmt.varying().name() + "' must be an index or integer item");

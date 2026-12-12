@@ -933,7 +933,6 @@ final class ExpressionConditionParser {
       }
       if (fullExpr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
         p.lastCondHeight = 0;
-        p.abbrevContext = null;
         return new ConditionNameCondition(ref, s);
       }
       return parseConditionTail(fullExpr);
@@ -958,7 +957,6 @@ final class ExpressionConditionParser {
     }
     if (left instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
       p.lastCondHeight = 0;
-      p.abbrevContext = null;
       return new ConditionNameCondition(ref, s);
     }
     return parseConditionTail(left);

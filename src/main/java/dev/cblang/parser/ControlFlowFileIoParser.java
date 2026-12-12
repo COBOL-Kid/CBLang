@@ -170,10 +170,6 @@ final class ControlFlowFileIoParser {
     IdentifierRef intoTarget = null;
     if (p.match(TokenType.INTO)) {
       intoTarget = p.exprParser.parseIdentifierRef();
-      if (intoTarget == null) {
-        p.synchronizeToStatementOrPeriod();
-        return null;
-      }
     }
 
     IdentifierRef keyRef = null;
@@ -181,10 +177,6 @@ final class ControlFlowFileIoParser {
       p.advance();
       p.match(TokenType.IS);
       keyRef = p.exprParser.parseIdentifierRef();
-      if (keyRef == null) {
-        p.synchronizeToStatementOrPeriod();
-        return null;
-      }
     }
 
     List<Statement> atEnd = List.of();
@@ -324,11 +316,10 @@ final class ControlFlowFileIoParser {
 
       if (p.at(endToken)) {
         p.consumeAreaB();
-      } else if (p.at(TokenType.PERIOD)
-          || p.isEnclosingScopeBoundary(endToken)
-          || (p.isNotInvalidKeyStart() && p.openInvalidKeyAwaitingNot > 0)) {
+      } else if (!p.at(TokenType.PERIOD)
+          && !p.isEnclosingScopeBoundary(endToken)
+          && !(p.isNotInvalidKeyStart() && p.openInvalidKeyAwaitingNot > 0)) {
         // Leave enclosing boundary unconsumed for outer scope.
-      } else {
         p.diagnostics.error(
             startTok.span(),
             "Unterminated "
@@ -452,11 +443,10 @@ final class ControlFlowFileIoParser {
 
       if (p.at(TokenType.END_READ)) {
         p.consumeAreaB();
-      } else if (p.at(TokenType.PERIOD)
-          || p.isEnclosingScopeBoundary(TokenType.END_READ)
-          || (p.isNotAtEndStart() && p.openAtEndAwaitingNot > 0)) {
+      } else if (!p.at(TokenType.PERIOD)
+          && !p.isEnclosingScopeBoundary(TokenType.END_READ)
+          && !(p.isNotAtEndStart() && p.openAtEndAwaitingNot > 0)) {
         // Leave enclosing boundary unconsumed for outer scope.
-      } else {
         p.diagnostics.error(
             startTok.span(),
             "Unterminated READ statement: expected 'END-READ' or '.' before "
@@ -478,10 +468,6 @@ final class ControlFlowFileIoParser {
   Statement parseWriteStmt() {
     Token startTok = p.consumeAreaB();
     IdentifierRef recordName = p.exprParser.parseIdentifierRef();
-    if (recordName == null) {
-      p.synchronizeToStatementOrPeriod();
-      return null;
-    }
 
     Operand fromSource = null;
     if (p.match(TokenType.FROM)) {
@@ -533,10 +519,6 @@ final class ControlFlowFileIoParser {
   Statement parseRewriteStmt() {
     Token startTok = p.consumeAreaB();
     IdentifierRef recordName = p.exprParser.parseIdentifierRef();
-    if (recordName == null) {
-      p.synchronizeToStatementOrPeriod();
-      return null;
-    }
 
     Operand fromSource = null;
     if (p.match(TokenType.FROM)) {
@@ -568,7 +550,7 @@ final class ControlFlowFileIoParser {
     Token fileTok = p.advance();
 
     IdentifierRef keyRef = null;
-    ComparisonOp op = ComparisonOp.EQ;
+    ComparisonOp op;
     boolean negated = false;
     if (p.isIdentAt(0, "KEY")) {
       p.advance();
@@ -616,10 +598,8 @@ final class ControlFlowFileIoParser {
         return null;
       }
       keyRef = p.exprParser.parseIdentifierRef();
-      if (keyRef == null) {
-        p.synchronizeToStatementOrPeriod();
-        return null;
-      }
+    } else {
+      op = ComparisonOp.EQ;
     }
 
     InvalidKeyResult ik = parseInvalidKeyClauses("START", TokenType.END_START, startTok);
@@ -741,7 +721,7 @@ final class ControlFlowFileIoParser {
         || p.at(TokenType.TEST)
         || p.at(TokenType.UNTIL)
         || p.at(TokenType.VARYING)) {
-      boolean testAfter = false;
+      boolean testAfter;
       boolean hasTestClause = false;
       if (p.matchAreaBClause(TokenType.WITH) || p.at(TokenType.TEST)) {
         hasTestClause = true;
@@ -758,6 +738,8 @@ final class ControlFlowFileIoParser {
               p.peek().span(), "Expected 'BEFORE' or 'AFTER' after 'TEST' in PERFORM statement");
           return null;
         }
+      } else {
+        testAfter = false;
       }
       if (p.matchAreaBClause(TokenType.UNTIL)) {
         Condition cond = p.exprParser.parseOrCondition();
@@ -765,16 +747,12 @@ final class ControlFlowFileIoParser {
       }
       if (p.matchAreaBClause(TokenType.VARYING)) {
         List<PerformStmt.VaryingClause> clauses = new ArrayList<>();
-        PerformStmt.VaryingClause first = parseVaryingClause(p.lastConsumed());
-        if (first != null) {
-          clauses.add(first);
-        }
-        while (p.matchAreaBClause(TokenType.AFTER)) {
-          PerformStmt.VaryingClause next = parseVaryingClause(p.lastConsumed());
-          if (next != null) {
-            clauses.add(next);
+        do {
+          PerformStmt.VaryingClause clause = parseVaryingClause(p.lastConsumed());
+          if (clause != null) {
+            clauses.add(clause);
           }
-        }
+        } while (p.matchAreaBClause(TokenType.AFTER));
         return clauses.isEmpty() ? null : new PerformStmt.PerformLoop.Varying(testAfter, clauses);
       }
       if (hasTestClause) {
@@ -978,16 +956,12 @@ final class ControlFlowFileIoParser {
     p.activeTerminators.push(TokenType.END_EVALUATE);
     try {
       List<EvaluateStmt.EvaluateSubject> subjects = new ArrayList<>();
-      EvaluateStmt.EvaluateSubject firstSubj = parseEvaluateSubject();
-      if (firstSubj != null) {
-        subjects.add(firstSubj);
-      }
-      while (p.match(TokenType.ALSO)) {
-        EvaluateStmt.EvaluateSubject nextSubj = parseEvaluateSubject();
-        if (nextSubj != null) {
-          subjects.add(nextSubj);
+      do {
+        EvaluateStmt.EvaluateSubject subj = parseEvaluateSubject();
+        if (subj != null) {
+          subjects.add(subj);
         }
-      }
+      } while (p.match(TokenType.ALSO));
 
       List<EvaluateStmt.WhenBranch> whenBranches = new ArrayList<>();
       List<Statement> whenOther = new ArrayList<>();
@@ -1030,16 +1004,12 @@ final class ControlFlowFileIoParser {
           while (p.at(TokenType.WHEN) && !p.atOffset(1, TokenType.OTHER)) {
             p.consumeAreaB(); // WHEN
             List<EvaluateStmt.EvaluateObject> tuple = new ArrayList<>();
-            EvaluateStmt.EvaluateObject firstObj = parseEvaluateObject();
-            if (firstObj != null) {
-              tuple.add(firstObj);
-            }
-            while (p.match(TokenType.ALSO)) {
-              EvaluateStmt.EvaluateObject nextObj = parseEvaluateObject();
-              if (nextObj != null) {
-                tuple.add(nextObj);
+            do {
+              EvaluateStmt.EvaluateObject obj = parseEvaluateObject();
+              if (obj != null) {
+                tuple.add(obj);
               }
-            }
+            } while (p.match(TokenType.ALSO));
             if (!tuple.isEmpty()) {
               tuples.add(tuple);
             }
@@ -1069,9 +1039,8 @@ final class ControlFlowFileIoParser {
 
       if (p.at(TokenType.END_EVALUATE)) {
         p.consumeAreaB();
-      } else if (p.at(TokenType.PERIOD) || p.isEnclosingScopeBoundary(TokenType.END_EVALUATE)) {
+      } else if (!p.at(TokenType.PERIOD) && !p.isEnclosingScopeBoundary(TokenType.END_EVALUATE)) {
         // Leave enclosing boundary unconsumed for outer scope or sentence terminator.
-      } else {
         p.diagnostics.error(
             startTok.span(),
             "Unterminated EVALUATE statement: expected 'END-EVALUATE' or '.' before "
@@ -1318,13 +1287,10 @@ final class ControlFlowFileIoParser {
 
         if (p.at(TokenType.END_IF)) {
           p.consumeAreaB();
-        } else if (p.at(TokenType.PERIOD)) {
-          // Leave PERIOD unconsumed so one '.' closes all open IFs in the sentence.
-        } else if (p.at(TokenType.ELSE)) {
-          // Leave ELSE unconsumed for the enclosing open IF without an ELSE.
-        } else if (p.isEnclosingScopeBoundary(TokenType.END_IF)) {
-          // Leave enclosing terminator or NOT ON SIZE ERROR unconsumed for outer scope.
-        } else {
+        } else if (!p.at(TokenType.PERIOD)
+            && !p.at(TokenType.ELSE)
+            && !p.isEnclosingScopeBoundary(TokenType.END_IF)) {
+          // Leave PERIOD / enclosing ELSE / outer terminator unconsumed for outer scope.
           p.diagnostics.error(
               ifTok.span(),
               "Unterminated IF statement: expected 'END-IF' or '.' before "
@@ -1400,10 +1366,6 @@ final class ControlFlowFileIoParser {
       return null;
     }
     IdentifierRef target = p.exprParser.parseIdentifierRef();
-    if (target == null) {
-      p.synchronizeToStatementOrPeriod();
-      return null;
-    }
     if (!p.at(TokenType.STRING)) {
       p.diagnostics.error(
           p.peek().span(),

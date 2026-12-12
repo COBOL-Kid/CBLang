@@ -247,7 +247,6 @@ public final class LocalFileBackend implements CblFileBackend {
     try {
       Path p = Path.of(resolvedTarget);
       boolean existed = Files.exists(p);
-      String okStatus = "00";
       switch (openMode) {
         case INPUT -> {
           if (!existed) {
@@ -281,12 +280,11 @@ public final class LocalFileBackend implements CblFileBackend {
             if (!spec.optional()) {
               return OpenResult.error("35");
             }
-            okStatus = "05";
             LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
             if (!handle.createEmptyOnDisk()) {
               return OpenResult.error("30");
             }
-            return OpenResult.ok(okStatus, handle);
+            return OpenResult.ok("05", handle);
           }
           if (Files.isDirectory(p)) {
             return OpenResult.error("30");

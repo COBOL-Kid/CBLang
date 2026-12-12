@@ -99,7 +99,6 @@ public final class CblFunctions {
         throw new ArithmeticException("Invalid NUMVAL input: multiple signs in '" + raw + "'");
       }
       neg = s.charAt(s.length() - 1) == '-';
-      hasSign = true;
       s = trim(s.substring(0, s.length() - 1));
     } else if (s.length() >= 2) {
       String tail = s.substring(s.length() - 2);
@@ -108,7 +107,6 @@ public final class CblFunctions {
           throw new ArithmeticException("Invalid NUMVAL input: multiple signs in '" + raw + "'");
         }
         neg = true;
-        hasSign = true;
         s = trim(s.substring(0, s.length() - 2));
       }
     }

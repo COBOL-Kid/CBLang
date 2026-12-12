@@ -32,7 +32,7 @@ public final class CblData {
     if (v.signum() == 0
         || (long) v.precision() - v.scale() <= -(long) k
         || (v.scale() < 0 && -(long) v.scale() >= m)) {
-      return BigDecimal.ZERO.setScale(k);
+      return BigDecimal.ZERO.setScale(k, RoundingMode.UNNECESSARY);
     }
     v = v.setScale(k, RoundingMode.DOWN);
     if (v.signum() != 0 && (long) v.precision() - v.scale() > m) {
@@ -41,7 +41,7 @@ public final class CblData {
     if (!signed && v.signum() < 0) {
       v = v.abs();
     }
-    return v.signum() == 0 ? BigDecimal.ZERO.setScale(k) : v;
+    return v.signum() == 0 ? BigDecimal.ZERO.setScale(k, RoundingMode.UNNECESSARY) : v;
   }
 
   public static String fmtLong(long v, int m) {
@@ -200,7 +200,7 @@ public final class CblData {
     if (v.signum() == 0
         || (long) v.precision() - v.scale() < -(long) k
         || (v.scale() < 0 && -(long) v.scale() >= m)) {
-      return BigDecimal.ZERO.setScale(k);
+      return BigDecimal.ZERO.setScale(k, RoundingMode.UNNECESSARY);
     }
     v = v.setScale(k, RoundingMode.HALF_UP);
     if (v.signum() != 0 && (long) v.precision() - v.scale() > m) {
@@ -209,7 +209,7 @@ public final class CblData {
     if (!signed && v.signum() < 0) {
       v = v.abs();
     }
-    return v.signum() == 0 ? BigDecimal.ZERO.setScale(k) : v;
+    return v.signum() == 0 ? BigDecimal.ZERO.setScale(k, RoundingMode.UNNECESSARY) : v;
   }
 
   public static long checkDecToLong(BigDecimal v, int m, boolean signed, boolean rounded) {
@@ -234,14 +234,14 @@ public final class CblData {
   public static BigDecimal checkFixDec(
       BigDecimal v, int m, int k, boolean signed, boolean rounded) {
     if (v.signum() == 0) {
-      return BigDecimal.ZERO.setScale(k);
+      return BigDecimal.ZERO.setScale(k, RoundingMode.UNNECESSARY);
     }
     long intDigits = (long) v.precision() - v.scale();
     if (intDigits > m) {
       throw new ArithmeticException("Size error");
     }
     if (rounded ? intDigits < -(long) k : intDigits <= -(long) k) {
-      return BigDecimal.ZERO.setScale(k);
+      return BigDecimal.ZERO.setScale(k, RoundingMode.UNNECESSARY);
     }
     v = v.setScale(k, rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN);
     if (v.signum() != 0 && (long) v.precision() - v.scale() > m) {
@@ -250,7 +250,7 @@ public final class CblData {
     if (!signed && v.signum() < 0) {
       v = v.abs();
     }
-    return v.signum() == 0 ? BigDecimal.ZERO.setScale(k) : v;
+    return v.signum() == 0 ? BigDecimal.ZERO.setScale(k, RoundingMode.UNNECESSARY) : v;
   }
 
   public static float checkFloat(float v) {
@@ -385,7 +385,9 @@ public final class CblData {
     if (!signed && scaled.signum() < 0) {
       scaled = scaled.abs();
     }
-    return scaled.signum() == 0 ? BigDecimal.ZERO.setScale(totalFrac) : scaled;
+    return scaled.signum() == 0
+        ? BigDecimal.ZERO.setScale(totalFrac, RoundingMode.UNNECESSARY)
+        : scaled;
   }
 
   public static BigDecimal checkFixScaledDec(
@@ -411,7 +413,9 @@ public final class CblData {
     if (!signed && scaled.signum() < 0) {
       scaled = scaled.abs();
     }
-    return scaled.signum() == 0 ? BigDecimal.ZERO.setScale(totalFrac) : scaled;
+    return scaled.signum() == 0
+        ? BigDecimal.ZERO.setScale(totalFrac, RoundingMode.UNNECESSARY)
+        : scaled;
   }
 
   public static String repeatToLength(String pattern, int width) {
