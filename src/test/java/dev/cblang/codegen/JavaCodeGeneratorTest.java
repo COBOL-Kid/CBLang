@@ -2368,4 +2368,530 @@ class JavaCodeGeneratorTest {
             "");
     assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
   }
+
+  @Test
+  void editedArithmeticReceiversAndDivideScaleRegressions() throws Exception {
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. EDITED-ARITH-REGR.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-ED        PIC $$$9.99.",
+            "01 WS-ED-S      PIC ---9.99.",
+            "01 WS-REM-ED    PIC $$$9.99.",
+            "01 WS-BWZ       PIC 99V99 BLANK WHEN ZERO.",
+            "01 WS-FRAC      PIC .$$$.",
+            "01 WS-GRP.",
+            "   05 WS-G-ED   PIC $$$9.99 OCCURS 2 TIMES.",
+            "01 WS-Q-P       PIC 99PPP VALUE 5000.",
+            "01 WS-R-P       PIC 9(5) VALUE 0.",
+            "01 WS-Q-LP      PIC PPP99 VALUE 0.",
+            "01 WS-R-LP      PIC 9V99 VALUE 0.",
+            "01 WS-D2        USAGE COMP-2 VALUE 10000.",
+            "01 WS-SE-FLAG   PIC X(2) VALUE \"NO\".",
+            "PROCEDURE DIVISION.",
+            "    ADD 10 2.50 GIVING WS-ED.",
+            "    DISPLAY \"ADD=\" WS-ED.",
+            "    SUBTRACT 0.25 FROM 1.00 GIVING WS-BWZ.",
+            "    DISPLAY \"SUB=\" WS-BWZ.",
+            "    SUBTRACT 1 FROM 1 GIVING WS-BWZ.",
+            "    DISPLAY \"BWZ0=[\" WS-BWZ \"]\".",
+            "    MULTIPLY 0.12 BY 2 GIVING WS-FRAC.",
+            "    DISPLAY \"MUL=\" WS-FRAC.",
+            "    COMPUTE WS-ED-S ROUNDED = -12.346.",
+            "    DISPLAY \"CMP=\" WS-ED-S.",
+            "    COMPUTE WS-G-ED(2) = 1.5 + 2.25.",
+            "    DISPLAY \"GRP=\" WS-G-ED(2).",
+            "    DIVIDE 1 BY 4 GIVING WS-ED WS-BWZ WS-FRAC.",
+            "    DISPLAY \"DIV1=\" WS-ED \"|\" WS-BWZ \"|\" WS-FRAC.",
+            "    DIVIDE 2 BY 3 GIVING WS-ED ROUNDED.",
+            "    DISPLAY \"DIVR=\" WS-ED.",
+            "    DIVIDE 10 BY 3 GIVING WS-ED REMAINDER WS-REM-ED.",
+            "    DISPLAY \"REM1=\" WS-ED \"|\" WS-REM-ED.",
+            "    DIVIDE 2 BY 3 GIVING WS-ED ROUNDED REMAINDER WS-REM-ED.",
+            "    DISPLAY \"REM2=\" WS-ED \"|\" WS-REM-ED.",
+            "    DIVIDE 10000 BY 3 GIVING WS-Q-P REMAINDER WS-R-P.",
+            "    DISPLAY \"P1=\" WS-Q-P \"|\" WS-R-P.",
+            "    DIVIDE 11000 BY 3 GIVING WS-Q-P ROUNDED REMAINDER WS-R-P.",
+            "    DISPLAY \"P2=\" WS-Q-P \"|\" WS-R-P.",
+            "    MOVE 5000 TO WS-Q-P.",
+            "    DIVIDE 1.1112 INTO WS-Q-P ROUNDED.",
+            "    DISPLAY \"P3=\" WS-Q-P.",
+            "    DIVIDE WS-D2 BY 3 GIVING WS-Q-P REMAINDER WS-R-P.",
+            "    DISPLAY \"P4=\" WS-Q-P \"|\" WS-R-P.",
+            "    DIVIDE 1 BY 3000 GIVING WS-Q-LP REMAINDER WS-R-LP.",
+            "    DISPLAY \"LP=\" WS-Q-LP \"|\" WS-R-LP.",
+            "    MOVE 7.50 TO WS-ED.",
+            "    DIVIDE 99999 BY 1 GIVING WS-ED",
+            "        ON SIZE ERROR MOVE \"SE\" TO WS-SE-FLAG",
+            "    END-DIVIDE.",
+            "    DISPLAY \"SE1=\" WS-SE-FLAG \"|\" WS-ED.",
+            "    MOVE \"NO\" TO WS-SE-FLAG.",
+            "    DIVIDE 1 BY 0 GIVING WS-ED",
+            "        ON SIZE ERROR MOVE \"Z0\" TO WS-SE-FLAG",
+            "    END-DIVIDE.",
+            "    DISPLAY \"SE2=\" WS-SE-FLAG \"|\" WS-ED.",
+            "    STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("edited_arith.cbl", src, SourceFormat.FIXED, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    String expected =
+        String.join(
+            "\n",
+            "ADD= $12.50",
+            "SUB=0075",
+            "BWZ0=[    ]",
+            "MUL=.$24",
+            "CMP= -12.35",
+            "GRP=  $3.75",
+            "DIV1=  $0.25|0025|.$25",
+            "DIVR=  $0.67",
+            "REM1=  $3.33|  $0.01",
+            "REM2=  $0.67|  $0.02",
+            "P1=03000|01000",
+            "P2=04000|02000",
+            "P3=04000",
+            "P4=03000|01000",
+            "LP=.00033|0.01",
+            "SE1=SE|  $7.50",
+            "SE2=Z0|  $7.50",
+            "");
+    assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+
+    // Verify unrounded COMPUTE into NUMERIC_EDITED does not emit an unused RoundingMode import.
+    String noRoundSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. EDITED-NO-ROUND.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-ED PIC $$$9.99.",
+            "PROCEDURE DIVISION.",
+            "    COMPUTE WS-ED = 1 + 2.",
+            "    DISPLAY WS-ED.",
+            "    STOP RUN.");
+    DiagnosticBag bag2 = new DiagnosticBag();
+    AnalyzedProgram analyzed2 =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "edited_no_round.cbl", noRoundSrc, SourceFormat.FIXED, bag2),
+                    bag2),
+                bag2),
+            bag2);
+    assertFalse(bag2.hasErrors(), () -> "Errors: " + bag2.errors());
+    GeneratedJava gen2 = JavaCodeGenerator.generate(analyzed2);
+    assertStandaloneInvariants(gen2);
+    assertNoUnusedImports(gen2);
+    assertEquals("  $3.00\n", compileAndRun(gen2).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void readIntoGroupMoveAndVaryingNumericRegressions() throws Exception {
+    Path grpFile = tempDir.resolve("grp_seq.dat");
+    Path multiFile = tempDir.resolve("multi_seq.dat");
+    Path varIntFile = tempDir.resolve("var_int.dat");
+    Path varSignLeadFile = tempDir.resolve("var_slead.dat");
+    Path varSignTrailFile = tempDir.resolve("var_strail.dat");
+    Path varDecFile = tempDir.resolve("var_dec.dat");
+    Path varPFile = tempDir.resolve("var_p.dat");
+    Path varComp3File = tempDir.resolve("var_c3.dat");
+
+    String src =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. READ-INTO-REGR.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT F-GRP ASSIGN TO \"" + grpFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL.",
+            "    SELECT F-MULTI ASSIGN TO \"" + multiFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL.",
+            "    SELECT F-VINT ASSIGN TO \"" + varIntFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL.",
+            "    SELECT F-VSLEAD ASSIGN TO \"" + varSignLeadFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL.",
+            "    SELECT F-VSTRAIL ASSIGN TO \"" + varSignTrailFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL.",
+            "    SELECT F-VDEC ASSIGN TO \"" + varDecFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL.",
+            "    SELECT F-VP ASSIGN TO \"" + varPFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL.",
+            "    SELECT F-VC3 ASSIGN TO \"" + varComp3File.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD F-GRP.",
+            "01 R-GRP.",
+            "   05 R-G1 PIC X(2).",
+            "   05 R-G2 PIC X(5).",
+            "FD F-MULTI.",
+            "01 R-M1 PIC 9(5).",
+            "01 R-M2 PIC X(5).",
+            "FD F-VINT RECORD IS VARYING FROM 0 TO 5 DEPENDING ON WS-VLEN.",
+            "01 R-VINT PIC 9(5).",
+            "FD F-VSLEAD RECORD IS VARYING FROM 0 TO 6 DEPENDING ON WS-VLEN.",
+            "01 R-VSLEAD PIC S9(5) SIGN LEADING SEPARATE.",
+            "FD F-VSTRAIL RECORD IS VARYING FROM 0 TO 6 DEPENDING ON WS-VLEN.",
+            "01 R-VSTRAIL PIC S9(5) SIGN TRAILING SEPARATE.",
+            "FD F-VDEC RECORD IS VARYING FROM 0 TO 5 DEPENDING ON WS-VLEN.",
+            "01 R-VDEC PIC 9(3)V99.",
+            "FD F-VP RECORD IS VARYING FROM 0 TO 2 DEPENDING ON WS-VLEN.",
+            "01 R-VP PIC 99PPP.",
+            "FD F-VC3 RECORD IS VARYING FROM 0 TO 3 DEPENDING ON WS-VLEN.",
+            "01 R-VC3 PIC S9(5) COMP-3.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-VLEN   PIC 9(4) VALUE 0.",
+            "01 WS-AE     PIC XX/XX.",
+            "01 WS-NE     PIC $$$9.99.",
+            "01 WS-BWZ    PIC 9(4) BLANK WHEN ZERO.",
+            "01 WS-JR     PIC X(7) JUSTIFIED RIGHT.",
+            "01 WS-BUF-G.",
+            "   05 WS-BUF-N PIC 9(5).",
+            "01 WS-N5     PIC 9(5).",
+            "01 WS-S5     PIC S9(5).",
+            "01 WS-DEC    PIC 9(3)V99.",
+            "01 WS-P      PIC 99PPP.",
+            "PROCEDURE DIVISION.",
+            "    OPEN OUTPUT F-GRP.",
+            "    MOVE \"AB\" TO R-G1. MOVE \"12345\" TO R-G2. WRITE R-GRP.",
+            "    MOVE \"00\" TO R-G1. MOVE \"00   \" TO R-G2. WRITE R-GRP.",
+            "    MOVE \"00\" TO R-G1. MOVE \"123  \" TO R-G2. WRITE R-GRP.",
+            "    CLOSE F-GRP.",
+            "    OPEN INPUT F-GRP.",
+            "    READ F-GRP INTO WS-AE END-READ.",
+            "    DISPLAY \"GAE=[\" WS-AE \"]\".",
+            "    READ F-GRP INTO WS-BWZ END-READ.",
+            "    DISPLAY \"GBWZ=[\" WS-BWZ \"]\".",
+            "    READ F-GRP INTO WS-NE END-READ.",
+            "    DISPLAY \"GNE=[\" WS-NE \"]\".",
+            "    CLOSE F-GRP.",
+            "    OPEN INPUT F-GRP.",
+            "    READ F-GRP INTO WS-JR END-READ.",
+            "    READ F-GRP INTO WS-BUF-N END-READ.",
+            "    READ F-GRP INTO WS-N5 END-READ.",
+            "    DISPLAY \"GJR=[\" WS-JR \"]|GBN=\" WS-BUF-N \"|GN=\" WS-N5.",
+            "    CLOSE F-GRP.",
+            "    OPEN OUTPUT F-MULTI.",
+            "    MOVE \"AB123\" TO R-M2. WRITE R-M2.",
+            "    MOVE \"00000\" TO R-M2. WRITE R-M2.",
+            "    CLOSE F-MULTI.",
+            "    OPEN INPUT F-MULTI.",
+            "    READ F-MULTI INTO WS-AE END-READ.",
+            "    READ F-MULTI INTO WS-NE END-READ.",
+            "    DISPLAY \"M=[\" WS-AE \"][\" WS-NE \"]\".",
+            "    CLOSE F-MULTI.",
+            "    OPEN OUTPUT F-VINT.",
+            "    MOVE \"42\" TO R-VINT(1:2). MOVE 2 TO WS-VLEN. WRITE R-VINT.",
+            "    MOVE 0 TO WS-VLEN. WRITE R-VINT.",
+            "    MOVE 12345 TO R-VINT. MOVE 5 TO WS-VLEN. WRITE R-VINT.",
+            "    CLOSE F-VINT.",
+            "    OPEN INPUT F-VINT.",
+            "    READ F-VINT INTO WS-N5 END-READ. DISPLAY \"VI1=\" WS-N5.",
+            "    READ F-VINT INTO WS-N5 END-READ. DISPLAY \"VI2=\" WS-N5.",
+            "    READ F-VINT INTO WS-N5 END-READ. DISPLAY \"VI3=\" WS-N5.",
+            "    CLOSE F-VINT.",
+            "    OPEN OUTPUT F-VSLEAD.",
+            "    MOVE \"-42\" TO R-VSLEAD(1:3). MOVE 3 TO WS-VLEN. WRITE R-VSLEAD.",
+            "    MOVE \"-\" TO R-VSLEAD(1:1). MOVE 1 TO WS-VLEN. WRITE R-VSLEAD.",
+            "    CLOSE F-VSLEAD.",
+            "    OPEN INPUT F-VSLEAD.",
+            "    READ F-VSLEAD INTO WS-S5 END-READ. DISPLAY \"VSL1=\" WS-S5.",
+            "    READ F-VSLEAD INTO WS-S5 END-READ. DISPLAY \"VSL2=\" WS-S5.",
+            "    CLOSE F-VSLEAD.",
+            "    OPEN OUTPUT F-VSTRAIL.",
+            "    MOVE \"42-\" TO R-VSTRAIL(1:3). MOVE 3 TO WS-VLEN. WRITE R-VSTRAIL.",
+            "    CLOSE F-VSTRAIL.",
+            "    OPEN INPUT F-VSTRAIL.",
+            "    READ F-VSTRAIL INTO WS-S5 END-READ. DISPLAY \"VST1=\" WS-S5.",
+            "    CLOSE F-VSTRAIL.",
+            "    OPEN OUTPUT F-VDEC.",
+            "    MOVE \"42\" TO R-VDEC(1:2). MOVE 2 TO WS-VLEN. WRITE R-VDEC.",
+            "    MOVE \"1234\" TO R-VDEC(1:4). MOVE 4 TO WS-VLEN. WRITE R-VDEC.",
+            "    MOVE 0 TO WS-VLEN. WRITE R-VDEC.",
+            "    CLOSE F-VDEC.",
+            "    OPEN INPUT F-VDEC.",
+            "    READ F-VDEC INTO WS-DEC END-READ. DISPLAY \"VD1=\" WS-DEC.",
+            "    READ F-VDEC INTO WS-DEC END-READ. DISPLAY \"VD2=\" WS-DEC.",
+            "    READ F-VDEC INTO WS-DEC END-READ. DISPLAY \"VD3=\" WS-DEC.",
+            "    CLOSE F-VDEC.",
+            "    OPEN INPUT F-VDEC.",
+            "    READ F-VDEC INTO WS-NE END-READ. DISPLAY \"VDE=\" WS-NE.",
+            "    CLOSE F-VDEC.",
+            "    OPEN OUTPUT F-VP.",
+            "    MOVE \"5\" TO R-VP(1:1). MOVE 1 TO WS-VLEN. WRITE R-VP.",
+            "    CLOSE F-VP.",
+            "    OPEN INPUT F-VP.",
+            "    READ F-VP INTO WS-P END-READ. DISPLAY \"VP=\" WS-P.",
+            "    CLOSE F-VP.",
+            "    OPEN OUTPUT F-VC3.",
+            "    MOVE 0 TO WS-VLEN. WRITE R-VC3.",
+            "    MOVE -42 TO R-VC3. MOVE 3 TO WS-VLEN. WRITE R-VC3.",
+            "    CLOSE F-VC3.",
+            "    OPEN INPUT F-VC3.",
+            "    READ F-VC3 INTO WS-S5 END-READ. DISPLAY \"VC1=\" WS-S5.",
+            "    READ F-VC3 INTO WS-S5 END-READ. DISPLAY \"VC2=\" WS-S5.",
+            "    CLOSE F-VC3.",
+            "    STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "read_into_regr.cbl", src, SourceFormat.FIXED, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    String expected =
+        String.join(
+            "\n",
+            "GAE=[AB123]",
+            "GBWZ=[0000]",
+            "GNE=[00123  ]",
+            "GJR=[AB12345]|GBN=00000|GN=00123",
+            "M=[AB123][00000  ]",
+            "VI1=00042",
+            "VI2=00000",
+            "VI3=12345",
+            "VSL1=-00042",
+            "VSL2=00000",
+            "VST1=-00042",
+            "VD1=042.00",
+            "VD2=123.40",
+            "VD3=000.00",
+            "VDE= $42.00",
+            "VP=05000",
+            "VC1=00000",
+            "VC2=-00042",
+            "");
+    assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void multiTargetBigDecimalTempImportRegressions() throws Exception {
+    // 1. Multi-target MOVE from BigDecimal-returning FUNCTION into LONG targets (no BigDecimal
+    //    fields).
+    String moveSrc =
+        programWithWs(
+            "MT-MOVE-FN",
+            fixedLines(areaA("01 WS-A PIC 9(10)."), areaA("01 WS-B PIC 9(10).")),
+            fixedLines(
+                areaB("MOVE FUNCTION INTEGER(FUNCTION NUMVAL(\"12345.9\"))"),
+                areaB("    TO WS-A WS-B."),
+                areaB("DISPLAY WS-A \"|\" WS-B."),
+                areaB("STOP RUN.")));
+    GeneratedJava moveGen = transpile(moveSrc);
+    assertNoUnusedImports(moveGen);
+    assertEquals("0000012345|0000012345\n", compileAndRun(moveGen));
+
+    // 2. Multi-target in-place ADD/SUBTRACT/MULTIPLY/DIVIDE from FUNCTION NUMVAL into COMP-1/COMP-2
+    //    targets (each tested independently so none can mask a missing BigDecimal import).
+    String[][] arithCases = {
+      {"MT-ADD-FN", "ADD FUNCTION NUMVAL(\"2.5\") TO WS-F1 WS-F2.", "12.5|22.5\n"},
+      {"MT-SUB-FN", "SUBTRACT FUNCTION NUMVAL(\"2.5\") FROM WS-F1 WS-F2.", "7.5|17.5\n"},
+      {"MT-MUL-FN", "MULTIPLY FUNCTION NUMVAL(\"2.5\") BY WS-F1 WS-F2.", "25.0|50.0\n"},
+      {"MT-DIV-FN", "DIVIDE FUNCTION NUMVAL(\"2.5\") INTO WS-F1 WS-F2.", "4.0|8.0\n"}
+    };
+    for (String[] tc : arithCases) {
+      String src =
+          programWithWs(
+              tc[0],
+              fixedLines(
+                  areaA("01 WS-F1 COMP-1 VALUE 10.0."), areaA("01 WS-F2 COMP-2 VALUE 20.0.")),
+              fixedLines(areaB(tc[1]), areaB("DISPLAY WS-F1 \"|\" WS-F2."), areaB("STOP RUN.")));
+      GeneratedJava gen = transpile(src);
+      assertNoUnusedImports(gen);
+      assertEquals(tc[2], compileAndRun(gen));
+    }
+
+    // 3. Multi-target in-place ADD/SUBTRACT/MULTIPLY/DIVIDE from a FILE SECTION buffer-backed
+    //    PIC 9(3)V99 item (no standalone BigDecimal field) into COMP-1/COMP-2 targets.
+    Path decFile = tempDir.resolve("mt_fd_dec.dat");
+    Files.writeString(decFile, "00250", StandardCharsets.ISO_8859_1);
+    String fdSrc =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. MT-FD-ARITH.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT F-DEC ASSIGN TO \"" + decFile.toAbsolutePath() + "\"",
+            "        ORGANIZATION IS SEQUENTIAL.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD F-DEC.",
+            "01 R-DEC PIC 9(3)V99.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-F1 COMP-1 VALUE 10.0.",
+            "01 WS-F2 COMP-2 VALUE 20.0.",
+            "PROCEDURE DIVISION.",
+            "    OPEN INPUT F-DEC.",
+            "    READ F-DEC END-READ.",
+            "    ADD R-DEC TO WS-F1 WS-F2.",
+            "    DISPLAY \"A=\" WS-F1 \"|\" WS-F2.",
+            "    SUBTRACT R-DEC FROM WS-F1 WS-F2.",
+            "    DISPLAY \"S=\" WS-F1 \"|\" WS-F2.",
+            "    MULTIPLY R-DEC BY WS-F1 WS-F2.",
+            "    DISPLAY \"M=\" WS-F1 \"|\" WS-F2.",
+            "    DIVIDE R-DEC INTO WS-F1 WS-F2.",
+            "    DISPLAY \"D=\" WS-F1 \"|\" WS-F2.",
+            "    CLOSE F-DEC.",
+            "    STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram fdAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "mt_fd_arith.cbl", fdSrc, SourceFormat.FIXED, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava fdGen = JavaCodeGenerator.generate(fdAnalyzed);
+    assertStandaloneInvariants(fdGen);
+    assertNoUnusedImports(fdGen);
+    assertEquals("A=12.5|22.5\nS=10.0|20.0\nM=25.0|50.0\nD=10.0|20.0\n", compileAndRun(fdGen));
+  }
+
+  @Test
+  void figurativeZeroVsAlphanumericFigurativeComparisonsCompileAndRunStrict() throws Exception {
+    String src =
+        programWithWs(
+            "FIG-ZERO-CMP",
+            fixedLines(areaA("01 WS-X PIC X(3) VALUE \"050\".")),
+            fixedLines(
+                areaB("IF ZEROS = ALL \"00\" DISPLAY \"1:T\" ELSE DISPLAY \"1:F\" END-IF."),
+                areaB("IF ZEROS = ALL \"01\" DISPLAY \"2:T\" ELSE DISPLAY \"2:F\" END-IF."),
+                areaB("IF ALL \"00\" = ZEROS DISPLAY \"3:T\" ELSE DISPLAY \"3:F\" END-IF."),
+                areaB("IF ZEROS < ALL \"01\" DISPLAY \"4:T\" ELSE DISPLAY \"4:F\" END-IF."),
+                areaB("IF ZEROS > ALL \"00\" DISPLAY \"5:T\" ELSE DISPLAY \"5:F\" END-IF."),
+                areaB("IF ZEROS NOT = ALL \"01\" DISPLAY \"6:T\" ELSE DISPLAY \"6:F\""),
+                areaB("END-IF."),
+                areaB("IF ZEROS > QUOTES DISPLAY \"7:T\" ELSE DISPLAY \"7:F\" END-IF."),
+                areaB("IF ZEROS < HIGH-VALUES DISPLAY \"8:T\" ELSE DISPLAY \"8:F\""),
+                areaB("END-IF."),
+                areaB("IF LOW-VALUES < ZEROS DISPLAY \"9:T\" ELSE DISPLAY \"9:F\""),
+                areaB("END-IF."),
+                areaB("IF SPACES = ALL \"  \" DISPLAY \"10:T\" ELSE DISPLAY \"10:F\""),
+                areaB("END-IF."),
+                areaB("IF NOT (ZEROS = ALL \"01\") DISPLAY \"11:T\" ELSE DISPLAY \"11:F\""),
+                areaB("END-IF."),
+                areaB("IF ZEROS = ALL \"01\" OR ALL \"00\""),
+                areaB("    DISPLAY \"12:T\" ELSE DISPLAY \"12:F\" END-IF."),
+                areaB("EVALUATE ZEROS"),
+                areaB("    WHEN 1 DISPLAY \"E1:1\""),
+                areaB("    WHEN ALL \"01\" DISPLAY \"E1:ALL01\""),
+                areaB("    WHEN ALL \"00\" DISPLAY \"E1:ALL00\""),
+                areaB("    WHEN 0 DISPLAY \"E1:0\""),
+                areaB("    WHEN OTHER DISPLAY \"E1:OTHER\""),
+                areaB("END-EVALUATE."),
+                areaB("EVALUATE ZEROS"),
+                areaB("    WHEN ALL \"0\" THRU ALL \"9\" DISPLAY \"E2:OK\""),
+                areaB("    WHEN OTHER DISPLAY \"E2:BAD\""),
+                areaB("END-EVALUATE."),
+                areaB("EVALUATE ZEROS"),
+                areaB("    WHEN ZERO THRU ALL \"9\" DISPLAY \"E3:OK\""),
+                areaB("    WHEN OTHER DISPLAY \"E3:BAD\""),
+                areaB("END-EVALUATE."),
+                areaB("EVALUATE ZEROS"),
+                areaB("    WHEN \"0\" THRU ALL \"9\" DISPLAY \"E4:OK\""),
+                areaB("    WHEN OTHER DISPLAY \"E4:BAD\""),
+                areaB("END-EVALUATE."),
+                areaB("EVALUATE ZEROS"),
+                areaB("    WHEN NOT ALL \"01\" DISPLAY \"E5:OK\""),
+                areaB("    WHEN OTHER DISPLAY \"E5:BAD\""),
+                areaB("END-EVALUATE."),
+                areaB("EVALUATE ALL \"00\""),
+                areaB("    WHEN ZEROS DISPLAY \"E6:OK\""),
+                areaB("    WHEN OTHER DISPLAY \"E6:BAD\""),
+                areaB("END-EVALUATE."),
+                areaB("EVALUATE ALL \"00\""),
+                areaB("    WHEN ZEROS THRU \"99\" DISPLAY \"E7:OK\""),
+                areaB("    WHEN OTHER DISPLAY \"E7:BAD\""),
+                areaB("END-EVALUATE."),
+                areaB("EVALUATE ALL \"00\""),
+                areaB("    WHEN LOW-VALUES THRU HIGH-VALUES DISPLAY \"E8:OK\""),
+                areaB("    WHEN OTHER DISPLAY \"E8:BAD\""),
+                areaB("END-EVALUATE."),
+                areaB("EVALUATE WS-X"),
+                areaB("    WHEN ZEROS THRU ALL \"9\" DISPLAY \"E9:OK\""),
+                areaB("    WHEN OTHER DISPLAY \"E9:BAD\""),
+                areaB("END-EVALUATE."),
+                areaB("STOP RUN.")));
+    GeneratedJava gen = transpile(src);
+    assertNoUnusedImports(gen);
+    assertTrue(
+        gen.sourceCode().contains("CblData.cmpFigurativeToFigurative(\"0\", \"00\")"),
+        () -> "Expected cmpFigurativeToFigurative(\"0\", \"00\"):\n" + gen.sourceCode());
+    assertTrue(
+        gen.sourceCode().contains("CblData.cmpFigurativeToFigurative(\"00\", \"0\")"),
+        () -> "Expected cmpFigurativeToFigurative(\"00\", \"0\"):\n" + gen.sourceCode());
+    assertEquals(
+        String.join(
+                "\n",
+                "1:T",
+                "2:F",
+                "3:T",
+                "4:T",
+                "5:F",
+                "6:T",
+                "7:T",
+                "8:T",
+                "9:T",
+                "10:T",
+                "11:T",
+                "12:T",
+                "E1:ALL00",
+                "E2:OK",
+                "E3:OK",
+                "E4:OK",
+                "E5:OK",
+                "E6:OK",
+                "E7:OK",
+                "E8:OK",
+                "E9:OK")
+            + "\n",
+        compileAndRun(gen).replace("\r\n", "\n"));
+
+    String zeroOnlySrc =
+        fixedLines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. FIG-ZERO-ONLY."),
+            areaA("PROCEDURE DIVISION."),
+            areaB("IF ZEROS = ZEROS DISPLAY \"Z=Z\" END-IF."),
+            areaB("STOP RUN."));
+    GeneratedJava zeroOnly = transpile(zeroOnlySrc);
+    assertFalse(
+        zeroOnly.sourceCode().contains("CblData"),
+        () -> "ZEROS = ZEROS should not import or reference CblData:\n" + zeroOnly.sourceCode());
+    assertNoUnusedImports(zeroOnly);
+    assertEquals("Z=Z\n", compileAndRun(zeroOnly).replace("\r\n", "\n"));
+  }
 }

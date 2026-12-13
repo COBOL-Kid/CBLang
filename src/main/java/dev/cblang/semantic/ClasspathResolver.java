@@ -197,10 +197,10 @@ public final class ClasspathResolver implements AutoCloseable {
           "Cannot instantiate non-static inner class '" + targetClass.getCanonicalName() + "'");
     }
     Constructor<?>[] ctors = targetClass.getConstructors();
-    List<Executable> candidates = new ArrayList<>(ctors.length);
+    List<CandidateExecutable> candidates = new ArrayList<>(ctors.length);
     for (Constructor<?> c : ctors) {
       if (!c.isSynthetic()) {
-        candidates.add(c);
+        candidates.add(new CandidateExecutable(c, c.isVarArgs()));
       }
     }
     if (candidates.isEmpty()) {
@@ -217,7 +217,8 @@ public final class ClasspathResolver implements AutoCloseable {
     Objects.requireNonNull(args, "args");
 
     Method[] allMethods = targetClass.getMethods();
-    java.util.Map<List<Class<?>>, Method> byParamTypes = new java.util.LinkedHashMap<>();
+    java.util.Map<List<Class<?>>, CandidateExecutable> byParamTypes =
+        new java.util.LinkedHashMap<>();
     boolean existsOppositeStaticness = false;
     for (Method m : allMethods) {
       if (!m.getName().equals(methodName)) {
@@ -229,22 +230,35 @@ public final class ClasspathResolver implements AutoCloseable {
         continue;
       }
       List<Class<?>> key = List.of(m.getParameterTypes());
-      Method existing = byParamTypes.get(key);
-      if (existing == null) {
-        byParamTypes.put(key, m);
+      CandidateExecutable existingEntry = byParamTypes.get(key);
+      if (existingEntry == null) {
+        byParamTypes.put(key, new CandidateExecutable(m, m.isVarArgs()));
       } else {
-        boolean existingBridge = existing.isBridge() || existing.isSynthetic();
-        boolean currentBridge = m.isBridge() || m.isSynthetic();
-        if (existingBridge && !currentBridge) {
-          byParamTypes.put(key, m);
-        } else if (existingBridge == currentBridge
-            && existing.getReturnType().isAssignableFrom(m.getReturnType())
-            && !m.getReturnType().equals(existing.getReturnType())) {
-          byParamTypes.put(key, m);
+        Method existing = (Method) existingEntry.executable();
+        // javac omits ACC_VARARGS on synthetic bridge methods; preserve varargs from either member.
+        boolean combinedVarArgs = existingEntry.varArgs() || m.isVarArgs();
+        // Prefer publicly accessible return types regardless of reflection order so accessible
+        // bridge methods are retained when a covariant override returns an inaccessible subtype.
+        boolean existingAccessible = isAccessibleReturnType(existing.getReturnType());
+        boolean currentAccessible = isAccessibleReturnType(m.getReturnType());
+        Method chosen = existing;
+        if (!existingAccessible && currentAccessible) {
+          chosen = m;
+        } else if (existingAccessible == currentAccessible) {
+          boolean existingBridge = existing.isBridge() || existing.isSynthetic();
+          boolean currentBridge = m.isBridge() || m.isSynthetic();
+          if (existingBridge && !currentBridge) {
+            chosen = m;
+          } else if (existingBridge == currentBridge
+              && existing.getReturnType().isAssignableFrom(m.getReturnType())
+              && !m.getReturnType().equals(existing.getReturnType())) {
+            chosen = m;
+          }
         }
+        byParamTypes.put(key, new CandidateExecutable(chosen, combinedVarArgs));
       }
     }
-    List<Executable> matching = new ArrayList<>(byParamTypes.values());
+    List<CandidateExecutable> matching = new ArrayList<>(byParamTypes.values());
     if (matching.isEmpty()) {
       if (existsOppositeStaticness) {
         String expected = staticCall ? "static" : "instance";
@@ -273,6 +287,8 @@ public final class ClasspathResolver implements AutoCloseable {
         matching, args, "method '" + methodName + "'", targetClass.getCanonicalName());
   }
 
+  private record CandidateExecutable(Executable executable, boolean varArgs) {}
+
   private record ScoredCandidate(
       Executable executable,
       boolean usedVarArgs,
@@ -281,11 +297,15 @@ public final class ClasspathResolver implements AutoCloseable {
       Class<?>[] effectiveParamTypes) {}
 
   private ResolveResult selectBestOverload(
-      List<Executable> candidates, List<CobolArg> args, String memberLabel, String ownerName) {
+      List<CandidateExecutable> candidates,
+      List<CobolArg> args,
+      String memberLabel,
+      String ownerName) {
     // Phase 1: Fixed-arity match
     List<ScoredCandidate> phase1 = new ArrayList<>();
     boolean anyArityMatched = false;
-    for (Executable exec : candidates) {
+    for (CandidateExecutable cand : candidates) {
+      Executable exec = cand.executable();
       Class<?>[] params = exec.getParameterTypes();
       if (params.length != args.size()) {
         continue;
@@ -301,17 +321,20 @@ public final class ClasspathResolver implements AutoCloseable {
     }
 
     // Phase 2: Varargs match (only if Phase 1 yielded 0 compatible candidates)
+    List<CandidateExecutable> allVarArgs = new ArrayList<>();
     List<ScoredCandidate> phase2 = new ArrayList<>();
-    for (Executable exec : candidates) {
-      if (!exec.isVarArgs()) {
+    for (CandidateExecutable cand : candidates) {
+      if (!cand.varArgs()) {
         continue;
       }
+      Executable exec = cand.executable();
       Class<?>[] params = exec.getParameterTypes();
       int fixed = params.length - 1;
       if (args.size() < fixed) {
         continue;
       }
       anyArityMatched = true;
+      allVarArgs.add(cand);
       Class<?> varArgComponent = params[fixed].getComponentType();
       Class<?>[] effective = new Class<?>[args.size()];
       int total = 0;
@@ -319,7 +342,9 @@ public final class ClasspathResolver implements AutoCloseable {
       for (int i = 0; i < args.size(); i++) {
         Class<?> targetType = i < fixed ? params[i] : varArgComponent;
         effective[i] = targetType;
-        int s = scoreArg(args.get(i), targetType);
+        // Keep inaccessible non-NULL varargs candidates in Phase 2 so JLS §15.12.2.5 specificity
+        // and post-selection accessibility checks match javac.
+        int s = scoreArg(args.get(i), targetType, true);
         if (s < 0) {
           ok = false;
           break;
@@ -331,7 +356,7 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
     if (!phase2.isEmpty()) {
-      return resolveBestFromScored(phase2);
+      return resolvePhase2VarArgs(allVarArgs, phase2, args, memberLabel, ownerName);
     }
 
     if (!anyArityMatched) {
@@ -352,7 +377,80 @@ public final class ClasspathResolver implements AutoCloseable {
             + "' matches the provided argument types");
   }
 
+  private ResolveResult resolvePhase2VarArgs(
+      List<CandidateExecutable> allVarArgs,
+      List<ScoredCandidate> phase2,
+      List<CobolArg> args,
+      String memberLabel,
+      String ownerName) {
+    List<ScoredCandidate> tied = bestScoredCandidates(phase2);
+    ScoredCandidate initialWinner = pickMostSpecific(tied);
+    if (initialWinner == null) {
+      return new ResolveResult.Ambiguous(formatSignatures(tied));
+    }
+
+    // Re-check JLS §15.12.2.5 specificity across every varargs overload applicable in javac to
+    // the actual Java argument types emitted for initialWinner.
+    Class<?>[] emittedArgTypes = new Class<?>[args.size()];
+    for (int i = 0; i < args.size(); i++) {
+      emittedArgTypes[i] = emittedJavaArgType(args.get(i), initialWinner.effectiveParamTypes[i]);
+    }
+    List<ScoredCandidate> javaApplicable = new ArrayList<>();
+    for (CandidateExecutable cand : allVarArgs) {
+      Executable exec = cand.executable();
+      Class<?>[] params = exec.getParameterTypes();
+      int fixed = params.length - 1;
+      Class<?> varArgComp = params[fixed].getComponentType();
+      boolean applicable = true;
+      for (int i = 0; i < emittedArgTypes.length; i++) {
+        Class<?> targetType = i < fixed ? params[i] : varArgComp;
+        if (!isJavaVarArgsArgApplicable(emittedArgTypes[i], targetType)) {
+          applicable = false;
+          break;
+        }
+      }
+      if (applicable) {
+        if (exec == initialWinner.executable) {
+          javaApplicable.add(initialWinner);
+        } else {
+          Class<?>[] effective = new Class<?>[args.size()];
+          for (int i = 0; i < args.size(); i++) {
+            effective[i] = i < fixed ? params[i] : varArgComp;
+          }
+          javaApplicable.add(new ScoredCandidate(exec, true, fixed, 0, effective));
+        }
+      }
+    }
+
+    ScoredCandidate finalWinner = pickMostSpecific(javaApplicable);
+    if (finalWinner == null) {
+      return new ResolveResult.Ambiguous(formatSignatures(javaApplicable));
+    }
+    Class<?> varArgComponent =
+        finalWinner.executable.getParameterTypes()[finalWinner.fixedParamCount].getComponentType();
+    if (!isAccessibleReturnType(varArgComponent)) {
+      return new ResolveResult.NotFound(
+          "Varargs element type '"
+              + javaSourceTypeName(varArgComponent)
+              + "' of "
+              + memberLabel
+              + " on '"
+              + ownerName
+              + "' is not publicly accessible");
+    }
+    return new ResolveResult.Found(finalWinner.executable, true, finalWinner.fixedParamCount);
+  }
+
   private ResolveResult resolveBestFromScored(List<ScoredCandidate> scored) {
+    List<ScoredCandidate> tied = bestScoredCandidates(scored);
+    ScoredCandidate winner = pickMostSpecific(tied);
+    if (winner != null) {
+      return new ResolveResult.Found(winner.executable, winner.usedVarArgs, winner.fixedParamCount);
+    }
+    return new ResolveResult.Ambiguous(formatSignatures(tied));
+  }
+
+  private static List<ScoredCandidate> bestScoredCandidates(List<ScoredCandidate> scored) {
     int bestScore = Integer.MAX_VALUE;
     for (ScoredCandidate sc : scored) {
       if (sc.totalScore < bestScore) {
@@ -365,37 +463,63 @@ public final class ClasspathResolver implements AutoCloseable {
         tied.add(sc);
       }
     }
-    if (tied.size() == 1) {
-      ScoredCandidate winner = tied.get(0);
-      return new ResolveResult.Found(winner.executable, winner.usedVarArgs, winner.fixedParamCount);
+    return tied;
+  }
+
+  private static ScoredCandidate pickMostSpecific(List<ScoredCandidate> candidates) {
+    if (candidates.size() == 1) {
+      return candidates.get(0);
     }
-    // Tie-break by unique strictly-more-specific parameter list
-    ScoredCandidate mostSpecific = null;
-    for (ScoredCandidate candidate : tied) {
+    for (ScoredCandidate candidate : candidates) {
       boolean strictlyBetterThanAll = true;
-      for (ScoredCandidate other : tied) {
+      for (ScoredCandidate other : candidates) {
         if (candidate == other) {
           continue;
         }
-        if (!isStrictlyMoreSpecific(candidate.effectiveParamTypes, other.effectiveParamTypes)) {
+        if (!isStrictlyMoreSpecific(candidate, other)) {
           strictlyBetterThanAll = false;
           break;
         }
       }
       if (strictlyBetterThanAll) {
-        mostSpecific = candidate;
-        break;
+        return candidate;
       }
     }
-    if (mostSpecific != null) {
-      return new ResolveResult.Found(
-          mostSpecific.executable, mostSpecific.usedVarArgs, mostSpecific.fixedParamCount);
-    }
-    List<String> sigs = new ArrayList<>(tied.size());
-    for (ScoredCandidate sc : tied) {
+    return null;
+  }
+
+  private static List<String> formatSignatures(List<ScoredCandidate> candidates) {
+    List<String> sigs = new ArrayList<>(candidates.size());
+    for (ScoredCandidate sc : candidates) {
       sigs.add(formatSignature(sc.executable));
     }
-    return new ResolveResult.Ambiguous(sigs);
+    return sigs;
+  }
+
+  private static boolean isStrictlyMoreSpecific(ScoredCandidate a, ScoredCandidate b) {
+    if (!a.usedVarArgs && !b.usedVarArgs) {
+      return isStrictlyMoreSpecific(a.effectiveParamTypes, b.effectiveParamTypes);
+    }
+    Class<?>[] aParams = a.executable.getParameterTypes();
+    Class<?>[] bParams = b.executable.getParameterTypes();
+    int len =
+        Math.max(a.effectiveParamTypes.length, Math.max(a.fixedParamCount, b.fixedParamCount) + 1);
+    boolean strictlyBetterInAtLeastOne = false;
+    for (int i = 0; i < len; i++) {
+      Class<?> ta =
+          i < a.fixedParamCount ? aParams[i] : aParams[a.fixedParamCount].getComponentType();
+      Class<?> tb =
+          i < b.fixedParamCount ? bParams[i] : bParams[b.fixedParamCount].getComponentType();
+      if (ta.equals(tb)) {
+        continue;
+      }
+      if (isSubtype(ta, tb) && !isSubtype(tb, ta)) {
+        strictlyBetterInAtLeastOne = true;
+      } else {
+        return false;
+      }
+    }
+    return strictlyBetterInAtLeastOne;
   }
 
   private static boolean isStrictlyMoreSpecific(Class<?>[] a, Class<?>[] b) {
@@ -407,13 +531,136 @@ public final class ClasspathResolver implements AutoCloseable {
       if (a[i].equals(b[i])) {
         continue;
       }
-      if (b[i].isAssignableFrom(a[i]) && !a[i].isAssignableFrom(b[i])) {
+      if (isSubtype(a[i], b[i]) && !isSubtype(b[i], a[i])) {
         strictlyBetterInAtLeastOne = true;
       } else {
         return false;
       }
     }
     return strictlyBetterInAtLeastOne;
+  }
+
+  private static Class<?> emittedJavaArgType(CobolArg arg, Class<?> targetParamType) {
+    if (arg.kind() == CobolArgKind.NULL_LITERAL) {
+      return targetParamType;
+    }
+    if (arg.kind() == CobolArgKind.OBJECT_REF) {
+      return arg.objectClass() != null ? arg.objectClass() : Object.class;
+    }
+    if (targetParamType == byte[].class) {
+      return byte[].class;
+    }
+    if (targetParamType == String.class || targetParamType == CharSequence.class) {
+      return String.class;
+    }
+    if (targetParamType == byte.class || targetParamType == Byte.class) {
+      return byte.class;
+    }
+    if (targetParamType == short.class || targetParamType == Short.class) {
+      return short.class;
+    }
+    if (targetParamType == int.class || targetParamType == Integer.class) {
+      return int.class;
+    }
+    if (targetParamType == long.class || targetParamType == Long.class) {
+      return long.class;
+    }
+    if (targetParamType == boolean.class || targetParamType == Boolean.class) {
+      return boolean.class;
+    }
+    if (targetParamType == float.class || targetParamType == Float.class) {
+      return float.class;
+    }
+    if (targetParamType == double.class || targetParamType == Double.class) {
+      return double.class;
+    }
+    if (targetParamType == BigDecimal.class) {
+      return BigDecimal.class;
+    }
+    return switch (arg.kind()) {
+      case ALPHA, GROUP -> String.class;
+      case INT_32 -> int.class;
+      case INT_64 -> long.class;
+      case DECIMAL_UNSCALED, DECIMAL_SCALED -> BigDecimal.class;
+      case FLOAT -> float.class;
+      case DOUBLE -> double.class;
+      case OBJECT_REF, NULL_LITERAL -> targetParamType;
+    };
+  }
+
+  private static boolean isJavaVarArgsArgApplicable(Class<?> argType, Class<?> paramType) {
+    if (isSubtype(argType, paramType)) {
+      return true;
+    }
+    if (argType.isPrimitive() && !paramType.isPrimitive()) {
+      Class<?> boxed = boxedType(argType);
+      return boxed != null && paramType.isAssignableFrom(boxed);
+    }
+    if (!argType.isPrimitive() && paramType.isPrimitive()) {
+      Class<?> unboxed = unboxedType(argType);
+      return unboxed != null && isSubtype(unboxed, paramType);
+    }
+    return false;
+  }
+
+  private static boolean isSubtype(Class<?> sub, Class<?> sup) {
+    if (sub.equals(sup)) {
+      return true;
+    }
+    if (!sub.isPrimitive() && !sup.isPrimitive()) {
+      return sup.isAssignableFrom(sub);
+    }
+    if (sub.isPrimitive() && sup.isPrimitive()) {
+      return isPrimitiveWidening(sub, sup);
+    }
+    return false;
+  }
+
+  private static boolean isPrimitiveWidening(Class<?> from, Class<?> to) {
+    if (from == byte.class) {
+      return to == short.class
+          || to == int.class
+          || to == long.class
+          || to == float.class
+          || to == double.class;
+    }
+    if (from == short.class || from == char.class) {
+      return to == int.class || to == long.class || to == float.class || to == double.class;
+    }
+    if (from == int.class) {
+      return to == long.class || to == float.class || to == double.class;
+    }
+    if (from == long.class) {
+      return to == float.class || to == double.class;
+    }
+    if (from == float.class) {
+      return to == double.class;
+    }
+    return false;
+  }
+
+  private static Class<?> boxedType(Class<?> primitive) {
+    if (primitive == boolean.class) return Boolean.class;
+    if (primitive == byte.class) return Byte.class;
+    if (primitive == short.class) return Short.class;
+    if (primitive == char.class) return Character.class;
+    if (primitive == int.class) return Integer.class;
+    if (primitive == long.class) return Long.class;
+    if (primitive == float.class) return Float.class;
+    if (primitive == double.class) return Double.class;
+    return null;
+  }
+
+  private static Class<?> unboxedType(Class<?> refType) {
+    if (refType == Boolean.class) return boolean.class;
+    if (refType == Byte.class) return byte.class;
+    if (refType == Short.class) return short.class;
+    if (refType == Character.class) return char.class;
+    if (refType == Integer.class) return int.class;
+    if (refType == Long.class) return long.class;
+    if (refType == Float.class) return float.class;
+    if (refType == Double.class) return double.class;
+    return null;
   }
 
   private static int scoreFixed(List<CobolArg> args, Class<?>[] params) {
@@ -429,7 +676,12 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   public static int scoreArg(CobolArg arg, Class<?> paramType) {
-    if (!isAccessibleReturnType(paramType)) {
+    return scoreArg(arg, paramType, false);
+  }
+
+  private static int scoreArg(CobolArg arg, Class<?> paramType, boolean allowInaccessibleParam) {
+    if (!isAccessibleReturnType(paramType)
+        && (!allowInaccessibleParam || arg.kind() == CobolArgKind.NULL_LITERAL)) {
       return -1;
     }
     return switch (arg.kind()) {

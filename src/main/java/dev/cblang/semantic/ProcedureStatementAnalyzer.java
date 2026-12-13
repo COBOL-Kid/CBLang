@@ -59,6 +59,7 @@ import dev.cblang.ast.UnaryOp;
 import dev.cblang.ast.UnstringStmt;
 import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.SourceSpan;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.IdentityHashMap;
@@ -627,35 +628,7 @@ final class ProcedureStatementAnalyzer {
       return;
     }
 
-    ResolvedDataItem sourceItem = null;
-    boolean sourceUnknown = false;
-    boolean srcRefMod = false;
-    SemanticAnalyzer.ExprKind fnSourceKind = SemanticAnalyzer.ExprKind.UNKNOWN;
-    if (stmt.source() instanceof IdentifierRef srcRef) {
-      sourceItem = sem.resolveDataItemRead(srcRef, "MOVE");
-      sourceUnknown = (sourceItem == null);
-      srcRefMod = srcRef.hasRefMod();
-      if (sourceItem != null && sourceItem.isUsageIndex()) {
-        sem.diagnostics.error(
-            srcRef.span(),
-            "USAGE INDEX item '" + sourceItem.cobolName() + "' cannot be used in MOVE; use SET");
-        sourceUnknown = true;
-      } else if (sourceItem != null && sourceItem.isObjectRef()) {
-        sem.diagnostics.error(
-            srcRef.span(),
-            "USAGE OBJECT REFERENCE item '"
-                + sourceItem.cobolName()
-                + "' cannot be used in MOVE; use SET");
-        sourceUnknown = true;
-      }
-    } else if (stmt.source() instanceof FigurativeLiteral fig
-        && fig.kind() == FigurativeKind.NULL) {
-      sem.diagnostics.error(fig.span(), "Figurative constant NULL cannot be used in MOVE; use SET");
-      sourceUnknown = true;
-    } else if (stmt.source() instanceof FunctionCall fn) {
-      fnSourceKind = analyzeFunctionCall(fn);
-      sourceUnknown = (fnSourceKind == SemanticAnalyzer.ExprKind.UNKNOWN);
-    }
+    PreparedMoveSource prepared = prepareMoveSource(stmt.source(), "MOVE");
     for (IdentifierRef targetRef : stmt.targets()) {
       ResolvedDataItem targetItem = sem.resolveDataItemWrite(targetRef, "MOVE");
       if (targetItem == null) {
@@ -677,44 +650,93 @@ final class ProcedureStatementAnalyzer {
                 + "' cannot be modified by MOVE; use SET");
         continue;
       }
-      if (sourceUnknown) {
-        continue;
-      }
-      if (stmt.source() instanceof FunctionCall fn) {
-        boolean dstRefMod = targetRef.refMod() != null;
-        if (!dstRefMod && (targetItem.isNumeric() || targetItem.isNumericEdited())) {
-          if (fnSourceKind != SemanticAnalyzer.ExprKind.NUMERIC) {
-            sem.diagnostics.error(
-                targetRef.span(),
-                "Cannot MOVE non-numeric FUNCTION result to numeric target '"
-                    + targetItem.cobolName()
-                    + "'");
-          }
-        } else if (fnSourceKind == SemanticAnalyzer.ExprKind.NUMERIC) {
-          if (!dstRefMod && targetItem.isAlphabetic()) {
-            sem.diagnostics.error(
-                targetRef.span(),
-                "Cannot MOVE numeric FUNCTION result to alphabetic target '"
-                    + targetItem.cobolName()
-                    + "'");
-          } else if (!isIntegerFunctionCall(fn)) {
-            sem.diagnostics.error(
-                targetRef.span(),
-                "Cannot MOVE non-integer numeric FUNCTION result to alphanumeric target '"
-                    + targetItem.cobolName()
-                    + "'");
-          }
-        }
-        continue;
-      }
-      validateMoveCompatibility(
-          stmt.source(),
-          sourceItem,
-          srcRefMod,
-          targetItem,
-          targetRef.hasRefMod(),
-          targetRef.span());
+      validatePreparedMove(
+          stmt.source(), prepared, targetItem, targetRef.hasRefMod(), targetRef.span());
     }
+  }
+
+  record PreparedMoveSource(
+      ResolvedDataItem sourceItem,
+      boolean sourceUnknown,
+      boolean srcRefMod,
+      SemanticAnalyzer.ExprKind fnSourceKind) {}
+
+  PreparedMoveSource prepareMoveSource(Operand source, String statementName) {
+    ResolvedDataItem sourceItem = null;
+    boolean sourceUnknown = false;
+    boolean srcRefMod = false;
+    SemanticAnalyzer.ExprKind fnSourceKind = SemanticAnalyzer.ExprKind.UNKNOWN;
+    if (source instanceof IdentifierRef srcRef) {
+      sourceItem = sem.resolveDataItemRead(srcRef, statementName);
+      sourceUnknown = (sourceItem == null);
+      srcRefMod = srcRef.hasRefMod();
+      if (sourceItem != null && sourceItem.isUsageIndex()) {
+        sem.diagnostics.error(
+            srcRef.span(),
+            "USAGE INDEX item '"
+                + sourceItem.cobolName()
+                + "' cannot be used in "
+                + statementName
+                + "; use SET");
+        sourceUnknown = true;
+      } else if (sourceItem != null && sourceItem.isObjectRef()) {
+        sem.diagnostics.error(
+            srcRef.span(),
+            "USAGE OBJECT REFERENCE item '"
+                + sourceItem.cobolName()
+                + "' cannot be used in "
+                + statementName
+                + "; use SET");
+        sourceUnknown = true;
+      }
+    } else if (source instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL) {
+      sem.diagnostics.error(
+          fig.span(), "Figurative constant NULL cannot be used in " + statementName + "; use SET");
+      sourceUnknown = true;
+    } else if (source instanceof FunctionCall fn) {
+      fnSourceKind = analyzeFunctionCall(fn);
+      sourceUnknown = (fnSourceKind == SemanticAnalyzer.ExprKind.UNKNOWN);
+    }
+    return new PreparedMoveSource(sourceItem, sourceUnknown, srcRefMod, fnSourceKind);
+  }
+
+  void validatePreparedMove(
+      Operand source,
+      PreparedMoveSource prepared,
+      ResolvedDataItem target,
+      boolean dstRefMod,
+      SourceSpan targetSpan) {
+    if (prepared.sourceUnknown()) {
+      return;
+    }
+    if (source instanceof FunctionCall fn) {
+      if (!dstRefMod && (target.isNumeric() || target.isNumericEdited())) {
+        if (prepared.fnSourceKind() != SemanticAnalyzer.ExprKind.NUMERIC) {
+          sem.diagnostics.error(
+              targetSpan,
+              "Cannot MOVE non-numeric FUNCTION result to numeric target '"
+                  + target.cobolName()
+                  + "'");
+        }
+      } else if (prepared.fnSourceKind() == SemanticAnalyzer.ExprKind.NUMERIC) {
+        if (!dstRefMod && target.isAlphabetic()) {
+          sem.diagnostics.error(
+              targetSpan,
+              "Cannot MOVE numeric FUNCTION result to alphabetic target '"
+                  + target.cobolName()
+                  + "'");
+        } else if (!isIntegerFunctionCall(fn)) {
+          sem.diagnostics.error(
+              targetSpan,
+              "Cannot MOVE non-integer numeric FUNCTION result to alphanumeric target '"
+                  + target.cobolName()
+                  + "'");
+        }
+      }
+      return;
+    }
+    validateMoveCompatibility(
+        source, prepared.sourceItem(), prepared.srcRefMod(), target, dstRefMod, targetSpan);
   }
 
   private static void collectCorrespondingPairs(
@@ -753,12 +775,6 @@ final class ProcedureStatementAnalyzer {
         }
       }
     }
-  }
-
-  void validateMoveCompatibility(
-      Operand source, ResolvedDataItem sourceItem, ResolvedDataItem target, SourceSpan targetSpan) {
-    boolean srcRefMod = source instanceof IdentifierRef r && r.hasRefMod();
-    validateMoveCompatibility(source, sourceItem, srcRefMod, target, false, targetSpan);
   }
 
   void validateMoveCompatibility(
@@ -1301,11 +1317,17 @@ final class ProcedureStatementAnalyzer {
           }
           case FunctionCall fn -> {
             SemanticAnalyzer.ExprKind k = analyzeFunctionCall(fn);
-            if (k == SemanticAnalyzer.ExprKind.NUMERIC) {
-              srcIsInt = true;
-            } else if (k != SemanticAnalyzer.ExprKind.UNKNOWN) {
+            if (k == SemanticAnalyzer.ExprKind.UNKNOWN) {
+              srcOk = false;
+            } else if (k != SemanticAnalyzer.ExprKind.NUMERIC) {
               sem.diagnostics.error(fn.span(), "SET ... TO source FUNCTION must be numeric");
               srcOk = false;
+            } else if (!isIntegerFunctionCall(fn)) {
+              sem.diagnostics.error(
+                  fn.span(), "SET ... TO source FUNCTION '" + fn.name() + "' must be integer");
+              srcOk = false;
+            } else {
+              srcIsInt = true;
             }
           }
         }
@@ -1427,8 +1449,13 @@ final class ProcedureStatementAnalyzer {
               sem.diagnostics.error(str.span(), "SET ... BY operand cannot be a string literal");
           case FunctionCall fn -> {
             SemanticAnalyzer.ExprKind k = analyzeFunctionCall(fn);
-            if (k != SemanticAnalyzer.ExprKind.UNKNOWN && k != SemanticAnalyzer.ExprKind.NUMERIC) {
+            if (k == SemanticAnalyzer.ExprKind.UNKNOWN) {
+              // Error already reported.
+            } else if (k != SemanticAnalyzer.ExprKind.NUMERIC) {
               sem.diagnostics.error(fn.span(), "SET ... BY operand FUNCTION must be numeric");
+            } else if (!isIntegerFunctionCall(fn)) {
+              sem.diagnostics.error(
+                  fn.span(), "SET ... BY operand FUNCTION '" + fn.name() + "' must be integer");
             }
           }
         }
@@ -1597,7 +1624,7 @@ final class ProcedureStatementAnalyzer {
       case ALPHABETIC -> {
         switch (value) {
           case IdentifierRef idRef -> {
-            if (!idRef.hasRefMod() && valItem.isNumeric()) {
+            if (!idRef.hasRefMod() && (valItem.isNumeric() || valItem.isNumericEdited())) {
               sem.diagnostics.error(
                   span,
                   "INITIALIZE REPLACING ALPHABETIC BY cannot use numeric item '"
@@ -1609,7 +1636,9 @@ final class ProcedureStatementAnalyzer {
               sem.diagnostics.error(
                   span, "INITIALIZE REPLACING ALPHABETIC BY cannot use numeric literal");
           case FigurativeLiteral fig -> {
-            if (fig.kind() != FigurativeKind.SPACE) {
+            if (fig.kind() != FigurativeKind.SPACE
+                && !(fig.kind() == FigurativeKind.ALL
+                    && SemanticAnalyzer.isAlphabeticString(fig.allLiteral()))) {
               sem.diagnostics.error(
                   span, "INITIALIZE REPLACING ALPHABETIC BY cannot use " + fig.kind());
             }
@@ -1630,12 +1659,10 @@ final class ProcedureStatementAnalyzer {
   private void analyzeString(StringStmt stmt) {
     for (StringStmt.SourceGroup group : stmt.sources()) {
       for (Operand op : group.operands()) {
-        analyzeOperand(op);
-        rejectNullFigurative(op, "STRING");
+        validateStringOperand(op, "STRING", true);
       }
       if (group.delimiter() != null) {
-        analyzeOperand(group.delimiter());
-        rejectNullFigurative(group.delimiter(), "STRING");
+        validateStringOperand(group.delimiter(), "STRING", true);
       }
     }
     ResolvedDataItem intoItem = sem.resolveDataItemWrite(stmt.intoTarget(), "STRING");
@@ -1680,8 +1707,7 @@ final class ProcedureStatementAnalyzer {
           "UNSTRING source '" + srcItem.cobolName() + "' must be alphanumeric or group");
     }
     for (UnstringStmt.DelimiterSpec spec : stmt.delimiters()) {
-      analyzeOperand(spec.value());
-      rejectNullFigurative(spec.value(), "UNSTRING");
+      validateStringOperand(spec.value(), "UNSTRING", false);
     }
     for (UnstringStmt.IntoTarget t : stmt.intoTargets()) {
       ResolvedDataItem intoItem = sem.resolveDataItemWrite(t.target(), "UNSTRING INTO");
@@ -1757,19 +1783,16 @@ final class ProcedureStatementAnalyzer {
       }
       for (InspectStmt.TallyRule rule : clause.rules()) {
         if (rule.pattern() != null) {
-          analyzeOperand(rule.pattern());
-          rejectNullFigurative(rule.pattern(), "INSPECT");
+          validateStringOperand(rule.pattern(), "INSPECT", false);
         }
         validateInspectBounds(rule.bounds());
       }
     }
     for (InspectStmt.ReplaceRule rule : stmt.replacements()) {
       if (rule.pattern() != null) {
-        analyzeOperand(rule.pattern());
-        rejectNullFigurative(rule.pattern(), "INSPECT");
+        validateStringOperand(rule.pattern(), "INSPECT", false);
       }
-      analyzeOperand(rule.replacement());
-      rejectNullFigurative(rule.replacement(), "INSPECT");
+      validateStringOperand(rule.replacement(), "INSPECT", false);
       if (rule.mode() == InspectStmt.ReplaceMode.CHARACTERS) {
         Integer replLen = staticOperandLength(rule.replacement());
         if (replLen != null && replLen != 1) {
@@ -1797,10 +1820,8 @@ final class ProcedureStatementAnalyzer {
     }
     if (stmt.converting() != null) {
       InspectStmt.ConvertingClause conv = stmt.converting();
-      analyzeOperand(conv.from());
-      rejectNullFigurative(conv.from(), "INSPECT");
-      analyzeOperand(conv.to());
-      rejectNullFigurative(conv.to(), "INSPECT");
+      validateStringOperand(conv.from(), "INSPECT", false);
+      validateStringOperand(conv.to(), "INSPECT", false);
       Integer fromLen = staticOperandLength(conv.from());
       Integer toLen = staticOperandLength(conv.to());
       if (fromLen != null
@@ -1823,8 +1844,7 @@ final class ProcedureStatementAnalyzer {
     boolean seenBefore = false;
     boolean seenAfter = false;
     for (InspectStmt.BoundClause b : bounds) {
-      analyzeOperand(b.delimiter());
-      rejectNullFigurative(b.delimiter(), "INSPECT");
+      validateStringOperand(b.delimiter(), "INSPECT", false);
       if (b.kind() == InspectStmt.BoundKind.BEFORE) {
         if (seenBefore) {
           sem.diagnostics.error(b.span(), "Duplicate BEFORE clause in INSPECT");
@@ -1839,9 +1859,64 @@ final class ProcedureStatementAnalyzer {
     }
   }
 
-  private void rejectNullFigurative(Operand op, String context) {
-    if (op instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL) {
-      sem.diagnostics.error(fig.span(), "Figurative constant NULL cannot be used in " + context);
+  private void validateStringOperand(Operand op, String context, boolean allowIntegerIdentifier) {
+    SemanticAnalyzer.ExprKind kind = analyzeOperand(op);
+    if (kind == SemanticAnalyzer.ExprKind.UNKNOWN) {
+      return;
+    }
+    switch (op) {
+      case IdentifierRef ref -> {
+        ResolvedRef resolved = sem.resolvedRefs.get(ref);
+        if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+          sem.diagnostics.error(
+              ref.span(),
+              "Index name '" + idx.cobolName() + "' cannot be used in " + context + "; use SET");
+        } else if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+          if (ref.hasRefMod()) {
+            return;
+          }
+          if (item.isObjectRef()) {
+            sem.diagnostics.error(
+                ref.span(),
+                "OBJECT REFERENCE item '" + item.cobolName() + "' cannot be used in " + context);
+          } else if (item.isUsageIndex()) {
+            sem.diagnostics.error(
+                ref.span(),
+                "USAGE INDEX item '"
+                    + item.cobolName()
+                    + "' cannot be used in "
+                    + context
+                    + "; use SET");
+          } else if (!item.isString()
+              && !item.isGroup()
+              && !(allowIntegerIdentifier && SemanticAnalyzer.isIntegerNumeric(item))) {
+            sem.diagnostics.error(
+                ref.span(),
+                context
+                    + " operand '"
+                    + item.cobolName()
+                    + "' must be "
+                    + (allowIntegerIdentifier
+                        ? "alphanumeric, alphabetic, group, or integer numeric"
+                        : "alphanumeric, alphabetic, or group"));
+          }
+        }
+      }
+      case StringLiteral ignored -> {}
+      case FigurativeLiteral fig -> {
+        if (fig.kind() == FigurativeKind.NULL) {
+          sem.diagnostics.error(
+              fig.span(), "Figurative constant NULL cannot be used in " + context);
+        }
+      }
+      case NumericLiteral ignored ->
+          sem.diagnostics.error(op.span(), context + " operand cannot be a numeric literal");
+      case FunctionCall fn -> {
+        if (kind != SemanticAnalyzer.ExprKind.ALPHANUMERIC) {
+          sem.diagnostics.error(
+              fn.span(), context + " operand FUNCTION " + fn.name() + " must be alphanumeric");
+        }
+      }
     }
   }
 
@@ -2313,12 +2388,19 @@ final class ProcedureStatementAnalyzer {
           case "LENGTH" -> {
             if (fn.arguments().size() != 1) {
               sem.diagnostics.error(fn.span(), "FUNCTION LENGTH requires exactly 1 argument");
+            } else if (argKinds.getFirst() != SemanticAnalyzer.ExprKind.UNKNOWN) {
+              validateLengthFunctionArg(fn.arguments().getFirst(), argKinds.getFirst());
             }
             yield SemanticAnalyzer.ExprKind.NUMERIC;
           }
           case "TRIM", "UPPER-CASE", "LOWER-CASE", "REVERSE" -> {
             if (fn.arguments().size() != 1) {
               sem.diagnostics.error(fn.span(), "FUNCTION " + name + " requires exactly 1 argument");
+            } else if (argKinds.getFirst() != SemanticAnalyzer.ExprKind.UNKNOWN
+                && !SemanticAnalyzer.isNonNumeric(argKinds.getFirst())) {
+              sem.diagnostics.error(
+                  fn.arguments().getFirst().span(),
+                  "FUNCTION " + name + " argument must be alphanumeric");
             }
             yield SemanticAnalyzer.ExprKind.ALPHANUMERIC;
           }
@@ -2331,12 +2413,26 @@ final class ProcedureStatementAnalyzer {
           case "NUMVAL" -> {
             if (fn.arguments().size() != 1) {
               sem.diagnostics.error(fn.span(), "FUNCTION NUMVAL requires exactly 1 argument");
+            } else if (argKinds.getFirst() != SemanticAnalyzer.ExprKind.UNKNOWN
+                && !SemanticAnalyzer.isNonNumeric(argKinds.getFirst())) {
+              sem.diagnostics.error(
+                  fn.arguments().getFirst().span(),
+                  "FUNCTION NUMVAL argument must be alphanumeric");
             }
             yield SemanticAnalyzer.ExprKind.NUMERIC;
           }
           case "NUMVAL-C" -> {
             if (fn.arguments().isEmpty() || fn.arguments().size() > 2) {
               sem.diagnostics.error(fn.span(), "FUNCTION NUMVAL-C requires 1 or 2 arguments");
+            } else {
+              for (int i = 0; i < fn.arguments().size(); i++) {
+                if (argKinds.get(i) != SemanticAnalyzer.ExprKind.UNKNOWN
+                    && !SemanticAnalyzer.isNonNumeric(argKinds.get(i))) {
+                  sem.diagnostics.error(
+                      fn.arguments().get(i).span(),
+                      "FUNCTION NUMVAL-C argument must be alphanumeric");
+                }
+              }
             }
             yield SemanticAnalyzer.ExprKind.NUMERIC;
           }
@@ -2373,7 +2469,7 @@ final class ProcedureStatementAnalyzer {
             boolean anyNumeric = false;
             boolean anyNonNumeric = false;
             for (SemanticAnalyzer.ExprKind k : argKinds) {
-              if (k == SemanticAnalyzer.ExprKind.NUMERIC) {
+              if (SemanticAnalyzer.isNumericOrZero(k)) {
                 anyNumeric = true;
               } else if (SemanticAnalyzer.isNonNumeric(k)) {
                 anyNonNumeric = true;
@@ -2403,15 +2499,86 @@ final class ProcedureStatementAnalyzer {
     return resultKind;
   }
 
+  private void validateLengthFunctionArg(Expr arg, SemanticAnalyzer.ExprKind argKind) {
+    if (!(arg instanceof OperandExpr(Operand op, SourceSpan ignoredSpan))) {
+      sem.diagnostics.error(
+          arg.span(), "FUNCTION LENGTH argument must be a data item or alphanumeric expression");
+      return;
+    }
+    switch (op) {
+      case IdentifierRef ref -> {
+        ResolvedRef resolved = sem.resolvedRefs.get(ref);
+        if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+          sem.diagnostics.error(
+              ref.span(),
+              "Index name '" + idx.cobolName() + "' cannot be passed to FUNCTION LENGTH");
+        }
+      }
+      case StringLiteral ignored -> {}
+      case FigurativeLiteral ignored -> {}
+      case NumericLiteral ignored ->
+          sem.diagnostics.error(arg.span(), "FUNCTION LENGTH argument cannot be a numeric literal");
+      case FunctionCall inner -> {
+        if (argKind != SemanticAnalyzer.ExprKind.ALPHANUMERIC) {
+          sem.diagnostics.error(
+              arg.span(),
+              "FUNCTION LENGTH argument FUNCTION " + inner.name() + " must be alphanumeric");
+        }
+      }
+    }
+  }
+
   boolean isLongRangeIntegerFunctionCall(FunctionCall fn) {
     if (fn.hasRefMod()) {
       return false;
     }
     return switch (fn.name().toUpperCase(Locale.ROOT)) {
-      case "LENGTH", "INTEGER" -> true;
-      case "MOD", "MAX", "MIN" -> fn.arguments().stream().allMatch(this::isLongRangeIntegerExpr);
+      case "LENGTH" -> true;
+      case "INTEGER" ->
+          fn.arguments().size() == 1 && isLongRangeNumericExpr(fn.arguments().getFirst());
+      case "MOD", "MAX", "MIN" ->
+          !fn.arguments().isEmpty()
+              && fn.arguments().stream().allMatch(this::isLongRangeIntegerExpr);
       default -> false;
     };
+  }
+
+  private boolean isLongRangeNumericExpr(Expr expr) {
+    return switch (expr) {
+      case OperandExpr(Operand op, SourceSpan ignored) ->
+          switch (op) {
+            case NumericLiteral lit -> isLongRangeFloorLiteral(lit);
+            case FigurativeLiteral fig -> fig.kind() == FigurativeKind.ZERO;
+            case StringLiteral ignoredStr -> false;
+            case IdentifierRef ref -> {
+              ResolvedRef resolved = sem.resolvedRefs.get(ref);
+              yield switch (resolved) {
+                case ResolvedRef.IndexNameRef ignoredIdx -> true;
+                case ResolvedRef.DataItemRef(ResolvedDataItem item) ->
+                    !ref.hasRefMod()
+                        && (item.isUsageIndex()
+                            || (item.isNumeric()
+                                && !item.isFloatingPoint()
+                                && item.integerDigits() <= 18));
+                case null, default -> false;
+              };
+            }
+            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner);
+          };
+      case UnaryExpr(UnaryOp ignoredOp, Expr inner, SourceSpan ignoredSpan) ->
+          isLongRangeNumericExpr(inner);
+      case BinaryExpr ignored -> false;
+    };
+  }
+
+  private static boolean isLongRangeFloorLiteral(NumericLiteral lit) {
+    try {
+      long posFloor = lit.value().setScale(0, RoundingMode.FLOOR).longValueExact();
+      long negFloor = lit.value().negate().setScale(0, RoundingMode.FLOOR).longValueExact();
+      return posFloor > Long.MIN_VALUE && negFloor > Long.MIN_VALUE;
+    } catch (ArithmeticException e) {
+      return false;
+    }
   }
 
   private boolean isLongRangeIntegerExpr(Expr expr) {
@@ -2454,7 +2621,8 @@ final class ProcedureStatementAnalyzer {
     }
     return switch (fn.name().toUpperCase(Locale.ROOT)) {
       case "LENGTH", "INTEGER" -> true;
-      case "MOD", "MAX", "MIN" -> fn.arguments().stream().allMatch(this::isIntegerValuedExpr);
+      case "MOD", "MAX", "MIN" ->
+          !fn.arguments().isEmpty() && fn.arguments().stream().allMatch(this::isIntegerValuedExpr);
       default -> false;
     };
   }
@@ -2530,18 +2698,7 @@ final class ProcedureStatementAnalyzer {
                   + "' is not a level 88 condition name and requires a relational comparison");
         }
       }
-      case ClassCondition classCond -> {
-        SemanticAnalyzer.ExprKind k = analyzeOperand(classCond.operand());
-        if (k != SemanticAnalyzer.ExprKind.UNKNOWN
-            && classCond.kind() != ClassCondition.ClassKind.NUMERIC) {
-          if (k == SemanticAnalyzer.ExprKind.NUMERIC
-              || k == SemanticAnalyzer.ExprKind.ZERO_FIGURATIVE) {
-            sem.diagnostics.error(
-                classCond.span(),
-                "ALPHABETIC class condition cannot be applied to a numeric operand");
-          }
-        }
-      }
+      case ClassCondition classCond -> validateClassCondition(classCond);
       case SignCondition signCond -> {
         SemanticAnalyzer.ExprKind k = analyzeExpr(signCond.operand());
         if (k != SemanticAnalyzer.ExprKind.UNKNOWN && !SemanticAnalyzer.isNumericOrZero(k)) {
@@ -2573,6 +2730,87 @@ final class ProcedureStatementAnalyzer {
             && cmp.op() != ComparisonOp.EQ) {
           sem.diagnostics.error(
               cmp.span(), "Object reference comparison only supports '=' and 'NOT ='");
+        }
+      }
+    }
+  }
+
+  private void validateClassCondition(ClassCondition classCond) {
+    Operand op = classCond.operand();
+    SemanticAnalyzer.ExprKind kind = analyzeOperand(op);
+    if (kind == SemanticAnalyzer.ExprKind.UNKNOWN) {
+      return;
+    }
+    boolean isNumericClass = classCond.kind() == ClassCondition.ClassKind.NUMERIC;
+    String classLabel = isNumericClass ? "NUMERIC" : "ALPHABETIC";
+    switch (op) {
+      case IdentifierRef ref -> {
+        ResolvedRef resolved = sem.resolvedRefs.get(ref);
+        if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+          sem.diagnostics.error(
+              classCond.span(),
+              classLabel
+                  + " class condition cannot be applied to index name '"
+                  + idx.cobolName()
+                  + "'");
+        } else if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+            && !ref.hasRefMod()) {
+          if (item.isObjectRef()) {
+            sem.diagnostics.error(
+                classCond.span(),
+                classLabel
+                    + " class condition cannot be applied to OBJECT REFERENCE item '"
+                    + item.cobolName()
+                    + "'");
+          } else if (item.isUsageIndex()) {
+            sem.diagnostics.error(
+                classCond.span(),
+                classLabel
+                    + " class condition cannot be applied to USAGE INDEX item '"
+                    + item.cobolName()
+                    + "'");
+          } else if (isNumericClass) {
+            if (item.isFloatingPoint()) {
+              sem.diagnostics.error(
+                  classCond.span(),
+                  "NUMERIC class condition cannot be applied to floating-point item '"
+                      + item.cobolName()
+                      + "'");
+            } else if (item.isAlphabetic()) {
+              sem.diagnostics.error(
+                  classCond.span(),
+                  "NUMERIC class condition cannot be applied to alphabetic item '"
+                      + item.cobolName()
+                      + "'");
+            }
+          } else if (item.isNumeric()) {
+            sem.diagnostics.error(
+                classCond.span(),
+                "ALPHABETIC class condition cannot be applied to a numeric operand");
+          }
+        }
+      }
+      case FigurativeLiteral fig -> {
+        if (fig.kind() == FigurativeKind.NULL) {
+          sem.diagnostics.error(
+              classCond.span(),
+              classLabel + " class condition cannot be applied to figurative constant NULL");
+        } else if (!isNumericClass && fig.kind() == FigurativeKind.ZERO) {
+          sem.diagnostics.error(
+              classCond.span(),
+              "ALPHABETIC class condition cannot be applied to a numeric operand");
+        }
+      }
+      case NumericLiteral ignored ->
+          sem.diagnostics.error(
+              classCond.span(),
+              classLabel + " class condition cannot be applied to a numeric literal");
+      case StringLiteral ignored -> {}
+      case FunctionCall fn -> {
+        if (kind != SemanticAnalyzer.ExprKind.ALPHANUMERIC) {
+          sem.diagnostics.error(
+              classCond.span(),
+              classLabel + " class condition cannot be applied to numeric FUNCTION " + fn.name());
         }
       }
     }
@@ -2650,15 +2888,14 @@ final class ProcedureStatementAnalyzer {
       }
       case NumericLiteral num -> SemanticAnalyzer.ExprKind.NUMERIC;
       case StringLiteral str -> SemanticAnalyzer.ExprKind.STRING_LITERAL;
-      case FigurativeLiteral fig -> {
-        if (fig.kind() == FigurativeKind.ZERO) {
-          yield SemanticAnalyzer.ExprKind.ZERO_FIGURATIVE;
-        }
-        if (fig.kind() == FigurativeKind.NULL) {
-          yield SemanticAnalyzer.ExprKind.NULL_FIGURATIVE;
-        }
-        yield SemanticAnalyzer.ExprKind.SPACE_FIGURATIVE;
-      }
+      case FigurativeLiteral fig ->
+          switch (fig.kind()) {
+            case ZERO -> SemanticAnalyzer.ExprKind.ZERO_FIGURATIVE;
+            case SPACE -> SemanticAnalyzer.ExprKind.SPACE_FIGURATIVE;
+            case HIGH_VALUE, LOW_VALUE, QUOTE, ALL ->
+                SemanticAnalyzer.ExprKind.ALPHANUMERIC_FIGURATIVE;
+            case NULL -> SemanticAnalyzer.ExprKind.NULL_FIGURATIVE;
+          };
       case FunctionCall fn -> analyzeFunctionCall(fn);
     };
   }

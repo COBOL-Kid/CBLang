@@ -58,10 +58,7 @@ final class StringTableEmitter {
         delimExprs.add(delimExpr);
       }
     }
-    String ptrExpr =
-        stmt.pointer() != null
-            ? "(int) (" + em.moveArithEmitter.emitIntegerOperandAsLong(stmt.pointer()) + ")"
-            : "1";
+    ClampedPointer ptr = emitClampedPointerInit(stmt.pointer(), indent);
     String resVar = em.nextTemp();
     em.line(
         indent,
@@ -70,7 +67,7 @@ final class StringTableEmitter {
             + " = CblStringOps.string("
             + em.emitRead(stmt.intoTarget())
             + ", "
-            + ptrExpr
+            + ptr.ptrExpr()
             + ", new String[]{"
             + String.join(", ", srcExprs)
             + "}, new String[]{"
@@ -78,8 +75,10 @@ final class StringTableEmitter {
             + "});");
     em.line(indent, em.emitWriteStmt(stmt.intoTarget(), resVar + ".value()"));
     if (stmt.pointer() != null) {
-      ResolvedDataItem ptrItem = em.resolve(stmt.pointer());
-      emitWriteLongToItem(stmt.pointer(), ptrItem, "((long) " + resVar + ".pointer())", indent);
+      em.line(indent, "if (" + ptr.writeBackGuard() + ") {");
+      emitWriteLongToItem(
+          stmt.pointer(), ptr.item(), "((long) " + resVar + ".pointer())", indent + 1);
+      em.line(indent, "}");
     }
     return emitOverflowBranches(
         resVar + ".overflow()", stmt.onOverflow(), stmt.notOnOverflow(), indent);
@@ -114,10 +113,7 @@ final class StringTableEmitter {
         lenExprs.add(Integer.toString(Math.max(1, itemWidth)));
       }
     }
-    String ptrExpr =
-        stmt.pointer() != null
-            ? "(int) (" + em.moveArithEmitter.emitIntegerOperandAsLong(stmt.pointer()) + ")"
-            : "1";
+    ClampedPointer ptr = emitClampedPointerInit(stmt.pointer(), indent);
     String resVar = em.nextTemp();
     em.line(
         indent,
@@ -126,7 +122,7 @@ final class StringTableEmitter {
             + " = CblStringOps.unstring("
             + em.emitRead(stmt.source())
             + ", "
-            + ptrExpr
+            + ptr.ptrExpr()
             + ", new String[]{"
             + String.join(", ", delimExprs)
             + "}, new boolean[]{"
@@ -176,23 +172,64 @@ final class StringTableEmitter {
       em.line(indent, "}");
     }
     if (stmt.pointer() != null) {
-      ResolvedDataItem ptrItem = em.resolve(stmt.pointer());
-      emitWriteLongToItem(stmt.pointer(), ptrItem, "((long) " + resVar + ".pointer())", indent);
+      em.line(indent, "if (" + ptr.writeBackGuard() + ") {");
+      emitWriteLongToItem(
+          stmt.pointer(), ptr.item(), "((long) " + resVar + ".pointer())", indent + 1);
+      em.line(indent, "}");
     }
     if (stmt.tallying() != null) {
       ResolvedDataItem talItem = em.resolve(stmt.tallying());
-      emitWriteLongToItem(
-          stmt.tallying(),
-          talItem,
-          "("
-              + em.moveArithEmitter.emitIntegerOperandAsLong(stmt.tallying())
-              + " + (long) "
-              + resVar
-              + ".receivingCount())",
-          indent);
+      emitIncrementItemByLong(
+          stmt.tallying(), talItem, "(long) " + resVar + ".receivingCount()", indent);
     }
     return emitOverflowBranches(
         resVar + ".overflow()", stmt.onOverflow(), stmt.notOnOverflow(), indent);
+  }
+
+  private record ClampedPointer(ResolvedDataItem item, String ptrExpr, String writeBackGuard) {}
+
+  private ClampedPointer emitClampedPointerInit(IdentifierRef ptrRef, int indent) {
+    if (ptrRef == null) {
+      return new ClampedPointer(null, "1", null);
+    }
+    ResolvedDataItem ptrItem = em.resolve(ptrRef);
+    if (ptrItem.javaType() == JavaTypeKind.BIG_DECIMAL) {
+      em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+      String rawVar = em.nextTemp();
+      String inRangeVar = em.nextTemp();
+      em.line(indent, "BigDecimal " + rawVar + " = " + em.emitRead(ptrRef) + ";");
+      em.line(
+          indent,
+          "boolean "
+              + inRangeVar
+              + " = "
+              + rawVar
+              + ".compareTo(BigDecimal.valueOf(Integer.MIN_VALUE)) >= 0 && "
+              + rawVar
+              + ".compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) <= 0;");
+      String ptrExpr =
+          "("
+              + inRangeVar
+              + " ? "
+              + rawVar
+              + ".intValue() : ("
+              + rawVar
+              + ".signum() < 0 ? Integer.MIN_VALUE : Integer.MAX_VALUE))";
+      return new ClampedPointer(ptrItem, ptrExpr, inRangeVar);
+    }
+    String rawVar = em.nextTemp();
+    String clampedVar = em.nextTemp();
+    em.line(
+        indent,
+        "long " + rawVar + " = " + em.moveArithEmitter.emitIntegerOperandAsLong(ptrRef) + ";");
+    em.line(
+        indent,
+        "int "
+            + clampedVar
+            + " = Math.clamp("
+            + rawVar
+            + ", Integer.MIN_VALUE, Integer.MAX_VALUE);");
+    return new ClampedPointer(ptrItem, clampedVar, rawVar + " == " + clampedVar);
   }
 
   private boolean emitOverflowBranches(
@@ -266,6 +303,51 @@ final class StringTableEmitter {
     }
   }
 
+  private void emitIncrementItemByLong(
+      IdentifierRef ref, ResolvedDataItem item, String deltaLongExpr, int indent) {
+    switch (item.javaType()) {
+      case LONG ->
+          emitWriteLongToItem(
+              ref, item, "(" + em.emitRead(ref) + " + (" + deltaLongExpr + "))", indent);
+      case INT ->
+          em.line(
+              indent,
+              em.emitWriteStmt(ref, "(" + em.emitRead(ref) + " + (int) (" + deltaLongExpr + "))"));
+      case BIG_DECIMAL -> {
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        em.moveArithEmitter.assignFromBigDecimal(
+            ref,
+            item,
+            em.emitRead(ref) + ".add(BigDecimal.valueOf(" + deltaLongExpr + "))",
+            false,
+            null,
+            false,
+            indent);
+      }
+      case FLOAT ->
+          em.moveArithEmitter.assignFromDouble(
+              ref,
+              item,
+              "((double) " + em.emitRead(ref) + " + (double) (" + deltaLongExpr + "))",
+              false,
+              null,
+              false,
+              indent);
+      case DOUBLE ->
+          em.moveArithEmitter.assignFromDouble(
+              ref,
+              item,
+              "(" + em.emitRead(ref) + " + (double) (" + deltaLongExpr + "))",
+              false,
+              null,
+              false,
+              indent);
+      default ->
+          throw new IllegalArgumentException(
+              "Expected numeric or index counter item: " + item.cobolName());
+    }
+  }
+
   void emitInspect(InspectStmt stmt, int indent) {
     em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
     String sVar = em.nextTemp();
@@ -298,15 +380,7 @@ final class StringTableEmitter {
                 + ", "
                 + afterExpr
                 + ")";
-        emitWriteLongToItem(
-            ft.counter(),
-            ft.item(),
-            "("
-                + em.moveArithEmitter.emitIntegerOperandAsLong(ft.counter())
-                + " + "
-                + tallyCall
-                + ")",
-            indent);
+        emitIncrementItemByLong(ft.counter(), ft.item(), tallyCall, indent);
       } else if (!flatTallies.isEmpty()) {
         List<String> modes = new ArrayList<>();
         List<String> pats = new ArrayList<>();
@@ -337,17 +411,7 @@ final class StringTableEmitter {
                 + "});");
         for (int i = 0; i < flatTallies.size(); i++) {
           FlatTally ft = flatTallies.get(i);
-          emitWriteLongToItem(
-              ft.counter(),
-              ft.item(),
-              "("
-                  + em.moveArithEmitter.emitIntegerOperandAsLong(ft.counter())
-                  + " + "
-                  + countsVar
-                  + "["
-                  + i
-                  + "])",
-              indent);
+          emitIncrementItemByLong(ft.counter(), ft.item(), countsVar + "[" + i + "]", indent);
         }
       }
     }
@@ -549,17 +613,7 @@ final class StringTableEmitter {
       if (!varyingIsSameTableIndex && varyingIndex != null) {
         em.line(indent + 1, varyingIndex.javaFieldName() + "++;");
       } else if (varyingItem != null) {
-        if (varyingItem.isUsageIndex()) {
-          em.line(
-              indent + 1,
-              em.emitWriteStmt(stmt.varying(), "(" + em.emitRead(stmt.varying()) + " + 1)"));
-        } else {
-          emitWriteLongToItem(
-              stmt.varying(),
-              varyingItem,
-              "(" + em.moveArithEmitter.emitIntegerOperandAsLong(stmt.varying()) + " + 1L)",
-              indent + 1);
-        }
+        emitIncrementItemByLong(stmt.varying(), varyingItem, "1L", indent + 1);
       }
       em.line(indent, "}");
     } else {
@@ -582,12 +636,12 @@ final class StringTableEmitter {
         if (keyItem.isNumeric()) {
           if (keyItem.isFloatingPoint()) {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-            cmpExpr =
-                "CblData.cmpDouble("
-                    + keyRead
-                    + ", "
-                    + em.controlFlowExprEmitter.emitDoubleExpr(match.valueExpr())
-                    + ")";
+            String rhsExpr =
+                keyItem.javaType() == JavaTypeKind.FLOAT
+                        && !em.controlFlowExprEmitter.exprContainsDouble(match.valueExpr())
+                    ? em.controlFlowExprEmitter.emitFloatExpr(match.valueExpr())
+                    : em.controlFlowExprEmitter.emitDoubleExpr(match.valueExpr());
+            cmpExpr = "CblData.cmpDouble(" + keyRead + ", " + rhsExpr + ")";
           } else if (keyItem.javaType() == JavaTypeKind.LONG) {
             String rhsLong = em.controlFlowExprEmitter.tryEmitExactLong(match.valueExpr());
             if (rhsLong != null) {

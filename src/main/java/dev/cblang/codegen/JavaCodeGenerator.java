@@ -488,13 +488,23 @@ public final class JavaCodeGenerator {
       return item;
     }
 
+    ResolvedDataItem resolveNumericOrEdited(IdentifierRef ref) {
+      ResolvedDataItem item = resolve(ref);
+      if (!item.isNumeric() && !item.isNumericEdited()) {
+        throw new IllegalArgumentException(
+            "Expected numeric or numeric-edited data item: " + ref.name());
+      }
+      return item;
+    }
+
     record ResolvedTarget(IdentifierRef ref, ResolvedDataItem item, boolean rounded) {}
 
     List<ResolvedTarget> resolveArithmeticTargets(List<ArithmeticTarget> targets) {
       List<ResolvedTarget> result = new ArrayList<>(targets.size());
       for (ArithmeticTarget target : targets) {
         result.add(
-            new ResolvedTarget(target.target(), resolveNumeric(target.target()), target.rounded()));
+            new ResolvedTarget(
+                target.target(), resolveNumericOrEdited(target.target()), target.rounded()));
       }
       return result;
     }

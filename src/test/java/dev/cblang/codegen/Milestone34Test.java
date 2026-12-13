@@ -898,4 +898,153 @@ class Milestone34Test {
       assertEquals(spec.getValue().getValue(), outBuf.toString(StandardCharsets.UTF_8));
     }
   }
+
+  @Test
+  void invokeFloatAndDoubleReturnPrecision(@TempDir Path tempDir) throws Exception {
+    Path cpDir = Files.createDirectories(tempDir.resolve("cp"));
+    Path helperPkg = Files.createDirectories(cpDir.resolve("reghelper"));
+    Path helperSrc = helperPkg.resolve("FloatRetHelper.java");
+    Files.writeString(
+        helperSrc,
+        """
+        package reghelper;
+        import java.math.BigDecimal;
+        public class FloatRetHelper {
+          public static float fTenth() { return 0.1f; }
+          public static float fPrice() { return 19.99f; }
+          public static float fNeg() { return -3.5f; }
+          public static float fNan() { return Float.NaN; }
+          public static Float boxedFloat() { return 0.1f; }
+          public static Float boxedFloatNull() { return null; }
+          public static double dPrice() { return 19.99d; }
+          public static Double boxedDoubleNull() { return null; }
+          public static String acceptDec(BigDecimal d) { return d.toPlainString(); }
+        }
+        """,
+        StandardCharsets.UTF_8);
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "-cp",
+            RuntimeClasspath.runtimeEntry().toString(),
+            "-d",
+            cpDir.toString(),
+            helperSrc.toString());
+    assertEquals(0, rc);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FLOAT-RET-PREC.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS FHELP IS "reghelper.FloatRetHelper".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-DEC9      PIC 9V9(9) VALUE 0.
+        01 WS-PRICE     PIC 99V99 VALUE 0.
+        01 WS-NEG       PIC S9(3)V9 VALUE 0.
+        01 WS-ED        PIC $$$9.99.
+        01 WS-BWZ       PIC 9(4) BLANK WHEN ZERO.
+        01 WS-F1        USAGE COMP-1 VALUE 0.
+        01 WS-D2        USAGE COMP-2 VALUE 0.
+        01 WS-GRP.
+           05 WS-G-DEC  PIC 99V99 VALUE 0.
+           05 WS-G-F1   USAGE COMP-1 VALUE 0.
+        01 WS-BIG       PIC S9(20)V99 VALUE -10000000000000000000.25.
+        01 WS-BIG-STR   PIC X(30) VALUE SPACES.
+        01 WS-EX        PIC X(2) VALUE "NO".
+        PROCEDURE DIVISION.
+            INVOKE FHELP "fTenth" RETURNING WS-DEC9.
+            INVOKE FHELP "fPrice" RETURNING WS-PRICE.
+            INVOKE FHELP "fNeg" RETURNING WS-NEG.
+            INVOKE FHELP "fPrice" RETURNING WS-ED.
+            INVOKE FHELP "boxedFloatNull" RETURNING WS-BWZ.
+            INVOKE FHELP "boxedFloat" RETURNING WS-F1.
+            INVOKE FHELP "fTenth" RETURNING WS-D2.
+            INVOKE FHELP "fPrice" RETURNING WS-G-DEC.
+            INVOKE FHELP "boxedFloat" RETURNING WS-G-F1.
+            INVOKE FHELP "fNan" RETURNING WS-PRICE
+                ON EXCEPTION MOVE "EX" TO WS-EX
+            END-INVOKE.
+            DISPLAY "F=" WS-DEC9 "|" WS-PRICE "|" WS-NEG "|" WS-ED "|[" WS-BWZ "]|"
+                    WS-G-DEC "|" WS-EX.
+            IF WS-F1 = 0.1 AND WS-G-F1 = 0.1 AND WS-D2 NOT = 0.1
+                DISPLAY "FD-OK"
+            END-IF.
+            INVOKE FHELP "dPrice" RETURNING WS-PRICE.
+            INVOKE FHELP "boxedDoubleNull" RETURNING WS-NEG.
+            INVOKE FHELP "acceptDec" USING BY VALUE FUNCTION INTEGER(WS-BIG)
+                RETURNING WS-BIG-STR.
+            DISPLAY "D=" WS-PRICE "|" WS-NEG "|" FUNCTION TRIM(WS-BIG-STR).
+            STOP RUN.
+        """;
+
+    List<Path> extraCp = List.of(cpDir);
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, extraCp, diag);
+    assertNotNull(analyzed);
+    assertFalse(diag.hasErrors(), () -> diag.all().toString());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    Path classesDir = Files.createDirectories(tempDir.resolve("cls"));
+    compileStrictXlint(gen, classesDir, extraCp);
+
+    java.net.URL[] urls = {
+      classesDir.toUri().toURL(),
+      cpDir.toUri().toURL(),
+      RuntimeClasspath.runtimeEntry().toUri().toURL()
+    };
+    var outBuf = new java.io.ByteArrayOutputStream();
+    var prevOut = System.out;
+    try (var loader = new java.net.URLClassLoader(urls, getClass().getClassLoader())) {
+      Class<?> cls = Class.forName(gen.fqcn(), true, loader);
+      var ctx = dev.cblang.runtime.config.CblRuntimeContext.builder().build();
+      Object prog =
+          cls.getConstructor(dev.cblang.runtime.config.CblRuntimeContext.class).newInstance(ctx);
+      System.setOut(new java.io.PrintStream(outBuf, true, StandardCharsets.UTF_8));
+      cls.getMethod("run").invoke(prog);
+    } finally {
+      System.setOut(prevOut);
+    }
+    assertEquals(
+        String.join(
+            "\n",
+            "F=0.100000000|19.99|-003.5| $19.99|[    ]|19.99|EX",
+            "FD-OK",
+            "D=19.99|000.0|-10000000000000000001",
+            ""),
+        outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
+
+    // Verify float return into LONG target does not emit an unused BigDecimal import.
+    String minCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FLOAT-RET-NO-BD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS FHELP IS "reghelper.FloatRetHelper".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC S9(5) VALUE 0.
+        PROCEDURE DIVISION.
+            INVOKE FHELP "fPrice" RETURNING WS-N.
+            DISPLAY WS-N.
+            STOP RUN.
+        """;
+    DiagnosticBag diag2 = new DiagnosticBag();
+    AnalyzedProgram analyzed2 = analyzeFree(minCobol, extraCp, diag2);
+    assertFalse(diag2.hasErrors(), () -> diag2.all().toString());
+    GeneratedJava gen2 = JavaCodeGenerator.generate(analyzed2);
+    assertFalse(
+        gen2.sourceCode().contains("import java.math.BigDecimal;"),
+        () -> "Unexpected unused BigDecimal import in:\n" + gen2.sourceCode());
+    Path classesDir2 = Files.createDirectories(tempDir.resolve("cls2"));
+    compileStrictXlint(gen2, classesDir2, extraCp);
+  }
 }

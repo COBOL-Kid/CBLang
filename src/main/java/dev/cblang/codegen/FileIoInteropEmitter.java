@@ -19,6 +19,7 @@ import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.StartStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StringLiteral;
+import dev.cblang.ast.Usage;
 import dev.cblang.ast.WriteStmt;
 import dev.cblang.semantic.JavaTypeKind;
 import dev.cblang.semantic.NamingUtil;
@@ -343,28 +344,46 @@ final class FileIoInteropEmitter {
         }
         assignNumericFromLong(targetRef, target, longVal, indent);
       }
-      case FLOAT, DOUBLE -> {
+      case FLOAT -> {
+        String floatVal;
+        if (boxed) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+          floatVal = "CblInterop.unboxFloat(" + retVar + ")";
+        } else {
+          floatVal = retVar;
+        }
+        if (target.javaType() == JavaTypeKind.FLOAT) {
+          em.line(indent, em.emitWriteStmt(targetRef, floatVal));
+        } else if (target.javaType() == JavaTypeKind.DOUBLE) {
+          em.line(indent, em.emitWriteStmt(targetRef, "((double) (" + floatVal + "))"));
+        } else {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          em.moveArithEmitter.assignFromBigDecimal(
+              targetRef,
+              target,
+              "CblData.floatToDec(" + floatVal + ")",
+              false,
+              null,
+              false,
+              indent);
+        }
+      }
+      case DOUBLE -> {
         String dblVal;
         if (boxed) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
-          dblVal =
-              resolved.returnMarshalKind() == ResolvedInvoke.MarshalKind.FLOAT
-                  ? "((double) CblInterop.unboxFloat(" + retVar + "))"
-                  : "CblInterop.unboxDouble(" + retVar + ")";
+          dblVal = "CblInterop.unboxDouble(" + retVar + ")";
         } else {
-          dblVal =
-              resolved.returnMarshalKind() == ResolvedInvoke.MarshalKind.DOUBLE
-                  ? retVar
-                  : "((double) " + retVar + ")";
+          dblVal = retVar;
         }
         if (target.javaType() == JavaTypeKind.FLOAT) {
           em.line(indent, em.emitWriteStmt(targetRef, "((float) (" + dblVal + "))"));
         } else if (target.javaType() == JavaTypeKind.DOUBLE) {
           em.line(indent, em.emitWriteStmt(targetRef, dblVal));
         } else {
-          em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
           em.moveArithEmitter.assignFromBigDecimal(
-              targetRef, target, "BigDecimal.valueOf(" + dblVal + ")", false, null, false, indent);
+              targetRef, target, "CblData.doubleToDec(" + dblVal + ")", false, null, false, indent);
         }
       }
       case BIG_DECIMAL -> {
@@ -783,6 +802,9 @@ final class FileIoInteropEmitter {
 
   private void emitReadIntoTransfer(ResolvedFile file, IdentifierRef intoRef, int indent) {
     ResolvedDataItem target = em.resolve(intoRef);
+    ResolvedDataItem firstRec = file.records().getFirst();
+    boolean groupSend = file.records().size() != 1 || firstRec.isGroup();
+    String fdBuf = file.recordBuffer().javaFieldName();
     String readLenExpr =
         file.isVariableLength()
             ? "Math.min("
@@ -791,28 +813,218 @@ final class FileIoInteropEmitter {
                 + file.javaFieldName()
                 + ".lastReadLength()))"
             : String.valueOf(file.recordLength());
-    em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
-    String alphaExpr =
-        "CblCodec.getAlpha(" + file.recordBuffer().javaFieldName() + ", 0, " + readLenExpr + ")";
+    String alphaExpr = "CblCodec.getAlpha(" + fdBuf + ", 0, " + readLenExpr + ")";
     if (intoRef.hasRefMod()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
       em.line(indent, em.emitWriteStmt(intoRef, alphaExpr));
       return;
     }
-    if (target.isGroup() || (target.isString() && !target.isNumericEdited())) {
-      em.moveArithEmitter.emitMoveStringExprToTarget(
-          alphaExpr, target, em.emitOffsetExpr(target, intoRef.subscripts()), indent);
-    } else {
-      ResolvedDataItem firstRec = file.records().getFirst();
-      if (firstRec.isNumeric() || firstRec.isNumericEdited()) {
-        String offExpr = em.emitOffsetExpr(target, intoRef.subscripts());
+    if (groupSend || target.isGroup()) {
+      // Multi-01 FDs and group records always transfer raw record bytes as a group move.
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+      em.moveArithEmitter.emitMoveGroupAlphaToTarget(alphaExpr, intoRef, target, indent);
+      return;
+    }
+    String offExpr = em.emitOffsetExpr(target, intoRef.subscripts());
+    if (target.isString() && !target.isNumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+      em.moveArithEmitter.emitMoveStringExprToTarget(alphaExpr, target, offExpr, indent);
+    } else if (firstRec.isNumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+      em.moveArithEmitter.emitMoveFromItem(firstRec, alphaExpr, target, offExpr, indent);
+    } else if (firstRec.isNumeric()) {
+      if (!file.isVariableLength()) {
         em.moveArithEmitter.emitMoveFromItem(
             firstRec, em.emitReadAtOffset(firstRec, "0"), target, offExpr, indent);
       } else {
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-        em.moveArithEmitter.assignFromBigDecimal(
-            intoRef, target, "CblData.parseDec(" + alphaExpr + ")", false, null, false, indent);
+        emitVaryingNumericReadInto(file, firstRec, intoRef, target, offExpr, indent);
       }
+    } else {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      em.moveArithEmitter.assignFromBigDecimal(
+          intoRef, target, "CblData.parseDec(" + alphaExpr + ")", false, null, false, indent);
     }
+  }
+
+  private void emitVaryingNumericReadInto(
+      ResolvedFile file,
+      ResolvedDataItem firstRec,
+      IdentifierRef intoRef,
+      ResolvedDataItem target,
+      String offExpr,
+      int indent) {
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+    String fdBuf = file.recordBuffer().javaFieldName();
+    String lenVar = em.nextTemp();
+    em.line(
+        indent,
+        "int "
+            + lenVar
+            + " = Math.min("
+            + file.recordLength()
+            + ", Math.max(0, "
+            + file.javaFieldName()
+            + ".lastReadLength()));");
+    int pScale = firstRec.scalingPositions();
+    int storageDigits = firstRec.storageDigits();
+    if (firstRec.effectiveUsage() == Usage.DISPLAY) {
+      int signMode = firstRec.signMode();
+      String dVar = em.nextTemp();
+      String dExpr =
+          (signMode == 3 || signMode == 4)
+              ? "Math.max(0, Math.min(" + storageDigits + ", " + lenVar + " - 1))"
+              : "Math.min(" + storageDigits + ", " + lenVar + ")";
+      em.line(indent, "int " + dVar + " = " + dExpr + ";");
+      if (firstRec.javaType() == JavaTypeKind.LONG) {
+        String raw =
+            "("
+                + dVar
+                + " == 0 ? 0L : CblCodec.getZonedLong("
+                + fdBuf
+                + ", 0, "
+                + dVar
+                + ", "
+                + signMode
+                + "))";
+        if (pScale > 0) {
+          raw = "(" + raw + " * " + CodegenHelpers.pow10Long(pScale) + "L)";
+        }
+        em.moveArithEmitter.emitMoveFromItem(firstRec, raw, target, offExpr, indent);
+      } else {
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        String decExpr;
+        if (pScale > 0) {
+          decExpr =
+              "("
+                  + dVar
+                  + " == 0 ? BigDecimal.ZERO : CblCodec.getZonedDec("
+                  + fdBuf
+                  + ", 0, "
+                  + dVar
+                  + ", 0, "
+                  + signMode
+                  + ").movePointRight("
+                  + pScale
+                  + "))";
+        } else if (pScale < 0) {
+          decExpr =
+              "("
+                  + dVar
+                  + " == 0 ? BigDecimal.ZERO : CblCodec.getZonedDec("
+                  + fdBuf
+                  + ", 0, "
+                  + dVar
+                  + ", 0, "
+                  + signMode
+                  + ").movePointLeft("
+                  + dVar
+                  + " + "
+                  + (-pScale)
+                  + "))";
+        } else {
+          String intDVar = em.nextTemp();
+          em.line(
+              indent,
+              "int " + intDVar + " = Math.min(" + dVar + ", " + firstRec.integerDigits() + ");");
+          decExpr =
+              "("
+                  + dVar
+                  + " == 0 ? BigDecimal.ZERO : CblCodec.getZonedDec("
+                  + fdBuf
+                  + ", 0, "
+                  + intDVar
+                  + ", "
+                  + dVar
+                  + " - "
+                  + intDVar
+                  + ", "
+                  + signMode
+                  + "))";
+        }
+        // Always normalize scale/sign through assignFromBigDecimal because short records may have
+        // fewer fractional digits than firstRec's declared PIC.
+        em.moveArithEmitter.assignFromBigDecimal(
+            intoRef, target, decExpr, false, null, false, indent);
+      }
+      return;
+    }
+    String tmpBuf = em.nextTemp();
+    em.line(indent, "byte[] " + tmpBuf + " = " + fdBuf + ";");
+    em.line(indent, "if (" + lenVar + " < " + firstRec.byteLength() + ") {");
+    em.line(indent + 1, tmpBuf + " = new byte[" + firstRec.byteLength() + "];");
+    em.line(indent + 1, "System.arraycopy(" + fdBuf + ", 0, " + tmpBuf + ", 0, " + lenVar + ");");
+    em.line(indent, "}");
+    String decodedExpr =
+        switch (firstRec.effectiveUsage()) {
+          case COMP_3, PACKED_DECIMAL -> {
+            if (firstRec.javaType() == JavaTypeKind.LONG) {
+              String raw =
+                  "CblCodec.getComp3Long("
+                      + tmpBuf
+                      + ", 0, "
+                      + storageDigits
+                      + ", "
+                      + firstRec.signed()
+                      + ")";
+              yield pScale > 0 ? "(" + raw + " * " + CodegenHelpers.pow10Long(pScale) + "L)" : raw;
+            }
+            if (pScale != 0) {
+              String raw =
+                  "CblCodec.getComp3Dec("
+                      + tmpBuf
+                      + ", 0, "
+                      + storageDigits
+                      + ", 0, "
+                      + firstRec.signed()
+                      + ")";
+              yield pScale > 0
+                  ? raw + ".movePointRight(" + pScale + ")"
+                  : raw + ".movePointLeft(" + (storageDigits - pScale) + ")";
+            }
+            yield "CblCodec.getComp3Dec("
+                + tmpBuf
+                + ", 0, "
+                + firstRec.integerDigits()
+                + ", "
+                + firstRec.fractionalDigits()
+                + ", "
+                + firstRec.signed()
+                + ")";
+          }
+          case COMP, COMP_4, COMP_5, BINARY -> {
+            String binCall =
+                "CblCodec.getBinLong("
+                    + tmpBuf
+                    + ", 0, "
+                    + firstRec.byteLength()
+                    + ", "
+                    + firstRec.signed()
+                    + ")";
+            if (firstRec.javaType() == JavaTypeKind.LONG) {
+              yield pScale > 0
+                  ? "(" + binCall + " * " + CodegenHelpers.pow10Long(pScale) + "L)"
+                  : binCall;
+            }
+            em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+            if (pScale != 0) {
+              yield pScale > 0
+                  ? "BigDecimal.valueOf(" + binCall + ").movePointRight(" + pScale + ")"
+                  : "BigDecimal.valueOf("
+                      + binCall
+                      + ").movePointLeft("
+                      + (storageDigits - pScale)
+                      + ")";
+            }
+            yield "BigDecimal.valueOf(" + binCall + ", " + firstRec.fractionalDigits() + ")";
+          }
+          case COMP_1 -> "CblCodec.getComp1(" + tmpBuf + ", 0)";
+          case COMP_2 -> "CblCodec.getComp2(" + tmpBuf + ", 0)";
+          default ->
+              throw new IllegalStateException(
+                  "Unexpected numeric usage in READ INTO: " + firstRec.effectiveUsage());
+        };
+    em.moveArithEmitter.emitMoveFromItem(firstRec, decodedExpr, target, offExpr, indent);
   }
 
   boolean emitWrite(WriteStmt stmt, int indent) {

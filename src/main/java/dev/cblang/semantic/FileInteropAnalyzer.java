@@ -206,6 +206,19 @@ final class FileInteropAnalyzer {
                 usedVarArgs && i >= fixedParamCount
                     ? paramTypes[fixedParamCount].getComponentType()
                     : paramTypes[i];
+            if (cArg.kind() == ClasspathResolver.CobolArgKind.NULL_LITERAL) {
+              String argShadowReason = sem.describeProgramIdShadowing(paramType);
+              if (argShadowReason != null) {
+                sem.diagnostics.error(
+                    uArg.operand().span(),
+                    "Parameter type '"
+                        + ClasspathResolver.javaSourceTypeName(paramType)
+                        + "' for NULL argument of '"
+                        + stmt.methodName()
+                        + "' "
+                        + argShadowReason);
+              }
+            }
             if (paramType.getTypeParameters().length > 0) {
               usesRawTypes = true;
             }
@@ -241,10 +254,22 @@ final class FileInteropAnalyzer {
                       + stmt.methodName()
                       + "' is not publicly accessible from COBOL program");
             } else {
-              retMarshal =
-                  validateAndClassifyReturn(
-                      returnType, returningItem, stmt.returningTarget().span());
-              retBoxed = isBoxedReturnType(returnType);
+              String returnShadowReason = sem.describeProgramIdShadowing(returnType);
+              if (returnShadowReason != null) {
+                sem.diagnostics.error(
+                    stmt.returningTarget().span(),
+                    "Return type '"
+                        + ClasspathResolver.javaSourceTypeName(returnType)
+                        + "' of method '"
+                        + stmt.methodName()
+                        + "' "
+                        + returnShadowReason);
+              } else {
+                retMarshal =
+                    validateAndClassifyReturn(
+                        returnType, returningItem, stmt.returningTarget().span());
+                retBoxed = isBoxedReturnType(returnType);
+              }
             }
           }
 
@@ -713,23 +738,7 @@ final class FileInteropAnalyzer {
       }
     }
     if (stmt.fromSource() != null) {
-      ResolvedDataItem fromItem = null;
-      if (stmt.fromSource() instanceof IdentifierRef fromRef) {
-        fromItem = sem.resolveDataItemRead(fromRef, "WRITE FROM");
-        if (file != null && fromItem != null && fromItem.recordBuffer() == file.recordBuffer()) {
-          sem.diagnostics.error(
-              fromRef.span(),
-              "WRITE FROM source '"
-                  + fromItem.cobolName()
-                  + "' cannot be in the same FD record area as file '"
-                  + file.cobolName()
-                  + "'");
-        }
-      }
-      if (recItem != null && (fromItem != null || !(stmt.fromSource() instanceof IdentifierRef))) {
-        sem.stmtAnalyzer.validateMoveCompatibility(
-            stmt.fromSource(), fromItem, recItem, stmt.fromSource().span());
-      }
+      analyzeFromSource(stmt.fromSource(), file, recItem, "WRITE FROM");
     }
     if (stmt.advancing() != null) {
       if (file != null
@@ -784,23 +793,7 @@ final class FileInteropAnalyzer {
       }
     }
     if (stmt.fromSource() != null) {
-      ResolvedDataItem fromItem = null;
-      if (stmt.fromSource() instanceof IdentifierRef fromRef) {
-        fromItem = sem.resolveDataItemRead(fromRef, "REWRITE FROM");
-        if (file != null && fromItem != null && fromItem.recordBuffer() == file.recordBuffer()) {
-          sem.diagnostics.error(
-              fromRef.span(),
-              "REWRITE FROM source '"
-                  + fromItem.cobolName()
-                  + "' cannot be in the same FD record area as file '"
-                  + file.cobolName()
-                  + "'");
-        }
-      }
-      if (recItem != null && (fromItem != null || !(stmt.fromSource() instanceof IdentifierRef))) {
-        sem.stmtAnalyzer.validateMoveCompatibility(
-            stmt.fromSource(), fromItem, recItem, stmt.fromSource().span());
-      }
+      analyzeFromSource(stmt.fromSource(), file, recItem, "REWRITE FROM");
     }
     if (file != null
         && stmt.hasInvalidKey()
@@ -811,6 +804,28 @@ final class FileInteropAnalyzer {
     }
     sem.stmtAnalyzer.analyzeStatements(stmt.invalidKey());
     sem.stmtAnalyzer.analyzeStatements(stmt.notInvalidKey());
+  }
+
+  private void analyzeFromSource(
+      Operand fromSource, ResolvedFile file, ResolvedDataItem recItem, String statementName) {
+    ProcedureStatementAnalyzer.PreparedMoveSource prepared =
+        sem.stmtAnalyzer.prepareMoveSource(fromSource, statementName);
+    if (file != null
+        && prepared.sourceItem() != null
+        && prepared.sourceItem().recordBuffer() == file.recordBuffer()) {
+      sem.diagnostics.error(
+          fromSource.span(),
+          statementName
+              + " source '"
+              + prepared.sourceItem().cobolName()
+              + "' cannot be in the same FD record area as file '"
+              + file.cobolName()
+              + "'");
+    }
+    if (recItem != null) {
+      sem.stmtAnalyzer.validatePreparedMove(
+          fromSource, prepared, recItem, false, fromSource.span());
+    }
   }
 
   void analyzeStart(StartStmt stmt) {

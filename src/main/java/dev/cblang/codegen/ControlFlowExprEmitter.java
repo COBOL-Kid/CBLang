@@ -53,6 +53,7 @@ import dev.cblang.semantic.ResolvedDataItem;
 import dev.cblang.semantic.ResolvedIndexName;
 import dev.cblang.semantic.ResolvedRef;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -571,6 +572,7 @@ final class ControlFlowExprEmitter {
           EvalSnap.ZeroConst,
           EvalSnap.FigurativeConst,
           EvalSnap.LongVar,
+          EvalSnap.FloatVar,
           EvalSnap.DoubleVar,
           EvalSnap.BigDecimalVar,
           EvalSnap.StringVar {
@@ -583,6 +585,8 @@ final class ControlFlowExprEmitter {
     record FigurativeConst(FigurativeLiteral fig) implements EvalSnap {}
 
     record LongVar(String varName) implements EvalSnap {}
+
+    record FloatVar(String varName) implements EvalSnap {}
 
     record DoubleVar(String varName) implements EvalSnap {}
 
@@ -674,13 +678,16 @@ final class ControlFlowExprEmitter {
           yield new EvalSnap.ZeroConst();
         }
         if (expr instanceof OperandExpr(FigurativeLiteral fig, var ignored2)
-            && fig.kind() != FigurativeKind.SPACE
             && fig.kind() != FigurativeKind.NULL) {
           yield new EvalSnap.FigurativeConst(fig);
         }
         if (isNumericOrZero(expr)) {
           if (exprContainsFloatingPoint(expr)) {
             String tmp = em.nextTemp();
+            if (!exprContainsDouble(expr)) {
+              em.line(indent, "float " + tmp + " = " + emitFloatExpr(expr) + ";");
+              yield new EvalSnap.FloatVar(tmp);
+            }
             em.line(indent, "double " + tmp + " = " + emitDoubleExpr(expr) + ";");
             yield new EvalSnap.DoubleVar(tmp);
           }
@@ -709,7 +716,7 @@ final class ControlFlowExprEmitter {
         return ref.hasRefMod() ? -1 : em.resolve(ref).length();
       }
       if (opExpr.operand() instanceof StringLiteral str) {
-        return Math.max(1, str.value().length());
+        return str.value().isEmpty() ? -1 : str.value().length();
       }
       if (opExpr.operand() instanceof FunctionCall) {
         return -1;
@@ -834,21 +841,18 @@ final class ControlFlowExprEmitter {
 
   private String emitFigurativeSnapAlphaCompare(FigurativeLiteral fig, Expr objExpr) {
     em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+    if (objExpr instanceof OperandExpr(FigurativeLiteral objFig, var ignored)) {
+      return "CblData.cmpFigurativeToFigurative("
+          + em.emitFigurativeSingleChar(fig)
+          + ", "
+          + em.emitFigurativeSingleChar(objFig)
+          + ")";
+    }
     int objWidth = inferAlphaSubjectWidth(objExpr);
     if (objWidth >= 1) {
       String figExpanded = em.emitFigurativeForWidth(fig, objWidth);
       String objStr = emitAlphaEvalOperand(objExpr, objWidth);
       return "CblData.cmpAlpha(" + figExpanded + ", " + objStr + ")";
-    }
-    if (objExpr instanceof OperandExpr(FigurativeLiteral objFig, var ignored)) {
-      int w =
-          (fig.kind() == FigurativeKind.ALL ? fig.allLiteral().length() : 1)
-              * (objFig.kind() == FigurativeKind.ALL ? objFig.allLiteral().length() : 1);
-      return "CblData.cmpAlpha("
-          + em.emitFigurativeForWidth(fig, w)
-          + ", "
-          + emitAlphaEvalOperand(objExpr, w)
-          + ")";
     }
     String pat = em.emitFigurativeSingleChar(fig);
     String objStr = emitAlphaEvalOperand(objExpr, 1);
@@ -876,6 +880,9 @@ final class ControlFlowExprEmitter {
     return switch (snap) {
       case EvalSnap.ZeroConst ignored -> {
         if (exprContainsFloatingPoint(rhs)) {
+          if (!exprContainsDouble(rhs)) {
+            yield "(0.0f " + opSym + " " + emitFloatExpr(rhs) + ")";
+          }
           yield "(0.0d " + opSym + " " + emitDoubleExpr(rhs) + ")";
         }
         String rhsLong = tryEmitExactLong(rhs);
@@ -885,9 +892,18 @@ final class ControlFlowExprEmitter {
         em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
         yield "(BigDecimal.ZERO.compareTo(" + emitBigDecimalExpr(rhs) + ") " + opSym + " 0)";
       }
+      case EvalSnap.FloatVar(String v) -> {
+        if (exprContainsDouble(rhs)) {
+          yield "(((double) " + v + ") " + opSym + " " + emitDoubleExpr(rhs) + ")";
+        }
+        yield "(" + v + " " + opSym + " " + emitFloatExpr(rhs) + ")";
+      }
       case EvalSnap.DoubleVar(String v) -> "(" + v + " " + opSym + " " + emitDoubleExpr(rhs) + ")";
       case EvalSnap.LongVar(String v) -> {
         if (exprContainsFloatingPoint(rhs)) {
+          if (!exprContainsDouble(rhs)) {
+            yield "(((float) " + v + ") " + opSym + " " + emitFloatExpr(rhs) + ")";
+          }
           yield "(((double) " + v + ") " + opSym + " " + emitDoubleExpr(rhs) + ")";
         }
         String rhsLong = tryEmitExactLong(rhs);
@@ -905,6 +921,9 @@ final class ControlFlowExprEmitter {
       }
       case EvalSnap.BigDecimalVar(String v) -> {
         if (exprContainsFloatingPoint(rhs)) {
+          if (!exprContainsDouble(rhs)) {
+            yield "(" + v + ".floatValue() " + opSym + " " + emitFloatExpr(rhs) + ")";
+          }
           yield "(" + v + ".doubleValue() " + opSym + " " + emitDoubleExpr(rhs) + ")";
         }
         yield "(" + v + ".compareTo(" + emitBigDecimalExpr(rhs) + ") " + opSym + " 0)";
@@ -928,9 +947,13 @@ final class ControlFlowExprEmitter {
         }
         if (subjectWidth < 0 && subjectVarName != null) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          int minWidth =
+              fig.kind() == FigurativeKind.ALL ? Math.max(1, fig.allLiteral().length()) : 1;
           yield "CblData.repeatToLength("
               + em.emitFigurativeSingleChar(fig)
-              + ", Math.max(1, "
+              + ", Math.max("
+              + minWidth
+              + ", "
               + subjectVarName
               + ".length()))";
         }
@@ -970,6 +993,24 @@ final class ControlFlowExprEmitter {
     };
   }
 
+  boolean isDouble(Operand op) {
+    if (!(op instanceof IdentifierRef ref)) {
+      return false;
+    }
+    ResolvedRef resolved = em.resolveRef(ref);
+    return resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+        && item.javaType() == JavaTypeKind.DOUBLE;
+  }
+
+  boolean exprContainsDouble(Expr expr) {
+    return switch (expr) {
+      case OperandExpr opExpr -> isDouble(opExpr.operand());
+      case UnaryExpr unary -> exprContainsDouble(unary.operand());
+      case BinaryExpr binary ->
+          exprContainsDouble(binary.left()) || exprContainsDouble(binary.right());
+    };
+  }
+
   String sumBigDecimal(List<Operand> operands, int indent) {
     if (operands.size() > JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
       em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
@@ -1006,15 +1047,18 @@ final class ControlFlowExprEmitter {
   }
 
   String toBigDecimalRef(IdentifierRef ref) {
-    em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
     ResolvedRef resolved = em.resolveRef(ref);
     if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+      em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
       return "BigDecimal.valueOf(" + idx.javaFieldName() + ")";
     }
     ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
     String read = em.emitRead(ref);
     return switch (item.javaType()) {
-      case LONG, INT -> "BigDecimal.valueOf(" + read + ")";
+      case LONG, INT -> {
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        yield "BigDecimal.valueOf(" + read + ")";
+      }
       case BIG_DECIMAL -> read;
       case FLOAT -> {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
@@ -1031,17 +1075,19 @@ final class ControlFlowExprEmitter {
   }
 
   String toBigDecimalExpr(Operand op) {
-    em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
     return switch (op) {
       case IdentifierRef ref -> toBigDecimalRef(ref);
-      case NumericLiteral num ->
-          num.value().signum() == 0
-              ? "BigDecimal.ZERO"
-              : "new BigDecimal("
-                  + CodegenHelpers.escapeJavaString(num.value().toPlainString())
-                  + ")";
+      case NumericLiteral num -> {
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        yield num.value().signum() == 0
+            ? "BigDecimal.ZERO"
+            : "new BigDecimal("
+                + CodegenHelpers.escapeJavaString(num.value().toPlainString())
+                + ")";
+      }
       case FigurativeLiteral fig -> {
         if (fig.kind() == FigurativeKind.ZERO) {
+          em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
           yield "BigDecimal.ZERO";
         }
         throw new IllegalArgumentException(fig.kind() + " cannot be used in numeric expression");
@@ -1049,6 +1095,39 @@ final class ControlFlowExprEmitter {
       case StringLiteral ignored ->
           throw new IllegalArgumentException("String literal cannot be used in numeric expression");
       case FunctionCall fn -> emitNumericFunctionAsBigDecimal(fn);
+    };
+  }
+
+  String toFloatRef(IdentifierRef ref) {
+    ResolvedRef resolved = em.resolveRef(ref);
+    if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
+      return "((float) " + idx.javaFieldName() + ")";
+    }
+    ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
+    String read = em.emitRead(ref);
+    return switch (item.javaType()) {
+      case LONG, INT, DOUBLE -> "((float) " + read + ")";
+      case BIG_DECIMAL -> read + ".floatValue()";
+      case FLOAT -> read;
+      case STRING, OBJECT_REF ->
+          throw new IllegalArgumentException(
+              "Expected numeric item for float expression: " + item.cobolName());
+    };
+  }
+
+  String toFloatExpr(Operand op) {
+    return switch (op) {
+      case IdentifierRef ref -> toFloatRef(ref);
+      case NumericLiteral num -> CodegenHelpers.safeFloatLiteralExpr(num.value());
+      case FigurativeLiteral fig -> {
+        if (fig.kind() == FigurativeKind.ZERO) {
+          yield "0.0f";
+        }
+        throw new IllegalArgumentException(fig.kind() + " cannot be used in numeric expression");
+      }
+      case StringLiteral ignored ->
+          throw new IllegalArgumentException("String literal cannot be used in numeric expression");
+      case FunctionCall fn -> emitNumericFunctionAsFloat(fn);
     };
   }
 
@@ -1197,17 +1276,27 @@ final class ControlFlowExprEmitter {
 
   String emitNumericFunctionAsBigDecimal(FunctionCall fn) {
     em.useImport(JavaCodeGenerator.IMPORT_CBL_FUNCTIONS);
-    em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
     String name = fn.name().toUpperCase(Locale.ROOT);
     return switch (name) {
-      case "LENGTH" -> "BigDecimal.valueOf(" + emitLengthFunction(fn.arguments().getFirst()) + ")";
+      case "LENGTH" -> {
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        yield "BigDecimal.valueOf(" + emitLengthFunction(fn.arguments().getFirst()) + ")";
+      }
       case "NUMVAL" -> "CblFunctions.numval(" + emitExprAsString(fn.arguments().getFirst()) + ")";
       case "NUMVAL-C" -> {
         String arg0 = emitExprAsString(fn.arguments().getFirst());
         String arg1 = fn.arguments().size() >= 2 ? emitExprAsString(fn.arguments().get(1)) : "null";
         yield "CblFunctions.numvalC(" + arg0 + ", " + arg1 + ")";
       }
-      case "INTEGER" -> "BigDecimal.valueOf(" + emitNumericFunctionAsLong(fn) + ")";
+      case "INTEGER" -> {
+        Expr arg = fn.arguments().getFirst();
+        String exactLong = tryEmitExactLong(arg);
+        if (exactLong != null) {
+          em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+          yield "BigDecimal.valueOf(CblFunctions.integer(" + exactLong + "))";
+        }
+        yield "CblFunctions.integerDec(" + emitBigDecimalExpr(arg) + ")";
+      }
       case "MOD" ->
           "CblFunctions.mod("
               + emitBigDecimalExpr(fn.arguments().get(0))
@@ -1228,9 +1317,17 @@ final class ControlFlowExprEmitter {
     };
   }
 
+  private String emitNumericFunctionAsFloat(FunctionCall fn) {
+    String name = fn.name().toUpperCase(Locale.ROOT);
+    if (name.equals("LENGTH") || (name.equals("INTEGER") && isLongRangeIntegerFunctionCall(fn))) {
+      return "((float) " + emitNumericFunctionAsLong(fn) + ")";
+    }
+    return emitNumericFunctionAsBigDecimal(fn) + ".floatValue()";
+  }
+
   private String emitNumericFunctionAsDouble(FunctionCall fn) {
     String name = fn.name().toUpperCase(Locale.ROOT);
-    if (name.equals("LENGTH") || name.equals("INTEGER")) {
+    if (name.equals("LENGTH") || (name.equals("INTEGER") && isLongRangeIntegerFunctionCall(fn))) {
       return "((double) " + emitNumericFunctionAsLong(fn) + ")";
     }
     return emitNumericFunctionAsBigDecimal(fn) + ".doubleValue()";
@@ -1241,7 +1338,7 @@ final class ControlFlowExprEmitter {
       return emitAlphaFunctionCall(fn);
     }
     String name = fn.name().toUpperCase(Locale.ROOT);
-    if (name.equals("LENGTH") || name.equals("INTEGER")) {
+    if (name.equals("LENGTH") || (name.equals("INTEGER") && isLongRangeIntegerFunctionCall(fn))) {
       return "String.valueOf(" + emitNumericFunctionAsLong(fn) + ")";
     }
     return emitNumericFunctionAsBigDecimal(fn) + ".toPlainString()";
@@ -1269,6 +1366,35 @@ final class ControlFlowExprEmitter {
           case POW -> {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
             yield "CblData.pow(" + left + ", " + right + ")";
+          }
+        };
+      }
+    };
+  }
+
+  String emitFloatExpr(Expr expr) {
+    return switch (expr) {
+      case OperandExpr opExpr -> toFloatExpr(opExpr.operand());
+      case UnaryExpr unary ->
+          switch (unary.op()) {
+            case PLUS -> emitFloatExpr(unary.operand());
+            // Always parenthesize unary minus so `- - x` never emits Java pre-decrement `--x`.
+            case MINUS -> "(-(" + emitFloatExpr(unary.operand()) + "))";
+          };
+      case BinaryExpr binary -> {
+        String left = emitFloatExpr(binary.left());
+        String right = emitFloatExpr(binary.right());
+        yield switch (binary.op()) {
+          case ADD -> "(" + left + " + " + right + ")";
+          case SUB -> "(" + left + " - " + right + ")";
+          case MUL -> "(" + left + " * " + right + ")";
+          case DIV -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            yield "((float) CblData.divDouble(" + left + ", " + right + "))";
+          }
+          case POW -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            yield "((float) CblData.powDouble(" + left + ", " + right + "))";
           }
         };
       }
@@ -1378,7 +1504,11 @@ final class ControlFlowExprEmitter {
         };
     String testExpr;
     if (exprContainsFloatingPoint(operand)) {
-      testExpr = "(" + emitDoubleExpr(operand) + " " + opSym + " 0.0d)";
+      if (!exprContainsDouble(operand)) {
+        testExpr = "(" + emitFloatExpr(operand) + " " + opSym + " 0.0f)";
+      } else {
+        testExpr = "(" + emitDoubleExpr(operand) + " " + opSym + " 0.0d)";
+      }
     } else {
       String longExpr = tryEmitExactLong(operand);
       if (longExpr != null) {
@@ -1456,9 +1586,10 @@ final class ControlFlowExprEmitter {
     String opSym = opSymbol(op);
     if (parent.isNumeric()) {
       if (parent.isFloatingPoint()) {
-        String leftDbl =
-            parent.javaType() == JavaTypeKind.FLOAT ? "((double) " + parentRead + ")" : parentRead;
-        return "(" + leftDbl + " " + opSym + " " + toDoubleExpr(lit) + ")";
+        if (parent.javaType() == JavaTypeKind.FLOAT) {
+          return "(" + parentRead + " " + opSym + " " + toFloatExpr(lit) + ")";
+        }
+        return "(" + parentRead + " " + opSym + " " + toDoubleExpr(lit) + ")";
       }
       if (parent.javaType() == JavaTypeKind.LONG) {
         String litLong = tryEmitExactLong(new OperandExpr(lit, lit.span()));
@@ -1501,7 +1632,10 @@ final class ControlFlowExprEmitter {
     // Alphanumeric, alphabetic, or group parent
     String rightStr;
     if (lit instanceof StringLiteral str) {
-      rightStr = CodegenHelpers.escapeJavaString(str.value());
+      rightStr =
+          parent.isJustifiedRight()
+              ? CodegenHelpers.fitStringLiteralRightExpr(str.value(), parent.length())
+              : CodegenHelpers.escapeJavaString(str.value());
     } else if (lit instanceof FigurativeLiteral fig) {
       if (fig.kind() == FigurativeKind.SPACE) {
         rightStr = "\"\"";
@@ -1535,8 +1669,12 @@ final class ControlFlowExprEmitter {
       result = "(" + leftRef + " == " + rightRef + ")";
     } else if (isNumericOrZero(left) && isNumericOrZero(right)) {
       if (exprContainsFloatingPoint(left) || exprContainsFloatingPoint(right)) {
-        // Use Java relational ops (never Double.compare) so -0.0 == 0.0 is true.
-        result = "(" + emitDoubleExpr(left) + " " + opSym + " " + emitDoubleExpr(right) + ")";
+        // Use Java relational ops (never Float/Double.compare) so -0.0 == 0.0 is true.
+        if (!exprContainsDouble(left) && !exprContainsDouble(right)) {
+          result = "(" + emitFloatExpr(left) + " " + opSym + " " + emitFloatExpr(right) + ")";
+        } else {
+          result = "(" + emitDoubleExpr(left) + " " + opSym + " " + emitDoubleExpr(right) + ")";
+        }
       } else {
         String leftLong = tryEmitExactLong(left);
         String rightLong = leftLong != null ? tryEmitExactLong(right) : null;
@@ -1560,7 +1698,17 @@ final class ControlFlowExprEmitter {
       Operand lOperand = leftOp.operand();
       Operand rOperand = rightOp.operand();
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-      if (isNonSpaceFigurative(lOperand) && isDynamicAlphaOperand(rOperand)) {
+      if (lOperand instanceof FigurativeLiteral lFig
+          && rOperand instanceof FigurativeLiteral rFig) {
+        result =
+            "(CblData.cmpFigurativeToFigurative("
+                + em.emitFigurativeSingleChar(lFig)
+                + ", "
+                + em.emitFigurativeSingleChar(rFig)
+                + ") "
+                + opSym
+                + " 0)";
+      } else if (isNonSpaceFigurative(lOperand) && isDynamicAlphaOperand(rOperand)) {
         String pat = em.emitFigurativeSingleChar((FigurativeLiteral) lOperand);
         String rightStr = emitAlphaCompareOperand(rOperand, null);
         result = "(CblData.cmpAlphaFigurative(" + pat + ", " + rightStr + ") " + opSym + " 0)";
@@ -1679,12 +1827,101 @@ final class ControlFlowExprEmitter {
       case StringLiteral ignored -> null;
       case FunctionCall fn -> {
         String name = fn.name().toUpperCase(Locale.ROOT);
-        if (name.equals("LENGTH") || name.equals("INTEGER")) {
+        if (name.equals("LENGTH")
+            || (name.equals("INTEGER") && isLongRangeIntegerFunctionCall(fn))) {
           yield emitNumericFunctionAsLong(fn);
         }
         yield null;
       }
     };
+  }
+
+  private boolean isLongRangeIntegerFunctionCall(FunctionCall fn) {
+    if (fn.hasRefMod()) {
+      return false;
+    }
+    return switch (fn.name().toUpperCase(Locale.ROOT)) {
+      case "LENGTH" -> true;
+      case "INTEGER" ->
+          fn.arguments().size() == 1 && isLongRangeNumericExpr(fn.arguments().getFirst());
+      case "MOD", "MAX", "MIN" ->
+          !fn.arguments().isEmpty()
+              && fn.arguments().stream().allMatch(this::isLongRangeIntegerExpr);
+      default -> false;
+    };
+  }
+
+  private boolean isLongRangeNumericExpr(Expr expr) {
+    return switch (expr) {
+      case OperandExpr(Operand op, var ignored) ->
+          switch (op) {
+            case NumericLiteral lit -> isLongRangeFloorLiteral(lit);
+            case FigurativeLiteral fig -> fig.kind() == FigurativeKind.ZERO;
+            case StringLiteral ignoredStr -> false;
+            case IdentifierRef ref -> {
+              ResolvedRef resolved = em.resolveRef(ref);
+              yield switch (resolved) {
+                case ResolvedRef.IndexNameRef ignoredIdx -> true;
+                case ResolvedRef.DataItemRef(ResolvedDataItem item) ->
+                    !ref.hasRefMod()
+                        && (item.isUsageIndex()
+                            || (item.isNumeric()
+                                && !item.isFloatingPoint()
+                                && item.integerDigits() <= 18));
+                default -> false;
+              };
+            }
+            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner);
+          };
+      case UnaryExpr unary -> isLongRangeNumericExpr(unary.operand());
+      case BinaryExpr ignored -> false;
+    };
+  }
+
+  private static boolean isLongRangeFloorLiteral(NumericLiteral lit) {
+    try {
+      long posFloor = lit.value().setScale(0, RoundingMode.FLOOR).longValueExact();
+      long negFloor = lit.value().negate().setScale(0, RoundingMode.FLOOR).longValueExact();
+      return posFloor > Long.MIN_VALUE && negFloor > Long.MIN_VALUE;
+    } catch (ArithmeticException e) {
+      return false;
+    }
+  }
+
+  private boolean isLongRangeIntegerExpr(Expr expr) {
+    return switch (expr) {
+      case OperandExpr(Operand op, var ignored) ->
+          switch (op) {
+            case NumericLiteral lit -> isLongRangeNumericLiteral(lit);
+            case FigurativeLiteral fig -> fig.kind() == FigurativeKind.ZERO;
+            case StringLiteral ignoredStr -> false;
+            case IdentifierRef ref -> {
+              ResolvedRef resolved = em.resolveRef(ref);
+              yield switch (resolved) {
+                case ResolvedRef.IndexNameRef ignoredIdx -> true;
+                case ResolvedRef.DataItemRef(ResolvedDataItem item) ->
+                    item.isUsageIndex()
+                        || (!ref.hasRefMod()
+                            && item.isNumeric()
+                            && !item.isFloatingPoint()
+                            && item.fractionalDigits() == 0
+                            && item.javaType() != JavaTypeKind.BIG_DECIMAL);
+                default -> false;
+              };
+            }
+            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner);
+          };
+      case UnaryExpr unary -> isLongRangeIntegerExpr(unary.operand());
+      case BinaryExpr ignored -> false;
+    };
+  }
+
+  private static boolean isLongRangeNumericLiteral(NumericLiteral lit) {
+    try {
+      return lit.value().longValueExact() > Long.MIN_VALUE;
+    } catch (ArithmeticException e) {
+      return false;
+    }
   }
 
   String emitAlphaCompareOperand(Operand op, Operand other) {
@@ -1721,7 +1958,9 @@ final class ControlFlowExprEmitter {
           yield em.emitFigurativeForWidth(fig, otherItem.length());
         }
         if (other instanceof StringLiteral otherStr) {
-          yield em.emitFigurativeForWidth(fig, Math.max(1, otherStr.value().length()));
+          int minW = fig.kind() == FigurativeKind.ALL ? Math.max(1, fig.allLiteral().length()) : 1;
+          int targetLen = otherStr.value().isEmpty() ? minW : otherStr.value().length();
+          yield em.emitFigurativeForWidth(fig, targetLen);
         }
         if (other instanceof FunctionCall otherFn) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);

@@ -1797,4 +1797,934 @@ class SemanticAnalyzerTest {
         "java.lang.String",
         analyzed.resolvedInvokes().values().iterator().next().args().get(0).targetJavaTypeName());
   }
+
+  @Test
+  void validatesWriteAndRewriteFromSourcesForGroupAndElementaryRecords() {
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WRITE-FROM-OK.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-IO ASSIGN TO "io.dat"
+                ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-IO.
+        01 GRP-REC.
+           05 G-A PIC X(5).
+           05 G-B PIC X(5).
+        01 NUM-REC PIC 9(5).
+        WORKING-STORAGE SECTION.
+        01 WS-IN PIC X(10) VALUE "hello".
+        PROCEDURE DIVISION.
+            OPEN I-O F-IO.
+            WRITE GRP-REC FROM FUNCTION UPPER-CASE(WS-IN).
+            WRITE GRP-REC FROM FUNCTION LENGTH("ABCDE").
+            REWRITE GRP-REC FROM FUNCTION TRIM(WS-IN).
+            WRITE NUM-REC FROM FUNCTION NUMVAL("123").
+            CLOSE F-IO.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    PreprocessedSource okPre =
+        SourcePreprocessor.preprocess("write-ok.cbl", okSrc, SourceFormat.FREE, okBag);
+    Program okAst = Parser.parse(Lexer.tokenize(okPre, okBag), okBag);
+    AnalyzedProgram okAnalyzed = SemanticAnalyzer.analyze(okAst, okBag);
+    assertFalse(okBag.hasErrors(), () -> okBag.all().toString());
+    long wsInRefs =
+        okAnalyzed.resolvedRefs().values().stream()
+            .filter(r ->
+                r instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+                    && "WS-IN".equals(item.cobolName()))
+            .count();
+    assertEquals(2, wsInRefs, "Nested WS-IN refs inside WRITE/REWRITE FROM FUNCTION must resolve");
+
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WRITE-FROM-BAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String".
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-IO ASSIGN TO "io.dat"
+                ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-IO.
+        01 GRP-REC.
+           05 G-A PIC X(8).
+        01 ALPHA-REC PIC A(8).
+        01 NUM-REC PIC 9(5).
+        WORKING-STORAGE SECTION.
+        01 WS-IN PIC X(8) VALUE "abc".
+        01 WS-OBJ USAGE OBJECT REFERENCE JSTR.
+        01 WS-UIX USAGE INDEX.
+        01 WS-TBL.
+           05 TBL-ROW PIC X(4) OCCURS 3 TIMES INDEXED BY TBL-IX.
+        PROCEDURE DIVISION.
+            OPEN I-O F-IO.
+            WRITE GRP-REC FROM NULL.
+            WRITE GRP-REC FROM WS-OBJ.
+            WRITE GRP-REC FROM WS-UIX.
+            WRITE GRP-REC FROM TBL-IX.
+            WRITE GRP-REC FROM FUNCTION NUMVAL("1.5").
+            REWRITE GRP-REC FROM NULL.
+            REWRITE GRP-REC FROM WS-OBJ.
+            REWRITE ALPHA-REC FROM FUNCTION LENGTH("A").
+            WRITE NUM-REC FROM FUNCTION UPPER-CASE(WS-IN).
+            WRITE NUM-REC FROM WS-IN(1:2).
+            CLOSE F-IO.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    PreprocessedSource badPre =
+        SourcePreprocessor.preprocess("write-bad.cbl", badSrc, SourceFormat.FREE, badBag);
+    Program badAst = Parser.parse(Lexer.tokenize(badPre, badBag), badBag);
+    SemanticAnalyzer.analyze(badAst, badBag);
+    assertEquals(10, badBag.errors().size(), () -> badBag.all().toString());
+  }
+
+  @Test
+  void validatesStringUnstringInspectIntrinsicFunctionsAndClassConditions() {
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STR-CLASS-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-STR PIC X(12) VALUE "12345".
+        01 WS-OUT PIC X(20).
+        01 WS-ALPHA PIC A(8) VALUE "ABCDEFGH".
+        01 WS-INT PIC 9(4) VALUE 42.
+        01 WS-F1 USAGE COMP-1.
+        01 WS-F2 USAGE COMP-2.
+        01 WS-UIX USAGE INDEX.
+        01 WS-ED PIC $$$9.99.
+        PROCEDURE DIVISION.
+            STRING WS-INT DELIMITED BY SIZE
+                   "X" DELIMITED BY SPACE
+                   ZERO DELIMITED BY SIZE
+                INTO WS-OUT
+            END-STRING.
+            UNSTRING WS-STR DELIMITED BY ALL "," OR ZERO
+                INTO WS-OUT
+            END-UNSTRING.
+            INSPECT WS-STR TALLYING WS-INT FOR ALL ZERO
+                REPLACING LEADING SPACES BY ZEROS.
+            INSPECT WS-STR CONVERTING FUNCTION TRIM("AB ") TO ALL "XY"
+                BEFORE INITIAL SPACE.
+            COMPUTE WS-INT = FUNCTION LENGTH(WS-F1)
+                + FUNCTION LENGTH(WS-F2)
+                + FUNCTION LENGTH(WS-UIX)
+                + FUNCTION LENGTH("HI")
+                + FUNCTION LENGTH(FUNCTION TRIM(WS-STR)).
+            IF WS-STR IS NUMERIC
+                AND WS-INT IS NUMERIC
+                AND WS-ED IS NUMERIC
+                AND WS-ALPHA IS ALPHABETIC
+                AND WS-STR(1:2) IS ALPHABETIC-UPPER
+                AND FUNCTION TRIM(WS-STR) IS NUMERIC
+                CONTINUE
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    PreprocessedSource okPre =
+        SourcePreprocessor.preprocess("str-ok.cbl", okSrc, SourceFormat.FREE, okBag);
+    SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(okPre, okBag), okBag), okBag);
+    assertFalse(okBag.hasErrors(), () -> okBag.all().toString());
+
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STR-CLASS-BAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-STR PIC X(10) VALUE "ABC".
+        01 WS-OUT PIC X(10).
+        01 WS-ALPHA PIC A(8) VALUE "ABCD".
+        01 WS-INT PIC 9(4) VALUE 1.
+        01 WS-DEC PIC 9(4)V99 VALUE 1.25.
+        01 WS-F1 USAGE COMP-1.
+        01 WS-UIX USAGE INDEX.
+        01 WS-OBJ USAGE OBJECT REFERENCE JSTR.
+        01 WS-TBL.
+           05 TBL-ROW PIC X(4) OCCURS 3 TIMES INDEXED BY TBL-IX.
+        PROCEDURE DIVISION.
+            STRING WS-OBJ DELIMITED BY SIZE INTO WS-OUT END-STRING.
+            STRING WS-UIX DELIMITED BY SIZE INTO WS-OUT END-STRING.
+            STRING TBL-IX DELIMITED BY SIZE INTO WS-OUT END-STRING.
+            STRING WS-F1 DELIMITED BY SIZE INTO WS-OUT END-STRING.
+            STRING WS-DEC DELIMITED BY SIZE INTO WS-OUT END-STRING.
+            STRING FUNCTION LENGTH("A") DELIMITED BY SIZE INTO WS-OUT END-STRING.
+            STRING WS-STR DELIMITED BY WS-OBJ INTO WS-OUT END-STRING.
+            STRING WS-STR DELIMITED BY FUNCTION INTEGER(1) INTO WS-OUT END-STRING.
+            UNSTRING WS-STR DELIMITED BY WS-OBJ INTO WS-OUT END-UNSTRING.
+            UNSTRING WS-STR DELIMITED BY TBL-IX INTO WS-OUT END-UNSTRING.
+            UNSTRING WS-STR DELIMITED BY FUNCTION LENGTH("A") INTO WS-OUT END-UNSTRING.
+            INSPECT WS-STR TALLYING WS-INT FOR ALL FUNCTION LENGTH("A").
+            INSPECT WS-STR REPLACING ALL WS-OBJ BY "A".
+            INSPECT WS-STR CONVERTING WS-F1 TO "A".
+            INSPECT WS-STR TALLYING WS-INT FOR CHARACTERS BEFORE INITIAL TBL-IX.
+            MOVE FUNCTION TRIM(WS-INT) TO WS-OUT.
+            MOVE FUNCTION UPPER-CASE(WS-F1) TO WS-OUT.
+            MOVE FUNCTION LOWER-CASE(WS-UIX) TO WS-OUT.
+            MOVE FUNCTION REVERSE(123) TO WS-OUT.
+            COMPUTE WS-INT = FUNCTION NUMVAL(123).
+            COMPUTE WS-INT = FUNCTION NUMVAL-C(WS-STR 123).
+            COMPUTE WS-INT = FUNCTION LENGTH(1 + 2).
+            COMPUTE WS-INT = FUNCTION LENGTH(TBL-IX).
+            COMPUTE WS-INT = FUNCTION LENGTH(123).
+            COMPUTE WS-INT = FUNCTION LENGTH(FUNCTION LENGTH("A")).
+            IF WS-OBJ IS NUMERIC CONTINUE END-IF.
+            IF NULL IS NUMERIC CONTINUE END-IF.
+            IF WS-F1 IS NUMERIC CONTINUE END-IF.
+            IF WS-ALPHA IS NUMERIC CONTINUE END-IF.
+            IF WS-UIX IS NUMERIC CONTINUE END-IF.
+            IF TBL-IX IS ALPHABETIC CONTINUE END-IF.
+            IF WS-OBJ IS ALPHABETIC CONTINUE END-IF.
+            IF 123 IS NUMERIC CONTINUE END-IF.
+            IF FUNCTION LENGTH("A") IS NUMERIC CONTINUE END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    PreprocessedSource badPre =
+        SourcePreprocessor.preprocess("str-bad.cbl", badSrc, SourceFormat.FREE, badBag);
+    SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(badPre, badBag), badBag), badBag);
+    assertEquals(34, badBag.errors().size(), () -> badBag.all().toString());
+  }
+
+  @Test
+  void validatesInitializeReplacingAlphabeticAndSetIndexFunctions() {
+    String ws =
+        fixedLines(
+            areaA("01 WS-GRP."),
+            areaB("05 G-ALPHA PIC A(6)."),
+            areaB("05 G-NUM PIC 9(4)."),
+            areaA("01 WS-ED PIC $$$9.99."),
+            areaA("01 WS-BWZ PIC 9(4) BLANK WHEN ZERO."),
+            areaA("01 WS-UIX USAGE INDEX."),
+            areaA("01 WS-TBL."),
+            areaB("05 TBL-ROW PIC X(4) OCCURS 5 TIMES INDEXED BY TBL-IX."));
+    String okProc =
+        fixedLines(
+            areaB("INITIALIZE WS-GRP REPLACING ALPHABETIC BY ALL \"AB\"."),
+            areaB("SET TBL-IX TO FUNCTION LENGTH(\"ABCD\")."),
+            areaB("SET TBL-IX UP BY FUNCTION INTEGER(2.8)."),
+            areaB("SET WS-UIX TO FUNCTION MAX(1 3)."),
+            areaB("SET TBL-IX DOWN BY FUNCTION MOD(5 2)."),
+            areaB("STOP RUN."));
+    DiagnosticBag okBag = new DiagnosticBag();
+    analyzeWithWs("INIT-SET-OK", ws, okProc, okBag);
+    assertFalse(okBag.hasErrors(), () -> okBag.all().toString());
+
+    String badProc =
+        fixedLines(
+            areaB("INITIALIZE WS-GRP REPLACING ALPHABETIC BY WS-ED."),
+            areaB("INITIALIZE WS-GRP REPLACING ALPHABETIC BY WS-BWZ."),
+            areaB("INITIALIZE WS-GRP REPLACING ALPHABETIC BY ALL \"A1\"."),
+            areaB("SET TBL-IX TO FUNCTION NUMVAL(\"1.5\")."),
+            areaB("SET TBL-IX TO FUNCTION NUMVAL-C(\"$1.5\")."),
+            areaB("SET TBL-IX UP BY FUNCTION MOD(5.5 2)."),
+            areaB("SET WS-UIX TO FUNCTION MAX(1.5 2)."),
+            areaB("STOP RUN."));
+    DiagnosticBag badBag = new DiagnosticBag();
+    analyzeWithWs("INIT-SET-BAD", ws, badProc, badBag);
+    assertEquals(7, badBag.errors().size(), () -> badBag.all().toString());
+  }
+
+  @Test
+  void classifiesFunctionIntegerOverloadByLongRangeArgument(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path cpDir) throws java.io.IOException {
+    java.nio.file.Path pkgDir = cpDir.resolve("p");
+    java.nio.file.Files.createDirectories(pkgDir);
+    java.nio.file.Path apiSrc = pkgDir.resolve("IntPick.java");
+    java.nio.file.Files.writeString(
+        apiSrc,
+        """
+        package p;
+        import java.math.BigDecimal;
+        public class IntPick {
+          public static int pick(long v) { return 1; }
+          public static int pick(BigDecimal v) { return 2; }
+        }
+        """,
+        java.nio.charset.StandardCharsets.UTF_8);
+    int rc =
+        javax.tools.ToolProvider.getSystemJavaCompiler()
+            .run(null, null, null, "-d", cpDir.toString(), apiSrc.toString());
+    assertEquals(0, rc);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INT-RANGE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS IPICK IS "p.IntPick".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-BIG-POS PIC 9(25)V99 VALUE 0.
+        01 WS-BIG-NEG PIC S9(20)V9 VALUE 0.
+        01 WS-PSCALED PIC 9(16)PPP VALUE 0.
+        01 WS-F1 USAGE COMP-1.
+        01 WS-DEC PIC S9(9)V99 VALUE 1.25.
+        01 WS-DEC18 PIC S9(18)V99 VALUE 1.25.
+        01 WS-RES PIC S9(9) VALUE 0.
+        PROCEDURE DIVISION.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(WS-BIG-POS) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(WS-BIG-NEG) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(WS-PSCALED) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(99999999999999999999.5)
+                RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(WS-F1) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(1.9) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(-1.2) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(WS-DEC) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(WS-DEC18) RETURNING WS-RES.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("int-range.cbl", cobol, SourceFormat.FREE, bag);
+    Program ast = Parser.parse(Lexer.tokenize(pre, bag), bag);
+    AnalyzedProgram analyzed = SemanticAnalyzer.analyze(ast, bag, List.of(cpDir));
+    assertFalse(bag.hasErrors(), () -> bag.all().toString());
+
+    List<String> selectedTypes =
+        ast.statements().stream()
+            .filter(dev.cblang.ast.InvokeStmt.class::isInstance)
+            .map(s ->
+                analyzed
+                    .resolvedInvokes()
+                    .get((dev.cblang.ast.InvokeStmt) s)
+                    .args()
+                    .getFirst()
+                    .targetJavaTypeName())
+            .toList();
+    assertEquals(
+        List.of(
+            "java.math.BigDecimal",
+            "java.math.BigDecimal",
+            "java.math.BigDecimal",
+            "java.math.BigDecimal",
+            "java.math.BigDecimal",
+            "long",
+            "long",
+            "long",
+            "long"),
+        selectedTypes);
+  }
+
+  @Test
+  void guardsRepositoryProgramIdShadowingAndInvokeBridgeAndVarargs(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path cpDir) throws java.io.IOException {
+    java.nio.file.Path libDir = cpDir.resolve("com/acme/lib");
+    java.nio.file.Path capDir = cpDir.resolve("Acme/lib");
+    java.nio.file.Path facDir = cpDir.resolve("com/other/fac");
+    java.nio.file.Files.createDirectories(libDir);
+    java.nio.file.Files.createDirectories(capDir);
+    java.nio.file.Files.createDirectories(facDir);
+
+    java.nio.file.Path pubItem = libDir.resolve("PubItem.java");
+    java.nio.file.Path privItem = libDir.resolve("PrivItem.java");
+    java.nio.file.Path baseMaker = libDir.resolve("BaseMaker.java");
+    java.nio.file.Path subMaker = libDir.resolve("SubMaker.java");
+    java.nio.file.Path guardApi = libDir.resolve("GuardApi.java");
+    java.nio.file.Path capLeak = libDir.resolve("CapLeak.java");
+    java.nio.file.Path capHelper = capDir.resolve("CapHelper.java");
+    java.nio.file.Path outerFactory = facDir.resolve("OuterFactory.java");
+    java.nio.file.Path defaultBox = cpDir.resolve("DefaultPkgBox.java");
+
+    java.nio.file.Files.writeString(
+        pubItem,
+        "package com.acme.lib; public class PubItem { public String label() { return \"OK\"; } }\n",
+        java.nio.charset.StandardCharsets.UTF_8);
+    java.nio.file.Files.writeString(
+        privItem,
+        "package com.acme.lib; class PrivItem extends PubItem {}\n",
+        java.nio.charset.StandardCharsets.UTF_8);
+    java.nio.file.Files.writeString(
+        baseMaker,
+        """
+        package com.acme.lib;
+        public class BaseMaker {
+          public PubItem make() { return new PubItem(); }
+          public PubItem makeVar(String... xs) { return new PubItem(); }
+        }
+        """,
+        java.nio.charset.StandardCharsets.UTF_8);
+    java.nio.file.Files.writeString(
+        subMaker,
+        """
+        package com.acme.lib;
+        public class SubMaker extends BaseMaker {
+          @Override public PrivItem make() { return new PrivItem(); }
+          @Override public PrivItem makeVar(String... xs) { return new PrivItem(); }
+        }
+        """,
+        java.nio.charset.StandardCharsets.UTF_8);
+    java.nio.file.Files.writeString(
+        guardApi,
+        """
+        package com.acme.lib;
+        public class GuardApi {
+          public interface PubIface {}
+          public static class PubSub extends PrivItem implements PubIface {
+            public PubSub() {}
+          }
+          public static class CtorSubVar {
+            public CtorSubVar(PrivItem... xs) {}
+            public CtorSubVar(Object... xs) {}
+          }
+          public static class Nested {
+            public static String ping() { return "ok"; }
+          }
+          public static int varCall(PrivItem... xs) { return xs.length; }
+          public static int pickVar(PrivItem... xs) { return 1; }
+          public static int pickVar(String... xs) { return 2; }
+          public static int pickObj(PrivItem... xs) { return 3; }
+          public static int pickObj(Object... xs) { return 4; }
+          public static int subVar(PrivItem... xs) { return 5; }
+          public static int subVar(Object... xs) { return 6; }
+          public static int subVarIface(PrivItem... xs) { return 7; }
+          public static int subVarIface(PubIface... xs) { return 8; }
+          public static int subVarFixed(PubSub a, PrivItem... xs) { return 9; }
+          public static int subVarFixed(Object... xs) { return 10; }
+          public static int scoreTrap(CharSequence a, PrivItem... xs) { return 11; }
+          public static int scoreTrap(String a, String... xs) { return 12; }
+          public static int scoreTrapPub(CharSequence a, Integer... xs) { return 13; }
+          public static int scoreTrapPub(String a, String... xs) { return 14; }
+          public static int rev(CharSequence a, String... xs) { return 15; }
+          public static int rev(String a, Object... xs) { return 16; }
+          public static int clearWinner(CharSequence a, Object... xs) { return 17; }
+          public static int clearWinner(String a, String... xs) { return 18; }
+        }
+        """,
+        java.nio.charset.StandardCharsets.UTF_8);
+    java.nio.file.Files.writeString(
+        capHelper,
+        "package Acme.lib; public class CapHelper { public static String ping() { return \"ok\"; } }\n",
+        java.nio.charset.StandardCharsets.UTF_8);
+    java.nio.file.Files.writeString(
+        capLeak,
+        """
+        package com.acme.lib;
+        public class CapLeak {
+          public static Acme.lib.CapHelper make() { return new Acme.lib.CapHelper(); }
+          public static Acme.lib.CapHelper[] makeArr() { return new Acme.lib.CapHelper[0]; }
+          public static String take(Acme.lib.CapHelper h) { return h == null ? "NULL" : "OK"; }
+          public static String takeVar(Acme.lib.CapHelper... hs) { return "VAR"; }
+        }
+        """,
+        java.nio.charset.StandardCharsets.UTF_8);
+    java.nio.file.Files.writeString(
+        outerFactory,
+        """
+        package com.other.fac;
+        public class OuterFactory {
+          public static com.acme.lib.GuardApi.Nested makeNested() {
+            return new com.acme.lib.GuardApi.Nested();
+          }
+          public static String takeNested(com.acme.lib.GuardApi.Nested n) {
+            return n == null ? "NULL" : "OK";
+          }
+        }
+        """,
+        java.nio.charset.StandardCharsets.UTF_8);
+    java.nio.file.Files.writeString(
+        defaultBox,
+        "public class DefaultPkgBox { public static String ping() { return \"ok\"; } }\n",
+        java.nio.charset.StandardCharsets.UTF_8);
+
+    int rc =
+        javax.tools.ToolProvider.getSystemJavaCompiler()
+            .run(
+                null,
+                null,
+                null,
+                "-d",
+                cpDir.toString(),
+                pubItem.toString(),
+                privItem.toString(),
+                baseMaker.toString(),
+                subMaker.toString(),
+                guardApi.toString(),
+                capHelper.toString(),
+                capLeak.toString(),
+                outerFactory.toString(),
+                defaultBox.toString());
+    assertEquals(0, rc);
+
+    // 1. Positive: bridge return (fixed and varargs 0/2-arg) resolves to PubItem, clearWinner
+    // resolves cleanly, and same simple name in different package works
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GUARD-API.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS PUBITEM IS "com.acme.lib.PubItem"
+            CLASS SUBMAKER IS "com.acme.lib.SubMaker"
+            CLASS GUARD IS "com.acme.lib.GuardApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-MAKER USAGE OBJECT REFERENCE SUBMAKER.
+        01 WS-PUB USAGE OBJECT REFERENCE PUBITEM.
+        01 WS-OUT PIC X(10).
+        01 WS-RES PIC S9(9).
+        PROCEDURE DIVISION.
+            INVOKE SUBMAKER "NEW" RETURNING WS-MAKER.
+            INVOKE WS-MAKER "make" RETURNING WS-PUB.
+            INVOKE WS-MAKER "makeVar" RETURNING WS-PUB.
+            INVOKE WS-MAKER "makeVar" USING "a" "b" RETURNING WS-PUB.
+            INVOKE WS-PUB "label" RETURNING WS-OUT.
+            INVOKE GUARD "clearWinner" USING "hi" RETURNING WS-RES.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program okAst =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("ok.cbl", okSrc, SourceFormat.FREE, okBag), okBag),
+            okBag);
+    AnalyzedProgram okAnalyzed =
+        SemanticAnalyzer.analyze(okAst, okBag, List.of(cpDir), "com.other");
+    assertFalse(okBag.hasErrors(), () -> okBag.all().toString());
+    assertEquals(
+        2,
+        okAnalyzed.resolvedInvokes().values().stream()
+            .filter(inv ->
+                "makeVar".equals(inv.methodName())
+                    && inv.varArgs()
+                    && "com.acme.lib.PubItem".equals(inv.returnJavaTypeName()))
+            .count());
+
+    // 2. Negative: 0-arg call to inaccessible varargs component
+    String varBad =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VAR-BAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS GUARD IS "com.acme.lib.GuardApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RES PIC S9(9).
+        PROCEDURE DIVISION.
+            INVOKE GUARD "varCall" RETURNING WS-RES.
+            STOP RUN.
+        """;
+    DiagnosticBag varBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("var.cbl", varBad, SourceFormat.FREE, varBag),
+                varBag),
+            varBag),
+        varBag,
+        List.of(cpDir));
+    assertTrue(varBag.hasErrors(), () -> varBag.all().toString());
+
+    // 3. Negative: named-package exact FQCN collision
+    String fqcnBad =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GUARD-API.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS GUARD IS "com.acme.lib.GuardApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-G USAGE OBJECT REFERENCE GUARD.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag fqcnBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("fqcn.cbl", fqcnBad, SourceFormat.FREE, fqcnBag),
+                fqcnBag),
+            fqcnBag),
+        fqcnBag,
+        List.of(cpDir),
+        "com.acme.lib");
+    assertEquals(1, fqcnBag.errors().size(), () -> fqcnBag.all().toString());
+
+    // 4. Negative: nested enclosing-class FQCN collision
+    String nestedBad =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GUARD-API.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS NEST IS "com.acme.lib.GuardApi.Nested".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag nestedBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("nest.cbl", nestedBad, SourceFormat.FREE, nestedBag),
+                nestedBag),
+            nestedBag),
+        nestedBag,
+        List.of(cpDir),
+        "com.acme.lib");
+    assertEquals(1, nestedBag.errors().size(), () -> nestedBag.all().toString());
+
+    // 5. Negative: unnamed-package exact FQCN collision
+    String unnamedBad =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DEFAULT-PKG-BOX.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS BOX IS "DefaultPkgBox".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag unnamedBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "unnamed.cbl", unnamedBad, SourceFormat.FREE, unnamedBag),
+                unnamedBag),
+            unnamedBag),
+        unnamedBag,
+        List.of(cpDir));
+    assertEquals(1, unnamedBag.errors().size(), () -> unnamedBag.all().toString());
+
+    // 6. Negative: capitalized package-prefix shadowing in both unnamed and named target packages
+    String capBad =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ACME.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS CAP IS "Acme.lib.CapHelper".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    for (String targetPkg : List.of("", "com.other")) {
+      DiagnosticBag capBag = new DiagnosticBag();
+      SemanticAnalyzer.analyze(
+          Parser.parse(
+              Lexer.tokenize(
+                  SourcePreprocessor.preprocess("cap.cbl", capBad, SourceFormat.FREE, capBag),
+                  capBag),
+              capBag),
+          capBag,
+          List.of(cpDir),
+          targetPkg);
+      assertEquals(1, capBag.errors().size(), () -> targetPkg + ": " + capBag.all());
+    }
+
+    // 7. Negative: competing varargs overloads (0-arg, 1+ arg inaccessible supertype, and Phase 2
+    // JLS §15.12.2.5 specificity traps) fail semantic analysis
+    String varCompBad =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VAR-COMP-BAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS GUARD IS "com.acme.lib.GuardApi"
+            CLASS PUBSUB IS "com.acme.lib.GuardApi.PubSub"
+            CLASS CTORSUB IS "com.acme.lib.GuardApi.CtorSubVar".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-SUB USAGE OBJECT REFERENCE PUBSUB.
+        01 WS-CTOR USAGE OBJECT REFERENCE CTORSUB.
+        01 WS-RES PIC S9(9).
+        PROCEDURE DIVISION.
+            INVOKE PUBSUB "NEW" RETURNING WS-SUB.
+            INVOKE GUARD "pickVar" RETURNING WS-RES.
+            INVOKE GUARD "pickObj" RETURNING WS-RES.
+            INVOKE GUARD "subVar" USING WS-SUB RETURNING WS-RES.
+            INVOKE GUARD "subVarIface" USING WS-SUB RETURNING WS-RES.
+            INVOKE GUARD "subVarFixed" USING WS-SUB WS-SUB RETURNING WS-RES.
+            INVOKE CTORSUB "NEW" USING WS-SUB RETURNING WS-CTOR.
+            INVOKE GUARD "scoreTrap" USING "hi" RETURNING WS-RES.
+            INVOKE GUARD "scoreTrapPub" USING "hi" RETURNING WS-RES.
+            INVOKE GUARD "rev" USING "hi" RETURNING WS-RES.
+            STOP RUN.
+        """;
+    DiagnosticBag varCompBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "var-comp.cbl", varCompBad, SourceFormat.FREE, varCompBag),
+                varCompBag),
+            varCompBag),
+        varCompBag,
+        List.of(cpDir));
+    assertEquals(9, varCompBag.errors().size(), () -> varCompBag.all().toString());
+    assertTrue(
+        hasErrorContaining(varCompBag, "Ambiguous INVOKE"), () -> varCompBag.all().toString());
+    assertTrue(
+        hasErrorContaining(varCompBag, "not publicly accessible"),
+        () -> varCompBag.all().toString());
+
+    // 8. Negative: indirect capitalized package-prefix shadowing via INVOKE RETURNING & USING NULL
+    String indirectCapBad =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ACME.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS LEAK IS "com.acme.lib.CapLeak".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ USAGE OBJECT REFERENCE.
+        01 WS-RES PIC X(10).
+        PROCEDURE DIVISION.
+            INVOKE LEAK "make" RETURNING WS-OBJ.
+            INVOKE LEAK "makeArr" RETURNING WS-OBJ.
+            INVOKE LEAK "take" USING NULL RETURNING WS-RES.
+            INVOKE LEAK "takeVar" USING NULL RETURNING WS-RES.
+            STOP RUN.
+        """;
+    DiagnosticBag indirectCapBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "indirect-cap.cbl", indirectCapBad, SourceFormat.FREE, indirectCapBag),
+                indirectCapBag),
+            indirectCapBag),
+        indirectCapBag,
+        List.of(cpDir),
+        "com.other");
+    assertEquals(4, indirectCapBag.errors().size(), () -> indirectCapBag.all().toString());
+    assertTrue(
+        hasErrorContaining(indirectCapBag, "package prefix 'Acme' is shadowed"),
+        () -> indirectCapBag.all().toString());
+
+    // 9. Negative: indirect enclosing-class FQCN collision via INVOKE RETURNING & USING NULL
+    String indirectNestedBad =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GUARD-API.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS FAC IS "com.other.fac.OuterFactory".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ USAGE OBJECT REFERENCE.
+        01 WS-RES PIC X(10).
+        PROCEDURE DIVISION.
+            INVOKE FAC "makeNested" RETURNING WS-OBJ.
+            INVOKE FAC "takeNested" USING NULL RETURNING WS-RES.
+            STOP RUN.
+        """;
+    DiagnosticBag indirectNestedBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "indirect-nested.cbl", indirectNestedBad, SourceFormat.FREE, indirectNestedBag),
+                indirectNestedBag),
+            indirectNestedBag),
+        indirectNestedBag,
+        List.of(cpDir),
+        "com.acme.lib");
+    assertEquals(2, indirectNestedBag.errors().size(), () -> indirectNestedBag.all().toString());
+    assertTrue(
+        hasErrorContaining(
+            indirectNestedBag, "collides with generated program class 'com.acme.lib.GuardApi'"),
+        () -> indirectNestedBag.all().toString());
+
+    // 10. Positive: calling CapLeak.make() WITHOUT RETURNING emits no shadowed type name
+    String indirectNoRetOk =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ACME.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS LEAK IS "com.acme.lib.CapLeak".
+        PROCEDURE DIVISION.
+            INVOKE LEAK "make".
+            STOP RUN.
+        """;
+    DiagnosticBag indirectNoRetBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "indirect-noret.cbl", indirectNoRetOk, SourceFormat.FREE, indirectNoRetBag),
+                indirectNoRetBag),
+            indirectNoRetBag),
+        indirectNoRetBag,
+        List.of(cpDir),
+        "com.other");
+    assertFalse(indirectNoRetBag.hasErrors(), () -> indirectNoRetBag.all().toString());
+  }
+
+  @Test
+  void validatesFigurativeToFigurativeComparisonMatrix() {
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FIG-CMP-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 X1 PIC X(4) VALUE "0000".
+        01 A1 PIC A(4) VALUE "AAAA".
+        PROCEDURE DIVISION.
+            IF ZEROS = ALL "00" AND ZEROS = ALL "01" AND ALL "00" = ZEROS
+                CONTINUE
+            END-IF.
+            IF ZEROS = QUOTES AND QUOTES = ZEROS
+                AND ZEROS < HIGH-VALUES AND HIGH-VALUES > ZEROS
+                AND LOW-VALUES < ZEROS AND ZEROS > LOW-VALUES
+                CONTINUE
+            END-IF.
+            IF SPACES = ALL "  " AND ALL "AB" = ALL "ABAB"
+                AND X1 = ALL "00" AND A1 = ALL "A"
+                CONTINUE
+            END-IF.
+            EVALUATE ZEROS
+                WHEN ALL "00"
+                    CONTINUE
+                WHEN ALL "0" THRU ALL "9"
+                    CONTINUE
+                WHEN ZERO THRU ALL "9"
+                    CONTINUE
+                WHEN "0" THRU ALL "9"
+                    CONTINUE
+            END-EVALUATE.
+            EVALUATE ALL "00"
+                WHEN ZEROS
+                    CONTINUE
+                WHEN LOW-VALUES THRU HIGH-VALUES
+                    CONTINUE
+                WHEN ZEROS THRU "99"
+                    CONTINUE
+            END-EVALUATE.
+            EVALUATE SPACES
+                WHEN ALL " " THRU ALL "Z"
+                    CONTINUE
+            END-EVALUATE.
+            EVALUATE X1
+                WHEN ZEROS THRU ALL "9"
+                    CONTINUE
+            END-EVALUATE.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("fig-cmp-ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FIG-CMP-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 N1 PIC 9(4) VALUE 0.
+        PROCEDURE DIVISION.
+            IF SPACE = ZERO CONTINUE END-IF.
+            IF ZERO = SPACE CONTINUE END-IF.
+            IF N1 = ALL "00" CONTINUE END-IF.
+            IF N1 = QUOTES CONTINUE END-IF.
+            IF N1 = HIGH-VALUES CONTINUE END-IF.
+            IF N1 = LOW-VALUES CONTINUE END-IF.
+            IF +ZERO = ALL "00" CONTINUE END-IF.
+            IF NULL = ZERO CONTINUE END-IF.
+            IF NULL = ALL "00" CONTINUE END-IF.
+            IF NULL = SPACE CONTINUE END-IF.
+            EVALUATE ZEROS
+                WHEN SPACES CONTINUE
+            END-EVALUATE.
+            EVALUATE SPACES
+                WHEN ZEROS CONTINUE
+            END-EVALUATE.
+            EVALUATE NULL
+                WHEN ZEROS CONTINUE
+            END-EVALUATE.
+            EVALUATE ZEROS
+                WHEN NULL CONTINUE
+            END-EVALUATE.
+            EVALUATE ZEROS
+                WHEN ALL "0" THRU NULL CONTINUE
+            END-EVALUATE.
+            EVALUATE ZEROS
+                WHEN 0 THRU ALL "9" CONTINUE
+            END-EVALUATE.
+            EVALUATE N1
+                WHEN ALL "0" CONTINUE
+            END-EVALUATE.
+            DISPLAY FUNCTION MAX(ZERO, ALL "0").
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("fig-cmp-bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    assertEquals(18, badBag.errors().size(), () -> "Errors: " + badBag.errors());
+    assertTrue(hasErrorContaining(badBag, "cannot compare SPACE with ZERO"));
+    assertTrue(hasErrorContaining(badBag, "cannot compare ZERO with SPACE"));
+    assertEquals(
+        5,
+        badBag.errors().stream()
+            .filter(
+                d -> d.message().contains("cannot compare numeric with alphanumeric figurative"))
+            .count(),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(hasErrorContaining(badBag, "cannot compare NULL with ZERO"));
+    assertTrue(hasErrorContaining(badBag, "cannot compare NULL with alphanumeric figurative"));
+    assertTrue(hasErrorContaining(badBag, "cannot compare NULL with SPACE"));
+    assertEquals(
+        3,
+        badBag.errors().stream()
+            .filter(d -> d.message().contains("Incompatible types in EVALUATE WHEN comparison"))
+            .count(),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            badBag, "OBJECT REFERENCE or NULL cannot be used as an EVALUATE subject"));
+    assertTrue(
+        hasErrorContaining(badBag, "OBJECT REFERENCE or NULL cannot be used in EVALUATE WHEN"));
+    assertTrue(
+        hasErrorContaining(
+            badBag, "OBJECT REFERENCE or NULL cannot be used in EVALUATE WHEN THRU"));
+    assertTrue(hasErrorContaining(badBag, "Incompatible types in EVALUATE WHEN THRU range"));
+    assertTrue(
+        hasErrorContaining(
+            badBag, "FUNCTION MAX arguments must be either all numeric or all alphanumeric"));
+  }
 }

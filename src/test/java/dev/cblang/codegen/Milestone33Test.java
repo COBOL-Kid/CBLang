@@ -863,4 +863,340 @@ class Milestone33Test {
         src.indexOf("CblCodec.getAlpha(", src.indexOf("CblCodec.getAlpha(", idx) + 1);
     assertEquals(-1, secondGetAlpha, () -> "Expected single parent read in:\n" + src);
   }
+
+  @Test
+  void level88JustifiedRightAlphaEditedAndFigurativeComparisons() throws Exception {
+    String cobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M42-L88-FIG.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-JR        PIC X(5) JUSTIFIED RIGHT VALUE SPACES.
+           88 JR-HI     VALUE "HI".
+           88 JR-RANGE  VALUE "A" THRU "Z".
+           88 JR-LONG   VALUE "ABCDEFG".
+           88 JR-SP     VALUE SPACES.
+           88 JR-STAR   VALUE ALL "*".
+        01 WS-GRP.
+           05 WS-G-JR   PIC X(4) JUSTIFIED RIGHT VALUE "OK".
+              88 G-JR-OK VALUE "OK".
+           05 WS-G-AE   PIC XX/XX OCCURS 2 TIMES.
+              88 G-AE-VAL VALUE "XY/ZW".
+        01 WS-AE        PIC XX/XX VALUE SPACES.
+           88 AE-OK     VALUE "AB/CD".
+           88 AE-SHORT  VALUE "AB".
+           88 AE-BLANK  VALUE SPACES.
+           88 AE-ZERO   VALUE ZEROS.
+           88 AE-DASH   VALUE ALL "-".
+        PROCEDURE DIVISION.
+            SET JR-HI TO TRUE.
+            IF JR-HI DISPLAY "JR-HI-OK" END-IF.
+            MOVE "M" TO WS-JR.
+            IF JR-RANGE DISPLAY "JR-RNG-OK" END-IF.
+            SET JR-LONG TO TRUE.
+            IF JR-LONG DISPLAY "JR-LONG=[" WS-JR "]" END-IF.
+            SET JR-SP TO TRUE.
+            IF JR-SP DISPLAY "JR-SP-OK" END-IF.
+            SET JR-STAR TO TRUE.
+            IF JR-STAR DISPLAY "JR-STAR=[" WS-JR "]" END-IF.
+            IF G-JR-OK DISPLAY "G-JR-OK" END-IF.
+
+            SET AE-OK TO TRUE.
+            IF AE-OK DISPLAY "AE1=[" WS-AE "]" END-IF.
+            SET AE-SHORT TO TRUE.
+            IF AE-SHORT DISPLAY "AE2=[" WS-AE "]" END-IF.
+            SET AE-BLANK TO TRUE.
+            IF AE-BLANK DISPLAY "AE3=[" WS-AE "]" END-IF.
+            SET AE-ZERO TO TRUE.
+            IF AE-ZERO DISPLAY "AE4=[" WS-AE "]" END-IF.
+            SET AE-DASH TO TRUE.
+            IF AE-DASH DISPLAY "AE5=[" WS-AE "]" END-IF.
+            SET G-AE-VAL(2) TO TRUE.
+            IF G-AE-VAL(2) DISPLAY "GAE=[" WS-G-AE(2) "]" END-IF.
+            MOVE "ABCD" TO WS-AE.
+            DISPLAY "AEMV=[" WS-AE "]".
+
+            EVALUATE SPACES
+                WHEN ALL " A"
+                    DISPLAY "EV-SP-BAD"
+                WHEN ALL "  "
+                    DISPLAY "EV-SP-OK"
+            END-EVALUATE.
+            EVALUATE FUNCTION TRIM("   ")
+                WHEN ALL " A"
+                    DISPLAY "EV-TR-BAD"
+                WHEN SPACES
+                    DISPLAY "EV-TR-OK"
+            END-EVALUATE.
+            EVALUATE ALL "0"
+                WHEN ALL "00"
+                    DISPLAY "EV-Z-OK"
+            END-EVALUATE.
+            IF ALL "0" = ALL "00" DISPLAY "F1" END-IF.
+            IF SPACES = ALL "  " DISPLAY "F2" END-IF.
+            IF SPACES NOT = ALL " A" DISPLAY "F3" END-IF.
+            IF ALL "AB" = ALL "ABAB" DISPLAY "F4" END-IF.
+            IF ALL "AB" NOT = ALL "ABA" DISPLAY "F5" END-IF.
+            IF HIGH-VALUES > LOW-VALUES DISPLAY "F6" END-IF.
+            IF ALL "0" NOT = SPACES DISPLAY "F7" END-IF.
+            IF QUOTES = ALL '""' DISPLAY "F8" END-IF.
+            IF "" NOT = ALL " A" DISPLAY "F9" END-IF.
+            STOP RUN.
+        """;
+    RunResult res = compileAndRun(cobol);
+    assertEquals(
+        String.join(
+            "\n",
+            "JR-HI-OK",
+            "JR-RNG-OK",
+            "JR-LONG=[CDEFG]",
+            "JR-SP-OK",
+            "JR-STAR=[*****]",
+            "G-JR-OK",
+            "AE1=[AB/CD]",
+            "AE2=[AB   ]",
+            "AE3=[     ]",
+            "AE4=[00000]",
+            "AE5=[-----]",
+            "GAE=[XY/ZW]",
+            "AEMV=[AB/CD]",
+            "EV-SP-OK",
+            "EV-TR-OK",
+            "EV-Z-OK",
+            "F1",
+            "F2",
+            "F3",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            ""),
+        res.stdout());
+  }
+
+  @Test
+  void comp1FloatPrecisionAcrossConditionsEvaluateLevel88AndSearchAll() throws Exception {
+    String cobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M42-COMP1-PREC.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-F1        USAGE COMP-1 VALUE 0.1.
+        01 WS-F3        USAGE COMP-1 VALUE 0.3.
+        01 WS-FNZ       USAGE COMP-1 VALUE 0.
+        01 WS-D2        USAGE COMP-2 VALUE 0.1.
+        01 WS-DEC       PIC 9V9 VALUE 0.1.
+        01 WS-F88       USAGE COMP-1 VALUE 0.1.
+           88 F88-TENTH VALUE 0.1.
+           88 F88-RNG   VALUE 0.1 THRU 0.3.
+        01 WS-TBL.
+           05 WS-ROW OCCURS 3 TIMES
+                     ASCENDING KEY IS WS-K
+                     INDEXED BY K-IDX.
+              10 WS-K   USAGE COMP-1.
+              10 WS-V   PIC X(2).
+        PROCEDURE DIVISION.
+            COMPUTE WS-FNZ = -1 * WS-FNZ.
+            IF F88-TENTH DISPLAY "L88-EQ-OK" END-IF.
+            MOVE 0.3 TO WS-F88.
+            IF F88-RNG DISPLAY "L88-RNG-OK" END-IF.
+            IF WS-F1 = 0.1 AND 0.1 = WS-F1 AND WS-F1 = WS-DEC
+                DISPLAY "IF-EQ-OK"
+            END-IF.
+            IF WS-F1 + 0.2 = 0.3 DISPLAY "IF-ADD-OK" END-IF.
+            IF (WS-F1 - 0.1) IS ZERO DISPLAY "SIGN-OK" END-IF.
+            IF WS-F1 NOT = WS-D2 DISPLAY "IF-D2-OK" END-IF.
+            IF WS-FNZ = 0.0 DISPLAY "IF-NZ-OK" END-IF.
+
+            EVALUATE WS-F1
+                WHEN 0.1 DISPLAY "EV-F1-OK"
+                WHEN OTHER DISPLAY "EV-F1-BAD"
+            END-EVALUATE.
+            EVALUATE WS-F3
+                WHEN 0.1 THRU 0.3 DISPLAY "EV-RNG-OK"
+                WHEN OTHER DISPLAY "EV-RNG-BAD"
+            END-EVALUATE.
+            EVALUATE WS-F1
+                WHEN WS-D2 DISPLAY "EV-D2-BAD"
+                WHEN OTHER DISPLAY "EV-D2-OK"
+            END-EVALUATE.
+            EVALUATE 0.1
+                WHEN WS-F1 DISPLAY "EV-REV-OK"
+                WHEN OTHER DISPLAY "EV-REV-BAD"
+            END-EVALUATE.
+
+            MOVE 0.1 TO WS-K(1). MOVE "K1" TO WS-V(1).
+            MOVE 0.2 TO WS-K(2). MOVE "K2" TO WS-V(2).
+            MOVE 0.3 TO WS-K(3). MOVE "K3" TO WS-V(3).
+            SEARCH ALL WS-ROW
+                AT END DISPLAY "SA1-BAD"
+                WHEN WS-K(K-IDX) = 0.1 DISPLAY "SA1=" WS-V(K-IDX)
+            END-SEARCH.
+            SEARCH ALL WS-ROW
+                AT END DISPLAY "SA2-BAD"
+                WHEN WS-K(K-IDX) = 0.3 DISPLAY "SA2=" WS-V(K-IDX)
+            END-SEARCH.
+            SEARCH ALL WS-ROW
+                AT END DISPLAY "SA3-D2-OK"
+                WHEN WS-K(K-IDX) = WS-D2 DISPLAY "SA3-BAD"
+            END-SEARCH.
+            STOP RUN.
+        """;
+    RunResult res = compileAndRun(cobol);
+    assertEquals(
+        String.join(
+            "\n",
+            "L88-EQ-OK",
+            "L88-RNG-OK",
+            "IF-EQ-OK",
+            "IF-ADD-OK",
+            "SIGN-OK",
+            "IF-D2-OK",
+            "IF-NZ-OK",
+            "EV-F1-OK",
+            "EV-RNG-OK",
+            "EV-D2-OK",
+            "EV-REV-OK",
+            "SA1=K1",
+            "SA2=K3",
+            "SA3-D2-OK",
+            ""),
+        res.stdout());
+  }
+
+  @Test
+  void wideIntegerFunctionCountersVaryingAndClampedPointer() throws Exception {
+    String cobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M42-WIDE-CTR.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-BIG-POS   PIC S9(20)V99 VALUE 10000000000000000000.75.
+        01 WS-BIG-NEG   PIC S9(20)V99 VALUE -10000000000000000000.25.
+        01 WS-BIG-OUT   PIC S9(21) VALUE 0.
+        01 WS-D2        USAGE COMP-2 VALUE 0.
+        01 WS-FRAC-CNT  PIC 9(5)V99 VALUE 10.25.
+        01 WS-WIDE-CNT  PIC 9(20) VALUE 10000000000000000000.
+        01 WS-FLT-CNT   USAGE COMP-2 VALUE 1.5.
+        01 WS-UN-CNT    PIC 9(20) VALUE 10000000000000000000.
+        01 WS-SV-CNT    PIC 9(20) VALUE 10000000000000000000.
+        01 WS-INSP-STR  PIC X(6) VALUE "ABABAB".
+        01 WS-SRC       PIC X(8) VALUE "A,B,C   ".
+        01 WS-P1        PIC X(4) VALUE SPACES.
+        01 WS-P2        PIC X(4) VALUE SPACES.
+        01 WS-DST       PIC X(6) VALUE "KEEPME".
+        01 WS-PTR-POS   PIC 9(12) VALUE 4294967297.
+        01 WS-PTR-NEG   PIC S9(12) VALUE -4294967295.
+        01 WS-PTR-BIG   PIC 9(20) VALUE 18446744073709551617.
+        01 WS-PTR-MID   PIC 9(4) VALUE 1.
+        01 WS-OVF       PIC X(2) VALUE "NO".
+        01 WS-STBL.
+           05 WS-SROW OCCURS 3 TIMES INDEXED BY S-IDX PIC X(2).
+        PROCEDURE DIVISION.
+            COMPUTE WS-BIG-OUT = FUNCTION INTEGER(WS-BIG-POS).
+            DISPLAY "IPOS=" WS-BIG-OUT "|" FUNCTION INTEGER(WS-BIG-POS).
+            COMPUTE WS-BIG-OUT = FUNCTION INTEGER(WS-BIG-NEG).
+            DISPLAY "INEG=" WS-BIG-OUT "|" FUNCTION INTEGER(WS-BIG-NEG).
+            IF FUNCTION INTEGER(WS-BIG-POS) = 10000000000000000000
+                DISPLAY "IIF-OK"
+            END-IF.
+            EVALUATE FUNCTION INTEGER(WS-BIG-NEG)
+                WHEN -10000000000000000001 DISPLAY "IEV-OK"
+                WHEN OTHER DISPLAY "IEV-BAD"
+            END-EVALUATE.
+            COMPUTE WS-D2 = FUNCTION INTEGER(WS-BIG-POS).
+            IF WS-D2 > 0 DISPLAY "ID2-OK" END-IF.
+
+            INSPECT WS-INSP-STR TALLYING WS-FRAC-CNT FOR ALL "A".
+            INSPECT WS-INSP-STR TALLYING WS-WIDE-CNT FOR ALL "A".
+            INSPECT WS-INSP-STR TALLYING WS-FRAC-CNT FOR ALL "B"
+                                         WS-FLT-CNT FOR ALL "A".
+            DISPLAY "INSP=" WS-FRAC-CNT "|" WS-WIDE-CNT "|" WS-FLT-CNT.
+
+            UNSTRING WS-SRC DELIMITED BY ","
+                INTO WS-P1 WS-P2
+                TALLYING IN WS-UN-CNT.
+            DISPLAY "UNT=" WS-UN-CNT.
+
+            MOVE "AA" TO WS-SROW(1).
+            MOVE "BB" TO WS-SROW(2).
+            MOVE "CC" TO WS-SROW(3).
+            SET S-IDX TO 1.
+            SEARCH WS-SROW VARYING WS-SV-CNT
+                WHEN WS-SROW(S-IDX) = "CC" DISPLAY "SV=" WS-SV-CNT
+            END-SEARCH.
+
+            MOVE "NO" TO WS-OVF.
+            STRING "XY" DELIMITED BY SIZE INTO WS-DST WITH POINTER WS-PTR-POS
+                ON OVERFLOW MOVE "OV" TO WS-OVF
+            END-STRING.
+            DISPLAY "SP1=" WS-OVF "|" WS-DST "|" WS-PTR-POS.
+
+            MOVE "NO" TO WS-OVF.
+            STRING "XY" DELIMITED BY SIZE INTO WS-DST WITH POINTER WS-PTR-NEG
+                ON OVERFLOW MOVE "OV" TO WS-OVF
+            END-STRING.
+            DISPLAY "SP2=" WS-OVF "|" WS-DST "|" WS-PTR-NEG.
+
+            MOVE "NO" TO WS-OVF.
+            UNSTRING WS-SRC DELIMITED BY "," INTO WS-P1 WITH POINTER WS-PTR-BIG
+                ON OVERFLOW MOVE "OV" TO WS-OVF
+            END-UNSTRING.
+            DISPLAY "UP3=" WS-OVF "|" WS-PTR-BIG.
+
+            MOVE "NO" TO WS-OVF.
+            STRING "12345678" DELIMITED BY SIZE INTO WS-DST WITH POINTER WS-PTR-MID
+                ON OVERFLOW MOVE "OV" TO WS-OVF
+            END-STRING.
+            DISPLAY "SPM=" WS-OVF "|" WS-DST "|" WS-PTR-MID.
+            STOP RUN.
+        """;
+    RunResult res = compileAndRun(cobol);
+    assertEquals(
+        String.join(
+            "\n",
+            "IPOS=010000000000000000000|10000000000000000000",
+            "INEG=-010000000000000000001|-10000000000000000001",
+            "IIF-OK",
+            "IEV-OK",
+            "ID2-OK",
+            "INSP=00016.25|10000000000000000003|4.5",
+            "UNT=10000000000000000002",
+            "SV=10000000000000000002",
+            "SP1=OV|KEEPME|004294967297",
+            "SP2=OV|KEEPME|-004294967295",
+            "UP3=OV|18446744073709551617",
+            "SPM=OV|123456|0007",
+            ""),
+        res.stdout());
+
+    // Verify DISPLAY FUNCTION INTEGER(FUNCTION NUMVAL(...)) has no unused BigDecimal import.
+    String dispIntCobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M42-DISP-INT.
+        PROCEDURE DIVISION.
+            DISPLAY FUNCTION INTEGER(FUNCTION NUMVAL("12345678901234567890.7")).
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre = FixedFormatPreprocessor.preprocess("disp_int.cbl", dispIntCobol, bag);
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(pre, bag), bag), bag);
+    assertFalse(bag.hasErrors(), () -> bag.all().toString());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertFalse(
+        gen.sourceCode().contains("import java.math.BigDecimal;"),
+        () -> "Unexpected unused BigDecimal import in:\n" + gen.sourceCode());
+    assertEquals("12345678901234567890\n", compileAndRun(dispIntCobol).stdout());
+  }
 }

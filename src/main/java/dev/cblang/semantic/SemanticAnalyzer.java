@@ -42,6 +42,7 @@ public final class SemanticAnalyzer {
     STRING_LITERAL,
     ZERO_FIGURATIVE,
     SPACE_FIGURATIVE,
+    ALPHANUMERIC_FIGURATIVE,
     OBJECT_REF,
     NULL_FIGURATIVE,
     UNKNOWN
@@ -62,6 +63,10 @@ public final class SemanticAnalyzer {
   final Supplier<ClasspathResolver> resolverSupplier;
 
   final DiagnosticBag diagnostics;
+
+  final String programSimpleClassName;
+
+  final String programFqcn;
 
   FileTable files = FileTable.empty();
 
@@ -110,7 +115,9 @@ public final class SemanticAnalyzer {
       Map<String, Class<?>> loadedClasses,
       Set<String> invalidRepositoryAliases,
       Supplier<ClasspathResolver> resolverSupplier,
-      DiagnosticBag diagnostics) {
+      DiagnosticBag diagnostics,
+      String programSimpleClassName,
+      String programFqcn) {
     this.symbols = symbols;
     this.invalidSymbols = invalidSymbols;
     this.invalidFiles = invalidFiles;
@@ -119,6 +126,8 @@ public final class SemanticAnalyzer {
     this.invalidRepositoryAliases = invalidRepositoryAliases;
     this.resolverSupplier = resolverSupplier;
     this.diagnostics = diagnostics;
+    this.programSimpleClassName = programSimpleClassName;
+    this.programFqcn = programFqcn;
   }
 
   public static AnalyzedProgram analyze(Program program, DiagnosticBag diagnostics) {
@@ -146,6 +155,8 @@ public final class SemanticAnalyzer {
       } else {
         javaClassName = NamingUtil.toPascalCaseClassName(program.programId());
       }
+      String programFqcn =
+          effectivePackage.isEmpty() ? javaClassName : effectivePackage + "." + javaClassName;
 
       Set<String> invalidSymbols = new HashSet<>();
       Set<String> invalidFiles = new HashSet<>();
@@ -197,6 +208,14 @@ public final class SemanticAnalyzer {
                     + "' when compiling into package '"
                     + effectivePackage
                     + "'");
+            invalidRepositoryAliases.add(aliasKey);
+            continue;
+          }
+          String shadowReason = describeProgramIdShadowing(cls, javaClassName, programFqcn);
+          if (shadowReason != null) {
+            diagnostics.error(
+                entry.classNameSpan(),
+                "REPOSITORY class '" + entry.className() + "' " + shadowReason);
             invalidRepositoryAliases.add(aliasKey);
             continue;
           }
@@ -354,7 +373,9 @@ public final class SemanticAnalyzer {
               loadedClasses,
               invalidRepositoryAliases,
               resolverSupplier,
-              diagnostics);
+              diagnostics,
+              javaClassName,
+              programFqcn);
       analyzer.dataValidator.resolveOdoDimensions(layout.allItems());
       analyzer.dataValidator.resolveOccursKeys(layout.allItems());
       FileTable fileTable =
@@ -705,6 +726,40 @@ public final class SemanticAnalyzer {
     };
   }
 
+  String describeProgramIdShadowing(Class<?> cls) {
+    return describeProgramIdShadowing(cls, programSimpleClassName, programFqcn);
+  }
+
+  static String describeProgramIdShadowing(
+      Class<?> cls, String programSimpleClassName, String programFqcn) {
+    if (cls == null) {
+      return null;
+    }
+    Class<?> base = cls;
+    while (base.isArray()) {
+      base = base.getComponentType();
+    }
+    if (base == null || base.isPrimitive()) {
+      return null;
+    }
+    for (Class<?> c = base; c != null; c = c.getEnclosingClass()) {
+      if (programFqcn.equals(c.getCanonicalName())) {
+        return "collides with generated program class '" + programFqcn + "'";
+      }
+    }
+    String clsPkg = base.getPackageName();
+    int pkgDot = clsPkg.indexOf('.');
+    String pkgRoot = pkgDot >= 0 ? clsPkg.substring(0, pkgDot) : clsPkg;
+    if (!pkgRoot.isEmpty() && pkgRoot.equals(programSimpleClassName)) {
+      return "package prefix '"
+          + pkgRoot
+          + "' is shadowed by generated program class '"
+          + programSimpleClassName
+          + "'";
+    }
+    return null;
+  }
+
   private static String formatQualifiedName(IdentifierRef ref) {
     if (!ref.isQualified()) {
       return ref.name();
@@ -745,11 +800,14 @@ public final class SemanticAnalyzer {
     return kind == ExprKind.ALPHANUMERIC
         || kind == ExprKind.ALPHABETIC
         || kind == ExprKind.STRING_LITERAL
-        || kind == ExprKind.SPACE_FIGURATIVE;
+        || kind == ExprKind.SPACE_FIGURATIVE
+        || kind == ExprKind.ALPHANUMERIC_FIGURATIVE;
   }
 
   static boolean isAlphanumericForZero(ExprKind kind) {
-    return kind == ExprKind.ALPHANUMERIC || kind == ExprKind.STRING_LITERAL;
+    return kind == ExprKind.ALPHANUMERIC
+        || kind == ExprKind.STRING_LITERAL
+        || kind == ExprKind.ALPHANUMERIC_FIGURATIVE;
   }
 
   static String describeExprKind(ExprKind kind) {
@@ -760,6 +818,7 @@ public final class SemanticAnalyzer {
       case STRING_LITERAL -> "string literal";
       case ZERO_FIGURATIVE -> "ZERO";
       case SPACE_FIGURATIVE -> "SPACE";
+      case ALPHANUMERIC_FIGURATIVE -> "alphanumeric figurative";
       case OBJECT_REF -> "object reference";
       case NULL_FIGURATIVE -> "NULL";
       case UNKNOWN -> "unknown";
