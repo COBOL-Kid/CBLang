@@ -196,7 +196,17 @@ public final class ClasspathResolver implements AutoCloseable {
       return new ResolveResult.NotFound(
           "Cannot instantiate non-static inner class '" + targetClass.getCanonicalName() + "'");
     }
-    Constructor<?>[] ctors = targetClass.getConstructors();
+    Constructor<?>[] ctors;
+    try {
+      ctors = targetClass.getConstructors();
+    } catch (LinkageError e) {
+      return new ResolveResult.NotFound(
+          "Cannot inspect constructors of '"
+              + javaSourceTypeName(targetClass)
+              + "': missing dependency ("
+              + e.getMessage()
+              + ")");
+    }
     List<CandidateExecutable> candidates = new ArrayList<>(ctors.length);
     for (Constructor<?> c : ctors) {
       if (!c.isSynthetic()) {
@@ -216,7 +226,17 @@ public final class ClasspathResolver implements AutoCloseable {
     Objects.requireNonNull(methodName, "methodName");
     Objects.requireNonNull(args, "args");
 
-    Method[] allMethods = targetClass.getMethods();
+    Method[] allMethods;
+    try {
+      allMethods = targetClass.getMethods();
+    } catch (LinkageError e) {
+      return new ResolveResult.NotFound(
+          "Cannot inspect methods of '"
+              + javaSourceTypeName(targetClass)
+              + "': missing dependency ("
+              + e.getMessage()
+              + ")");
+    }
     java.util.Map<List<Class<?>>, CandidateExecutable> byParamTypes =
         new java.util.LinkedHashMap<>();
     boolean existsOppositeStaticness = false;
@@ -256,6 +276,15 @@ public final class ClasspathResolver implements AutoCloseable {
           }
         }
         byParamTypes.put(key, new CandidateExecutable(chosen, combinedVarArgs));
+      }
+    }
+    if (targetClass.isInterface() && !staticCall) {
+      for (Method m : Object.class.getMethods()) {
+        if (!m.getName().equals(methodName) || Modifier.isStatic(m.getModifiers())) {
+          continue;
+        }
+        byParamTypes.putIfAbsent(
+            List.of(m.getParameterTypes()), new CandidateExecutable(m, m.isVarArgs()));
       }
     }
     List<CandidateExecutable> matching = new ArrayList<>(byParamTypes.values());
@@ -356,7 +385,7 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
     if (!phase2.isEmpty()) {
-      return resolvePhase2VarArgs(allVarArgs, phase2, args, memberLabel, ownerName);
+      return resolvePhase2VarArgs(candidates, allVarArgs, phase2, args, memberLabel, ownerName);
     }
 
     if (!anyArityMatched) {
@@ -378,6 +407,7 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   private ResolveResult resolvePhase2VarArgs(
+      List<CandidateExecutable> candidates,
       List<CandidateExecutable> allVarArgs,
       List<ScoredCandidate> phase2,
       List<CobolArg> args,
@@ -425,6 +455,41 @@ public final class ClasspathResolver implements AutoCloseable {
     ScoredCandidate finalWinner = pickMostSpecific(javaApplicable);
     if (finalWinner == null) {
       return new ResolveResult.Ambiguous(formatSignatures(javaApplicable));
+    }
+    Class<?>[] finalEmittedArgTypes = new Class<?>[args.size()];
+    for (int i = 0; i < args.size(); i++) {
+      finalEmittedArgTypes[i] = emittedJavaArgType(args.get(i), finalWinner.effectiveParamTypes[i]);
+    }
+    for (CandidateExecutable cand : candidates) {
+      if (cand.varArgs()) {
+        continue;
+      }
+      Executable exec = cand.executable();
+      Class<?>[] params = exec.getParameterTypes();
+      if (params.length != args.size()) {
+        continue;
+      }
+      boolean shadowed = true;
+      for (int i = 0; i < args.size(); i++) {
+        boolean argApplicable =
+            args.get(i).kind() == CobolArgKind.NULL_LITERAL
+                ? !params[i].isPrimitive() && params[i].isAssignableFrom(finalEmittedArgTypes[i])
+                : isJavaVarArgsArgApplicable(finalEmittedArgTypes[i], params[i]);
+        if (!argApplicable) {
+          shadowed = false;
+          break;
+        }
+      }
+      if (shadowed) {
+        return new ResolveResult.NotFound(
+            "Varargs overload of "
+                + memberLabel
+                + " on '"
+                + ownerName
+                + "' is shadowed in Java by fixed-arity overload '"
+                + formatSignature(exec)
+                + "'");
+      }
     }
     Class<?> varArgComponent =
         finalWinner.executable.getParameterTypes()[finalWinner.fixedParamCount].getComponentType();
@@ -540,7 +605,7 @@ public final class ClasspathResolver implements AutoCloseable {
     return strictlyBetterInAtLeastOne;
   }
 
-  private static Class<?> emittedJavaArgType(CobolArg arg, Class<?> targetParamType) {
+  static Class<?> emittedJavaArgType(CobolArg arg, Class<?> targetParamType) {
     if (arg.kind() == CobolArgKind.NULL_LITERAL) {
       return targetParamType;
     }
@@ -553,26 +618,47 @@ public final class ClasspathResolver implements AutoCloseable {
     if (targetParamType == String.class || targetParamType == CharSequence.class) {
       return String.class;
     }
-    if (targetParamType == byte.class || targetParamType == Byte.class) {
+    if (targetParamType == byte.class) {
       return byte.class;
     }
-    if (targetParamType == short.class || targetParamType == Short.class) {
+    if (targetParamType == Byte.class) {
+      return Byte.class;
+    }
+    if (targetParamType == short.class) {
       return short.class;
     }
-    if (targetParamType == int.class || targetParamType == Integer.class) {
+    if (targetParamType == Short.class) {
+      return Short.class;
+    }
+    if (targetParamType == int.class) {
       return int.class;
     }
-    if (targetParamType == long.class || targetParamType == Long.class) {
+    if (targetParamType == Integer.class) {
+      return Integer.class;
+    }
+    if (targetParamType == long.class) {
       return long.class;
     }
-    if (targetParamType == boolean.class || targetParamType == Boolean.class) {
+    if (targetParamType == Long.class) {
+      return Long.class;
+    }
+    if (targetParamType == boolean.class) {
       return boolean.class;
     }
-    if (targetParamType == float.class || targetParamType == Float.class) {
+    if (targetParamType == Boolean.class) {
+      return Boolean.class;
+    }
+    if (targetParamType == float.class) {
       return float.class;
     }
-    if (targetParamType == double.class || targetParamType == Double.class) {
+    if (targetParamType == Float.class) {
+      return Float.class;
+    }
+    if (targetParamType == double.class) {
       return double.class;
+    }
+    if (targetParamType == Double.class) {
+      return Double.class;
     }
     if (targetParamType == BigDecimal.class) {
       return BigDecimal.class;
@@ -666,7 +752,7 @@ public final class ClasspathResolver implements AutoCloseable {
   private static int scoreFixed(List<CobolArg> args, Class<?>[] params) {
     int total = 0;
     for (int i = 0; i < args.size(); i++) {
-      int s = scoreArg(args.get(i), params[i]);
+      int s = scoreArg(args.get(i), params[i], true);
       if (s < 0) {
         return -1;
       }

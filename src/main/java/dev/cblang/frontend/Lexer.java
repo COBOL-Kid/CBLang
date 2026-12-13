@@ -746,14 +746,17 @@ public final class Lexer {
         pos++;
       }
       String upper = source.substring(wordStart, pos).toUpperCase(Locale.ROOT);
-      if (upper.equals("PROGRAM-ID")
-          || ((upper.equals("IDENTIFICATION")
+      int divEnd =
+          (upper.equals("IDENTIFICATION")
                   || upper.equals("ID")
                   || upper.equals("ENVIRONMENT")
                   || upper.equals("DATA")
                   || upper.equals("PROCEDURE"))
-              && nextFreeWordEquals(pos, "DIVISION"))
-          || (upper.equals("END") && nextFreeWordEquals(pos, "PROGRAM"))
+              ? nextFreeWordEndOnLine(pos, "DIVISION")
+              : -1;
+      if ((upper.equals("PROGRAM-ID") && hasFreePeriodAfter(pos))
+          || (divEnd > 0 && hasFreePeriodAfter(divEnd))
+          || (upper.equals("END") && isFreeEndProgramHeaderAfter(pos))
           || (atLineStart && isIdMetadataParagraphName(upper) && hasFreePeriodAfter(pos))) {
         pos = wordStart;
         return;
@@ -762,19 +765,74 @@ public final class Lexer {
     }
   }
 
-  private boolean nextFreeWordEquals(int idx, String expectedUpper) {
+  private int nextFreeWordEndOnLine(int idx, String expectedUpper) {
     int scan = idx;
-    while (scan < length && source.isFreeFormatAt(scan) && isWhitespace(source.charAt(scan))) {
+    while (scan < length
+        && source.isFreeFormatAt(scan)
+        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
       scan++;
     }
-    if (scan >= length || !source.isFreeFormatAt(scan) || !isAsciiLetter(source.charAt(scan))) {
-      return false;
+    if (scan == idx
+        || scan >= length
+        || !source.isFreeFormatAt(scan)
+        || !isAsciiLetter(source.charAt(scan))) {
+      return -1;
     }
     int wordStart = scan;
     while (scan < length && source.isFreeFormatAt(scan) && isWordChar(source.charAt(scan))) {
       scan++;
     }
-    return source.substring(wordStart, scan).equalsIgnoreCase(expectedUpper);
+    return source.substring(wordStart, scan).equalsIgnoreCase(expectedUpper) ? scan : -1;
+  }
+
+  private boolean isFreeEndProgramHeaderAfter(int idx) {
+    int progEnd = nextFreeWordEndOnLine(idx, "PROGRAM");
+    if (progEnd < 0) {
+      return false;
+    }
+    int scan = progEnd;
+    while (scan < length
+        && source.isFreeFormatAt(scan)
+        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
+      scan++;
+    }
+    if (scan == progEnd || scan >= length || !source.isFreeFormatAt(scan)) {
+      return false;
+    }
+    char ch = source.charAt(scan);
+    if (isAsciiLetter(ch) || isAsciiDigit(ch)) {
+      while (scan < length && source.isFreeFormatAt(scan) && isWordChar(source.charAt(scan))) {
+        scan++;
+      }
+      if (source.charAt(scan - 1) == '-') {
+        return false;
+      }
+    } else if (ch == '"' || ch == '\'') {
+      char quote = ch;
+      scan++;
+      boolean closed = false;
+      while (scan < length && source.isFreeFormatAt(scan)) {
+        char c = source.charAt(scan);
+        if (c == '\n' || c == '\r') {
+          return false;
+        }
+        scan++;
+        if (c == quote) {
+          if (scan < length && source.isFreeFormatAt(scan) && source.charAt(scan) == quote) {
+            scan++;
+          } else {
+            closed = true;
+            break;
+          }
+        }
+      }
+      if (!closed) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+    return hasFreePeriodAfter(scan);
   }
 
   private boolean hasFreePeriodAfter(int idx) {

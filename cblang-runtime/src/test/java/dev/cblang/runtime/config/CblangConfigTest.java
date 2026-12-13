@@ -410,7 +410,7 @@ class CblangConfigTest {
             null,
             new CblangConfig.RuntimeConfig("jzos", Map.of("DD.1", "//DD:INFILE", "", "empty"))));
     profiles.put(
-        "",
+        "qa env",
         new CblangConfig.ProfileConfig(null, null, null, null, null, Map.of(), null, null, null));
 
     CblangConfig cfg =
@@ -441,5 +441,68 @@ class CblangConfigTest {
     assertEquals("sub/data/in.dat", rebasedRoundTrip.runtime().files().get("RELFILE"));
     assertEquals(
         "sub/gen/foo.bar", rebasedRoundTrip.profiles().get("foo.bar").compiler().outputDir());
+  }
+
+  @Test
+  void rejectsBlankOrWhitespacePaddedProfileNamesWithLineNumbers() {
+    CblangConfig valid =
+        CblangConfig.parse(
+            """
+            [runtime]
+            file-backend = "local"
+
+            [profile."qa env".runtime]
+            file-backend = "jzos"
+            """);
+    assertEquals("jzos", valid.withProfile("qa env").runtime().fileBackend());
+    assertEquals(valid, CblangConfig.parse(valid.toToml()));
+
+    TomlParseException emptyProfile =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [runtime]
+                    file-backend = "local"
+
+                    [profile.""]
+                    """));
+    assertEquals(4, emptyProfile.line());
+
+    TomlParseException blankProfile =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [profile."   ".runtime]
+                    file-backend = "jzos"
+                    """));
+    assertEquals(1, blankProfile.line());
+
+    TomlParseException paddedProfile =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [runtime]
+                    file-backend = "local"
+                    [profile." qa ".compiler]
+                    format = "free"
+                    """));
+    assertEquals(3, paddedProfile.line());
+
+    TomlParseException trailingSpaceProfile =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [profile."qa ".project]
+                    name = "x"
+                    """));
+    assertEquals(1, trailingSpaceProfile.line());
   }
 }

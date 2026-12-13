@@ -29,6 +29,7 @@ import java.lang.reflect.RecordComponent;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -49,16 +50,24 @@ final class DataDivisionValidator {
     addPackageRoot(roots, targetPackage);
     for (Class<?> cls : loadedClasses) {
       addTypePackageRoot(roots, cls);
-      for (Constructor<?> ctor : cls.getConstructors()) {
-        for (Class<?> paramType : ctor.getParameterTypes()) {
-          addTypePackageRoot(roots, paramType);
+      try {
+        for (Constructor<?> ctor : cls.getConstructors()) {
+          for (Class<?> paramType : ctor.getParameterTypes()) {
+            addTypePackageRoot(roots, paramType);
+          }
         }
+      } catch (LinkageError ignored) {
+        // Ignore missing optional dependency classes when scanning unused constructor signatures.
       }
-      for (Method method : cls.getMethods()) {
-        addTypePackageRoot(roots, method.getReturnType());
-        for (Class<?> paramType : method.getParameterTypes()) {
-          addTypePackageRoot(roots, paramType);
+      try {
+        for (Method method : cls.getMethods()) {
+          addTypePackageRoot(roots, method.getReturnType());
+          for (Class<?> paramType : method.getParameterTypes()) {
+            addTypePackageRoot(roots, paramType);
+          }
         }
+      } catch (LinkageError ignored) {
+        // Ignore missing optional dependency classes when scanning unused method signatures.
       }
     }
     return roots;
@@ -196,6 +205,19 @@ final class DataDivisionValidator {
           continue;
         }
         boolean condOk = true;
+        if (lastDataNode.ast.usage() == Usage.OBJECT_REFERENCE
+            || lastDataNode.ast.usage() == Usage.INDEX) {
+          diagnostics.error(
+              item.span(),
+              "Level 88 condition name '"
+                  + item.name()
+                  + "' is not allowed on "
+                  + SemanticAnalyzer.formatUsage(lastDataNode.ast.usage())
+                  + " data item '"
+                  + lastDataNode.ast.displayName()
+                  + "'");
+          condOk = false;
+        }
         if (item.pic() != null) {
           diagnostics.error(
               item.pic().span(),
@@ -212,6 +234,20 @@ final class DataDivisionValidator {
           diagnostics.error(
               item.sign().span(),
               "Level 88 condition name '" + item.name() + "' must not have a SIGN clause");
+          condOk = false;
+        }
+        if (item.justifiedRight()) {
+          diagnostics.error(
+              item.span(),
+              "Level 88 condition name '" + item.name() + "' must not have a JUSTIFIED clause");
+          condOk = false;
+        }
+        if (item.blankWhenZero()) {
+          diagnostics.error(
+              item.span(),
+              "Level 88 condition name '"
+                  + item.name()
+                  + "' must not have a BLANK WHEN ZERO clause");
           condOk = false;
         }
         if (item.redefinesTarget() != null) {
@@ -328,6 +364,24 @@ final class DataDivisionValidator {
       DataItem item = node.ast;
       Usage effective = item.usageExplicit() ? item.usage() : inheritedUsage;
       node.effectiveUsage = effective;
+      if ((effective == Usage.OBJECT_REFERENCE || effective == Usage.INDEX)
+          && !node.conditionItems.isEmpty()) {
+        for (DataItem cond : node.conditionItems) {
+          diagnostics.error(
+              cond.span(),
+              "Level 88 condition name '"
+                  + cond.name()
+                  + "' is not allowed on "
+                  + SemanticAnalyzer.formatUsage(effective)
+                  + " data item '"
+                  + item.displayName()
+                  + "'");
+          if (cond.name() != null) {
+            invalidSymbols.add(NamingUtil.canonicalCobolKey(cond.name()));
+          }
+        }
+        node.conditionItems.clear();
+      }
 
       if (item.occurs() != null && (item.level() == 1 || item.level() == 77)) {
         diagnostics.error(
@@ -696,7 +750,8 @@ final class DataDivisionValidator {
         && item.effectiveUsage() == Usage.DISPLAY
         && !item.signed()
         && item.integerDigits() == 2
-        && item.fractionalDigits() == 0;
+        && item.fractionalDigits() == 0
+        && item.scalingPositions() == 0;
   }
 
   FileTable buildFileTable(
@@ -1143,6 +1198,18 @@ final class DataDivisionValidator {
   static void validateAllConditionValues(
       List<ResolvedConditionName> conditionNames, DiagnosticBag diagnostics) {
     for (ResolvedConditionName cond : conditionNames) {
+      if (cond.parent().isObjectRef() || cond.parent().isUsageIndex()) {
+        diagnostics.error(
+            cond.ast().span(),
+            "Level 88 condition name '"
+                + cond.cobolName()
+                + "' is not allowed on "
+                + SemanticAnalyzer.formatUsage(cond.parent().effectiveUsage())
+                + " data item '"
+                + cond.parent().cobolName()
+                + "'");
+        continue;
+      }
       for (ConditionValue cv : cond.values()) {
         validateInitialValue(cond.parent(), cv.low(), diagnostics);
         if (cv.isRange()) {
@@ -1235,6 +1302,7 @@ final class DataDivisionValidator {
       }
       OccursDimension dim = item.dimensions().getLast();
       List<OccursDimension.ResolvedOccursKey> resolvedKeys = new ArrayList<>();
+      Set<ResolvedDataItem> seenKeys = Collections.newSetFromMap(new IdentityHashMap<>());
       for (OccursKey keySpec : item.ast().occurs().keys()) {
         for (String keyName : keySpec.keyNames()) {
           List<ResolvedDataItem> matches = new ArrayList<>();
@@ -1282,6 +1350,16 @@ final class DataDivisionValidator {
             sem.diagnostics.error(
                 keySpec.span(),
                 "USAGE INDEX item '" + found.cobolName() + "' cannot be used as an OCCURS KEY");
+            continue;
+          }
+          if (!seenKeys.add(found)) {
+            sem.diagnostics.error(
+                keySpec.span(),
+                "Duplicate OCCURS KEY '"
+                    + found.cobolName()
+                    + "' in table '"
+                    + item.cobolName()
+                    + "'");
             continue;
           }
           resolvedKeys.add(new OccursDimension.ResolvedOccursKey(keySpec.ascending(), found));

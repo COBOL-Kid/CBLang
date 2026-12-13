@@ -301,6 +301,9 @@ final class ProcedureStatementAnalyzer {
         if (k != SemanticAnalyzer.ExprKind.UNKNOWN && k != SemanticAnalyzer.ExprKind.NUMERIC) {
           sem.diagnostics.error(
               fn.span(), "FUNCTION " + fn.name() + " cannot be used in " + context);
+        } else if (k == SemanticAnalyzer.ExprKind.NUMERIC && !isIntegerFunctionCall(fn)) {
+          sem.diagnostics.error(
+              fn.span(), context + " operand FUNCTION " + fn.name() + " must return an integer");
         }
       }
     }
@@ -706,6 +709,11 @@ final class ProcedureStatementAnalyzer {
       ResolvedDataItem target,
       boolean dstRefMod,
       SourceSpan targetSpan) {
+    if (target.isUsageIndex()) {
+      sem.diagnostics.error(
+          targetSpan, "USAGE INDEX item '" + target.cobolName() + "' cannot be modified; use SET");
+      return;
+    }
     if (prepared.sourceUnknown()) {
       return;
     }
@@ -2529,21 +2537,26 @@ final class ProcedureStatementAnalyzer {
   }
 
   boolean isLongRangeIntegerFunctionCall(FunctionCall fn) {
+    return isLongRangeIntegerFunctionCall(fn, false);
+  }
+
+  private boolean isLongRangeIntegerFunctionCall(FunctionCall fn, boolean underUnary) {
     if (fn.hasRefMod()) {
       return false;
     }
     return switch (fn.name().toUpperCase(Locale.ROOT)) {
       case "LENGTH" -> true;
       case "INTEGER" ->
-          fn.arguments().size() == 1 && isLongRangeNumericExpr(fn.arguments().getFirst());
+          fn.arguments().size() == 1
+              && isLongRangeNumericExpr(fn.arguments().getFirst(), underUnary);
       case "MOD", "MAX", "MIN" ->
           !fn.arguments().isEmpty()
-              && fn.arguments().stream().allMatch(this::isLongRangeIntegerExpr);
+              && fn.arguments().stream().allMatch(arg -> isLongRangeIntegerExpr(arg, underUnary));
       default -> false;
     };
   }
 
-  private boolean isLongRangeNumericExpr(Expr expr) {
+  private boolean isLongRangeNumericExpr(Expr expr, boolean underUnary) {
     return switch (expr) {
       case OperandExpr(Operand op, SourceSpan ignored) ->
           switch (op) {
@@ -2559,14 +2572,18 @@ final class ProcedureStatementAnalyzer {
                         && (item.isUsageIndex()
                             || (item.isNumeric()
                                 && !item.isFloatingPoint()
-                                && item.integerDigits() <= 18));
+                                && item.integerDigits() <= 18
+                                && !(underUnary
+                                    && item.isComp5()
+                                    && item.signed()
+                                    && item.comp5ByteWidth() == 8)));
                 case null, default -> false;
               };
             }
-            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner);
+            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner, underUnary);
           };
       case UnaryExpr(UnaryOp ignoredOp, Expr inner, SourceSpan ignoredSpan) ->
-          isLongRangeNumericExpr(inner);
+          isLongRangeNumericExpr(inner, true);
       case BinaryExpr ignored -> false;
     };
   }
@@ -2581,7 +2598,7 @@ final class ProcedureStatementAnalyzer {
     }
   }
 
-  private boolean isLongRangeIntegerExpr(Expr expr) {
+  private boolean isLongRangeIntegerExpr(Expr expr, boolean underUnary) {
     return switch (expr) {
       case OperandExpr(Operand op, SourceSpan ignored) ->
           switch (op) {
@@ -2595,14 +2612,18 @@ final class ProcedureStatementAnalyzer {
                 case ResolvedRef.DataItemRef(ResolvedDataItem item) ->
                     item.isUsageIndex()
                         || (SemanticAnalyzer.isIntegerNumericRef(ref, item)
-                            && item.javaType() != JavaTypeKind.BIG_DECIMAL);
+                            && item.javaType() != JavaTypeKind.BIG_DECIMAL
+                            && !(underUnary
+                                && item.isComp5()
+                                && item.signed()
+                                && item.comp5ByteWidth() == 8));
                 case null, default -> false;
               };
             }
-            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner);
+            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner, underUnary);
           };
       case UnaryExpr(UnaryOp ignoredOp, Expr inner, SourceSpan ignoredSpan) ->
-          isLongRangeIntegerExpr(inner);
+          isLongRangeIntegerExpr(inner, true);
       case BinaryExpr ignored -> false;
     };
   }
@@ -2730,9 +2751,32 @@ final class ProcedureStatementAnalyzer {
             && cmp.op() != ComparisonOp.EQ) {
           sem.diagnostics.error(
               cmp.span(), "Object reference comparison only supports '=' and 'NOT ='");
+        } else if (cmp.op() == ComparisonOp.EQ
+            && leftKind == SemanticAnalyzer.ExprKind.OBJECT_REF
+            && rightKind == SemanticAnalyzer.ExprKind.OBJECT_REF) {
+          Class<?> leftCls = resolveExprObjectRefClass(cmp.left());
+          Class<?> rightCls = resolveExprObjectRefClass(cmp.right());
+          if (!SemanticAnalyzer.areObjectRefTypesComparable(leftCls, rightCls)) {
+            sem.diagnostics.error(
+                cmp.span(),
+                "Incompatible object reference types in comparison: cannot compare '"
+                    + ClasspathResolver.javaSourceTypeName(leftCls)
+                    + "' with '"
+                    + ClasspathResolver.javaSourceTypeName(rightCls)
+                    + "'");
+          }
         }
       }
     }
+  }
+
+  private Class<?> resolveExprObjectRefClass(Expr expr) {
+    if (expr instanceof OperandExpr(IdentifierRef ref, SourceSpan ignored)
+        && !ref.hasRefMod()
+        && sem.resolvedRefs.get(ref) instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+      return sem.fileInteropAnalyzer.resolveObjectRefClass(item);
+    }
+    return null;
   }
 
   private void validateClassCondition(ClassCondition classCond) {

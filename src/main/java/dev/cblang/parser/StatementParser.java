@@ -172,7 +172,7 @@ final class StatementParser {
     Token startTok = p.consumeAreaB();
     List<Operand> operands = new ArrayList<>();
     boolean sawAttempt = false;
-    while (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0 && sawAttempt)
+    while (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0)
         && !p.isIdentAt(0, "UPON")) {
       sawAttempt = true;
       Operand op = p.exprParser.parseOperand();
@@ -694,14 +694,14 @@ final class StatementParser {
               remTok.span(), "DIVIDE with REMAINDER allows only a single GIVING target");
           valid = false;
         }
-        if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+        if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, true)) {
           remainderTarget = p.exprParser.parseIdentifierRef();
           if (p.at(TokenType.ROUNDED)) {
             Token r = p.advance();
             p.diagnostics.error(r.span(), "ROUNDED is not allowed on REMAINDER target");
             valid = false;
           }
-        } else if (p.exprParser.isOperandStart(true, false)) {
+        } else if (p.exprParser.isOperandStart(true, true)) {
           Operand bad = p.exprParser.parseOperand();
           p.diagnostics.error(
               bad != null ? bad.span() : p.peek().span(),
@@ -734,10 +734,8 @@ final class StatementParser {
         p.diagnostics.error(
             p.lastConsumed().span(), "REMAINDER requires a GIVING clause in DIVIDE statement");
         valid = false;
-        boolean consumedRem = false;
-        while (p.exprParser.isOperandStart(true, consumedRem)) {
+        while (p.exprParser.isOperandStart(true, true)) {
           p.exprParser.parseOperand();
-          consumedRem = true;
         }
       }
     }
@@ -761,7 +759,7 @@ final class StatementParser {
   private Statement parseComputeStmt() {
     Token startTok = p.consumeAreaB();
     ExpressionConditionParser.ArithmeticTargetListResult targets =
-        p.exprParser.parseArithmeticTargetList("COMPUTE", true, false);
+        p.exprParser.parseArithmeticTargetList("COMPUTE", true, true);
     boolean valid = targets.valid();
     if (targets.targets().isEmpty() && !targets.sawAttempt()) {
       p.diagnostics.error(p.peek().span(), "Expected at least one target identifier after COMPUTE");
@@ -771,7 +769,7 @@ final class StatementParser {
       p.synchronizeToStatementOrPeriod();
       return null;
     }
-    Expr expr = p.exprParser.parseExpr();
+    Expr expr = p.exprParser.parseExpr(true);
     SizeErrorResult se = parseSizeErrorClauses("COMPUTE", TokenType.END_COMPUTE, startTok);
     if (!valid || targets.targets().isEmpty() || expr == null) {
       return null;
@@ -929,7 +927,9 @@ final class StatementParser {
       p.synchronizeToStatementOrPeriod();
       return null;
     }
-    if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (p.at(TokenType.IDENT)
+        && !p.isDeferredKeywordAtCurrentPos(true, false)
+        && !p.isOverflowStart()) {
       intoTarget = p.exprParser.parseIdentifierRef();
     } else {
       p.diagnostics.error(
@@ -946,7 +946,9 @@ final class StatementParser {
         if (p.isIdentAt(0, "POINTER")) {
           p.advance();
         }
-        if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+        if (p.at(TokenType.IDENT)
+            && !p.isDeferredKeywordAtCurrentPos(true, false)
+            && !p.isOverflowStart()) {
           pointer = p.exprParser.parseIdentifierRef();
         } else {
           p.diagnostics.error(
@@ -1012,7 +1014,7 @@ final class StatementParser {
 
     List<UnstringStmt.IntoTarget> intoTargets = new ArrayList<>();
     while (p.at(TokenType.IDENT)
-        && !p.isDeferredKeywordAtCurrentPos(true, false)
+        && !p.isDeferredKeywordAtCurrentPos(true, p.activeSizeErrorDepth > 0)
         && !p.isIdentAt(0, "POINTER")
         && !p.isIdentAt(0, "TALLYING")
         && !p.isOverflowStart()) {
@@ -1023,7 +1025,9 @@ final class StatementParser {
       if (p.isIdentAt(0, "DELIMITER")) {
         p.advance();
         p.match(TokenType.IN);
-        if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+        if (p.at(TokenType.IDENT)
+            && !p.isDeferredKeywordAtCurrentPos(true, false)
+            && !p.isOverflowStart()) {
           delimiterIn = p.exprParser.parseIdentifierRef();
         } else {
           p.diagnostics.error(
@@ -1034,7 +1038,9 @@ final class StatementParser {
       if (p.isIdentAt(0, "COUNT")) {
         p.advance();
         p.match(TokenType.IN);
-        if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+        if (p.at(TokenType.IDENT)
+            && !p.isDeferredKeywordAtCurrentPos(true, false)
+            && !p.isOverflowStart()) {
           countIn = p.exprParser.parseIdentifierRef();
         } else {
           p.diagnostics.error(p.peek().span(), "Expected identifier after COUNT IN in UNSTRING");
@@ -1079,7 +1085,9 @@ final class StatementParser {
           p.checkAreaB(p.peek());
           p.advance(); // POINTER
         }
-        if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+        if (p.at(TokenType.IDENT)
+            && !p.isDeferredKeywordAtCurrentPos(true, false)
+            && !p.isOverflowStart()) {
           IdentifierRef ref = p.exprParser.parseIdentifierRef();
           if (pointer == null) {
             pointer = ref;
@@ -1098,7 +1106,9 @@ final class StatementParser {
         p.checkAreaB(p.peek());
         p.advance();
         p.match(TokenType.IN);
-        if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+        if (p.at(TokenType.IDENT)
+            && !p.isDeferredKeywordAtCurrentPos(true, false)
+            && !p.isOverflowStart()) {
           IdentifierRef ref = p.exprParser.parseIdentifierRef();
           if (tallying == null) {
             tallying = ref;
@@ -1171,7 +1181,7 @@ final class StatementParser {
       p.checkAreaB(p.peek());
       p.advance(); // TALLYING
       while (p.at(TokenType.IDENT)
-          && !p.isDeferredKeywordAtCurrentPos(true, false)
+          && !p.isDeferredKeywordAtCurrentPos(true, p.activeSizeErrorDepth > 0)
           && !p.at(TokenType.REPLACING)) {
         Token clauseStart = p.peek();
         IdentifierRef counter = p.exprParser.parseIdentifierRef();
@@ -1204,7 +1214,7 @@ final class StatementParser {
             InspectStmt.TallyMode mode =
                 isAll ? InspectStmt.TallyMode.ALL : InspectStmt.TallyMode.LEADING;
             boolean parsedPat = false;
-            while (p.exprParser.isOperandStart(true, false)
+            while (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0)
                 && !p.isIdentAt(0, "CHARACTERS")
                 && !p.isIdentAt(0, "LEADING")
                 && !p.at(TokenType.ALL)
@@ -1459,7 +1469,15 @@ final class StatementParser {
         p.diagnostics.error(p.peek().span(), "SEARCH requires at least one WHEN clause");
         valid = false;
       }
-      p.matchAreaBClause(TokenType.END_SEARCH);
+      if (p.at(TokenType.END_SEARCH)) {
+        p.consumeAreaB();
+      } else if (!p.at(TokenType.PERIOD) && !p.isEnclosingScopeBoundary(TokenType.END_SEARCH)) {
+        p.diagnostics.error(
+            startTok.span(),
+            "Unterminated SEARCH statement: expected 'END-SEARCH' or '.' before "
+                + Parser.describeFound(p.peek()));
+        p.unterminatedBlockAtProcedureEnd = true;
+      }
       return valid
           ? new SearchStmt(
               isAll, table, varying, atEnd, whenClauses, Parser.span(startTok, p.lastConsumed()))
@@ -1473,10 +1491,8 @@ final class StatementParser {
   private record OverflowResult(List<Statement> onOverflow, List<Statement> notOnOverflow) {}
 
   private OverflowResult parseOverflowClauses(String verb, TokenType endToken, Token startTok) {
-    if (!p.isOverflowStart() || (p.isNotOnOverflowStart() && p.openOverflowAwaitingNot > 0)) {
-      if (!p.isNotOnOverflowStart()) {
-        p.matchAreaBClause(endToken);
-      }
+    if (!p.isOverflowStart()) {
+      p.matchAreaBClause(endToken);
       return new OverflowResult(List.of(), List.of());
     }
     if (!p.enterNesting(startTok)) {

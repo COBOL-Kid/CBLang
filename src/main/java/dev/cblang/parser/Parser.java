@@ -148,6 +148,8 @@ public final class Parser {
     boolean seenEndProgram = false;
     boolean reportedMissingIdentification = false;
     int maxDivisionOrder = 0;
+    String firstEndProgramId = null;
+    SourceSpan firstEndProgramSpan = null;
 
     while (!at(TokenType.EOF)) {
       if (isEndProgramStart()) {
@@ -157,6 +159,10 @@ public final class Parser {
         advance(); // PROGRAM
         if (seenEndProgram) {
           diagnostics.error(endTok.span(), "Duplicate END PROGRAM header");
+        } else if (!seenIdentification || !seenProcedure) {
+          diagnostics.error(
+              endTok.span(),
+              "END PROGRAM must appear after IDENTIFICATION and PROCEDURE divisions");
         }
         seenEndProgram = true;
         String endId = null;
@@ -174,10 +180,15 @@ public final class Parser {
               peek().span(),
               "Expected program name after END PROGRAM, found " + describeFound(peek()));
         }
-        if (endId != null && seenProgramId && !endId.equalsIgnoreCase(programId)) {
-          diagnostics.error(
-              endIdSpan,
-              "END PROGRAM name '" + endId + "' does not match PROGRAM-ID '" + programId + "'");
+        if (endId != null) {
+          if (seenProgramId && !endId.equalsIgnoreCase(programId)) {
+            diagnostics.error(
+                endIdSpan,
+                "END PROGRAM name '" + endId + "' does not match PROGRAM-ID '" + programId + "'");
+          } else if (!seenProgramId && firstEndProgramId == null) {
+            firstEndProgramId = endId;
+            firstEndProgramSpan = endIdSpan;
+          }
         }
         if (!match(TokenType.PERIOD)) {
           diagnostics.error(peek().span(), "Expected '.' after END PROGRAM");
@@ -185,6 +196,10 @@ public final class Parser {
         continue;
       }
       if (at(TokenType.IDENTIFICATION) || isIdDivisionStart()) {
+        if (seenEndProgram) {
+          diagnostics.error(
+              peek().span(), "IDENTIFICATION DIVISION cannot appear after END PROGRAM");
+        }
         if (seenIdentification) {
           diagnostics.error(peek().span(), "Duplicate IDENTIFICATION DIVISION");
         } else if (maxDivisionOrder > 1) {
@@ -200,6 +215,10 @@ public final class Parser {
       }
       switch (peek().type()) {
         case ENVIRONMENT -> {
+          if (seenEndProgram) {
+            diagnostics.error(
+                peek().span(), "ENVIRONMENT DIVISION cannot appear after END PROGRAM");
+          }
           boolean duplicate = seenEnvironment;
           if (duplicate) {
             diagnostics.error(peek().span(), "Duplicate ENVIRONMENT DIVISION");
@@ -216,6 +235,9 @@ public final class Parser {
               duplicate ? new ArrayList<>() : fileControls);
         }
         case DATA -> {
+          if (seenEndProgram) {
+            diagnostics.error(peek().span(), "DATA DIVISION cannot appear after END PROGRAM");
+          }
           boolean duplicate = seenData;
           if (duplicate) {
             diagnostics.error(peek().span(), "Duplicate DATA DIVISION");
@@ -231,6 +253,9 @@ public final class Parser {
               duplicate ? new ArrayList<>() : workingStorage);
         }
         case PROCEDURE -> {
+          if (seenEndProgram) {
+            diagnostics.error(peek().span(), "PROCEDURE DIVISION cannot appear after END PROGRAM");
+          }
           boolean duplicate = seenProcedure;
           if (duplicate) {
             diagnostics.error(peek().span(), "Duplicate PROCEDURE DIVISION");
@@ -244,6 +269,9 @@ public final class Parser {
               duplicate ? new ArrayList<>() : sections);
         }
         case PROGRAM_ID -> {
+          if (seenEndProgram) {
+            diagnostics.error(peek().span(), "PROGRAM-ID cannot appear after END PROGRAM");
+          }
           if (!seenIdentification && !reportedMissingIdentification) {
             diagnostics.error(
                 peek().span(), "PROGRAM-ID must appear inside IDENTIFICATION DIVISION");
@@ -263,6 +291,18 @@ public final class Parser {
               && !isEndProgramStart());
         }
       }
+    }
+
+    if (seenProgramId
+        && firstEndProgramId != null
+        && !firstEndProgramId.equalsIgnoreCase(programId)) {
+      diagnostics.error(
+          firstEndProgramSpan,
+          "END PROGRAM name '"
+              + firstEndProgramId
+              + "' does not match PROGRAM-ID '"
+              + programId
+              + "'");
     }
 
     if (tokens.get(0).type() == TokenType.EOF) {
@@ -2301,6 +2341,11 @@ public final class Parser {
   }
 
   boolean isEnclosingScopeBoundary(TokenType ownEndToken) {
+    return isEnclosingScopeBoundary(ownEndToken, false, false);
+  }
+
+  boolean isEnclosingScopeBoundary(
+      TokenType ownEndToken, boolean ownIsAtEnd, boolean ownIsInvalidKey) {
     TokenType nextType = peek().type();
     if (nextType != ownEndToken && activeTerminators.contains(nextType)) {
       return true;
@@ -2315,16 +2360,10 @@ public final class Parser {
             || activeTerminators.contains(TokenType.END_SEARCH))) {
       return true;
     }
-    if (ownEndToken != TokenType.END_READ && isNotAtEndStart() && openAtEndAwaitingNot > 0) {
+    if (!ownIsAtEnd && isNotAtEndStart() && openAtEndAwaitingNot > 0) {
       return true;
     }
-    if (ownEndToken != TokenType.END_READ
-        && ownEndToken != TokenType.END_WRITE
-        && ownEndToken != TokenType.END_REWRITE
-        && ownEndToken != TokenType.END_START
-        && ownEndToken != TokenType.END_DELETE
-        && isNotInvalidKeyStart()
-        && openInvalidKeyAwaitingNot > 0) {
+    if (!ownIsInvalidKey && isNotInvalidKeyStart() && openInvalidKeyAwaitingNot > 0) {
       return true;
     }
     if (ownEndToken != TokenType.END_STRING
@@ -2338,16 +2377,11 @@ public final class Parser {
         && openExceptionAwaitingNot > 0) {
       return true;
     }
-    return (ownEndToken == TokenType.END_IF
-            || ownEndToken == TokenType.END_READ
-            || ownEndToken == TokenType.END_WRITE
-            || ownEndToken == TokenType.END_REWRITE
-            || ownEndToken == TokenType.END_START
-            || ownEndToken == TokenType.END_DELETE
-            || ownEndToken == TokenType.END_SEARCH
-            || ownEndToken == TokenType.END_STRING
-            || ownEndToken == TokenType.END_UNSTRING
-            || ownEndToken == TokenType.END_INVOKE)
+    return ownEndToken != TokenType.END_ADD
+        && ownEndToken != TokenType.END_SUBTRACT
+        && ownEndToken != TokenType.END_MULTIPLY
+        && ownEndToken != TokenType.END_DIVIDE
+        && ownEndToken != TokenType.END_COMPUTE
         && isNotOnSizeErrorStart()
         && openSizeErrorAwaitingNot > 0;
   }
@@ -2386,6 +2420,9 @@ public final class Parser {
       return true;
     }
     if (activeInvalidKeyDepth > 0 && isOnInvalidKeyStart()) {
+      return true;
+    }
+    if (activeAtEndDepth > 0 && isOnAtEndStart()) {
       return true;
     }
     return upper.equals("NEXT") && isIdentAt(1, "SENTENCE");
@@ -2465,10 +2502,36 @@ public final class Parser {
   }
 
   boolean isIdentSizeErrorAtCurrentPos(String upper) {
+    int afterOffset;
     if (upper.equals("ON") && isIdentAt(1, "SIZE") && isIdentAt(2, "ERROR")) {
-      return true;
+      afterOffset = 3;
+    } else if (upper.equals("SIZE") && isIdentAt(1, "ERROR")) {
+      afterOffset = 2;
+    } else {
+      return false;
     }
-    return upper.equals("SIZE") && isIdentAt(1, "ERROR");
+    TokenType afterType = peekAt(afterOffset).type();
+    if (afterType == TokenType.EQ
+        || afterType == TokenType.EQUAL
+        || afterType == TokenType.ROUNDED
+        || afterType == TokenType.TO
+        || afterType == TokenType.FROM
+        || afterType == TokenType.BY
+        || afterType == TokenType.INTO
+        || afterType == TokenType.GIVING
+        || afterType == TokenType.REMAINDER
+        || afterType == TokenType.PLUS
+        || afterType == TokenType.MINUS
+        || afterType == TokenType.STAR
+        || afterType == TokenType.SLASH
+        || afterType == TokenType.STAR_STAR
+        || afterType == TokenType.RPAREN
+        || afterType == TokenType.COLON) {
+      return false;
+    }
+    // Preserve variable pairs named `SIZE ERROR.` at the end of a sentence (e.g. GIVING SIZE
+    // ERROR.).
+    return !(upper.equals("SIZE") && afterType == TokenType.PERIOD);
   }
 
   boolean isOnSizeErrorStart() {
@@ -2578,7 +2641,8 @@ public final class Parser {
     if (!at(TokenType.NOT)) {
       return false;
     }
-    return (isIdentAt(1, "AT") && isIdentAt(2, "END")) || isIdentAt(1, "END");
+    return (isIdentAt(1, "AT") && isIdentAt(2, "END"))
+        || (isIdentAt(1, "END") && !isEndProgramStartAt(1));
   }
 
   boolean isAtEndStart() {
@@ -2647,7 +2711,12 @@ public final class Parser {
   }
 
   boolean isDeferredStatementOrTerminatorStart() {
-    if (isSizeErrorStart() || isOverflowStart() || isExceptionStart() || isInvalidKeyStart()) {
+    if (isSizeErrorStart()
+        || isOverflowStart()
+        || isExceptionStart()
+        || isInvalidKeyStart()
+        || (isIdentAt(0, "AT") && isIdentAt(1, "END"))
+        || isNotAtEndStart()) {
       return true;
     }
     return isDeferredKeywordAtCurrentPos(true, true);

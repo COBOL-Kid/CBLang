@@ -1,7 +1,6 @@
 package dev.cblang.parser;
 
 import dev.cblang.ast.CloseStmt;
-import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
 import dev.cblang.ast.Condition;
 import dev.cblang.ast.ConditionNameCondition;
@@ -140,7 +139,11 @@ final class ControlFlowFileIoParser {
 
   Statement parseReadStmt() {
     Token startTok = p.consumeAreaB();
-    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (!p.at(TokenType.IDENT)
+        || p.isDeferredKeywordAtCurrentPos(true, false)
+        || (p.isIdentAt(0, "AT") && p.isIdentAt(1, "END"))
+        || p.isNotAtEndStart()
+        || p.isInvalidKeyStart()) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected file name after 'READ', found " + Parser.describeFound(p.peek()));
@@ -169,7 +172,11 @@ final class ControlFlowFileIoParser {
 
     IdentifierRef intoTarget = null;
     if (p.match(TokenType.INTO)) {
-      if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+      if (!p.at(TokenType.IDENT)
+          || p.isDeferredKeywordAtCurrentPos(true, false)
+          || (p.isIdentAt(0, "AT") && p.isIdentAt(1, "END"))
+          || p.isNotAtEndStart()
+          || p.isInvalidKeyStart()) {
         p.diagnostics.error(
             p.peek().span(),
             "Expected target identifier after 'INTO' in READ statement, found "
@@ -184,7 +191,11 @@ final class ControlFlowFileIoParser {
     if (p.isIdentAt(0, "KEY")) {
       p.advance();
       p.match(TokenType.IS);
-      if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+      if (!p.at(TokenType.IDENT)
+          || p.isDeferredKeywordAtCurrentPos(true, false)
+          || (p.isIdentAt(0, "AT") && p.isIdentAt(1, "END"))
+          || p.isNotAtEndStart()
+          || p.isInvalidKeyStart()) {
         p.diagnostics.error(
             p.peek().span(),
             "Expected key identifier after 'KEY' in READ statement, found "
@@ -256,7 +267,7 @@ final class ControlFlowFileIoParser {
             && !p.at(TokenType.PERIOD)
             && !p.at(endToken)
             && !p.isNotInvalidKeyStart()
-            && !p.isEnclosingScopeBoundary(endToken)) {
+            && !p.isEnclosingScopeBoundary(endToken, false, true)) {
           if (p.isOnInvalidKeyStart()) {
             Token dup = p.consumeInvalidKeyHeader();
             p.diagnostics.error(
@@ -290,7 +301,7 @@ final class ControlFlowFileIoParser {
         while (!p.isAtProcedureEnd()
             && !p.at(TokenType.PERIOD)
             && !p.at(endToken)
-            && !p.isEnclosingScopeBoundary(endToken)
+            && !p.isEnclosingScopeBoundary(endToken, false, true)
             && !(p.isNotInvalidKeyStart() && p.openInvalidKeyAwaitingNot > 0)) {
           if (p.isOnInvalidKeyStart()) {
             Token badOn = p.consumeInvalidKeyHeader();
@@ -333,7 +344,7 @@ final class ControlFlowFileIoParser {
       if (p.at(endToken)) {
         p.consumeAreaB();
       } else if (!p.at(TokenType.PERIOD)
-          && !p.isEnclosingScopeBoundary(endToken)
+          && !p.isEnclosingScopeBoundary(endToken, false, true)
           && !(p.isNotInvalidKeyStart() && p.openInvalidKeyAwaitingNot > 0)) {
         // Leave enclosing boundary unconsumed for outer scope.
         p.diagnostics.error(
@@ -385,7 +396,7 @@ final class ControlFlowFileIoParser {
             && !p.at(TokenType.PERIOD)
             && !p.at(TokenType.END_READ)
             && !p.isNotAtEndStart()
-            && !p.isEnclosingScopeBoundary(TokenType.END_READ)) {
+            && !p.isEnclosingScopeBoundary(TokenType.END_READ, true, false)) {
           if (p.isOnAtEndStart()) {
             Token dup = p.consumeAtEndHeader();
             p.diagnostics.error(dup.span(), "Duplicate 'AT END' clause in READ statement");
@@ -418,7 +429,7 @@ final class ControlFlowFileIoParser {
         while (!p.isAtProcedureEnd()
             && !p.at(TokenType.PERIOD)
             && !p.at(TokenType.END_READ)
-            && !p.isEnclosingScopeBoundary(TokenType.END_READ)
+            && !p.isEnclosingScopeBoundary(TokenType.END_READ, true, false)
             && !(p.isNotAtEndStart() && p.openAtEndAwaitingNot > 0)) {
           if (p.isOnAtEndStart()) {
             Token badOn = p.consumeAtEndHeader();
@@ -460,7 +471,7 @@ final class ControlFlowFileIoParser {
       if (p.at(TokenType.END_READ)) {
         p.consumeAreaB();
       } else if (!p.at(TokenType.PERIOD)
-          && !p.isEnclosingScopeBoundary(TokenType.END_READ)
+          && !p.isEnclosingScopeBoundary(TokenType.END_READ, true, false)
           && !(p.isNotAtEndStart() && p.openAtEndAwaitingNot > 0)) {
         // Leave enclosing boundary unconsumed for outer scope.
         p.diagnostics.error(
@@ -1108,9 +1119,9 @@ final class ControlFlowFileIoParser {
       if (fullExpr == null) {
         return null;
       }
-      if (p.exprParser.isRelOpStart()) {
-        ComparisonCondition cmp = p.exprParser.parseComparisonTail(fullExpr);
-        return cmp == null ? null : new ExpressionConditionParser.JustCondition(cmp);
+      if (p.exprParser.isConditionTailStart()) {
+        Condition cond = p.exprParser.parseConditionTail(fullExpr);
+        return cond == null ? null : new ExpressionConditionParser.JustCondition(cond);
       }
       return new ExpressionConditionParser.JustExpr(fullExpr);
     }
@@ -1118,79 +1129,120 @@ final class ControlFlowFileIoParser {
     if (expr == null) {
       return null;
     }
-    if (p.exprParser.isRelOpStart()) {
-      ComparisonCondition cmp = p.exprParser.parseComparisonTail(expr);
-      return cmp == null ? null : new ExpressionConditionParser.JustCondition(cmp);
+    if (p.exprParser.isConditionTailStart()) {
+      Condition cond = p.exprParser.parseConditionTail(expr);
+      return cond == null ? null : new ExpressionConditionParser.JustCondition(cond);
     }
     return new ExpressionConditionParser.JustExpr(expr);
   }
 
   private EvaluateStmt.EvaluateSubject parseEvaluateSubject() {
-    if (p.at(TokenType.TRUE)) {
-      return new EvaluateStmt.EvaluateSubject.True(p.advance().span());
-    }
-    if (p.at(TokenType.FALSE)) {
-      return new EvaluateStmt.EvaluateSubject.False(p.advance().span());
-    }
-    if (p.at(TokenType.NOT)) {
-      Condition cond = p.exprParser.parseOrCondition();
-      return cond == null
-          ? null
-          : new EvaluateStmt.EvaluateSubject.ConditionSubject(cond, cond.span());
-    }
-    ExpressionConditionParser.ExprOrCondition eoc = parseEvalPrimaryExprOrCondition();
-    if (eoc == null) {
-      return null;
-    }
-    if (eoc instanceof ExpressionConditionParser.JustCondition(Condition c)) {
-      Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(c));
-      return full == null
-          ? null
-          : new EvaluateStmt.EvaluateSubject.ConditionSubject(full, full.span());
-    }
-    Expr expr = ((ExpressionConditionParser.JustExpr) eoc).expr();
-    if ((p.at(TokenType.AND) || p.at(TokenType.OR))
-        && expr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
-      p.lastCondHeight = 0;
-      Condition full =
-          p.exprParser.parseOrTail(p.exprParser.parseAndTail(new ConditionNameCondition(ref, s)));
-      return full == null
-          ? null
-          : new EvaluateStmt.EvaluateSubject.ConditionSubject(full, full.span());
-    }
-    return new EvaluateStmt.EvaluateSubject.ExprSubject(expr, expr.span());
-  }
-
-  private EvaluateStmt.EvaluateObject parseEvaluateObject() {
-    if (p.at(TokenType.ANY)) {
-      return new EvaluateStmt.EvaluateObject.Any(p.advance().span());
-    }
-    if (p.at(TokenType.TRUE)) {
-      return new EvaluateStmt.EvaluateObject.True(p.advance().span());
-    }
-    if (p.at(TokenType.FALSE)) {
-      return new EvaluateStmt.EvaluateObject.False(p.advance().span());
-    }
-    if (p.at(TokenType.NOT)) {
-      Token notTok = p.advance();
+    Parser.AbbrevContext savedAbbrev = p.abbrevContext;
+    p.abbrevContext = null;
+    try {
+      if (p.at(TokenType.TRUE)) {
+        return new EvaluateStmt.EvaluateSubject.True(p.advance().span());
+      }
+      if (p.at(TokenType.FALSE)) {
+        return new EvaluateStmt.EvaluateSubject.False(p.advance().span());
+      }
       if (p.at(TokenType.NOT)) {
-        Condition inner = p.exprParser.parseNotCondition();
-        if (inner == null) {
-          return null;
-        }
-        Condition negated = new NotCondition(inner, Parser.span(notTok.span(), inner.span()));
-        Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(negated));
-        return full == null
+        Condition cond = p.exprParser.parseOrCondition();
+        return cond == null
             ? null
-            : new EvaluateStmt.EvaluateObject.ConditionObj(full, full.span());
+            : new EvaluateStmt.EvaluateSubject.ConditionSubject(cond, cond.span());
       }
       ExpressionConditionParser.ExprOrCondition eoc = parseEvalPrimaryExprOrCondition();
       if (eoc == null) {
         return null;
       }
       if (eoc instanceof ExpressionConditionParser.JustCondition(Condition c)) {
-        Condition negated = new NotCondition(c, Parser.span(notTok.span(), c.span()));
-        Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(negated));
+        Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(c));
+        return full == null
+            ? null
+            : new EvaluateStmt.EvaluateSubject.ConditionSubject(full, full.span());
+      }
+      Expr expr = ((ExpressionConditionParser.JustExpr) eoc).expr();
+      if ((p.at(TokenType.AND) || p.at(TokenType.OR))
+          && expr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
+        p.lastCondHeight = 0;
+        Condition full =
+            p.exprParser.parseOrTail(p.exprParser.parseAndTail(new ConditionNameCondition(ref, s)));
+        return full == null
+            ? null
+            : new EvaluateStmt.EvaluateSubject.ConditionSubject(full, full.span());
+      }
+      return new EvaluateStmt.EvaluateSubject.ExprSubject(expr, expr.span());
+    } finally {
+      p.abbrevContext = savedAbbrev;
+    }
+  }
+
+  private EvaluateStmt.EvaluateObject parseEvaluateObject() {
+    Parser.AbbrevContext savedAbbrev = p.abbrevContext;
+    p.abbrevContext = null;
+    try {
+      if (p.at(TokenType.ANY)) {
+        return new EvaluateStmt.EvaluateObject.Any(p.advance().span());
+      }
+      if (p.at(TokenType.TRUE)) {
+        return new EvaluateStmt.EvaluateObject.True(p.advance().span());
+      }
+      if (p.at(TokenType.FALSE)) {
+        return new EvaluateStmt.EvaluateObject.False(p.advance().span());
+      }
+      if (p.at(TokenType.NOT)) {
+        Token notTok = p.advance();
+        if (p.at(TokenType.NOT)) {
+          Condition inner = p.exprParser.parseNotCondition();
+          if (inner == null) {
+            return null;
+          }
+          Condition negated = new NotCondition(inner, Parser.span(notTok.span(), inner.span()));
+          Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(negated));
+          return full == null
+              ? null
+              : new EvaluateStmt.EvaluateObject.ConditionObj(full, full.span());
+        }
+        ExpressionConditionParser.ExprOrCondition eoc = parseEvalPrimaryExprOrCondition();
+        if (eoc == null) {
+          return null;
+        }
+        if (eoc instanceof ExpressionConditionParser.JustCondition(Condition c)) {
+          Condition negated = new NotCondition(c, Parser.span(notTok.span(), c.span()));
+          Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(negated));
+          return full == null
+              ? null
+              : new EvaluateStmt.EvaluateObject.ConditionObj(full, full.span());
+        }
+        Expr low = ((ExpressionConditionParser.JustExpr) eoc).expr();
+        if ((p.at(TokenType.AND) || p.at(TokenType.OR))
+            && low instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
+          p.lastCondHeight = 0;
+          Condition negated =
+              new NotCondition(new ConditionNameCondition(ref, s), Parser.span(notTok.span(), s));
+          Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(negated));
+          return full == null
+              ? null
+              : new EvaluateStmt.EvaluateObject.ConditionObj(full, full.span());
+        }
+        Expr high = null;
+        if (p.match(TokenType.THRU) || p.match(TokenType.THROUGH)) {
+          high = p.exprParser.parseExpr();
+          if (high == null) {
+            return null;
+          }
+        }
+        return new EvaluateStmt.EvaluateObject.ExprObj(
+            true, low, high, Parser.span(notTok.span(), high != null ? high.span() : low.span()));
+      }
+
+      ExpressionConditionParser.ExprOrCondition eoc = parseEvalPrimaryExprOrCondition();
+      if (eoc == null) {
+        return null;
+      }
+      if (eoc instanceof ExpressionConditionParser.JustCondition(Condition c)) {
+        Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(c));
         return full == null
             ? null
             : new EvaluateStmt.EvaluateObject.ConditionObj(full, full.span());
@@ -1199,9 +1251,8 @@ final class ControlFlowFileIoParser {
       if ((p.at(TokenType.AND) || p.at(TokenType.OR))
           && low instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
         p.lastCondHeight = 0;
-        Condition negated =
-            new NotCondition(new ConditionNameCondition(ref, s), Parser.span(notTok.span(), s));
-        Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(negated));
+        Condition full =
+            p.exprParser.parseOrTail(p.exprParser.parseAndTail(new ConditionNameCondition(ref, s)));
         return full == null
             ? null
             : new EvaluateStmt.EvaluateObject.ConditionObj(full, full.span());
@@ -1214,34 +1265,10 @@ final class ControlFlowFileIoParser {
         }
       }
       return new EvaluateStmt.EvaluateObject.ExprObj(
-          true, low, high, Parser.span(notTok.span(), high != null ? high.span() : low.span()));
+          false, low, high, Parser.span(low.span(), high != null ? high.span() : low.span()));
+    } finally {
+      p.abbrevContext = savedAbbrev;
     }
-
-    ExpressionConditionParser.ExprOrCondition eoc = parseEvalPrimaryExprOrCondition();
-    if (eoc == null) {
-      return null;
-    }
-    if (eoc instanceof ExpressionConditionParser.JustCondition(Condition c)) {
-      Condition full = p.exprParser.parseOrTail(p.exprParser.parseAndTail(c));
-      return full == null ? null : new EvaluateStmt.EvaluateObject.ConditionObj(full, full.span());
-    }
-    Expr low = ((ExpressionConditionParser.JustExpr) eoc).expr();
-    if ((p.at(TokenType.AND) || p.at(TokenType.OR))
-        && low instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
-      p.lastCondHeight = 0;
-      Condition full =
-          p.exprParser.parseOrTail(p.exprParser.parseAndTail(new ConditionNameCondition(ref, s)));
-      return full == null ? null : new EvaluateStmt.EvaluateObject.ConditionObj(full, full.span());
-    }
-    Expr high = null;
-    if (p.match(TokenType.THRU) || p.match(TokenType.THROUGH)) {
-      high = p.exprParser.parseExpr();
-      if (high == null) {
-        return null;
-      }
-    }
-    return new EvaluateStmt.EvaluateObject.ExprObj(
-        false, low, high, Parser.span(low.span(), high != null ? high.span() : low.span()));
   }
 
   // 8. IF / ELSE / END-IF & period-scoped nesting
@@ -1452,7 +1479,7 @@ final class ControlFlowFileIoParser {
         } else if (p.match(TokenType.VALUE)) {
           currentMode = InvokeStmt.PassingMode.BY_VALUE;
         }
-        if (!p.exprParser.isOperandStart(true, false)) {
+        if (!p.exprParser.isOperandStart(true, false) || p.isExceptionStart()) {
           p.diagnostics.error(
               p.peek().span(),
               "Expected argument operand in INVOKE USING, found " + Parser.describeFound(p.peek()));
@@ -1475,7 +1502,9 @@ final class ControlFlowFileIoParser {
     if (p.isIdentAt(0, "RETURNING")) {
       p.checkAreaB(p.peek());
       p.advance();
-      if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+      if (!p.at(TokenType.IDENT)
+          || p.isDeferredKeywordAtCurrentPos(true, false)
+          || p.isExceptionStart()) {
         p.diagnostics.error(
             p.peek().span(),
             "Expected target identifier after RETURNING in INVOKE statement, found "
@@ -1498,10 +1527,8 @@ final class ControlFlowFileIoParser {
   }
 
   private ExceptionResult parseExceptionClauses(Token startTok) {
-    if (!p.isExceptionStart() || (p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
-      if (!p.isNotOnExceptionStart()) {
-        p.matchAreaBClause(TokenType.END_INVOKE);
-      }
+    if (!p.isExceptionStart()) {
+      p.matchAreaBClause(TokenType.END_INVOKE);
       return new ExceptionResult(List.of(), List.of());
     }
     if (!p.enterNesting(startTok)) {

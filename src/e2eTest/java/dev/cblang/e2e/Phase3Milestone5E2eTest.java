@@ -756,8 +756,9 @@ class Phase3Milestone5E2eTest {
     assertEquals("ONE-ARG-REWRITE-OK\n", jr.normalizedStdout());
   }
 
-  @Test
-  void indexedReadOnlyOpenIoReturns30AndCorruptV2Returns39(@TempDir Path tmp) throws Exception {
+  private record KsdsTestFixture(byte[] seedBytes, byte[] header42, Path chkOut) {}
+
+  private KsdsTestFixture prepareKsdsTestFixture(Path tmp) throws Exception {
     Path seedCbl =
         Files.writeString(
             tmp.resolve("KSDS_SEED.cbl"),
@@ -855,24 +856,49 @@ class Phase3Milestone5E2eTest {
     ProcessResult buildChk =
         runRawCli(tmp, "build", chkCbl.toString(), "--compile", "-o", chkOut.toString());
     assertEquals(0, buildChk.exitCode(), buildChk.stderr());
+    return new KsdsTestFixture(seedBytes, header42, chkOut);
+  }
 
-    // 1. Read-only .idx fails OPEN I-O immediately with status "30" while OPEN INPUT succeeds.
+  @Test
+  void indexedReadOnlyOpenIoReturns30(@TempDir Path tmp) throws Exception {
+    KsdsTestFixture fixture = prepareKsdsTestFixture(tmp);
+
+    // Read-only .idx fails OPEN I-O immediately with status "30" while OPEN INPUT succeeds.
     Path roIdx = tmp.resolve("ro.idx");
-    Files.write(roIdx, seedBytes);
-    Set<PosixFilePermission> origPerms = Files.getPosixFilePermissions(roIdx);
-    Files.setPosixFilePermissions(roIdx, PosixFilePermissions.fromString("r--r--r--"));
+    Files.write(roIdx, fixture.seedBytes());
+    Set<PosixFilePermission> origPerms = null;
+    try {
+      origPerms = Files.getPosixFilePermissions(roIdx);
+      Files.setPosixFilePermissions(roIdx, PosixFilePermissions.fromString("r--r--r--"));
+    } catch (UnsupportedOperationException ignored) {
+      assertTrue(roIdx.toFile().setReadOnly());
+    }
     try {
       Assumptions.assumeFalse(Files.isWritable(roIdx));
       ProcessResult roRes =
           javaStandaloneWithEnv(
-              "KsdsCheck", chkOut, tmp, Map.of("DD_IDXDD", roIdx.toAbsolutePath().toString()));
+              "KsdsCheck",
+              fixture.chkOut(),
+              tmp,
+              Map.of("DD_IDXDD", roIdx.toAbsolutePath().toString()));
       assertEquals(0, roRes.exitCode(), roRes.stderr());
       assertEquals("00|30\n", roRes.normalizedStdout());
     } finally {
-      Files.setPosixFilePermissions(roIdx, origPerms);
+      if (origPerms != null) {
+        Files.setPosixFilePermissions(roIdx, origPerms);
+      } else {
+        roIdx.toFile().setWritable(true, false);
+      }
     }
+  }
 
-    // 2. Corrupted CBLI v2 variants across OP_SNAPSHOT, OP_INSERT, OP_REWRITE, truncated, bad
+  @Test
+  void indexedCorruptV2VariantsReturn39(@TempDir Path tmp) throws Exception {
+    KsdsTestFixture fixture = prepareKsdsTestFixture(tmp);
+    byte[] seedBytes = fixture.seedBytes();
+    byte[] header42 = fixture.header42();
+
+    // Corrupted CBLI v2 variants across OP_SNAPSHOT, OP_INSERT, OP_REWRITE, truncated, bad
     // opcode must all return "39" on both OPEN INPUT and OPEN I-O.
     byte opSnap = 1;
     byte opInsert = 2;
@@ -973,7 +999,7 @@ class Phase3Milestone5E2eTest {
       ProcessResult res =
           javaStandaloneWithEnv(
               "KsdsCheck",
-              chkOut,
+              fixture.chkOut(),
               tmp,
               Map.of("DD_IDXDD", corruptFile.toAbsolutePath().toString()));
       assertEquals(0, res.exitCode(), () -> variant.getKey() + ": " + res.stderr());

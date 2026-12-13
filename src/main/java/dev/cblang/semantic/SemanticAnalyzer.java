@@ -771,6 +771,31 @@ public final class SemanticAnalyzer {
     return sb.toString();
   }
 
+  static boolean areObjectRefTypesComparable(Class<?> left, Class<?> right) {
+    if (left == null || right == null) {
+      return true;
+    }
+    if (left.isAssignableFrom(right) || right.isAssignableFrom(left)) {
+      return true;
+    }
+    if (left.isArray() && right.isArray()) {
+      return areObjectRefTypesComparable(left.getComponentType(), right.getComponentType());
+    }
+    if (left.isArray() || right.isArray()) {
+      return false;
+    }
+    if (left.isInterface() && right.isInterface()) {
+      return true;
+    }
+    if (left.isInterface()) {
+      return !Modifier.isFinal(right.getModifiers());
+    }
+    if (right.isInterface()) {
+      return !Modifier.isFinal(left.getModifiers());
+    }
+    return false;
+  }
+
   static boolean areComparable(ExprKind left, ExprKind right) {
     if (left == ExprKind.UNKNOWN || right == ExprKind.UNKNOWN) {
       return true;

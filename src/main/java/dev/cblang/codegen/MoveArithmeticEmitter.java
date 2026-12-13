@@ -165,7 +165,7 @@ final class MoveArithmeticEmitter {
     for (IdentifierRef ref : targetRefs) {
       ResolvedDataItem t = em.resolve(ref);
       targets.add(t);
-      if (t.isGroup()) {
+      if (t.isGroup() && !ref.hasRefMod()) {
         anyGroupTarget = true;
       } else {
         anyNonGroupTarget = true;
@@ -298,7 +298,7 @@ final class MoveArithmeticEmitter {
     }
   }
 
-  private String emitNumericItemAsAlpha(ResolvedDataItem src, String srcNativeExpr) {
+  String emitNumericItemAsAlpha(ResolvedDataItem src, String srcNativeExpr) {
     return switch (src.javaType()) {
       case STRING -> srcNativeExpr;
       case INT -> "String.valueOf(" + srcNativeExpr + ")";
@@ -1003,6 +1003,9 @@ final class MoveArithmeticEmitter {
       case INT ->
           throw new IllegalArgumentException(
               "Cannot MOVE literal to USAGE INDEX: " + dst.cobolName());
+      case OBJECT_REF ->
+          throw new IllegalArgumentException(
+              "Cannot MOVE literal to OBJECT REFERENCE: " + dst.cobolName());
     }
   }
 

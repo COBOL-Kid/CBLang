@@ -378,21 +378,24 @@ public final class CblRuntimeContext {
     }
 
     String defaultProfile = null;
-    String ext = tomlUrl.toExternalForm();
+    String path = tomlUrl.getPath();
     String suffix = "/" + CLASSPATH_CONFIG_RESOURCE;
-    if (ext.endsWith(suffix)) {
-      String rootPrefix = ext.substring(0, ext.length() - CLASSPATH_CONFIG_RESOURCE.length());
-      defaultProfile = readOptionalProfileUrl(rootPrefix + CLASSPATH_DEFAULT_PROFILE_RESOURCE);
+    if ((path != null && path.endsWith(suffix)) || tomlUrl.toExternalForm().endsWith(suffix)) {
+      defaultProfile = readOptionalProfileUrl(tomlUrl);
       if (defaultProfile == null) {
-        defaultProfile = readOptionalManifestProfileUrl(rootPrefix + MANIFEST_RESOURCE);
+        defaultProfile = readOptionalManifestProfileUrl(tomlUrl);
       }
     }
     return new EmbeddedConfig(cfg, defaultProfile);
   }
 
-  private static String readOptionalProfileUrl(String urlText) {
+  static String readOptionalProfileUrl(URL tomlUrl) {
     try {
-      URLConnection conn = URI.create(urlText).toURL().openConnection();
+      URL profileUrl = resolveSiblingUrl(tomlUrl, "default-profile");
+      if (!isOptionalSiblingReadable(profileUrl)) {
+        return null;
+      }
+      URLConnection conn = profileUrl.openConnection();
       conn.setUseCaches(false);
       try (InputStream in = conn.getInputStream()) {
         return trimToNull(new String(in.readAllBytes(), StandardCharsets.UTF_8));
@@ -408,9 +411,13 @@ public final class CblRuntimeContext {
     }
   }
 
-  private static String readOptionalManifestProfileUrl(String urlText) {
+  static String readOptionalManifestProfileUrl(URL tomlUrl) {
     try {
-      URLConnection conn = URI.create(urlText).toURL().openConnection();
+      URL manifestUrl = resolveSiblingUrl(tomlUrl, "../MANIFEST.MF");
+      if (!isOptionalSiblingReadable(manifestUrl)) {
+        return null;
+      }
+      URLConnection conn = manifestUrl.openConnection();
       conn.setUseCaches(false);
       try (InputStream in = conn.getInputStream()) {
         Manifest manifest = new Manifest(in);
@@ -424,6 +431,23 @@ public final class CblRuntimeContext {
       return null;
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to load classpath " + MANIFEST_RESOURCE, e);
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private static URL resolveSiblingUrl(URL baseUrl, String relativeSpec)
+      throws MalformedURLException {
+    return new URL(baseUrl, relativeSpec);
+  }
+
+  private static boolean isOptionalSiblingReadable(URL siblingUrl) {
+    if (!"jrt".equalsIgnoreCase(siblingUrl.getProtocol())) {
+      return true;
+    }
+    try {
+      return Files.isRegularFile(Path.of(siblingUrl.toURI()));
+    } catch (URISyntaxException | IllegalArgumentException | FileSystemNotFoundException ignored) {
+      return false;
     }
   }
 

@@ -14,6 +14,7 @@ import dev.cblang.ast.AddStmt;
 import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.BinaryOp;
+import dev.cblang.ast.ClassCondition;
 import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
@@ -26,6 +27,7 @@ import dev.cblang.ast.DeleteStmt;
 import dev.cblang.ast.DisplayStmt;
 import dev.cblang.ast.DivideForm;
 import dev.cblang.ast.DivideStmt;
+import dev.cblang.ast.EvaluateStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
@@ -42,9 +44,13 @@ import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.OpenStmt;
 import dev.cblang.ast.OperandExpr;
+import dev.cblang.ast.Paragraph;
+import dev.cblang.ast.PerformStmt;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.ReadStmt;
 import dev.cblang.ast.RewriteStmt;
+import dev.cblang.ast.SearchStmt;
+import dev.cblang.ast.SignCondition;
 import dev.cblang.ast.StartStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
@@ -53,6 +59,7 @@ import dev.cblang.ast.StringStmt;
 import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.UnaryOp;
+import dev.cblang.ast.UnstringStmt;
 import dev.cblang.ast.Usage;
 import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.Diagnostic;
@@ -155,6 +162,11 @@ class ParserTest {
     OperandExpr opExpr = assertInstanceOf(OperandExpr.class, expr);
     NumericLiteral lit = assertInstanceOf(NumericLiteral.class, opExpr.operand());
     assertEquals(expectedRaw, lit.raw());
+  }
+
+  private static Program parseFree(String name, String src, DiagnosticBag bag) {
+    PreprocessedSource prep = SourcePreprocessor.preprocess(name, src, SourceFormat.FREE, bag);
+    return Parser.parse(Lexer.tokenize(prep, bag), bag);
   }
 
   private static boolean hasErrorContaining(DiagnosticBag bag, String fragment) {
@@ -3283,7 +3295,7 @@ class ParserTest {
         hasErrorContaining(bBag, "'ON EXCEPTION' must precede 'NOT ON EXCEPTION'"),
         () -> "Errors: " + bBag.errors());
 
-    // 3. Nested STRING / INVOKE without own ON clause yields outer NOT ON clause to outer stmt.
+    // 3. Delimited nested STRING / INVOKE yields outer NOT ON clause to outer stmt.
     String nested =
         """
         IDENTIFICATION DIVISION.
@@ -3292,23 +3304,21 @@ class ParserTest {
             STRING A DELIMITED BY SIZE INTO B
                 ON OVERFLOW
                     STRING C DELIMITED BY SIZE INTO D
+                    END-STRING
                 NOT ON OVERFLOW
                     DISPLAY "OUTER-OVF"
             END-STRING.
             INVOKE OBJ "outer"
                 ON EXCEPTION
                     INVOKE OBJ "inner"
+                    END-INVOKE
                 NOT ON EXCEPTION
                     DISPLAY "OUTER-EX"
             END-INVOKE.
             STOP RUN.
         """;
     DiagnosticBag nBag = new DiagnosticBag();
-    Program nProg =
-        Parser.parse(
-            Lexer.tokenize(
-                SourcePreprocessor.preprocess("nest.cbl", nested, SourceFormat.FREE, nBag), nBag),
-            nBag);
+    Program nProg = parseFree("nest.cbl", nested, nBag);
     assertFalse(nBag.hasErrors(), () -> "Unexpected errors: " + nBag.errors());
     StringStmt outerString = (StringStmt) nProg.statements().get(0);
     assertEquals(1, outerString.onOverflow().size());
@@ -3321,5 +3331,555 @@ class ParserTest {
     assertEquals(1, outerInvoke.notOnException().size());
     InvokeStmt innerInvoke = (InvokeStmt) outerInvoke.onException().get(0);
     assertTrue(innerInvoke.notOnException().isEmpty());
+
+    // 4. Delimited cross-verb STRING / UNSTRING nesting yields outer NOT ON OVERFLOW to outer stmt.
+    String crossDelimited =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. T.
+        PROCEDURE DIVISION.
+            STRING A DELIMITED BY SIZE INTO B
+                ON OVERFLOW
+                    UNSTRING C INTO D
+                    END-UNSTRING
+                NOT ON OVERFLOW
+                    DISPLAY "OUTER-STR"
+            END-STRING.
+            UNSTRING X INTO Y
+                ON OVERFLOW
+                    STRING P DELIMITED BY SIZE INTO Q
+                    END-STRING
+                NOT ON OVERFLOW
+                    DISPLAY "OUTER-UNSTR"
+            END-UNSTRING.
+            STOP RUN.
+        """;
+    DiagnosticBag crossBag = new DiagnosticBag();
+    Program crossProg = parseFree("cross.cbl", crossDelimited, crossBag);
+    assertFalse(crossBag.hasErrors(), () -> "Unexpected errors: " + crossBag.errors());
+    StringStmt crossStr = (StringStmt) crossProg.statements().get(0);
+    assertEquals(1, crossStr.onOverflow().size());
+    assertEquals(1, crossStr.notOnOverflow().size());
+    UnstringStmt innerUnstr = assertInstanceOf(UnstringStmt.class, crossStr.onOverflow().get(0));
+    assertTrue(innerUnstr.notOnOverflow().isEmpty());
+    UnstringStmt crossUnstr = (UnstringStmt) crossProg.statements().get(1);
+    assertEquals(1, crossUnstr.onOverflow().size());
+    assertEquals(1, crossUnstr.notOnOverflow().size());
+    StringStmt innerCrossStr = assertInstanceOf(StringStmt.class, crossUnstr.onOverflow().get(0));
+    assertTrue(innerCrossStr.notOnOverflow().isEmpty());
+
+    // 5. Undelimited nested STRING / UNSTRING / INVOKE binds NOT ON clause to nearest inner verb.
+    String undelimited =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. T.
+        PROCEDURE DIVISION.
+            STRING A DELIMITED BY SIZE INTO B
+                ON OVERFLOW
+                    STRING C DELIMITED BY SIZE INTO D
+                NOT ON OVERFLOW
+                    DISPLAY "INNER-STR"
+            END-STRING.
+            UNSTRING X INTO Y
+                ON OVERFLOW
+                    STRING P DELIMITED BY SIZE INTO Q
+                NOT ON OVERFLOW
+                    DISPLAY "INNER-CROSS"
+            END-UNSTRING.
+            INVOKE OBJ "outer"
+                ON EXCEPTION
+                    INVOKE OBJ "inner"
+                NOT ON EXCEPTION
+                    DISPLAY "INNER-EX"
+            END-INVOKE.
+            STOP RUN.
+        """;
+    DiagnosticBag uBag = new DiagnosticBag();
+    Program uProg = parseFree("undelim.cbl", undelimited, uBag);
+    assertFalse(uBag.hasErrors(), () -> "Unexpected errors: " + uBag.errors());
+    StringStmt uOuterStr = (StringStmt) uProg.statements().get(0);
+    assertEquals(1, uOuterStr.onOverflow().size());
+    assertTrue(uOuterStr.notOnOverflow().isEmpty());
+    StringStmt uInnerStr = (StringStmt) uOuterStr.onOverflow().get(0);
+    assertEquals(1, uInnerStr.notOnOverflow().size());
+
+    UnstringStmt uOuterUnstr = (UnstringStmt) uProg.statements().get(1);
+    assertEquals(1, uOuterUnstr.onOverflow().size());
+    assertTrue(uOuterUnstr.notOnOverflow().isEmpty());
+    StringStmt uInnerCross = (StringStmt) uOuterUnstr.onOverflow().get(0);
+    assertEquals(1, uInnerCross.notOnOverflow().size());
+
+    InvokeStmt uOuterInv = (InvokeStmt) uProg.statements().get(2);
+    assertEquals(1, uOuterInv.onException().size());
+    assertTrue(uOuterInv.notOnException().isEmpty());
+    InvokeStmt uInnerInv = (InvokeStmt) uOuterInv.onException().get(0);
+    assertEquals(1, uInnerInv.notOnException().size());
+  }
+
+  @Test
+  void p2EndProgramPlacementAndEarlyMismatchValidation() {
+    String valid =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GOOD.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        END PROGRAM GOOD.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program okProg = parseFree("p2_ok.cbl", valid, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+    assertEquals("GOOD", okProg.programId());
+
+    String beforeId =
+        """
+        END PROGRAM WRONG.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RIGHT.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag beforeIdBag = new DiagnosticBag();
+    parseFree("p2_before_id.cbl", beforeId, beforeIdBag);
+    assertTrue(
+        hasErrorContaining(beforeIdBag, "END PROGRAM must appear after"),
+        () -> "Errors: " + beforeIdBag.errors());
+    assertTrue(
+        hasErrorContaining(beforeIdBag, "IDENTIFICATION DIVISION cannot appear after END PROGRAM"),
+        () -> "Errors: " + beforeIdBag.errors());
+    assertTrue(
+        hasErrorContaining(beforeIdBag, "PROCEDURE DIVISION cannot appear after END PROGRAM"),
+        () -> "Errors: " + beforeIdBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            beforeIdBag, "END PROGRAM name 'WRONG' does not match PROGRAM-ID 'RIGHT'"),
+        () -> "Errors: " + beforeIdBag.errors());
+
+    String beforeProc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P.
+        END PROGRAM P.
+        ENVIRONMENT DIVISION.
+        DATA DIVISION.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag beforeProcBag = new DiagnosticBag();
+    parseFree("p2_before_proc.cbl", beforeProc, beforeProcBag);
+    assertTrue(
+        hasErrorContaining(beforeProcBag, "END PROGRAM must appear after"),
+        () -> "Errors: " + beforeProcBag.errors());
+    assertTrue(
+        hasErrorContaining(beforeProcBag, "ENVIRONMENT DIVISION cannot appear after END PROGRAM"),
+        () -> "Errors: " + beforeProcBag.errors());
+    assertTrue(
+        hasErrorContaining(beforeProcBag, "DATA DIVISION cannot appear after END PROGRAM"),
+        () -> "Errors: " + beforeProcBag.errors());
+    assertTrue(
+        hasErrorContaining(beforeProcBag, "PROCEDURE DIVISION cannot appear after END PROGRAM"),
+        () -> "Errors: " + beforeProcBag.errors());
+
+    String progIdAfterEnd =
+        """
+        IDENTIFICATION DIVISION.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        END PROGRAM P.
+        PROGRAM-ID. P.
+        """;
+    DiagnosticBag pidAfterBag = new DiagnosticBag();
+    parseFree("p2_pid_after.cbl", progIdAfterEnd, pidAfterBag);
+    assertTrue(
+        hasErrorContaining(pidAfterBag, "PROGRAM-ID cannot appear after END PROGRAM"),
+        () -> "Errors: " + pidAfterBag.errors());
+  }
+
+  @Test
+  void p3EnclosingScopeBoundaryForEvaluatePerformAndCrossClauseRead() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P3.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat".
+            SELECT F2 ASSIGN TO "f2.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 R1 PIC X(10).
+        FD F2.
+        01 R2 PIC X(10).
+        PROCEDURE DIVISION.
+            ADD 1 TO A
+                ON SIZE ERROR
+                    EVALUATE X
+                        WHEN 1 DISPLAY "E1"
+                NOT ON SIZE ERROR
+                    PERFORM UNTIL Y = 1
+                        DISPLAY "P1"
+                    END-PERFORM
+            END-ADD.
+            READ F1
+                AT END
+                    READ F2
+                        INVALID KEY
+                            DISPLAY "IK"
+                NOT AT END
+                    DISPLAY "NAE"
+            END-READ.
+            READ F2
+                INVALID KEY
+                    READ F1
+                        AT END
+                            DISPLAY "AE"
+                NOT INVALID KEY
+                    DISPLAY "NIK"
+            END-READ.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog = parseFree("p3_ok.cbl", src, bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    assertEquals(4, prog.statements().size());
+
+    AddStmt addStmt = assertInstanceOf(AddStmt.class, prog.statements().get(0));
+    assertEquals(1, addStmt.onSizeError().size());
+    assertInstanceOf(EvaluateStmt.class, addStmt.onSizeError().get(0));
+    assertEquals(1, addStmt.notOnSizeError().size());
+    assertInstanceOf(PerformStmt.class, addStmt.notOnSizeError().get(0));
+
+    ReadStmt readAtEnd = assertInstanceOf(ReadStmt.class, prog.statements().get(1));
+    assertEquals(1, readAtEnd.atEnd().size());
+    assertEquals(1, readAtEnd.notAtEnd().size());
+    ReadStmt innerIk = assertInstanceOf(ReadStmt.class, readAtEnd.atEnd().get(0));
+    assertEquals(1, innerIk.invalidKey().size());
+    assertTrue(innerIk.notAtEnd().isEmpty());
+
+    ReadStmt readIk = assertInstanceOf(ReadStmt.class, prog.statements().get(2));
+    assertEquals(1, readIk.invalidKey().size());
+    assertEquals(1, readIk.notInvalidKey().size());
+    ReadStmt innerAe = assertInstanceOf(ReadStmt.class, readIk.invalidKey().get(0));
+    assertEquals(1, innerAe.atEnd().size());
+    assertTrue(innerAe.notInvalidKey().isEmpty());
+
+    // Undelimited inline PERFORM inside ON SIZE ERROR stops at NOT ON SIZE ERROR cleanly for ADD.
+    String untermPerform =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P3PERF.
+        PROCEDURE DIVISION.
+            ADD 1 TO A
+                ON SIZE ERROR
+                    PERFORM UNTIL Y = 1
+                        DISPLAY "P1"
+                NOT ON SIZE ERROR
+                    DISPLAY "OK"
+            END-ADD.
+            STOP RUN.
+        """;
+    DiagnosticBag perfBag = new DiagnosticBag();
+    Program perfProg = parseFree("p3_perf.cbl", untermPerform, perfBag);
+    assertTrue(
+        hasErrorContaining(
+            perfBag, "Unterminated inline PERFORM statement: expected 'END-PERFORM' before 'NOT'"),
+        () -> "Errors: " + perfBag.errors());
+    AddStmt perfAdd = assertInstanceOf(AddStmt.class, perfProg.statements().get(0));
+    assertEquals(1, perfAdd.onSizeError().size());
+    assertInstanceOf(PerformStmt.class, perfAdd.onSizeError().get(0));
+    assertEquals(1, perfAdd.notOnSizeError().size());
+
+    // Negative / nearest-verb: undelimited inner READ AT END claims NOT AT END instead of outer.
+    String sameClause =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P3B.
+        PROCEDURE DIVISION.
+            READ F1
+                AT END
+                    READ F2
+                        AT END
+                            DISPLAY "INNER"
+                NOT AT END
+                    DISPLAY "NEAREST"
+            END-READ.
+            STOP RUN.
+        """;
+    DiagnosticBag sameBag = new DiagnosticBag();
+    Program sameProg = parseFree("p3_same.cbl", sameClause, sameBag);
+    assertFalse(sameBag.hasErrors(), () -> "Unexpected errors: " + sameBag.errors());
+    ReadStmt outerRead = assertInstanceOf(ReadStmt.class, sameProg.statements().get(0));
+    assertTrue(outerRead.notAtEnd().isEmpty());
+    ReadStmt innerRead = assertInstanceOf(ReadStmt.class, outerRead.atEnd().get(0));
+    assertEquals(1, innerRead.notAtEnd().size());
+  }
+
+  @Test
+  void p4EvaluateClassSignConditionsAndAbbrevIsolation() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4.
+        PROCEDURE DIVISION.
+            EVALUATE TRUE
+                WHEN WS-A IS NUMERIC
+                    DISPLAY "NUM"
+                WHEN WS-A IS POSITIVE
+                    DISPLAY "POS"
+                WHEN WS-A IS NEGATIVE
+                    DISPLAY "NEG"
+                WHEN WS-A IS ZERO
+                    DISPLAY "Z"
+            END-EVALUATE.
+            EVALUATE WS-A = 1 ALSO WS-B
+                WHEN TRUE ALSO 2
+                    DISPLAY "BOTH"
+            END-EVALUATE.
+            EVALUATE TRUE ALSO TRUE
+                WHEN WS-A = 1 ALSO WS-B
+                    DISPLAY "OBJ"
+            END-EVALUATE.
+            IF WS-C
+                DISPLAY "CONDNAME"
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog = parseFree("p4_ok.cbl", src, bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    assertEquals(5, prog.statements().size());
+
+    EvaluateStmt eval1 = assertInstanceOf(EvaluateStmt.class, prog.statements().get(0));
+    assertEquals(4, eval1.whenBranches().size());
+    EvaluateStmt.EvaluateObject.ConditionObj c0 =
+        assertInstanceOf(
+            EvaluateStmt.EvaluateObject.ConditionObj.class,
+            eval1.whenBranches().get(0).tuples().get(0).get(0));
+    assertInstanceOf(ClassCondition.class, c0.condition());
+    EvaluateStmt.EvaluateObject.ConditionObj c1 =
+        assertInstanceOf(
+            EvaluateStmt.EvaluateObject.ConditionObj.class,
+            eval1.whenBranches().get(1).tuples().get(0).get(0));
+    assertInstanceOf(SignCondition.class, c1.condition());
+
+    EvaluateStmt eval2 = assertInstanceOf(EvaluateStmt.class, prog.statements().get(1));
+    assertInstanceOf(EvaluateStmt.EvaluateSubject.ConditionSubject.class, eval2.subjects().get(0));
+    assertInstanceOf(EvaluateStmt.EvaluateSubject.ExprSubject.class, eval2.subjects().get(1));
+
+    EvaluateStmt eval3 = assertInstanceOf(EvaluateStmt.class, prog.statements().get(2));
+    assertInstanceOf(
+        EvaluateStmt.EvaluateObject.ConditionObj.class,
+        eval3.whenBranches().get(0).tuples().get(0).get(0));
+    assertInstanceOf(
+        EvaluateStmt.EvaluateObject.ExprObj.class,
+        eval3.whenBranches().get(0).tuples().get(0).get(1));
+
+    String badEval =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4BAD.
+        PROCEDURE DIVISION.
+            EVALUATE TRUE
+                WHEN WS-A IS
+                    DISPLAY "BAD"
+            END-EVALUATE.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    parseFree("p4_bad.cbl", badEval, badBag);
+    assertTrue(
+        hasErrorContaining(badBag, "Expected relational operator after 'IS'"),
+        () -> "Errors: " + badBag.errors());
+  }
+
+  @Test
+  void p5DeferredClauseKeywordsRejectMissingOperandsWhilePreservingOnAndAtVariables() {
+    List<List<String>> missingCases =
+        List.of(
+            List.of(
+                "ADD A TO ON SIZE ERROR DISPLAY \"E\" END-ADD.",
+                "Expected at least one operand after TO in ADD statement"),
+            List.of(
+                "COMPUTE ON SIZE ERROR DISPLAY \"E\" END-COMPUTE.",
+                "Expected at least one target identifier after COMPUTE"),
+            List.of(
+                "COMPUTE X = ON SIZE ERROR DISPLAY \"E\" END-COMPUTE.",
+                "Expected expression, found 'ON'"),
+            List.of(
+                "COMPUTE X = A + ON SIZE ERROR DISPLAY \"E\" END-COMPUTE.",
+                "Expected expression, found 'ON'"),
+            List.of(
+                "DIVIDE A BY B GIVING C REMAINDER ON SIZE ERROR DISPLAY \"E\" END-DIVIDE.",
+                "Expected target identifier after REMAINDER"),
+            List.of(
+                "DIVIDE A BY B REMAINDER ON SIZE ERROR DISPLAY \"E\" END-DIVIDE.",
+                "REMAINDER requires a GIVING clause"),
+            List.of(
+                "STRING A DELIMITED BY SIZE INTO ON OVERFLOW DISPLAY \"O\" END-STRING.",
+                "Expected target identifier after INTO in STRING statement"),
+            List.of(
+                "STRING A DELIMITED BY SIZE INTO B WITH POINTER ON OVERFLOW"
+                    + " DISPLAY \"O\" END-STRING.",
+                "Expected pointer identifier after POINTER in STRING"),
+            List.of(
+                "UNSTRING A INTO B DELIMITER IN ON OVERFLOW DISPLAY \"O\" END-UNSTRING.",
+                "Expected identifier after DELIMITER IN in UNSTRING"),
+            List.of(
+                "UNSTRING A INTO B COUNT IN ON OVERFLOW DISPLAY \"O\" END-UNSTRING.",
+                "Expected identifier after COUNT IN in UNSTRING"),
+            List.of(
+                "UNSTRING A INTO B POINTER ON OVERFLOW DISPLAY \"O\" END-UNSTRING.",
+                "Expected pointer identifier after POINTER in UNSTRING"),
+            List.of(
+                "UNSTRING A INTO B TALLYING IN ON OVERFLOW DISPLAY \"O\" END-UNSTRING.",
+                "Expected identifier after TALLYING IN in UNSTRING"),
+            List.of("READ AT END DISPLAY \"E\" END-READ.", "Expected file name after 'READ'"),
+            List.of(
+                "READ F INTO AT END DISPLAY \"E\" END-READ.",
+                "Expected target identifier after 'INTO' in READ statement"),
+            List.of(
+                "READ F KEY IS AT END DISPLAY \"E\" END-READ.",
+                "Expected key identifier after 'KEY' in READ statement"),
+            List.of(
+                "INVOKE OBJ \"m\" USING ON EXCEPTION DISPLAY \"X\" END-INVOKE.",
+                "Expected at least one argument after USING in INVOKE statement"),
+            List.of(
+                "INVOKE OBJ \"m\" USING BY VALUE ON EXCEPTION DISPLAY \"X\" END-INVOKE.",
+                "Expected argument operand in INVOKE USING"),
+            List.of(
+                "INVOKE OBJ \"m\" RETURNING ON EXCEPTION DISPLAY \"X\" END-INVOKE.",
+                "Expected target identifier after RETURNING in INVOKE statement"));
+
+    for (List<String> entry : missingCases) {
+      String stmt = entry.get(0);
+      String expectedErr = entry.get(1);
+      String src =
+          "IDENTIFICATION DIVISION. PROGRAM-ID. P5NEG.\nPROCEDURE DIVISION.\n" + stmt + "\n";
+      DiagnosticBag bag = new DiagnosticBag();
+      parseFree("p5_neg.cbl", src, bag);
+      assertTrue(
+          hasErrorContaining(bag, expectedErr),
+          () -> "Expected '" + expectedErr + "' for: " + stmt + "\nGot: " + bag.errors());
+    }
+
+    // Positive: literal variables named ON and AT still parse cleanly when not starting clauses.
+    String validVars =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5POS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 ON PIC 9(4).
+        01 AT PIC X(4).
+        PROCEDURE DIVISION.
+            COMPUTE ON = 1.
+            COMPUTE X = ON + 1.
+            COMPUTE X = (ON) ON SIZE ERROR DISPLAY "E" END-COMPUTE.
+            ADD A TO ON ON SIZE ERROR DISPLAY "E" END-ADD.
+            DIVIDE A BY B GIVING C REMAINDER ON ON SIZE ERROR DISPLAY "E" END-DIVIDE.
+            STRING A DELIMITED BY SIZE INTO ON ON OVERFLOW DISPLAY "O" END-STRING.
+            UNSTRING A INTO B DELIMITER IN ON ON OVERFLOW DISPLAY "O" END-UNSTRING.
+            READ AT INTO AT AT END DISPLAY "E" END-READ.
+            INVOKE OBJ "m" USING ON RETURNING ON ON EXCEPTION DISPLAY "X" END-INVOKE.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program okProg = parseFree("p5_pos.cbl", validVars, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+    assertEquals(10, okProg.statements().size());
+  }
+
+  @Test
+  void p6AtEndRecoveryAndParagraphNamedEnd() {
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6OK.
+        PROCEDURE DIVISION.
+            READ F
+                AT END
+                    IF A = 1
+                        DISPLAY "X"
+                    END-IF
+                NOT AT END
+                    DISPLAY "Y"
+            END-READ.
+        END.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program okProg = parseFree("p6_ok.cbl", okSrc, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+    assertEquals(1, okProg.paragraphs().size());
+    Paragraph endPara = okProg.paragraphs().get(0);
+    assertEquals("END", endPara.name());
+
+    // Negative: broken condition before NOT AT END stops at NOT AT END; NOT END PROGRAM P. does not
+    // swallow END from END PROGRAM P.
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6BAD.
+        PROCEDURE DIVISION.
+            READ F
+                AT END
+                    IF A =
+                NOT AT END
+                    DISPLAY "Y"
+            END-READ.
+            NOT END PROGRAM P6BAD.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    parseFree("p6_bad.cbl", badSrc, badBag);
+    assertTrue(
+        hasErrorContaining(badBag, "Expected expression, found 'NOT'"),
+        () -> "Errors: " + badBag.errors());
+    assertFalse(
+        hasErrorContaining(badBag, "Unexpected 'PROGRAM'"),
+        () -> "END PROGRAM should not be swallowed: " + badBag.errors());
+  }
+
+  @Test
+  void p7SearchTerminationDiagnostics() {
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7OK.
+        PROCEDURE DIVISION.
+            SEARCH TBL
+                WHEN K(1) = 1
+                    DISPLAY "A"
+            END-SEARCH.
+            SEARCH TBL
+                WHEN K(1) = 1
+                    DISPLAY "B".
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program okProg = parseFree("p7_ok.cbl", okSrc, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+    assertInstanceOf(SearchStmt.class, okProg.statements().get(0));
+    assertInstanceOf(SearchStmt.class, okProg.statements().get(1));
+
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7BAD.
+        PROCEDURE DIVISION.
+            SEARCH TBL
+                WHEN K(1) = 1
+                    DISPLAY "UNTERM"
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    parseFree("p7_bad.cbl", badSrc, badBag);
+    assertTrue(
+        hasErrorContaining(
+            badBag,
+            "Unterminated SEARCH statement: expected 'END-SEARCH' or '.' before end of file"),
+        () -> "Errors: " + badBag.errors());
+    assertFalse(
+        hasErrorContaining(badBag, "Expected '.' at end of sentence"),
+        () -> "Should not emit redundant period error: " + badBag.errors());
   }
 }

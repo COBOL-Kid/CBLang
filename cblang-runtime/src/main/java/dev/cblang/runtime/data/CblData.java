@@ -109,6 +109,12 @@ public final class CblData {
   }
 
   public static int cmpDouble(double a, double b) {
+    if (Double.isNaN(a)) {
+      return 1;
+    }
+    if (Double.isNaN(b)) {
+      return -1;
+    }
     return a < b ? -1 : (a > b ? 1 : 0);
   }
 

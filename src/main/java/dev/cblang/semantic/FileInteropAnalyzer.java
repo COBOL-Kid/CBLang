@@ -635,6 +635,21 @@ final class FileInteropAnalyzer {
                 + "' cannot be in the same FD record area as file '"
                 + file.cobolName()
                 + "'");
+      } else if (file != null
+          && target != null
+          && file.records().size() == 1
+          && !file.records().getFirst().isGroup()
+          && (stmt.intoTarget().hasRefMod() || !target.isGroup())) {
+        ResolvedDataItem firstRec = file.records().getFirst();
+        if (firstRec.isNumeric()) {
+          sem.stmtAnalyzer.validateMoveCompatibility(
+              new IdentifierRef(firstRec.cobolName(), stmt.intoTarget().span()),
+              firstRec,
+              false,
+              target,
+              stmt.intoTarget().hasRefMod(),
+              stmt.intoTarget().span());
+        }
       }
     }
 
@@ -823,6 +838,16 @@ final class FileInteropAnalyzer {
               + "'");
     }
     if (recItem != null) {
+      if (recItem.isUsageIndex()) {
+        sem.diagnostics.error(
+            fromSource.span(),
+            "USAGE INDEX item '"
+                + recItem.cobolName()
+                + "' cannot be target of "
+                + statementName
+                + "; use SET");
+        return;
+      }
       sem.stmtAnalyzer.validatePreparedMove(
           fromSource, prepared, recItem, false, fromSource.span());
     }

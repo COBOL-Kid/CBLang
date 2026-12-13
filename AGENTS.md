@@ -7,7 +7,7 @@ CBLang is a Java 21 transpiler for a hybrid COBOL language (classic COBOL compat
 Module and package layout:
 - `cblang-runtime/src/main/java/dev/cblang/runtime/` — pure-JDK 21 runtime library (`cblang-runtime.jar`): `config/` (`TomlParser`, `TomlParseException`, `CblangConfig`, `CblRuntimeContext`), `data/` (`CblData`, `CblCodec`, `CblEdit`, `CblStringOps`, `CblFunctions`, `CblControlFlowSignal`, `CblStopRun`, `CblExitSection`), `io/` (`CblAdvancing`, `CblConsole`, `CblFile`, `CblFileSpec`, `CblOpenMode`, `CblStartOp`, `CblFileBackend`, `CblFileHandle`, `LocalFileBackend`, `OptionalEmptyHandle`, `LocalLineSequentialHandle`, `LocalSequentialHandle`, `LocalRelativeHandle`, `LocalIndexedHandle`), `interop/` (`CblInterop`, `CblInteropException`)
 - `cblang-runtime/src/test/` — runtime unit tests (`./gradlew :cblang-runtime:test`, included in `./gradlew check`)
-- `src/main/java/dev/cblang/cli/` — entrypoint (`Main`), CLI argument parsing (`CliOptions`), `cblang.toml`/profile/packaging/interop flags, and `build`/`run`/`classpath`/`help` dispatch
+- `src/main/java/dev/cblang/cli/` — entrypoint (`Main`), CLI argument parsing (`CliOptions`), `cblang.toml`/profile/packaging/interop flags, and `build`/`run`/`classpath` and `--help`/`-h` dispatch
 - `src/main/java/dev/cblang/diagnostic/` — diagnostic model (`SourcePosition`, `SourceSpan` with include stack, `Severity`, `Diagnostic`, `DiagnosticBag`)
 - `src/main/java/dev/cblang/frontend/` — fixed/free-format preprocessor (`PreprocessedSource`, `SourceFormat`, `SourcePreprocessor`, `FixedFormatPreprocessor`), copybooks (`CopybookResolver`, `CopybookExpander`), and lexer (`Lexer`, `Token`, `TokenType`)
 - `src/main/java/dev/cblang/ast/` — immutable Java 21 `record`/`sealed interface` AST nodes

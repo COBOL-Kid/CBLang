@@ -1032,4 +1032,193 @@ class CopybookExpanderTest {
     assertTrue(stmtText.contains("IF A D\n"), stmtText);
     assertTrue(stmtText.contains("DISPLAY \"A\"."), stmtText);
   }
+
+  @Test
+  void handlesRefModColonTagsEmptyCopiesSignGuardsAndTrimmedPartialRules() throws Exception {
+    Path incDir = Files.createDirectories(tempDir.resolve("f1235-inc"));
+    writeFile(
+        incDir.resolve("REFMOD.cpy"),
+        """
+        01 WS-ARR-TBL.
+           05 WS-ARR PIC X OCCURS 5 TIMES.
+        01 WS-STR PIC X(10) VALUE "ABCDEFGHIJ".
+        01 WS-A   PIC X(10) VALUE "ABCDEFGHIJ".
+        01 :TAG:  PIC 9 VALUE 1.
+        01 WS-:TAG: PIC 9 VALUE 4.
+        01 :TAG:-START PIC 9 VALUE 2.
+        01 WS-:TAG:-START PIC 9 VALUE 2.
+        01 WS-:TAG:-LEN PIC 9 VALUE 3.
+        01 WS-POS PIC 9 VALUE 2.
+        PROCEDURE DIVISION.
+            DISPLAY WS-STR(1:WS-:TAG:).
+            DISPLAY WS-STR(WS-POS:WS-:TAG:-LEN).
+            DISPLAY WS-STR(:TAG:-START:WS-:TAG:-LEN).
+            DISPLAY WS-A(:TAG::4).
+            DISPLAY WS-A(:TAG:::TAG:).
+            DISPLAY WS-A(WS-:TAG::4).
+            DISPLAY WS-A(WS-:TAG::).
+            DISPLAY WS-STR(WS-:TAG:-START:4).
+            DISPLAY WS-STR(WS-:TAG:-START:).
+            DISPLAY WS-ARR(WS-:TAG:).
+            DISPLAY WS-STR(1:4).
+            DISPLAY :TAG:.
+            DISPLAY WS-:TAG:.
+        """);
+    writeFile(incDir.resolve("EMPTY.cpy"), "");
+    writeFile(incDir.resolve("COMMENT_ONLY.cpy"), "*> only a comment\n");
+    writeFile(incDir.resolve("DEL.cpy"), "GONE-WORD");
+    writeFile(
+        incDir.resolve("PARTIAL.cpy"),
+        """
+        01 :TAG:-FLD PIC 9 VALUE 1.
+        01 REC-:TAG: PIC 9 VALUE 2.
+        """);
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+
+    // F1: ref-mod colons inside parentheses do not corrupt :TAG: tokens.
+    String f1Src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. F1-REFMOD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        COPY REFMOD REPLACING ==:TAG:== BY ==TAG==.
+            STOP RUN.
+        """;
+    DiagnosticBag f1Diag = new DiagnosticBag();
+    PreprocessedSource f1Expanded =
+        CopybookExpander.expand("f1.cbl", f1Src, SourceFormat.FREE, null, resolver, f1Diag);
+    assertFalse(f1Diag.hasErrors(), () -> "F1 errors: " + f1Diag.all());
+    String f1Text = f1Expanded.text();
+    assertTrue(f1Text.contains("DISPLAY WS-STR(1:WS-TAG)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-STR(WS-POS:WS-TAG-LEN)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-STR(TAG-START:WS-TAG-LEN)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-A(TAG:4)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-A(TAG:TAG)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-A(WS-TAG:4)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-A(WS-TAG:)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-STR(WS-TAG-START:4)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-STR(WS-TAG-START:)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-ARR(WS-TAG)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-STR(1:4)."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY TAG."), f1Text);
+    assertTrue(f1Text.contains("DISPLAY WS-TAG."), f1Text);
+    assertFalse(f1Text.contains(":TAG:"), f1Text);
+    var f1Tokens = Lexer.tokenize(f1Expanded, f1Diag);
+    var f1Ast = Parser.parse(f1Tokens, f1Diag);
+    SemanticAnalyzer.analyze(f1Ast, f1Diag);
+    assertFalse(f1Diag.hasErrors(), () -> "F1 parse/semantic errors: " + f1Diag.all());
+
+    // F2: empty, comment-only, and deleted copybooks still separate adjacent parent tokens.
+    String f2Src =
+        """
+        DISPLAY "A"COPY EMPTY."B".
+        DISPLAY "A" COPY EMPTY. "B".
+        X.COPY COMMENT_ONLY.01
+        IF A<COPY DEL REPLACING ==GONE-WORD== BY == ==.=B
+            CONTINUE
+        END-IF.
+        """;
+    DiagnosticBag f2Diag = new DiagnosticBag();
+    PreprocessedSource f2Expanded =
+        CopybookExpander.expand("f2.cbl", f2Src, SourceFormat.FREE, null, resolver, f2Diag);
+    assertFalse(f2Diag.hasErrors(), () -> "F2 errors: " + f2Diag.all());
+    String f2Text = f2Expanded.text();
+    assertTrue(f2Text.contains("DISPLAY \"A\" \"B\"."), f2Text);
+    assertTrue(f2Text.contains("DISPLAY \"A\"  \"B\"."), f2Text);
+    assertFalse(f2Text.contains("\"A\"\"B\""), f2Text);
+    assertFalse(f2Text.contains("\"A\"   \"B\""), f2Text);
+    assertTrue(f2Text.contains("X. 01"), f2Text);
+    assertFalse(f2Text.contains("X.01"), f2Text);
+    assertTrue(f2Text.contains("IF A< =B"), f2Text);
+    assertFalse(f2Text.contains("A<=B"), f2Text);
+
+    // F3: EXACT sign and LEADING/TRAILING numeric rules preserve signed numbers.
+    String f3Src =
+        """
+        REPLACE ==-== BY ==+==.
+        MOVE -1 TO X.
+        COMPUTE R = (-1).
+        COMPUTE R = A + -1.
+        COMPUTE R = A - B.
+        COMPUTE R = A - 1.
+        COMPUTE R = (A)-1.
+        COMPUTE R = -WS-A.
+        REPLACE LEADING ==100== BY ==200==.
+        MOVE -100 TO L-NEG.
+        MOVE +100 TO L-POS.
+        MOVE 100 TO L-UNS.
+        MOVE 100ABC TO L-ID.
+        COMPUTE R = (A)-100.
+        REPLACE TRAILING ==00== BY ==99==.
+        MOVE -100 TO T-NEG.
+        MOVE +100 TO T-POS.
+        MOVE 100 TO T-UNS.
+        MOVE WS-100 TO T-ID.
+        REPLACE OFF.
+        """;
+    DiagnosticBag f3Diag = new DiagnosticBag();
+    PreprocessedSource f3Expanded =
+        CopybookExpander.expand("f3.cbl", f3Src, SourceFormat.FREE, null, null, f3Diag);
+    assertFalse(f3Diag.hasErrors(), () -> "F3 errors: " + f3Diag.all());
+    String f3Text = f3Expanded.text();
+    assertTrue(f3Text.contains("MOVE -1 TO X."), f3Text);
+    assertTrue(f3Text.contains("COMPUTE R = (-1)."), f3Text);
+    assertTrue(f3Text.contains("COMPUTE R = A + -1."), f3Text);
+    assertTrue(f3Text.contains("COMPUTE R = A + B."), f3Text);
+    assertTrue(f3Text.contains("COMPUTE R = A + 1."), f3Text);
+    assertTrue(f3Text.contains("COMPUTE R = (A)+1."), f3Text);
+    assertTrue(f3Text.contains("COMPUTE R = +WS-A."), f3Text);
+    assertTrue(f3Text.contains("MOVE -100 TO L-NEG."), f3Text);
+    assertTrue(f3Text.contains("MOVE +100 TO L-POS."), f3Text);
+    assertTrue(f3Text.contains("MOVE 200 TO L-UNS."), f3Text);
+    assertTrue(f3Text.contains("MOVE 200ABC TO L-ID."), f3Text);
+    assertTrue(f3Text.contains("COMPUTE R = (A)-200."), f3Text);
+    assertTrue(f3Text.contains("MOVE -100 TO T-NEG."), f3Text);
+    assertTrue(f3Text.contains("MOVE +100 TO T-POS."), f3Text);
+    assertTrue(f3Text.contains("MOVE 199 TO T-UNS."), f3Text);
+    assertTrue(f3Text.contains("MOVE WS-199 TO T-ID."), f3Text);
+
+    // F5: LEADING/TRAILING omit separator trivia from newRawText; multi-word fails.
+    String f5Src =
+        """
+        COPY PARTIAL REPLACING
+            LEADING ==:TAG:== BY ==, WS==
+            TRAILING ==:TAG:== BY ==; END==.
+        REPLACE LEADING ==:TAG:== BY ==, WS==
+                TRAILING ==:TAG:== BY ==; END==.
+        01 :TAG:-REP PIC 9.
+        01 REC-:TAG: PIC 9.
+        REPLACE LEADING ==:TAG:== BY == , ==.
+        01 :TAG:-TRIM PIC 9.
+        REPLACE OFF.
+        """;
+    DiagnosticBag f5Diag = new DiagnosticBag();
+    PreprocessedSource f5Expanded =
+        CopybookExpander.expand("f5.cbl", f5Src, SourceFormat.FREE, null, resolver, f5Diag);
+    assertFalse(f5Diag.hasErrors(), () -> "F5 errors: " + f5Diag.all());
+    String f5Text = f5Expanded.text();
+    assertTrue(f5Text.contains("01 WS-FLD PIC 9 VALUE 1."), f5Text);
+    assertTrue(f5Text.contains("01 REC-END PIC 9 VALUE 2."), f5Text);
+    assertTrue(f5Text.contains("01 WS-REP PIC 9."), f5Text);
+    assertTrue(f5Text.contains("01 REC-END PIC 9."), f5Text);
+    assertTrue(f5Text.contains("01 -TRIM PIC 9."), f5Text);
+    assertFalse(f5Text.contains(", WS"), f5Text);
+    assertFalse(f5Text.contains("; END"), f5Text);
+
+    DiagnosticBag f5BadDiag = new DiagnosticBag();
+    CopybookExpander.expand(
+        "f5_bad.cbl",
+        "REPLACE LEADING ==:TAG:== BY ==A B==.\nREPLACE TRAILING ==:TAG:== BY ==A, B==.\n",
+        SourceFormat.FREE,
+        null,
+        null,
+        f5BadDiag);
+    assertEquals(2, f5BadDiag.errors().size(), () -> "Got: " + f5BadDiag.errors());
+    assertTrue(
+        f5BadDiag.errors().stream()
+            .allMatch(d -> d.message().contains("single text-word inside pseudo-text")));
+  }
 }

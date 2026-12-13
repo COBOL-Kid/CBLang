@@ -13,6 +13,7 @@ import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
 import dev.cblang.ast.DisplayStmt;
 import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.MoveStmt;
 import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.PicClause;
@@ -38,7 +39,10 @@ import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
 import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.JavaTypeKind;
+import dev.cblang.semantic.ResolvedDataItem;
 import dev.cblang.semantic.SemanticAnalyzer;
+import dev.cblang.semantic.StorageKind;
 import dev.cblang.semantic.SymbolTable;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -1455,7 +1459,8 @@ class JavaCodeGeneratorTest {
             "   05 RAW-Z-TS  PIC X(3).",
             "PROCEDURE DIVISION.",
             "DISPLAY RAW-Z-POS \"|\" RAW-Z-NEG \"|\" RAW-Z-Z0 \"|\" RAW-Z-LS \"|\" RAW-Z-TS.",
-            "DISPLAY Z-POS \"|\" Z-NEG \"|\" Z-LS \"|\" Z-TS \"|\" P-VAL \"|\" B-VAL \"|\" F-VAL \"|\" D-VAL \"|\" JAVA.",
+            "DISPLAY Z-POS \"|\" Z-NEG \"|\" Z-LS \"|\" Z-TS \"|\" P-VAL \"|\" B-VAL \"|\" F-VAL"
+                + " \"|\" D-VAL \"|\" JAVA.",
             "STOP RUN.");
     DiagnosticBag bag = new DiagnosticBag();
     Program prog =
@@ -1530,7 +1535,8 @@ class JavaCodeGeneratorTest {
             "MOVE 33 TO WS-EL(3).",
             "INITIALIZE WS-TBL REPLACING NUMERIC BY 77.",
             "MOVE 5 TO WS-CNT.",
-            "DISPLAY WS-EL(1) \"|\" WS-EL(2) \"|\" WS-EL(3) \"|\" WS-T(1) \"|\" WS-T(3) \"|\" WS-T(4).",
+            "DISPLAY WS-EL(1) \"|\" WS-EL(2) \"|\" WS-EL(3) \"|\" WS-T(1) \"|\" WS-T(3) \"|\""
+                + " WS-T(4).",
             "STOP RUN.");
     DiagnosticBag odoBag = new DiagnosticBag();
     Program odoProg =
@@ -2922,12 +2928,14 @@ class JavaCodeGeneratorTest {
         unnamed
             .sourceCode()
             .contains(
-                "this._cblCtx = context != null ? context : CblRuntimeContext.resolveDefault(OwnerCtx.class);"));
+                "this._cblCtx = context != null ? context :"
+                    + " CblRuntimeContext.resolveDefault(OwnerCtx.class);"));
     assertTrue(
         unnamed
             .sourceCode()
             .contains(
-                "OwnerCtx program = new OwnerCtx(CblRuntimeContext.fromMainArgs(args, OwnerCtx.class));"));
+                "OwnerCtx program = new OwnerCtx(CblRuntimeContext.fromMainArgs(args,"
+                    + " OwnerCtx.class));"));
     assertFalse(unnamed.sourceCode().contains("import java."));
     assertStandaloneInvariants(unnamed);
     assertNoUnusedImports(unnamed);
@@ -2954,12 +2962,14 @@ class JavaCodeGeneratorTest {
         packaged
             .sourceCode()
             .contains(
-                "this._cblCtx = context != null ? context : CblRuntimeContext.resolveDefault(OwnerCtx.class);"));
+                "this._cblCtx = context != null ? context :"
+                    + " CblRuntimeContext.resolveDefault(OwnerCtx.class);"));
     assertTrue(
         packaged
             .sourceCode()
             .contains(
-                "OwnerCtx program = new OwnerCtx(CblRuntimeContext.fromMainArgs(args, OwnerCtx.class));"));
+                "OwnerCtx program = new OwnerCtx(CblRuntimeContext.fromMainArgs(args,"
+                    + " OwnerCtx.class));"));
     assertFalse(packaged.sourceCode().contains("import java."));
     assertFalse(
         packaged.sourceCode().matches("(?s).*\\bdev\\.cblang\\.(?!runtime\\.).*"),
@@ -2967,5 +2977,312 @@ class JavaCodeGeneratorTest {
     assertNoUnusedImports(packaged);
     Path pkgDir = compileIsolated(packaged);
     assertEquals("CTX-OK\n", runIsolated(pkgDir, packaged.fqcn()).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void refModGroupMoveAndObjectRefLiteralMoveGuard() throws Exception {
+    // G1: MOVE buffer-backed LONG, COMP-3, and BIG_DECIMAL to ref-mod group target.
+    String g1Cobol =
+        fixedLines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. G1-REFMOD-GRP."),
+            areaA("DATA DIVISION."),
+            areaA("WORKING-STORAGE SECTION."),
+            areaA("01 WS-NUM-L PIC S9(4) COMP VALUE -42."),
+            areaA("01 WS-NUM-P PIC S9(4) COMP-3 VALUE -123."),
+            areaA("01 WS-NUM-B PIC 9(19) COMP-3 VALUE 1234567890123456789."),
+            areaA("01 WS-NUM-Z PIC 9(4) VALUE 77."),
+            areaA("01 WS-GRP."),
+            areaB("05 WS-GA PIC X(4)."),
+            areaB("05 WS-GB PIC X(4)."),
+            areaA("01 WS-BIG-GRP."),
+            areaB("05 WS-BGA PIC X(20)."),
+            areaA("01 WS-GRP2."),
+            areaB("05 WS-G2A PIC X(4)."),
+            areaB("05 WS-G2B PIC X(4)."),
+            areaA("01 WS-GRP3."),
+            areaB("05 WS-G3A PIC X(4)."),
+            areaA("01 WS-GRP4."),
+            areaB("05 WS-G4A PIC X(8)."),
+            areaA("PROCEDURE DIVISION."),
+            areaB("MOVE WS-NUM-L TO WS-GRP(1:4)."),
+            areaB("MOVE WS-NUM-P TO WS-GRP(5:4)."),
+            areaB("MOVE WS-NUM-B TO WS-BIG-GRP(1:19)."),
+            areaB("MOVE WS-NUM-Z TO WS-GRP2."),
+            areaB("MOVE WS-NUM-L TO WS-GRP3 WS-GRP4(1:4)."),
+            areaB("DISPLAY \"[\" WS-GRP \"][\" WS-BIG-GRP \"][\""),
+            areaB("    WS-GRP2 \"][\" WS-GRP4 \"]\"."),
+            areaB("STOP RUN."));
+    GeneratedJava g1Gen = transpile(g1Cobol);
+    assertNoUnusedImports(g1Gen);
+    assertEquals(
+        "[00420123][1234567890123456789 ][0077    ][0042    ]\n",
+        compileAndRun(g1Gen).replace("\r\n", "\n"));
+
+    // SC1: defensive codegen guard rejects direct AST MOVE literal -> OBJECT_REF.
+    ResolvedDataItem objItem =
+        new ResolvedDataItem(
+            new DataItem(77, "WS-OBJ", null, Usage.OBJECT_REFERENCE, null, SPAN),
+            JavaTypeKind.OBJECT_REF,
+            "wsObj",
+            0,
+            0,
+            false,
+            0,
+            Usage.OBJECT_REFERENCE,
+            StorageKind.PLAIN,
+            false,
+            null,
+            0,
+            0,
+            List.of(),
+            null,
+            null,
+            "java.lang.Object");
+    Program objProg =
+        new Program(
+            "OBJ-LIT",
+            SPAN,
+            List.of(),
+            List.of(
+                new MoveStmt(
+                    new StringLiteral("X", SPAN),
+                    List.of(new IdentifierRef("WS-OBJ", SPAN)),
+                    SPAN)),
+            SPAN);
+    AnalyzedProgram objAnalyzed =
+        new AnalyzedProgram(objProg, "ObjLit", new SymbolTable(List.of(objItem)));
+    assertThrows(IllegalArgumentException.class, () -> JavaCodeGenerator.generate(objAnalyzed));
+  }
+
+  @Test
+  void readIntoFormatsNumericFdRecordsForAlphaAndRefModTargets() throws Exception {
+    Path fcPath = tempDir.resolve("fc.dat");
+    Path fpPath = tempDir.resolve("fp.dat");
+    Path fdPath = tempDir.resolve("fd.dat");
+    Path fvlPath = tempDir.resolve("fvl.dat");
+    Path fvbPath = tempDir.resolve("fvb.dat");
+    Path fvpPath = tempDir.resolve("fvp.dat");
+
+    String cobol =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. G3-READ-INTO.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT FC-FILE ASSIGN TO WS-FC-PATH",
+            "        ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.",
+            "    SELECT FP-FILE ASSIGN TO WS-FP-PATH",
+            "        ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.",
+            "    SELECT FD-FILE ASSIGN TO WS-FD-PATH",
+            "        ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.",
+            "    SELECT FVL-FILE ASSIGN TO WS-FVL-PATH",
+            "        ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.",
+            "    SELECT FVB-FILE ASSIGN TO WS-FVB-PATH",
+            "        ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.",
+            "    SELECT FVP-FILE ASSIGN TO WS-FVP-PATH",
+            "        ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD FC-FILE.",
+            "01 FC-REC PIC S9(4) COMP.",
+            "FD FP-FILE.",
+            "01 FP-REC PIC S9(4) COMP-3.",
+            "FD FD-FILE.",
+            "01 FD-REC PIC S9(4).",
+            "FD FVL-FILE RECORD IS VARYING IN SIZE FROM 1 TO 6 CHARACTERS DEPENDING ON WS-VLEN.",
+            "01 FVL-REC PIC S9(6).",
+            "FD FVB-FILE RECORD IS VARYING IN SIZE FROM 1 TO 20 CHARACTERS DEPENDING ON WS-VLEN.",
+            "01 FVB-REC PIC 9(20).",
+            "FD FVP-FILE RECORD IS VARYING IN SIZE FROM 1 TO 3 CHARACTERS DEPENDING ON WS-VLEN.",
+            "01 FVP-REC PIC S9(5) COMP-3.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-FC-PATH  PIC X(256) VALUE \"" + fcPath.toString().replace("\"", "\"\"") + "\".",
+            "01 WS-FP-PATH  PIC X(256) VALUE \"" + fpPath.toString().replace("\"", "\"\"") + "\".",
+            "01 WS-FD-PATH  PIC X(256) VALUE \"" + fdPath.toString().replace("\"", "\"\"") + "\".",
+            "01 WS-FVL-PATH PIC X(256) VALUE \"" + fvlPath.toString().replace("\"", "\"\"") + "\".",
+            "01 WS-FVB-PATH PIC X(256) VALUE \"" + fvbPath.toString().replace("\"", "\"\"") + "\".",
+            "01 WS-FVP-PATH PIC X(256) VALUE \"" + fvpPath.toString().replace("\"", "\"\"") + "\".",
+            "01 WS-FS  PIC XX.",
+            "01 WS-VLEN PIC 9(4) VALUE 0.",
+            "01 WS-A4  PIC X(4) VALUE SPACES.",
+            "01 WS-A6  PIC X(6) VALUE SPACES.",
+            "01 WS-A20 PIC X(20) VALUE SPACES.",
+            "01 WS-R8  PIC X(8) VALUE \"XXXXXXXX\".",
+            "01 WS-R22 PIC X(22) VALUE ALL \"X\".",
+            "PROCEDURE DIVISION.",
+            "    OPEN OUTPUT FC-FILE FP-FILE FD-FILE FVL-FILE FVB-FILE FVP-FILE.",
+            "    MOVE -42 TO FC-REC. WRITE FC-REC.",
+            "    MOVE -123 TO FP-REC. WRITE FP-REC.",
+            "    MOVE -56 TO FD-REC. WRITE FD-REC.",
+            "    MOVE 6 TO WS-VLEN. MOVE -78 TO FVL-REC. WRITE FVL-REC.",
+            "    MOVE 20 TO WS-VLEN. MOVE 12345678901234567890 TO FVB-REC. WRITE FVB-REC.",
+            "    MOVE 3 TO WS-VLEN. MOVE -12345 TO FVP-REC. WRITE FVP-REC.",
+            "    CLOSE FC-FILE FP-FILE FD-FILE FVL-FILE FVB-FILE FVP-FILE.",
+            "    OPEN INPUT FC-FILE FP-FILE FD-FILE FVL-FILE FVB-FILE FVP-FILE.",
+            "    READ FC-FILE INTO WS-A4.",
+            "    DISPLAY \"FC=\" WS-A4.",
+            "    READ FP-FILE INTO WS-A4.",
+            "    DISPLAY \"FP=\" WS-A4.",
+            "    READ FD-FILE INTO WS-A4.",
+            "    DISPLAY \"FD=\" WS-A4.",
+            "    READ FVL-FILE INTO WS-A6.",
+            "    DISPLAY \"FVL=\" WS-A6.",
+            "    READ FVB-FILE INTO WS-A20.",
+            "    DISPLAY \"FVB=\" WS-A20.",
+            "    READ FVP-FILE INTO WS-A6.",
+            "    DISPLAY \"FVP=\" WS-A6.",
+            "    CLOSE FC-FILE FP-FILE FD-FILE FVL-FILE FVB-FILE FVP-FILE.",
+            "    OPEN INPUT FC-FILE FP-FILE FD-FILE FVL-FILE FVB-FILE FVP-FILE.",
+            "    MOVE \"XXXXXXXX\" TO WS-R8. READ FC-FILE INTO WS-R8(3:4). DISPLAY \"RFC=\" WS-R8.",
+            "    MOVE \"XXXXXXXX\" TO WS-R8. READ FP-FILE INTO WS-R8(2:4). DISPLAY \"RFP=\" WS-R8.",
+            "    MOVE \"XXXXXXXX\" TO WS-R8. READ FD-FILE INTO WS-R8(5:4). DISPLAY \"RFD=\" WS-R8.",
+            "    MOVE \"XXXXXXXX\" TO WS-R8.",
+            "    READ FVL-FILE INTO WS-R8(2:6). DISPLAY \"RFVL=\" WS-R8.",
+            "    MOVE ALL \"X\" TO WS-R22.",
+            "    READ FVB-FILE INTO WS-R22(2:20). DISPLAY \"RFVB=\" WS-R22.",
+            "    MOVE \"XXXXXXXX\" TO WS-R8.",
+            "    READ FVP-FILE INTO WS-R8(2:5). DISPLAY \"RFVP=\" WS-R8.",
+            "    CLOSE FC-FILE FP-FILE FD-FILE FVL-FILE FVB-FILE FVP-FILE.",
+            "    STOP RUN.");
+
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("g3_read_into.cbl", cobol, SourceFormat.FREE, bag);
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(pre, bag), bag), bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    assertEquals(
+        String.join(
+                "\n",
+                "FC=0042",
+                "FP=0123",
+                "FD=0056",
+                "FVL=000078",
+                "FVB=12345678901234567890",
+                "FVP=12345 ",
+                "RFC=XX0042XX",
+                "RFP=X0123XXX",
+                "RFD=XXXX0056",
+                "RFVL=X000078X",
+                "RFVB=X12345678901234567890X",
+                "RFVP=X12345XX")
+            + "\n",
+        compileAndRun(gen));
+  }
+
+  @Test
+  void clampsWriteRewriteDependingOnAndAdvancingLinesWithoutWraparound() throws Exception {
+    Path vlPath = tempDir.resolve("vl.dat");
+    Path vbPath = tempDir.resolve("vb.dat");
+    Path advPath = tempDir.resolve("adv.txt");
+
+    String cobol =
+        String.join(
+            "\n",
+            ">>SOURCE FORMAT FREE",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. G6-CLAMP.",
+            "ENVIRONMENT DIVISION.",
+            "INPUT-OUTPUT SECTION.",
+            "FILE-CONTROL.",
+            "    SELECT VL-FILE ASSIGN TO WS-VL-PATH",
+            "        ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.",
+            "    SELECT VB-FILE ASSIGN TO WS-VB-PATH",
+            "        ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.",
+            "    SELECT ADV-FILE ASSIGN TO WS-ADV-PATH",
+            "        ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS WS-FS.",
+            "DATA DIVISION.",
+            "FILE SECTION.",
+            "FD VL-FILE RECORD IS VARYING IN SIZE FROM 2 TO 10 CHARACTERS DEPENDING ON WS-VLEN-L.",
+            "01 VL-REC PIC X(10).",
+            "FD VB-FILE RECORD IS VARYING IN SIZE FROM 2 TO 10 CHARACTERS DEPENDING ON WS-VLEN-B.",
+            "01 VB-REC PIC X(10).",
+            "FD ADV-FILE.",
+            "01 ADV-REC PIC X(4).",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-VL-PATH  PIC X(256) VALUE \"" + vlPath.toString().replace("\"", "\"\"") + "\".",
+            "01 WS-VB-PATH  PIC X(256) VALUE \"" + vbPath.toString().replace("\"", "\"\"") + "\".",
+            "01 WS-ADV-PATH PIC X(256) VALUE \"" + advPath.toString().replace("\"", "\"\"") + "\".",
+            "01 WS-FS       PIC XX.",
+            "01 WS-VLEN-L   PIC S9(10) VALUE 0.",
+            "01 WS-VLEN-B   PIC S9(20) VALUE 0.",
+            "01 WS-ADV-NL   PIC S9(10) VALUE -4294967295.",
+            "01 WS-ADV-NB   PIC S9(20) VALUE -18446744073709551615.",
+            "01 WS-ADV-PL   PIC 9(10)  VALUE 4294967297.",
+            "01 WS-ADV-PB   PIC 9(20)  VALUE 18446744073709551617.",
+            "PROCEDURE DIVISION.",
+            "    OPEN OUTPUT VL-FILE.",
+            "    MOVE 4294967300 TO WS-VLEN-L. MOVE \"ABCDEFGHIJ\" TO VL-REC. WRITE VL-REC.",
+            "    DISPLAY \"WVL-OVR=\" WS-FS.",
+            "    MOVE 4 TO WS-VLEN-L. MOVE \"ABCD\" TO VL-REC. WRITE VL-REC.",
+            "    DISPLAY \"WVL-OK=\" WS-FS.",
+            "    CLOSE VL-FILE.",
+            "    OPEN I-O VL-FILE.",
+            "    READ VL-FILE.",
+            "    MOVE 4294967300 TO WS-VLEN-L. REWRITE VL-REC.",
+            "    DISPLAY \"RWVL-OVR=\" WS-FS.",
+            "    CLOSE VL-FILE.",
+            "    OPEN OUTPUT VB-FILE.",
+            "    MOVE 18446744073709551620 TO WS-VLEN-B.",
+            "    MOVE \"ABCDEFGHIJ\" TO VB-REC. WRITE VB-REC.",
+            "    DISPLAY \"WVB-OVR=\" WS-FS.",
+            "    MOVE 4 TO WS-VLEN-B. MOVE \"WXYZ\" TO VB-REC. WRITE VB-REC.",
+            "    DISPLAY \"WVB-OK=\" WS-FS.",
+            "    CLOSE VB-FILE.",
+            "    OPEN I-O VB-FILE.",
+            "    READ VB-FILE.",
+            "    MOVE 18446744073709551620 TO WS-VLEN-B. REWRITE VB-REC.",
+            "    DISPLAY \"RWVB-OVR=\" WS-FS.",
+            "    CLOSE VB-FILE.",
+            "    OPEN OUTPUT ADV-FILE.",
+            "    MOVE \"LINE\" TO ADV-REC.",
+            "    WRITE ADV-REC AFTER ADVANCING WS-ADV-NL LINES.",
+            "    WRITE ADV-REC AFTER ADVANCING WS-ADV-NB LINES.",
+            "    IF WS-FS = \"99\"",
+            "        WRITE ADV-REC AFTER ADVANCING WS-ADV-PL LINES",
+            "        WRITE ADV-REC AFTER ADVANCING WS-ADV-PB LINES",
+            "        WRITE ADV-REC AFTER ADVANCING 99999999999999999999 LINES",
+            "        WRITE ADV-REC AFTER ADVANCING FUNCTION INTEGER("
+                + "FUNCTION NUMVAL(\"99999999999999999999\")) LINES",
+            "    END-IF.",
+            "    CLOSE ADV-FILE.",
+            "    DISPLAY \"ADV=\" WS-FS.",
+            "    STOP RUN.");
+
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("g6_clamp.cbl", cobol, SourceFormat.FREE, bag);
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(pre, bag), bag), bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    assertTrue(
+        gen.sourceCode().contains("Math.clamp(") && gen.sourceCode().contains("Integer.MAX_VALUE)"),
+        () -> "Expected Math.clamp(..., Integer.MAX_VALUE) in:\n" + gen.sourceCode());
+    assertTrue(
+        gen.sourceCode().contains("2147483647"),
+        () -> "Expected clamped literal Integer.MAX_VALUE in:\n" + gen.sourceCode());
+    assertEquals(
+        String.join(
+                "\n",
+                "WVL-OVR=44",
+                "WVL-OK=00",
+                "RWVL-OVR=44",
+                "WVB-OVR=44",
+                "WVB-OK=00",
+                "RWVB-OVR=44",
+                "ADV=00")
+            + "\n",
+        compileAndRun(gen));
+    assertEquals("LINE\rLINE\n", Files.readString(advPath, StandardCharsets.UTF_8));
   }
 }

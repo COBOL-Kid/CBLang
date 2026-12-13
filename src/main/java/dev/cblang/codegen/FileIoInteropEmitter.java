@@ -27,6 +27,8 @@ import dev.cblang.semantic.ResolvedAssign;
 import dev.cblang.semantic.ResolvedDataItem;
 import dev.cblang.semantic.ResolvedFile;
 import dev.cblang.semantic.ResolvedInvoke;
+import dev.cblang.semantic.ResolvedRef;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -194,46 +196,68 @@ final class FileIoInteropEmitter {
 
   private String emitInvokeArgExpr(ResolvedInvoke.ResolvedInvokeArg rArg) {
     Operand op = rArg.astArg().operand();
+    String expr =
+        switch (rArg.marshalKind()) {
+          case VOID -> throw new IllegalStateException("VOID argument marshalKind");
+          case NULL -> "((" + rArg.targetJavaTypeName() + ") null)";
+          case OBJECT_REF -> em.emitRead((IdentifierRef) op);
+          case STRING, CHAR_SEQUENCE -> emitOperandAsString(op);
+          case BYTES_FROM_GROUP -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+            IdentifierRef idRef = (IdentifierRef) op;
+            ResolvedDataItem item = em.resolve(idRef);
+            if (item.isBufferBacked()) {
+              yield "CblInterop.sliceBytes("
+                  + item.recordBuffer().javaFieldName()
+                  + ", "
+                  + em.emitOffsetExpr(item, idRef.subscripts())
+                  + ", "
+                  + item.byteLength()
+                  + ")";
+            }
+            yield "CblInterop.stringToBytes(" + em.emitRead(idRef) + ")";
+          }
+          case BYTES_FROM_ALPHA -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+            yield "CblInterop.stringToBytes(" + emitOperandAsString(op) + ")";
+          }
+          case BYTE -> "((byte) (" + emitOperandAsLong(op) + "))";
+          case SHORT -> "((short) (" + emitOperandAsLong(op) + "))";
+          case INT -> "((int) (" + emitOperandAsLong(op) + "))";
+          case LONG -> emitOperandAsLong(op);
+          case BOOLEAN -> {
+            String exactLong =
+                em.controlFlowExprEmitter.tryEmitExactLong(new OperandExpr(op, op.span()));
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+            if (exactLong != null) {
+              yield "CblInterop.toBoolean(" + exactLong + ")";
+            }
+            yield "CblInterop.toBoolean(" + emitOperandAsBigDecimal(op) + ")";
+          }
+          case FLOAT -> "((float) (" + emitOperandAsDouble(op) + "))";
+          case DOUBLE -> emitOperandAsDouble(op);
+          case BIG_DECIMAL -> emitOperandAsBigDecimal(op);
+        };
     return switch (rArg.marshalKind()) {
-      case VOID -> throw new IllegalStateException("VOID argument marshalKind");
-      case NULL -> "((" + rArg.targetJavaTypeName() + ") null)";
-      case OBJECT_REF -> em.emitRead((IdentifierRef) op);
-      case STRING, CHAR_SEQUENCE -> emitOperandAsString(op);
-      case BYTES_FROM_GROUP -> {
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
-        IdentifierRef idRef = (IdentifierRef) op;
-        ResolvedDataItem item = em.resolve(idRef);
-        if (item.isBufferBacked()) {
-          yield "CblInterop.sliceBytes("
-              + item.recordBuffer().javaFieldName()
-              + ", "
-              + em.emitOffsetExpr(item, idRef.subscripts())
-              + ", "
-              + item.byteLength()
-              + ")";
-        }
-        yield "CblInterop.stringToBytes(" + em.emitRead(idRef) + ")";
-      }
-      case BYTES_FROM_ALPHA -> {
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
-        yield "CblInterop.stringToBytes(" + emitOperandAsString(op) + ")";
-      }
-      case BYTE -> "((byte) (" + emitOperandAsLong(op) + "))";
-      case SHORT -> "((short) (" + emitOperandAsLong(op) + "))";
-      case INT -> "((int) (" + emitOperandAsLong(op) + "))";
-      case LONG -> emitOperandAsLong(op);
-      case BOOLEAN -> {
-        String exactLong =
-            em.controlFlowExprEmitter.tryEmitExactLong(new OperandExpr(op, op.span()));
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
-        if (exactLong != null) {
-          yield "CblInterop.toBoolean(" + exactLong + ")";
-        }
-        yield "CblInterop.toBoolean(" + emitOperandAsBigDecimal(op) + ")";
-      }
-      case FLOAT -> "((float) (" + emitOperandAsDouble(op) + "))";
-      case DOUBLE -> emitOperandAsDouble(op);
-      case BIG_DECIMAL -> emitOperandAsBigDecimal(op);
+      case BYTE, SHORT, INT, LONG, BOOLEAN, FLOAT, DOUBLE ->
+          isBoxedWrapperType(rArg.targetJavaTypeName())
+              ? rArg.targetJavaTypeName() + ".valueOf(" + expr + ")"
+              : expr;
+      default -> expr;
+    };
+  }
+
+  private static boolean isBoxedWrapperType(String javaTypeName) {
+    return switch (javaTypeName) {
+      case "java.lang.Byte",
+          "java.lang.Short",
+          "java.lang.Integer",
+          "java.lang.Long",
+          "java.lang.Boolean",
+          "java.lang.Float",
+          "java.lang.Double" ->
+          true;
+      default -> false;
     };
   }
 
@@ -815,6 +839,19 @@ final class FileIoInteropEmitter {
             : String.valueOf(file.recordLength());
     String alphaExpr = "CblCodec.getAlpha(" + fdBuf + ", 0, " + readLenExpr + ")";
     if (intoRef.hasRefMod()) {
+      if (!groupSend && firstRec.isNumeric()) {
+        if (!file.isVariableLength()) {
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  intoRef,
+                  em.moveArithEmitter.emitNumericItemAsAlpha(
+                      firstRec, em.emitReadAtOffset(firstRec, "0"))));
+        } else {
+          emitVaryingNumericReadInto(file, firstRec, intoRef, target, null, indent);
+        }
+        return;
+      }
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
       em.line(indent, em.emitWriteStmt(intoRef, alphaExpr));
       return;
@@ -826,10 +863,7 @@ final class FileIoInteropEmitter {
       return;
     }
     String offExpr = em.emitOffsetExpr(target, intoRef.subscripts());
-    if (target.isString() && !target.isNumericEdited()) {
-      em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
-      em.moveArithEmitter.emitMoveStringExprToTarget(alphaExpr, target, offExpr, indent);
-    } else if (firstRec.isNumericEdited()) {
+    if (firstRec.isNumericEdited()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
       em.moveArithEmitter.emitMoveFromItem(firstRec, alphaExpr, target, offExpr, indent);
     } else if (firstRec.isNumeric()) {
@@ -839,6 +873,9 @@ final class FileIoInteropEmitter {
       } else {
         emitVaryingNumericReadInto(file, firstRec, intoRef, target, offExpr, indent);
       }
+    } else if (target.isString() && !target.isNumericEdited()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+      em.moveArithEmitter.emitMoveStringExprToTarget(alphaExpr, target, offExpr, indent);
     } else {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
@@ -890,7 +927,13 @@ final class FileIoInteropEmitter {
         if (pScale > 0) {
           raw = "(" + raw + " * " + CodegenHelpers.pow10Long(pScale) + "L)";
         }
-        em.moveArithEmitter.emitMoveFromItem(firstRec, raw, target, offExpr, indent);
+        if (intoRef.hasRefMod()) {
+          em.line(
+              indent,
+              em.emitWriteStmt(intoRef, em.moveArithEmitter.emitNumericItemAsAlpha(firstRec, raw)));
+        } else {
+          em.moveArithEmitter.emitMoveFromItem(firstRec, raw, target, offExpr, indent);
+        }
       } else {
         em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
         String decExpr;
@@ -942,10 +985,19 @@ final class FileIoInteropEmitter {
                   + signMode
                   + "))";
         }
-        // Always normalize scale/sign through assignFromBigDecimal because short records may have
-        // fewer fractional digits than firstRec's declared PIC.
-        em.moveArithEmitter.assignFromBigDecimal(
-            intoRef, target, decExpr, false, null, false, indent);
+        if (intoRef.hasRefMod()) {
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  intoRef, em.moveArithEmitter.emitNumericItemAsAlpha(firstRec, decExpr)));
+        } else if (target.isString() && !target.isNumericEdited()) {
+          em.moveArithEmitter.emitMoveFromItem(firstRec, decExpr, target, offExpr, indent);
+        } else {
+          // Always normalize scale/sign through assignFromBigDecimal because short records may have
+          // fewer fractional digits than firstRec's declared PIC.
+          em.moveArithEmitter.assignFromBigDecimal(
+              intoRef, target, decExpr, false, null, false, indent);
+        }
       }
       return;
     }
@@ -1024,7 +1076,68 @@ final class FileIoInteropEmitter {
               throw new IllegalStateException(
                   "Unexpected numeric usage in READ INTO: " + firstRec.effectiveUsage());
         };
-    em.moveArithEmitter.emitMoveFromItem(firstRec, decodedExpr, target, offExpr, indent);
+    if (intoRef.hasRefMod()) {
+      em.line(
+          indent,
+          em.emitWriteStmt(
+              intoRef, em.moveArithEmitter.emitNumericItemAsAlpha(firstRec, decodedExpr)));
+    } else {
+      em.moveArithEmitter.emitMoveFromItem(firstRec, decodedExpr, target, offExpr, indent);
+    }
+  }
+
+  private String emitWriteRecordLengthExpr(ResolvedFile file, ResolvedDataItem rec) {
+    ResolvedDataItem dep = file.varyingDependingOn();
+    if (dep == null) {
+      return String.valueOf(rec.byteLength());
+    }
+    if (dep.javaType() == JavaTypeKind.BIG_DECIMAL) {
+      em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+      String offExpr = dep.isBufferBacked() ? em.emitOffsetExpr(dep, List.of()) : null;
+      return "("
+          + em.emitReadAtOffset(dep, offExpr)
+          + ").max(BigDecimal.valueOf(Integer.MIN_VALUE))"
+          + ".min(BigDecimal.valueOf(Integer.MAX_VALUE)).intValue()";
+    }
+    return "Math.clamp(" + emitReadDataItemAsLong(dep) + ", Integer.MIN_VALUE, Integer.MAX_VALUE)";
+  }
+
+  private String emitAdvancingLinesExpr(Operand lines) {
+    return switch (lines) {
+      case IdentifierRef ref -> {
+        if (!ref.hasRefMod()
+            && em.resolveRef(ref) instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+            && item.javaType() == JavaTypeKind.BIG_DECIMAL) {
+          em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+          yield "("
+              + em.emitRead(ref)
+              + ").max(BigDecimal.ZERO).min(BigDecimal.valueOf(Integer.MAX_VALUE)).intValue()";
+        }
+        yield "Math.clamp("
+            + em.moveArithEmitter.emitIntegerOperandAsLong(ref)
+            + ", 0, Integer.MAX_VALUE)";
+      }
+      case NumericLiteral num ->
+          String.valueOf(
+              num.value()
+                  .max(BigDecimal.ZERO)
+                  .min(BigDecimal.valueOf(Integer.MAX_VALUE))
+                  .intValue());
+      case FigurativeLiteral ignored -> "0";
+      case FunctionCall fn -> {
+        String exactLong =
+            em.controlFlowExprEmitter.tryEmitExactLong(new OperandExpr(fn, fn.span()));
+        if (exactLong != null) {
+          yield "Math.clamp(" + exactLong + ", 0, Integer.MAX_VALUE)";
+        }
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        yield "("
+            + em.controlFlowExprEmitter.emitNumericFunctionAsBigDecimal(fn)
+            + ").max(BigDecimal.ZERO).min(BigDecimal.valueOf(Integer.MAX_VALUE)).intValue()";
+      }
+      case StringLiteral ignored ->
+          throw new IllegalArgumentException("Expected integer operand in ADVANCING");
+    };
   }
 
   boolean emitWrite(WriteStmt stmt, int indent) {
@@ -1034,10 +1147,7 @@ final class FileIoInteropEmitter {
       em.moveArithEmitter.emitMove(
           new MoveStmt(stmt.fromSource(), List.of(stmt.recordName()), stmt.span()), indent);
     }
-    String writeLenExpr =
-        file.varyingDependingOn() != null
-            ? "(int) (" + emitReadDataItemAsLong(file.varyingDependingOn()) + ")"
-            : String.valueOf(rec.byteLength());
+    String writeLenExpr = emitWriteRecordLengthExpr(file, rec);
 
     String call;
     boolean syncSeqRelKey = false;
@@ -1069,10 +1179,7 @@ final class FileIoInteropEmitter {
               adv.position() == WriteStmt.AdvancingPosition.BEFORE
                   ? "CblAdvancing.BEFORE_LINES"
                   : "CblAdvancing.AFTER_LINES";
-          advLinesExpr =
-              "(int) Math.max(0L, "
-                  + em.moveArithEmitter.emitIntegerOperandAsLong(adv.lines())
-                  + ")";
+          advLinesExpr = emitAdvancingLinesExpr(adv.lines());
         }
         call =
             file.javaFieldName()
@@ -1117,10 +1224,7 @@ final class FileIoInteropEmitter {
       em.moveArithEmitter.emitMove(
           new MoveStmt(stmt.fromSource(), List.of(stmt.recordName()), stmt.span()), indent);
     }
-    String writeLenExpr =
-        file.varyingDependingOn() != null
-            ? "(int) (" + emitReadDataItemAsLong(file.varyingDependingOn()) + ")"
-            : String.valueOf(rec.byteLength());
+    String writeLenExpr = emitWriteRecordLengthExpr(file, rec);
 
     String call;
     if (file.organization() == FileOrganization.RELATIVE

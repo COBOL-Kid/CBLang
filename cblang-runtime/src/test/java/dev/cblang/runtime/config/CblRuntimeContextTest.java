@@ -1,13 +1,17 @@
 package dev.cblang.runtime.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import dev.cblang.runtime.io.CblConsole;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
@@ -20,6 +24,7 @@ import java.nio.file.Path;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.security.cert.Certificate;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -398,8 +403,11 @@ class CblRuntimeContextTest {
               public void connect() {}
 
               @Override
-              public InputStream getInputStream() {
-                return new ByteArrayInputStream(tomlBytes);
+              public InputStream getInputStream() throws IOException {
+                if (("/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE).equals(url.getPath())) {
+                  return new ByteArrayInputStream(tomlBytes);
+                }
+                throw new FileNotFoundException(url.toExternalForm());
               }
             };
           }
@@ -421,6 +429,161 @@ class CblRuntimeContextTest {
           CblRuntimeContext.resolveFromEnvironment(
               List.of(), new Properties(), Map.of(), emptyWorkDir, null, null);
       assertEquals("custom-mem.txt", ctx.resolveFileTarget("DATAIN", true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+  }
+
+  @Test
+  void loadsCustomProtocolSiblingsAndHandlesMissingJrtSiblingsAndStreamErrors() throws Exception {
+    // R1: absent jrt: siblings must return null rather than crashing on JavaRuntimeURLConnection.
+    URL jrtTomlUrl =
+        URI.create("jrt:/java.base/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE).toURL();
+    assertNull(CblRuntimeContext.readOptionalProfileUrl(jrtTomlUrl));
+    assertNull(CblRuntimeContext.readOptionalManifestProfileUrl(jrtTomlUrl));
+
+    Path emptyWorkDir = Files.createDirectory(tempDir.resolve("custom-sibling-work"));
+    byte[] tomlBytes =
+        """
+        [runtime.files]
+        DATAIN = "mem-base.txt"
+
+        [profile.prof.runtime.files]
+        DATAIN = "mem-prof.txt"
+
+        [profile.mf.runtime.files]
+        DATAIN = "mem-mf.txt"
+        """
+            .getBytes(StandardCharsets.UTF_8);
+
+    Manifest mf = new Manifest();
+    mf.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    mf.getMainAttributes().putValue(CblRuntimeContext.MANIFEST_DEFAULT_PROFILE_ATTRIBUTE, "mf");
+    ByteArrayOutputStream mfOut = new ByteArrayOutputStream();
+    mf.write(mfOut);
+    byte[] mfBytes = mfOut.toByteArray();
+
+    // R2 positive: custom URLStreamHandler with unencoded space in base path loads default-profile.
+    Map<String, byte[]> profResources = new LinkedHashMap<>();
+    profResources.put("/sub dir/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE, tomlBytes);
+    profResources.put(
+        "/sub dir/" + CblRuntimeContext.CLASSPATH_DEFAULT_PROFILE_RESOURCE,
+        "prof\n".getBytes(StandardCharsets.UTF_8));
+    profResources.put("/sub dir/META-INF/MANIFEST.MF", mfBytes);
+    URLStreamHandler profileHandler = memResourceHandler(profResources);
+    URL profTomlUrl =
+        memUrl("/sub dir/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE, profileHandler);
+    assertEquals(
+        "mem-prof.txt",
+        resolveWithCustomConfigUrl(profTomlUrl, emptyWorkDir).resolveFileTarget("DATAIN", true));
+
+    // R2 positive fallback: absent default-profile falls back to MANIFEST.MF on custom handler.
+    Map<String, byte[]> mfResources = new LinkedHashMap<>();
+    mfResources.put("/sub dir/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE, tomlBytes);
+    mfResources.put("/sub dir/META-INF/MANIFEST.MF", mfBytes);
+    URLStreamHandler manifestHandler = memResourceHandler(mfResources);
+    URL mfTomlUrl =
+        memUrl("/sub dir/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE, manifestHandler);
+    assertEquals(
+        "mem-mf.txt",
+        resolveWithCustomConfigUrl(mfTomlUrl, emptyWorkDir).resolveFileTarget("DATAIN", true));
+
+    // R1 negative: corrupt cblang.toml still throws TomlParseException; genuine I/O errors throw
+    // UncheckedIOException.
+    byte[] corruptBytes = "[runtime\nbroken = ".getBytes(StandardCharsets.UTF_8);
+    URLStreamHandler corruptHandler =
+        memResourceHandler(Map.of("/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE, corruptBytes));
+    URL corruptUrl = memUrl("/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE, corruptHandler);
+    assertThrows(
+        TomlParseException.class, () -> resolveWithCustomConfigUrl(corruptUrl, emptyWorkDir));
+
+    URLStreamHandler failingTomlHandler =
+        new URLStreamHandler() {
+          @Override
+          protected URLConnection openConnection(URL url) {
+            return new URLConnection(url) {
+              @Override
+              public void connect() {}
+
+              @Override
+              public InputStream getInputStream() throws IOException {
+                throw new IOException("simulated stream failure");
+              }
+            };
+          }
+        };
+    URL failingUrl = memUrl("/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE, failingTomlHandler);
+    assertThrows(
+        UncheckedIOException.class, () -> resolveWithCustomConfigUrl(failingUrl, emptyWorkDir));
+
+    URLStreamHandler failingProfileHandler =
+        new URLStreamHandler() {
+          @Override
+          protected URLConnection openConnection(URL url) {
+            return new URLConnection(url) {
+              @Override
+              public void connect() {}
+
+              @Override
+              public InputStream getInputStream() throws IOException {
+                if (("/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE).equals(url.getPath())) {
+                  return new ByteArrayInputStream(tomlBytes);
+                }
+                if (("/" + CblRuntimeContext.CLASSPATH_DEFAULT_PROFILE_RESOURCE)
+                    .equals(url.getPath())) {
+                  throw new IOException("simulated sibling failure");
+                }
+                throw new FileNotFoundException(url.toExternalForm());
+              }
+            };
+          }
+        };
+    URL failingProfileUrl =
+        memUrl("/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE, failingProfileHandler);
+    assertThrows(
+        UncheckedIOException.class,
+        () -> resolveWithCustomConfigUrl(failingProfileUrl, emptyWorkDir));
+  }
+
+  @SuppressWarnings("deprecation")
+  private static URL memUrl(String path, URLStreamHandler handler) throws MalformedURLException {
+    return new URL("mem", "host", -1, path, handler);
+  }
+
+  private static URLStreamHandler memResourceHandler(Map<String, byte[]> resources) {
+    return new URLStreamHandler() {
+      @Override
+      protected URLConnection openConnection(URL url) {
+        return new URLConnection(url) {
+          @Override
+          public void connect() {}
+
+          @Override
+          public InputStream getInputStream() throws IOException {
+            byte[] data = resources.get(url.getPath());
+            if (data == null) {
+              throw new FileNotFoundException(url.toExternalForm());
+            }
+            return new ByteArrayInputStream(data);
+          }
+        };
+      }
+    };
+  }
+
+  private static CblRuntimeContext resolveWithCustomConfigUrl(URL tomlUrl, Path workDir) {
+    ClassLoader loader =
+        new ClassLoader(ClassLoader.getPlatformClassLoader()) {
+          @Override
+          public URL getResource(String name) {
+            return CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE.equals(name) ? tomlUrl : null;
+          }
+        };
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try {
+      Thread.currentThread().setContextClassLoader(loader);
+      return CblRuntimeContext.resolveFromEnvironment(
+          List.of(), new Properties(), Map.of(), workDir, null, null);
     } finally {
       Thread.currentThread().setContextClassLoader(prevTccl);
     }

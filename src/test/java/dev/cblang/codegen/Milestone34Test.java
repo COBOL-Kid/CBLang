@@ -144,7 +144,9 @@ class Milestone34Test {
         new GeneratedJava(
             "com.acme.app",
             "Hello",
-            "package com.acme.app;\npublic class Hello { public static void main(String[] a) { System.out.println(\"OK\"); } }\n");
+            "package com.acme.app;\n"
+                + "public class Hello { public static void main(String[] a) {"
+                + " System.out.println(\"OK\"); } }\n");
     assertEquals("com.acme.app.Hello", packaged.fqcn());
     assertEquals("com/acme/app/Hello.java", packaged.relativeJavaPath());
 
@@ -1046,5 +1048,196 @@ class Milestone34Test {
         () -> "Unexpected unused BigDecimal import in:\n" + gen2.sourceCode());
     Path classesDir2 = Files.createDirectories(tempDir.resolve("cls2"));
     compileStrictXlint(gen2, classesDir2, extraCp);
+  }
+
+  @Test
+  void boxingHiddenOverloadInterfaceObjectMethodsAndIntNegMinInvoke(@TempDir Path tempDir)
+      throws Exception {
+    Path cpDir = Files.createDirectories(tempDir.resolve("cp"));
+    Path helperPkg = Files.createDirectories(cpDir.resolve("reghelper"));
+    Path helperSrc = helperPkg.resolve("InvokeReviewHelper.java");
+    Files.writeString(
+        helperSrc,
+        """
+        package reghelper;
+        import java.math.BigDecimal;
+        public class InvokeReviewHelper {
+          static class Hidden {}
+          public static class PubSub extends Hidden {}
+          public static PubSub newPubSub() { return new PubSub(); }
+          public static String pickInt(Integer v) { return "Integer:" + v; }
+          public static String pickInt(double v) { return "double:" + v; }
+          public static String pickByte(Byte v) { return "Byte:" + v; }
+          public static String pickByte(double v) { return "double:" + v; }
+          public static String pickShort(Short v) { return "Short:" + v; }
+          public static String pickShort(double v) { return "double:" + v; }
+          public static String pickLong(Long v) { return "Long:" + v; }
+          public static String pickLong(double v) { return "double:" + v; }
+          public static String pickBool(Boolean v) { return "Boolean:" + v; }
+          public static String pickBool(Object v) { return "Object:" + v; }
+          public static String pickFloat(Float v) { return "Float:" + v; }
+          public static String pickFloat(Number v) { return "Number:" + v; }
+          public static String pickDouble(Double v) { return "Double:" + v; }
+          public static String hiddenVsObj(Hidden h) { return "Hidden"; }
+          public static String hiddenVsObj(Object o) { return "Object:" + o; }
+          public static String shadowedVarargs(Comparable<?> c) { return "Cmp"; }
+          public static String shadowedVarargs(String... s) { return "Var"; }
+          public static String intOrDec(long v) { return "long:" + v; }
+          public static String intOrDec(BigDecimal d) { return "dec:" + d.toPlainString(); }
+        }
+        """,
+        StandardCharsets.UTF_8);
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "-cp",
+            RuntimeClasspath.runtimeEntry().toString(),
+            "-d",
+            cpDir.toString(),
+            helperSrc.toString());
+    assertEquals(0, rc);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REVIEW-INVOKE-FIXES.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS IHELP IS "reghelper.InvokeReviewHelper".
+            CLASS PUB-SUB IS "reghelper.InvokeReviewHelper$PubSub".
+            CLASS JLIST IS "java.util.List".
+            CLASS ALIST IS "java.util.ArrayList".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-I4        PIC S9(4) VALUE 42.
+        01 WS-I12       PIC S9(12) VALUE 123456789012.
+        01 WS-F1        USAGE COMP-1 VALUE 2.5.
+        01 WS-D2        USAGE COMP-2 VALUE 3.25.
+        01 WS-MIN       PIC S9(18) COMP-5 VALUE -9223372036854775808.
+        01 WS-PUB       USAGE OBJECT REFERENCE PUB-SUB.
+        01 WS-LIST      USAGE OBJECT REFERENCE JLIST.
+        01 WS-ALIST     USAGE OBJECT REFERENCE ALIST.
+        01 WS-HC        PIC S9(12) VALUE 0.
+        01 WS-S1        PIC X(30) VALUE SPACES.
+        01 WS-S2        PIC X(30) VALUE SPACES.
+        01 WS-S3        PIC X(30) VALUE SPACES.
+        01 WS-S4        PIC X(30) VALUE SPACES.
+        01 WS-S5        PIC X(30) VALUE SPACES.
+        01 WS-S6        PIC X(30) VALUE SPACES.
+        01 WS-S7        PIC X(30) VALUE SPACES.
+        01 WS-S8        PIC X(30) VALUE SPACES.
+        01 WS-H1        PIC X(20) VALUE SPACES.
+        01 WS-H2        PIC X(20) VALUE SPACES.
+        01 WS-LSTR      PIC X(20) VALUE SPACES.
+        01 WS-G5A       PIC X(30) VALUE SPACES.
+        01 WS-G5B       PIC X(30) VALUE SPACES.
+        01 WS-G5C       PIC X(30) VALUE SPACES.
+        01 WS-G5D       PIC X(30) VALUE SPACES.
+        PROCEDURE DIVISION.
+            INVOKE IHELP "pickInt" USING BY VALUE WS-I4 RETURNING WS-S1.
+            INVOKE IHELP "pickByte" USING BY VALUE WS-I4 RETURNING WS-S2.
+            INVOKE IHELP "pickShort" USING BY VALUE WS-I4 RETURNING WS-S3.
+            INVOKE IHELP "pickLong" USING BY VALUE WS-I12 RETURNING WS-S4.
+            INVOKE IHELP "pickBool" USING BY VALUE 1 RETURNING WS-S5.
+            INVOKE IHELP "pickFloat" USING BY VALUE WS-F1 RETURNING WS-S6.
+            INVOKE IHELP "pickDouble" USING BY VALUE WS-D2 RETURNING WS-S7.
+            INVOKE IHELP "pickInt" USING BY VALUE NULL RETURNING WS-S8.
+            INVOKE IHELP "newPubSub" RETURNING WS-PUB.
+            INVOKE IHELP "hiddenVsObj" USING BY VALUE WS-PUB RETURNING WS-H1.
+            INVOKE IHELP "hiddenVsObj" USING BY VALUE NULL RETURNING WS-H2.
+            INVOKE ALIST "NEW" RETURNING WS-ALIST.
+            SET WS-LIST TO WS-ALIST.
+            INVOKE WS-LIST "toString" RETURNING WS-LSTR.
+            INVOKE WS-LIST "hashCode" RETURNING WS-HC.
+            INVOKE IHELP "intOrDec" USING BY VALUE FUNCTION INTEGER(-WS-MIN)
+                RETURNING WS-G5A.
+            INVOKE IHELP "intOrDec" USING BY VALUE FUNCTION INTEGER(WS-MIN)
+                RETURNING WS-G5B.
+            INVOKE IHELP "intOrDec" USING BY VALUE FUNCTION INTEGER(-(FUNCTION MIN(WS-MIN, 0)))
+                RETURNING WS-G5C.
+            INVOKE IHELP "intOrDec" USING BY VALUE FUNCTION INTEGER(-(FUNCTION MAX(WS-MIN, 0)))
+                RETURNING WS-G5D.
+            DISPLAY FUNCTION TRIM(WS-S1) "|" FUNCTION TRIM(WS-S2) "|" FUNCTION TRIM(WS-S3)
+                    "|" FUNCTION TRIM(WS-S4).
+            DISPLAY FUNCTION TRIM(WS-S5) "|" FUNCTION TRIM(WS-S6) "|" FUNCTION TRIM(WS-S7)
+                    "|" FUNCTION TRIM(WS-S8).
+            DISPLAY FUNCTION TRIM(WS-H1) "|" FUNCTION TRIM(WS-H2) "|" FUNCTION TRIM(WS-LSTR)
+                    "|" WS-HC.
+            DISPLAY FUNCTION TRIM(WS-G5A) "|" FUNCTION TRIM(WS-G5B)
+                    "|" FUNCTION TRIM(WS-G5C) "|" FUNCTION TRIM(WS-G5D).
+            STOP RUN.
+        """;
+
+    List<Path> extraCp = List.of(cpDir);
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, extraCp, diag);
+    assertNotNull(analyzed);
+    assertFalse(diag.hasErrors(), () -> diag.all().toString());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertTrue(
+        gen.sourceCode().contains("java.lang.Integer.valueOf("),
+        () -> "Expected boxed Integer.valueOf in:\n" + gen.sourceCode());
+    assertTrue(
+        gen.sourceCode().contains("java.lang.Float.valueOf("),
+        () -> "Expected boxed Float.valueOf in:\n" + gen.sourceCode());
+    assertTrue(
+        gen.sourceCode().contains("((java.lang.Integer) null)"),
+        () -> "Expected typed null cast for Integer overload in:\n" + gen.sourceCode());
+
+    Path classesDir = Files.createDirectories(tempDir.resolve("cls"));
+    compileStrictXlint(gen, classesDir, extraCp);
+
+    java.net.URL[] urls = {
+      classesDir.toUri().toURL(),
+      cpDir.toUri().toURL(),
+      RuntimeClasspath.runtimeEntry().toUri().toURL()
+    };
+    var outBuf = new java.io.ByteArrayOutputStream();
+    var prevOut = System.out;
+    try (var loader = new java.net.URLClassLoader(urls, getClass().getClassLoader())) {
+      Class<?> cls = Class.forName(gen.fqcn(), true, loader);
+      var ctx = dev.cblang.runtime.config.CblRuntimeContext.builder().build();
+      Object prog =
+          cls.getConstructor(dev.cblang.runtime.config.CblRuntimeContext.class).newInstance(ctx);
+      System.setOut(new java.io.PrintStream(outBuf, true, StandardCharsets.UTF_8));
+      cls.getMethod("run").invoke(prog);
+    } finally {
+      System.setOut(prevOut);
+    }
+    assertEquals(
+        String.join(
+            "\n",
+            "Integer:42|Byte:42|Short:42|Long:123456789012",
+            "Boolean:true|Float:2.5|Double:3.25|Integer:null",
+            "Hidden|Object:null|[]|000000000001",
+            "dec:9223372036854775808|long:-9223372036854775808|dec:9223372036854775808|dec:0",
+            ""),
+        outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
+
+    // Negative S2: fixed-arity Comparable<?> shadows String... varargs and is rejected cleanly.
+    String shadowedCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SHADOWED-VARARGS.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS IHELP IS "reghelper.InvokeReviewHelper".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X   PIC X(4) VALUE "ABCD".
+        01 WS-OUT PIC X(10) VALUE SPACES.
+        PROCEDURE DIVISION.
+            INVOKE IHELP "shadowedVarargs" USING BY VALUE WS-X RETURNING WS-OUT.
+            STOP RUN.
+        """;
+    DiagnosticBag negDiag = new DiagnosticBag();
+    analyzeFree(shadowedCobol, extraCp, negDiag);
+    assertTrue(negDiag.hasErrors(), "Expected fixed-arity varargs shadowing diagnostic");
   }
 }

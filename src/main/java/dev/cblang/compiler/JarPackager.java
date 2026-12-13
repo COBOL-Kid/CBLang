@@ -69,6 +69,23 @@ public final class JarPackager {
             ? defaultProfile.trim()
             : null;
 
+    List<Path> files;
+    try (Stream<Path> walk = Files.walk(normalizedClasses)) {
+      files = walk.filter(Files::isRegularFile).sorted().toList();
+    }
+    boolean hasExistingConfig = false;
+    boolean hasExistingDefaultProfile = false;
+    for (Path file : files) {
+      String entryName = normalizedClasses.relativize(file).toString().replace('\\', '/');
+      if (entryName.equals(EMBEDDED_CONFIG_ENTRY)) {
+        hasExistingConfig = true;
+      } else if (entryName.equals(EMBEDDED_DEFAULT_PROFILE_ENTRY)) {
+        hasExistingDefaultProfile = true;
+      }
+    }
+    boolean writeDefaultProfile =
+        normalizedProfile != null && !hasExistingConfig && !hasExistingDefaultProfile;
+
     Manifest manifest = new Manifest();
     Attributes attrs = manifest.getMainAttributes();
     attrs.put(Attributes.Name.MANIFEST_VERSION, "1.0");
@@ -78,19 +95,12 @@ public final class JarPackager {
     if (classPath != null && !classPath.isBlank()) {
       attrs.put(Attributes.Name.CLASS_PATH, classPath);
     }
-    if (normalizedProfile != null
+    if (writeDefaultProfile
         && normalizedProfile.indexOf('\r') < 0
         && normalizedProfile.indexOf('\n') < 0) {
       attrs.putValue(MANIFEST_DEFAULT_PROFILE_ATTR, normalizedProfile);
     }
 
-    List<Path> files;
-    try (Stream<Path> walk = Files.walk(normalizedClasses)) {
-      files = walk.filter(Files::isRegularFile).sorted().toList();
-    }
-
-    boolean wroteConfig = false;
-    boolean wroteDefaultProfile = false;
     try (OutputStream fileOut = Files.newOutputStream(normalizedJar);
         JarOutputStream jarOut = new JarOutputStream(fileOut, manifest)) {
       for (Path file : files) {
@@ -98,22 +108,17 @@ public final class JarPackager {
         if (entryName.equalsIgnoreCase("META-INF/MANIFEST.MF")) {
           continue;
         }
-        if (entryName.equals(EMBEDDED_CONFIG_ENTRY)) {
-          wroteConfig = true;
-        } else if (entryName.equals(EMBEDDED_DEFAULT_PROFILE_ENTRY)) {
-          wroteDefaultProfile = true;
-        }
         JarEntry entry = new JarEntry(entryName);
         jarOut.putNextEntry(entry);
         Files.copy(file, jarOut);
         jarOut.closeEntry();
       }
-      if (embeddedConfigToml != null && !wroteConfig) {
+      if (embeddedConfigToml != null && !hasExistingConfig) {
         jarOut.putNextEntry(new JarEntry(EMBEDDED_CONFIG_ENTRY));
         jarOut.write(embeddedConfigToml);
         jarOut.closeEntry();
       }
-      if (normalizedProfile != null && !wroteDefaultProfile) {
+      if (writeDefaultProfile) {
         jarOut.putNextEntry(new JarEntry(EMBEDDED_DEFAULT_PROFILE_ENTRY));
         jarOut.write(normalizedProfile.getBytes(StandardCharsets.UTF_8));
         jarOut.closeEntry();

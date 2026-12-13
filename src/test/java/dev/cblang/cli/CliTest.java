@@ -233,6 +233,13 @@ class CliTest {
             new String[] {"build", "a.cbl", "--", "arg1"},
             new String[] {"classpath", "--", "arg1"},
             new String[] {"classpath", "-I", "copybooks"},
+            new String[] {"classpath", "extra"},
+            new String[] {"build", "--profile", "", "a.cbl"},
+            new String[] {"build", "--profile", "   ", "a.cbl"},
+            new String[] {"build", "--profile=   ", "a.cbl"},
+            new String[] {"build", "--profile", " qa", "a.cbl"},
+            new String[] {"build", "--profile", "qa ", "a.cbl"},
+            new String[] {"build", "--profile= qa ", "a.cbl"},
             new String[] {"run", "a.cbl", "-I", "--", "arg1"});
 
     CliResult nullArgsResult = runCli((String[]) null);
@@ -801,6 +808,39 @@ class CliTest {
           sameDirTarget.toUri().toASCIIString(),
           Main.computeRuntimeClassPath(foreignJarParent, sameDirTarget));
     }
+  }
+
+  @Test
+  void validatesProfileWhitespaceAndClasspathHelp() throws Exception {
+    CliOptions validProfile =
+        CliOptions.parse(new String[] {"build", "--profile", "qa", "hello.cbl"});
+    assertEquals("qa", validProfile.profile());
+
+    assertThrows(
+        CliOptions.ParseException.class,
+        () -> CliOptions.parse(new String[] {"build", "--profile", "   ", "hello.cbl"}));
+    assertThrows(
+        CliOptions.ParseException.class,
+        () -> CliOptions.parse(new String[] {"build", "--profile= qa ", "hello.cbl"}));
+
+    assertEquals(
+        CliOptions.Command.HELP, CliOptions.parse(new String[] {"classpath", "--help"}).command());
+    assertEquals(
+        CliOptions.Command.HELP,
+        CliOptions.parse(new String[] {"classpath", "--help", "extra"}).command());
+    assertEquals(
+        CliOptions.Command.HELP,
+        CliOptions.parse(new String[] {"classpath", "-h", "extra"}).command());
+
+    CliResult helpExtra = runCli("classpath", "--help", "extra");
+    assertEquals(0, helpExtra.exitCode(), helpExtra.stderr());
+    assertTrue(helpExtra.stdout().contains("Usage:"), helpExtra.stdout());
+    assertEquals("", helpExtra.stderr());
+
+    CliResult shortHelpExtra = runCli("classpath", "-h", "extra");
+    assertEquals(0, shortHelpExtra.exitCode(), shortHelpExtra.stderr());
+    assertTrue(shortHelpExtra.stdout().contains("Usage:"), shortHelpExtra.stdout());
+    assertEquals("", shortHelpExtra.stderr());
   }
 
   private static String readJarEntry(JarFile jf, String name) throws IOException {

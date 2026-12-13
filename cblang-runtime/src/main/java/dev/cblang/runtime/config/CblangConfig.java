@@ -696,6 +696,13 @@ public record CblangConfig(
     for (Map.Entry<String, Object> entry : profileRoot.entrySet()) {
       String profileName = entry.getKey();
       List<String> profPath = List.of("profile", profileName);
+      if (profileName.isBlank() || !profileName.equals(profileName.trim())) {
+        throw new TomlParseException(
+            lineOf(lines, profPath),
+            "Profile name in cblang.toml must not be blank or have leading/trailing whitespace: '"
+                + profileName
+                + "'");
+      }
       String profSection = "profile." + profileName;
       Map<String, Object> pt = asTable(entry.getValue(), profSection, profPath, lines);
       validateAllowedKeys(pt, PROFILE_SUBSECTIONS, profPath, lines, "profile section");

@@ -233,6 +233,9 @@ cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>]
 
 # Print the classpath string for the bundled cblang-runtime.jar (for external javac/java)
 cblang classpath
+
+# Print CLI usage
+cblang --help | -h
 ```
 
 All Phase 1 and Phase 2 flags and defaults (`fixed` format, unnamed package, `.java` output from `build`) remain unchanged. `cblang build --compile` emits `.class` files into `-o <output-dir>`, and `--jar <out.jar>` packages a `.jar` (embedding any loaded `cblang.toml` plus `--profile <name>` default-profile metadata) alongside `--copy-runtime` when bundling `cblang-runtime.jar` for deployment.

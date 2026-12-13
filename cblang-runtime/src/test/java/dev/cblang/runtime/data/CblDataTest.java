@@ -1,6 +1,7 @@
 package dev.cblang.runtime.data;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -106,6 +107,15 @@ class CblDataTest {
         () -> CblData.checkFixScaledDec(new java.math.BigDecimal("0.0123"), 2, -2, false, false));
 
     assertEquals(0, CblData.cmpDouble(-0.0d, 0.0d));
+    assertEquals(0, CblData.cmpDouble(0.0d, -0.0d));
+    assertTrue(CblData.cmpDouble(-2.5d, 1.5d) < 0);
+    assertTrue(CblData.cmpDouble(2.5d, 1.5d) > 0);
+    assertEquals(0, CblData.cmpDouble(1.5d, 1.5d));
+    assertNotEquals(0, CblData.cmpDouble(Double.NaN, 0.0d));
+    assertNotEquals(0, CblData.cmpDouble(0.0d, Double.NaN));
+    assertNotEquals(0, CblData.cmpDouble(Double.NaN, Double.NaN));
+    assertNotEquals(0, CblData.cmpDouble(Double.POSITIVE_INFINITY, Double.NaN));
+    assertNotEquals(0, CblData.cmpDouble(Double.NaN, Double.NEGATIVE_INFINITY));
     org.junit.jupiter.api.Assertions.assertInstanceOf(
         CblControlFlowSignal.class, CblStopRun.INSTANCE);
     org.junit.jupiter.api.Assertions.assertInstanceOf(

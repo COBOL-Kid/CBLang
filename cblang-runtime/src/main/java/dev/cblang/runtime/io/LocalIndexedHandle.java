@@ -5,6 +5,7 @@ import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -211,8 +212,10 @@ final class LocalIndexedHandle implements CblFileHandle {
           }
         }
       }
-    } catch (IOException e) {
+    } catch (EOFException e) {
       return "39";
+    } catch (IOException e) {
+      return "30";
     }
     if (upgradeFromV1) {
       try {
@@ -228,7 +231,8 @@ final class LocalIndexedHandle implements CblFileHandle {
   }
 
   private boolean isValidStoredRecordLength(int len) {
-    return LocalFileBackend.isValidRecordLength(spec, len, spec.recordLength())
+    int maxLen = spec.isVariableLength() ? spec.maxRecordLength() : spec.recordLength();
+    return LocalFileBackend.isValidRecordLength(spec, len, maxLen)
         && (spec.isVariableLength() || len == spec.recordLength());
   }
 

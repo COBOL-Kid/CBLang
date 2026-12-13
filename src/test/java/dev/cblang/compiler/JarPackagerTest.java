@@ -139,10 +139,65 @@ class JarPackagerTest {
         "[runtime]\nfile-backend = \"new\"\n".getBytes(StandardCharsets.UTF_8),
         "qa");
     try (JarFile jf = new JarFile(jarPath.toFile())) {
-      assertEquals(
-          "App", jf.getManifest().getMainAttributes().getValue(Attributes.Name.MAIN_CLASS));
+      Attributes attrs = jf.getManifest().getMainAttributes();
+      assertEquals("App", attrs.getValue(Attributes.Name.MAIN_CLASS));
+      assertNull(attrs.getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
       assertEquals(
           "[runtime]\nfile-backend = \"preexisting\"\n",
+          readEntry(jf, JarPackager.EMBEDDED_CONFIG_ENTRY));
+      assertEquals("existing", readEntry(jf, JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+    }
+
+    // Preexisting cblang.toml alone (without default-profile) must also suppress
+    // CBLang-Default-Profile in MANIFEST.MF and META-INF/cblang/default-profile.
+    Path cfgOnlyClasses = Files.createDirectory(tempDir.resolve("cfg-only-classes"));
+    Files.createDirectories(cfgOnlyClasses.resolve("META-INF/cblang"));
+    Files.writeString(
+        cfgOnlyClasses.resolve("META-INF/cblang/cblang.toml"),
+        "[runtime]\nfile-backend = \"preexisting\"\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(cfgOnlyClasses.resolve("App.class"), "bytecode", StandardCharsets.UTF_8);
+
+    Path cfgOnlyJar = tempDir.resolve("cfg-only.jar");
+    JarPackager.packageJar(
+        cfgOnlyClasses,
+        cfgOnlyJar,
+        "App",
+        "cblang-runtime.jar",
+        "[runtime]\nfile-backend = \"new\"\n".getBytes(StandardCharsets.UTF_8),
+        "qa");
+    try (JarFile jf = new JarFile(cfgOnlyJar.toFile())) {
+      assertNull(
+          jf.getManifest().getMainAttributes().getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+      assertEquals(
+          "[runtime]\nfile-backend = \"preexisting\"\n",
+          readEntry(jf, JarPackager.EMBEDDED_CONFIG_ENTRY));
+      assertNull(jf.getJarEntry(JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+    }
+
+    // Preexisting default-profile alone must suppress CBLang-Default-Profile in MANIFEST.MF
+    // and preserve the existing META-INF/cblang/default-profile entry.
+    Path profOnlyClasses = Files.createDirectory(tempDir.resolve("prof-only-classes"));
+    Files.createDirectories(profOnlyClasses.resolve("META-INF/cblang"));
+    Files.writeString(
+        profOnlyClasses.resolve("META-INF/cblang/default-profile"),
+        "existing",
+        StandardCharsets.UTF_8);
+    Files.writeString(profOnlyClasses.resolve("App.class"), "bytecode", StandardCharsets.UTF_8);
+
+    Path profOnlyJar = tempDir.resolve("prof-only.jar");
+    JarPackager.packageJar(
+        profOnlyClasses,
+        profOnlyJar,
+        "App",
+        "cblang-runtime.jar",
+        "[runtime]\nfile-backend = \"override\"\n".getBytes(StandardCharsets.UTF_8),
+        "qa");
+    try (JarFile jf = new JarFile(profOnlyJar.toFile())) {
+      assertNull(
+          jf.getManifest().getMainAttributes().getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+      assertEquals(
+          "[runtime]\nfile-backend = \"override\"\n",
           readEntry(jf, JarPackager.EMBEDDED_CONFIG_ENTRY));
       assertEquals("existing", readEntry(jf, JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
     }

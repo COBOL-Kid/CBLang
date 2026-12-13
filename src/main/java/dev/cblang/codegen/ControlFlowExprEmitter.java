@@ -850,7 +850,7 @@ final class ControlFlowExprEmitter {
     }
     int objWidth = inferAlphaSubjectWidth(objExpr);
     if (objWidth >= 1) {
-      String figExpanded = em.emitFigurativeForWidth(fig, objWidth);
+      String figExpanded = em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, objWidth));
       String objStr = emitAlphaEvalOperand(objExpr, objWidth);
       return "CblData.cmpAlpha(" + figExpanded + ", " + objStr + ")";
     }
@@ -947,8 +947,7 @@ final class ControlFlowExprEmitter {
         }
         if (subjectWidth < 0 && subjectVarName != null) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          int minWidth =
-              fig.kind() == FigurativeKind.ALL ? Math.max(1, fig.allLiteral().length()) : 1;
+          int minWidth = comparisonFigurativeWidth(fig, 1);
           yield "CblData.repeatToLength("
               + em.emitFigurativeSingleChar(fig)
               + ", Math.max("
@@ -957,7 +956,7 @@ final class ControlFlowExprEmitter {
               + subjectVarName
               + ".length()))";
         }
-        yield em.emitFigurativeForWidth(fig, Math.max(1, subjectWidth));
+        yield em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, subjectWidth));
       }
       case NumericLiteral ignored ->
           throw new IllegalArgumentException(
@@ -1242,7 +1241,9 @@ final class ControlFlowExprEmitter {
         if (exprContainsFloatingPoint(arg)) {
           yield "CblFunctions.integer(" + emitDoubleExpr(arg) + ")";
         }
-        yield "CblFunctions.integer(" + emitBigDecimalExpr(arg) + ")";
+        yield isLongRangeIntegerFunctionCall(fn)
+            ? "CblFunctions.integer(" + emitBigDecimalExpr(arg) + ")"
+            : "CblFunctions.integerDec(" + emitBigDecimalExpr(arg) + ").longValue()";
       }
       case "MOD" -> {
         String aLong = tryEmitExactLong(fn.arguments().get(0));
@@ -1640,7 +1641,7 @@ final class ControlFlowExprEmitter {
       if (fig.kind() == FigurativeKind.SPACE) {
         rightStr = "\"\"";
       } else {
-        rightStr = em.emitFigurativeForWidth(fig, parent.length());
+        rightStr = em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, parent.length()));
       }
     } else {
       throw new IllegalArgumentException(
@@ -1839,21 +1840,26 @@ final class ControlFlowExprEmitter {
   }
 
   private boolean isLongRangeIntegerFunctionCall(FunctionCall fn) {
+    return isLongRangeIntegerFunctionCall(fn, false);
+  }
+
+  private boolean isLongRangeIntegerFunctionCall(FunctionCall fn, boolean underUnary) {
     if (fn.hasRefMod()) {
       return false;
     }
     return switch (fn.name().toUpperCase(Locale.ROOT)) {
       case "LENGTH" -> true;
       case "INTEGER" ->
-          fn.arguments().size() == 1 && isLongRangeNumericExpr(fn.arguments().getFirst());
+          fn.arguments().size() == 1
+              && isLongRangeNumericExpr(fn.arguments().getFirst(), underUnary);
       case "MOD", "MAX", "MIN" ->
           !fn.arguments().isEmpty()
-              && fn.arguments().stream().allMatch(this::isLongRangeIntegerExpr);
+              && fn.arguments().stream().allMatch(arg -> isLongRangeIntegerExpr(arg, underUnary));
       default -> false;
     };
   }
 
-  private boolean isLongRangeNumericExpr(Expr expr) {
+  private boolean isLongRangeNumericExpr(Expr expr, boolean underUnary) {
     return switch (expr) {
       case OperandExpr(Operand op, var ignored) ->
           switch (op) {
@@ -1869,13 +1875,17 @@ final class ControlFlowExprEmitter {
                         && (item.isUsageIndex()
                             || (item.isNumeric()
                                 && !item.isFloatingPoint()
-                                && item.integerDigits() <= 18));
+                                && item.integerDigits() <= 18
+                                && !(underUnary
+                                    && item.isComp5()
+                                    && item.signed()
+                                    && item.comp5ByteWidth() == 8)));
                 default -> false;
               };
             }
-            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner);
+            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner, underUnary);
           };
-      case UnaryExpr unary -> isLongRangeNumericExpr(unary.operand());
+      case UnaryExpr unary -> isLongRangeNumericExpr(unary.operand(), true);
       case BinaryExpr ignored -> false;
     };
   }
@@ -1890,7 +1900,7 @@ final class ControlFlowExprEmitter {
     }
   }
 
-  private boolean isLongRangeIntegerExpr(Expr expr) {
+  private boolean isLongRangeIntegerExpr(Expr expr, boolean underUnary) {
     return switch (expr) {
       case OperandExpr(Operand op, var ignored) ->
           switch (op) {
@@ -1907,13 +1917,17 @@ final class ControlFlowExprEmitter {
                             && item.isNumeric()
                             && !item.isFloatingPoint()
                             && item.fractionalDigits() == 0
-                            && item.javaType() != JavaTypeKind.BIG_DECIMAL);
+                            && item.javaType() != JavaTypeKind.BIG_DECIMAL
+                            && !(underUnary
+                                && item.isComp5()
+                                && item.signed()
+                                && item.comp5ByteWidth() == 8));
                 default -> false;
               };
             }
-            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner);
+            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner, underUnary);
           };
-      case UnaryExpr unary -> isLongRangeIntegerExpr(unary.operand());
+      case UnaryExpr unary -> isLongRangeIntegerExpr(unary.operand(), true);
       case BinaryExpr ignored -> false;
     };
   }
@@ -1952,24 +1966,27 @@ final class ControlFlowExprEmitter {
             String pat = em.emitFigurativeSingleChar(fig);
             yield "CblData.repeatToLength("
                 + pat
-                + ", Math.max(1, ("
+                + ", Math.max("
+                + comparisonFigurativeWidth(fig, 1)
+                + ", ("
                 + em.emitRead(otherRef)
                 + ").length()))";
           }
           ResolvedDataItem otherItem = em.resolve(otherRef);
-          yield em.emitFigurativeForWidth(fig, otherItem.length());
+          yield em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, otherItem.length()));
         }
         if (other instanceof StringLiteral otherStr) {
-          int minW = fig.kind() == FigurativeKind.ALL ? Math.max(1, fig.allLiteral().length()) : 1;
-          int targetLen = otherStr.value().isEmpty() ? minW : otherStr.value().length();
-          yield em.emitFigurativeForWidth(fig, targetLen);
+          yield em.emitFigurativeForWidth(
+              fig, comparisonFigurativeWidth(fig, otherStr.value().length()));
         }
         if (other instanceof FunctionCall otherFn) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
           String pat = em.emitFigurativeSingleChar(fig);
           yield "CblData.repeatToLength("
               + pat
-              + ", Math.max(1, ("
+              + ", Math.max("
+              + comparisonFigurativeWidth(fig, 1)
+              + ", ("
               + emitAlphaFunctionCall(otherFn)
               + ").length()))";
         }
@@ -1985,9 +2002,14 @@ final class ControlFlowExprEmitter {
       if (fig.kind() == FigurativeKind.SPACE) {
         return "\"\"";
       }
-      return em.emitFigurativeForWidth(fig, Math.max(1, otherWidth));
+      return em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, otherWidth));
     }
     return emitAlphaCompareOperand(op, null);
+  }
+
+  private static int comparisonFigurativeWidth(FigurativeLiteral fig, int peerWidth) {
+    int figWidth = fig.kind() == FigurativeKind.ALL ? Math.max(1, fig.allLiteral().length()) : 1;
+    return Math.max(figWidth, peerWidth);
   }
 
   private static String opSymbol(ComparisonOp op) {

@@ -129,6 +129,7 @@ public final class CopybookExpander {
     int len = text.length();
     List<TextToken> tokens = new ArrayList<>();
     int i = 0;
+    int parenDepth = 0;
     while (i < len) {
       char ch = text.charAt(i);
       if (isWhitespaceChar(ch)) {
@@ -159,7 +160,8 @@ public final class CopybookExpander {
       } else if ((ch == ',' || ch == ';') && isSeparatorEnd(text, i + 1)) {
         tokens.add(new TextToken(TextTokenKind.SEPARATOR, i, i + 1, text.substring(i, i + 1)));
         i++;
-      } else if (ch == '.' && !isAsciiDigitAt(text, i + 1)) {
+      } else if (ch == '.' && isPeriodAt(text, i, tokens)) {
+        parenDepth = 0;
         tokens.add(new TextToken(TextTokenKind.PERIOD, i, i + 1, "."));
         i++;
       } else if ((ch == '<' || ch == '>') && i + 1 < len && text.charAt(i + 1) == '=') {
@@ -175,28 +177,47 @@ public final class CopybookExpander {
         tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 2, "**"));
         i += 2;
       } else if (ch == ':') {
-        int tagEnd = matchColonTagEnd(text, i);
+        boolean isRefModColon =
+            parenDepth > 0
+                && !tokens.isEmpty()
+                && tokens.getLast().end() == i
+                && tokens.getLast().kind() == TextTokenKind.WORD
+                && isRefModColonInsideParens(text, i);
+        int tagEnd = isRefModColon ? -1 : matchColonTagEnd(text, i);
         if (tagEnd > i) {
           int start = i;
-          i = continueWordScan(text, tagEnd);
+          i = continueWordScan(text, tagEnd, parenDepth > 0, false);
           tokens.add(new TextToken(TextTokenKind.WORD, start, i, text.substring(start, i)));
         } else {
           tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 1, ":"));
           i++;
         }
       } else if (ch == '-' || isSinglePunctChar(ch)) {
+        if (ch == '(') {
+          parenDepth++;
+        } else if (ch == ')' && parenDepth > 0) {
+          parenDepth--;
+        }
         tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 1, text.substring(i, i + 1)));
         i++;
       } else {
         int start = i;
-        i = continueWordScan(text, i);
+        boolean allowDecimal;
+        if (ch == '.') {
+          i++;
+          allowDecimal = false;
+        } else {
+          allowDecimal = ch >= '0' && ch <= '9';
+        }
+        i = continueWordScan(text, i, parenDepth > 0, allowDecimal);
         tokens.add(new TextToken(TextTokenKind.WORD, start, i, text.substring(start, i)));
       }
     }
     return tokens;
   }
 
-  private static int continueWordScan(String text, int i) {
+  private static int continueWordScan(
+      String text, int i, boolean insideParens, boolean allowDecimal) {
     int len = text.length();
     while (i < len) {
       char c = text.charAt(i);
@@ -206,13 +227,24 @@ public final class CopybookExpander {
       if ((c == ',' || c == ';') && isSeparatorEnd(text, i + 1)) {
         break;
       }
-      if (c == '.' && !isAsciiDigitAt(text, i + 1)) {
+      if (c == '.') {
+        if (allowDecimal && isAsciiDigitAt(text, i + 1)) {
+          allowDecimal = false;
+          i++;
+          continue;
+        }
         break;
+      }
+      if (allowDecimal && (c < '0' || c > '9')) {
+        allowDecimal = false;
       }
       if (isSinglePunctChar(c)) {
         break;
       }
       if (c == ':') {
+        if (insideParens && isRefModColonInsideParens(text, i)) {
+          break;
+        }
         int tagEnd = matchColonTagEnd(text, i);
         if (tagEnd > i) {
           i = tagEnd;
@@ -223,6 +255,72 @@ public final class CopybookExpander {
       i++;
     }
     return i;
+  }
+
+  private static boolean isRefModColonInsideParens(String text, int colonIdx) {
+    if ((countRemainingColonsInContiguousSegment(text, colonIdx) & 1) == 0) {
+      return false;
+    }
+    int tagEnd = matchColonTagEnd(text, colonIdx);
+    if (tagEnd < 0) {
+      return true;
+    }
+    if (tagEnd < text.length() && text.charAt(tagEnd) == ':') {
+      return false;
+    }
+    char firstBody = text.charAt(colonIdx + 1);
+    char lastBody = text.charAt(tagEnd - 2);
+    return firstBody == '-' || firstBody == '_' || lastBody == '-' || lastBody == '_';
+  }
+
+  private static boolean isPeriodAt(String text, int index, List<TextToken> tokens) {
+    if (!isAsciiDigitAt(text, index + 1)) {
+      return true;
+    }
+    if (tokens.isEmpty()) {
+      return false;
+    }
+    TextToken prev = tokens.getLast();
+    return prev.end() == index
+        && prev.kind() == TextTokenKind.WORD
+        && !isAllAsciiDigits(prev.text());
+  }
+
+  private static boolean isAllAsciiDigits(String text) {
+    if (text.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < text.length(); i++) {
+      char c = text.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static int countRemainingColonsInContiguousSegment(String text, int start) {
+    int len = text.length();
+    int colons = 0;
+    for (int j = start; j < len; j++) {
+      char c = text.charAt(j);
+      if (isWhitespaceChar(c) || c == '"' || c == '\'') {
+        break;
+      }
+      if ((c == ',' || c == ';') && isSeparatorEnd(text, j + 1)) {
+        break;
+      }
+      if (c == '.' && !isAsciiDigitAt(text, j + 1)) {
+        break;
+      }
+      if (isSinglePunctChar(c)) {
+        break;
+      }
+      if (c == ':') {
+        colons++;
+      }
+    }
+    return colons;
   }
 
   private static int countEquals(String text, int index) {
@@ -484,11 +582,11 @@ public final class CopybookExpander {
                     " ", copySitePos, activeFormat == SourceFormat.FREE, TextTokenKind.WHITESPACE));
           }
           out.addAll(childPieces);
-          if (i < tokens.size() && needsSpaceAfter(out, tokens.get(i))) {
-            out.add(
-                new SynthPiece(
-                    " ", copySitePos, activeFormat == SourceFormat.FREE, TextTokenKind.WHITESPACE));
-          }
+        }
+        if (i < tokens.size() && needsSpaceAfter(out, tokens.get(i))) {
+          out.add(
+              new SynthPiece(
+                  " ", copySitePos, activeFormat == SourceFormat.FREE, TextTokenKind.WHITESPACE));
         }
       } else {
         out.add(
@@ -806,7 +904,10 @@ public final class CopybookExpander {
             mode + " replacement must be empty or a single text-word inside pseudo-text");
         return new RuleParseResult<>(false, null, closeIdx + 2);
       }
-      newRawText = joinPseudoTokens(tokens, idx + 2, closeIdx);
+      newRawText =
+          mode == MatchMode.EXACT
+              ? joinPseudoTokens(tokens, idx + 2, closeIdx)
+              : (newSingleWord != null ? newSingleWord : "");
       idx = closeIdx + 2;
     } else if (mode != MatchMode.EXACT) {
       diagnostics.error(
@@ -1342,7 +1443,10 @@ public final class CopybookExpander {
           mode + " replacement must be empty or a single text-word inside pseudo-text");
       return new RuleParseResult<>(false, null, closeNew + 2);
     }
-    String newRawText = joinPseudoPieces(pieces, idx + 2, closeNew);
+    String newRawText =
+        mode == MatchMode.EXACT
+            ? joinPseudoPieces(pieces, idx + 2, closeNew)
+            : (newSingleWord != null ? newSingleWord : "");
     return new RuleParseResult<>(
         true, new ReplaceRule(mode, true, oldTokens, newRawText, oldSingleWord), closeNew + 2);
   }
@@ -1645,6 +1749,9 @@ public final class CopybookExpander {
       }
       String oldWord = rule.oldTokens().get(0).text();
       String word = first.text();
+      if (isUnsignedNumericWord(word) && isContiguousLeadingSignedNumberAt(pieces, index)) {
+        return null;
+      }
       if (word.length() >= oldWord.length()
           && word.regionMatches(true, 0, oldWord, 0, oldWord.length())) {
         return new MatchOutcome(rule.newRawText() + word.substring(oldWord.length()), index + 1);
@@ -1658,6 +1765,9 @@ public final class CopybookExpander {
       }
       String oldWord = rule.oldTokens().get(0).text();
       String word = first.text();
+      if (isUnsignedNumericWord(word) && isContiguousLeadingSignedNumberAt(pieces, index)) {
+        return null;
+      }
       if (word.length() >= oldWord.length()
           && word.regionMatches(
               true, word.length() - oldWord.length(), oldWord, 0, oldWord.length())) {
@@ -1706,6 +1816,17 @@ public final class CopybookExpander {
       }
       lastMatchedIdx = pIdx;
       pIdx++;
+    }
+    if (matched) {
+      ExpandedPiece lastMatched = pieces.get(lastMatchedIdx);
+      if (isSignPunct(lastMatched.kind(), lastMatched.text())
+          && !isBinarySignAt(pieces, lastMatchedIdx)
+          && lastMatchedIdx + 1 < pieces.size()) {
+        ExpandedPiece afterSign = pieces.get(lastMatchedIdx + 1);
+        if (afterSign.kind() == TextTokenKind.WORD && isUnsignedNumericWord(afterSign.text())) {
+          matched = false;
+        }
+      }
     }
     if (matched) {
       return new MatchOutcome(rule.newRawText(), lastMatchedIdx + 1);

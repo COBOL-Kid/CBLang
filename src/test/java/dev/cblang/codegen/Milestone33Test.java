@@ -1199,4 +1199,92 @@ class Milestone33Test {
         () -> "Unexpected unused BigDecimal import in:\n" + gen.sourceCode());
     assertEquals("12345678901234567890\n", compileAndRun(dispIntCobol).stdout());
   }
+
+  @Test
+  void allFigurativeShortPeerAndUnaryIntMinRegression() throws Exception {
+    String cobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-G4-G5.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-C1        PIC X VALUE "A".
+           88 IS-AB     VALUE ALL "AB".
+           88 IS-AB-RNG VALUE ALL "AA" THRU ALL "AC".
+        01 WS-C2        PIC X(2) VALUE "AB".
+           88 IS-C2-AB  VALUE ALL "AB".
+        01 WS-C1-REF    PIC X(3) VALUE "A  ".
+        01 WS-MIN       PIC S9(18) COMP-5 VALUE -9223372036854775808.
+        01 WS-BIG       PIC S9(20)V9 VALUE 18446744073709551621.7.
+        01 WS-NEG-INT   PIC S9(20) VALUE 0.
+        01 WS-TBL.
+           05 WS-ROW OCCURS 2 TIMES
+                     ASCENDING KEY IS WS-K
+                     INDEXED BY K-IDX.
+              10 WS-K   PIC X.
+              10 WS-V   PIC X(2).
+        PROCEDURE DIVISION.
+            IF IS-AB OR IS-AB-RNG
+                DISPLAY "L88-BAD"
+            ELSE
+                DISPLAY "L88-OK"
+            END-IF.
+            IF IS-C2-AB
+                DISPLAY "L88-C2-OK"
+            END-IF.
+            IF WS-C1 = ALL "AB"
+                DISPLAY "IF1-BAD"
+            ELSE
+                DISPLAY "IF1-OK"
+            END-IF.
+            IF ALL "AB" > WS-C1 AND "A" < ALL "AB" AND ALL "AB" > "A"
+                DISPLAY "IF2-OK"
+            END-IF.
+            IF WS-C2 = ALL "AB"
+                DISPLAY "IF3-OK"
+            END-IF.
+            IF WS-C1-REF(1:1) < ALL "AB"
+                DISPLAY "IF4-OK"
+            END-IF.
+            EVALUATE WS-C1
+                WHEN ALL "AB" DISPLAY "EV1-BAD"
+                WHEN OTHER DISPLAY "EV1-OK"
+            END-EVALUATE.
+            EVALUATE ALL "AB"
+                WHEN WS-C1 DISPLAY "EV2-BAD"
+                WHEN "A" DISPLAY "EV2-BAD2"
+                WHEN WS-C2 DISPLAY "EV2-OK"
+                WHEN OTHER DISPLAY "EV2-BAD3"
+            END-EVALUATE.
+            MOVE "A" TO WS-K(1). MOVE "K1" TO WS-V(1).
+            MOVE "B" TO WS-K(2). MOVE "K2" TO WS-V(2).
+            SEARCH ALL WS-ROW
+                AT END DISPLAY "SA-OK"
+                WHEN WS-K(K-IDX) = ALL "AB" DISPLAY "SA-BAD=" WS-V(K-IDX)
+            END-SEARCH.
+            MOVE FUNCTION INTEGER(-WS-MIN) TO WS-NEG-INT.
+            DISPLAY "NEGMIN=" WS-NEG-INT "|" FUNCTION INTEGER(-WS-MIN) "|"
+                    FUNCTION INTEGER(-FUNCTION INTEGER(WS-MIN)).
+            STOP RUN RETURNING FUNCTION INTEGER(WS-BIG).
+        """;
+
+    RunResult res = compileAndRun(cobol);
+    assertEquals(
+        String.join(
+            "\n",
+            "L88-OK",
+            "L88-C2-OK",
+            "IF1-OK",
+            "IF2-OK",
+            "IF3-OK",
+            "IF4-OK",
+            "EV1-OK",
+            "EV2-OK",
+            "SA-OK",
+            "NEGMIN=09223372036854775808|9223372036854775808|9223372036854775808",
+            ""),
+        res.stdout());
+    assertEquals(5, res.returnCode());
+  }
 }

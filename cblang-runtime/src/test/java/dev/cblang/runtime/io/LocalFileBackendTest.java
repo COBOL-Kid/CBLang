@@ -1648,6 +1648,112 @@ class LocalFileBackendTest {
     assertEquals("00", maxSeqHandle.close());
   }
 
+  @Test
+  void indexedUnreadableFileReturns30WhileTruncatedReturns39() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            10,
+            0,
+            0,
+            pk,
+            List.of());
+    byte[] buf = new byte[10];
+
+    Path unreadable = tempDir.resolve("unreadable-v2.idx");
+    CblFile writer = new CblFile(ctx, spec, buf);
+    assertEquals("00", writer.open(CblOpenMode.OUTPUT, unreadable.toString(), false));
+    CblCodec.putAlpha(buf, 0, 10, "0001ALPHA ");
+    assertEquals("00", writer.write(10));
+    assertEquals("00", writer.close());
+
+    try {
+      try {
+        Files.setPosixFilePermissions(unreadable, PosixFilePermissions.fromString("---------"));
+      } catch (UnsupportedOperationException ignored) {
+        assertTrue(unreadable.toFile().setReadable(false, false));
+      }
+      Assumptions.assumeFalse(Files.isReadable(unreadable));
+      assertEquals(
+          "30", new CblFile(ctx, spec, buf).open(CblOpenMode.INPUT, unreadable.toString(), false));
+      assertEquals(
+          "30", new CblFile(ctx, spec, buf).open(CblOpenMode.IO, unreadable.toString(), false));
+    } finally {
+      unreadable.toFile().setReadable(true, false);
+      restoreWritable(unreadable);
+    }
+
+    Path truncatedHeader = tempDir.resolve("truncated-header.idx");
+    Files.write(truncatedHeader, new byte[] {0x43, 0x42, 0x4C, 0x49});
+    assertEquals(
+        "39",
+        new CblFile(ctx, spec, buf).open(CblOpenMode.INPUT, truncatedHeader.toString(), false));
+    assertEquals(
+        "39", new CblFile(ctx, spec, buf).open(CblOpenMode.IO, truncatedHeader.toString(), false));
+
+    assertCorruptV2(
+        spec,
+        "truncated-v2-frame.idx",
+        out -> {
+          out.writeByte(2); // OP_INSERT
+          out.writeInt(1);
+        });
+  }
+
+  @Test
+  void variableLengthIndexedMaxGreaterThanRecordLengthReopensAndRejectsOutOfRange()
+      throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec varSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            10,
+            6,
+            16,
+            pk,
+            List.of());
+
+    Path file = tempDir.resolve("var-max-gt-reclen.idx");
+    byte[] ioBuf = new byte[16];
+    CblFile writer = new CblFile(ctx, varSpec, ioBuf);
+    assertEquals("00", writer.open(CblOpenMode.OUTPUT, file.toString(), false));
+    CblCodec.putAlpha(ioBuf, 0, 14, "0001LONGREC14X");
+    assertEquals("00", writer.write(14));
+    assertEquals("00", writer.close());
+
+    byte[] readBuf = new byte[16];
+    CblFile inputReader = new CblFile(ctx, varSpec, readBuf);
+    assertEquals("00", inputReader.open(CblOpenMode.INPUT, file.toString(), false));
+    assertEquals("00", inputReader.read());
+    assertEquals(14, inputReader.lastReadLength());
+    assertEquals("0001LONGREC14X  ", CblCodec.getAlpha(readBuf, 0, 16));
+    assertEquals("00", inputReader.close());
+
+    CblFile ioReader = new CblFile(ctx, varSpec, readBuf);
+    assertEquals("00", ioReader.open(CblOpenMode.IO, file.toString(), false));
+    assertEquals("00", ioReader.read());
+    assertEquals(14, ioReader.lastReadLength());
+    assertEquals("00", ioReader.close());
+
+    assertCorruptV2(
+        varSpec,
+        "var-max-gt-reclen-over-max.idx",
+        out ->
+            writeInsertFrameRaw(
+                out, 1, 1L, 17, "0001TOOLONG17BYTE".getBytes(StandardCharsets.ISO_8859_1)));
+    assertCorruptV2(
+        varSpec,
+        "var-max-gt-reclen-under-min.idx",
+        out -> writeInsertFrameRaw(out, 1, 1L, 5, "0001A".getBytes(StandardCharsets.ISO_8859_1)));
+  }
+
   private interface FrameWriter {
     void write(DataOutputStream out) throws IOException;
   }

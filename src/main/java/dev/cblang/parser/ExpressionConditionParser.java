@@ -59,7 +59,7 @@ final class ExpressionConditionParser {
     List<Operand> operands = new ArrayList<>();
     boolean sawAttempt = false;
     while (true) {
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError && sawAttempt)) {
+      if (!isOperandStart(stopOnGoTo, stopOnSizeError)) {
         break;
       }
       sawAttempt = true;
@@ -85,7 +85,7 @@ final class ExpressionConditionParser {
         valid = false;
         continue;
       }
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError && sawAttempt)) {
+      if (!isOperandStart(stopOnGoTo, stopOnSizeError)) {
         break;
       }
       sawAttempt = true;
@@ -120,7 +120,7 @@ final class ExpressionConditionParser {
     List<IdentifierRef> targets = new ArrayList<>();
     boolean sawAttempt = false;
     while (true) {
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError && sawAttempt)) {
+      if (!isOperandStart(stopOnGoTo, stopOnSizeError)) {
         break;
       }
       sawAttempt = true;
@@ -150,7 +150,7 @@ final class ExpressionConditionParser {
         valid = false;
         continue;
       }
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError && sawAttempt)) {
+      if (!isOperandStart(stopOnGoTo, stopOnSizeError)) {
         break;
       }
       sawAttempt = true;
@@ -497,12 +497,16 @@ final class ExpressionConditionParser {
   // -------------------------------------------------------------------------
 
   Expr parseExpr() {
-    p.lastExprHeight = 0;
-    return parseAddExpr();
+    return parseExpr(false);
   }
 
-  private Expr parseAddExpr() {
-    return parseAddTail(parseMulExpr());
+  Expr parseExpr(boolean stopOnSizeError) {
+    p.lastExprHeight = 0;
+    return parseAddExpr(stopOnSizeError);
+  }
+
+  private Expr parseAddExpr(boolean stopOnSizeError) {
+    return parseAddTail(parseMulExpr(stopOnSizeError), stopOnSizeError);
   }
 
   private boolean isFunctionArgSignStart(Expr left) {
@@ -533,7 +537,7 @@ final class ExpressionConditionParser {
     return false;
   }
 
-  private Expr parseAddTail(Expr left) {
+  private Expr parseAddTail(Expr left, boolean stopOnSizeError) {
     if (left == null) {
       return null;
     }
@@ -550,7 +554,7 @@ final class ExpressionConditionParser {
       p.nestingDepth++;
       Expr right;
       try {
-        right = parseMulExpr();
+        right = parseMulExpr(stopOnSizeError);
       } finally {
         p.nestingDepth--;
       }
@@ -564,11 +568,11 @@ final class ExpressionConditionParser {
     return left;
   }
 
-  private Expr parseMulExpr() {
-    return parseMulTail(parsePowExpr());
+  private Expr parseMulExpr(boolean stopOnSizeError) {
+    return parseMulTail(parsePowExpr(stopOnSizeError), stopOnSizeError);
   }
 
-  private Expr parseMulTail(Expr left) {
+  private Expr parseMulTail(Expr left, boolean stopOnSizeError) {
     if (left == null) {
       return null;
     }
@@ -585,7 +589,7 @@ final class ExpressionConditionParser {
       p.nestingDepth++;
       Expr right;
       try {
-        right = parsePowExpr();
+        right = parsePowExpr(stopOnSizeError);
       } finally {
         p.nestingDepth--;
       }
@@ -599,11 +603,11 @@ final class ExpressionConditionParser {
     return left;
   }
 
-  private Expr parsePowExpr() {
-    return parsePowTail(parseUnaryExpr());
+  private Expr parsePowExpr(boolean stopOnSizeError) {
+    return parsePowTail(parseUnaryExpr(stopOnSizeError), stopOnSizeError);
   }
 
-  private Expr parsePowTail(Expr left) {
+  private Expr parsePowTail(Expr left, boolean stopOnSizeError) {
     if (left == null) {
       return null;
     }
@@ -620,7 +624,7 @@ final class ExpressionConditionParser {
       p.nestingDepth++;
       Expr right;
       try {
-        right = parseUnaryExpr();
+        right = parseUnaryExpr(stopOnSizeError);
       } finally {
         p.nestingDepth--;
       }
@@ -635,10 +639,10 @@ final class ExpressionConditionParser {
   }
 
   Expr parseExprTail(Expr primary) {
-    return parseAddTail(parseMulTail(parsePowTail(primary)));
+    return parseAddTail(parseMulTail(parsePowTail(primary, false), false), false);
   }
 
-  private Expr parseUnaryExpr() {
+  private Expr parseUnaryExpr(boolean stopOnSizeError) {
     if (p.at(TokenType.PLUS) || p.at(TokenType.MINUS)) {
       Token opTok = p.advance();
       if (!p.enterNesting(opTok)) {
@@ -647,7 +651,7 @@ final class ExpressionConditionParser {
       }
       try {
         UnaryOp op = opTok.type() == TokenType.PLUS ? UnaryOp.PLUS : UnaryOp.MINUS;
-        Expr operand = parseUnaryExpr();
+        Expr operand = parseUnaryExpr(stopOnSizeError);
         if (operand == null) {
           return null;
         }
@@ -657,10 +661,10 @@ final class ExpressionConditionParser {
         p.nestingDepth--;
       }
     }
-    return parsePrimaryExpr();
+    return parsePrimaryExpr(stopOnSizeError);
   }
 
-  private Expr parsePrimaryExpr() {
+  private Expr parsePrimaryExpr(boolean stopOnSizeError) {
     Token tok = p.peek();
     return switch (tok.type()) {
       case LPAREN -> {
@@ -693,7 +697,7 @@ final class ExpressionConditionParser {
           p.lastExprHeight = 0;
           yield new OperandExpr(fn, fn.span());
         }
-        if (p.isDeferredKeywordAtCurrentPos(false, false)) {
+        if (p.isDeferredKeywordAtCurrentPos(false, stopOnSizeError)) {
           p.diagnostics.error(
               tok.span(), "Expected expression, found " + Parser.describeFound(tok));
           yield null;
@@ -1040,7 +1044,7 @@ final class ExpressionConditionParser {
     }
   }
 
-  private Condition parseConditionTail(Expr left) {
+  Condition parseConditionTail(Expr left) {
     int leftExprHeight = p.lastExprHeight;
     boolean seenIs = p.match(TokenType.IS);
     boolean negated = p.match(TokenType.NOT);
@@ -1210,7 +1214,7 @@ final class ExpressionConditionParser {
         || u.equals("NEGATIVE");
   }
 
-  private boolean isConditionTailStart() {
+  boolean isConditionTailStart() {
     if (isRelOpStart()) {
       return true;
     }

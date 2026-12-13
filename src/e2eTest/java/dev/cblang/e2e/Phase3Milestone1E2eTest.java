@@ -754,10 +754,10 @@ class Phase3Milestone1E2eTest {
         String normalizedToml = embeddedToml.replace("\\\\", "/").replace("\\", "/");
         String normalizedAbsProj = absProj.replace("\\", "/");
         assertTrue(
-            normalizedToml.contains("config/data/qa.txt"),
+            embeddedToml.contains("config/data/qa.txt"),
             () -> "Expected rebased config/data/qa.txt in:\n" + embeddedToml);
         assertTrue(
-            normalizedToml.contains("config/data/prod.txt"),
+            embeddedToml.contains("config/data/prod.txt"),
             () -> "Expected rebased config/data/prod.txt in:\n" + embeddedToml);
         assertFalse(
             embeddedToml.contains(absProj) || normalizedToml.contains(normalizedAbsProj),

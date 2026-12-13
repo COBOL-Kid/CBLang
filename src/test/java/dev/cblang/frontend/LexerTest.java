@@ -1179,4 +1179,70 @@ class LexerTest {
     assertFalse(freeFixBag.hasWarnings(), () -> "Warnings: " + freeFixBag.all());
     assertTrue(freeFixTokens.stream().anyMatch(t -> t.type() == TokenType.DATA));
   }
+
+  @Test
+  void freeCommentEntryRequiresSameLineDivisionOrPeriodAndValidEndProgramHeader() {
+    String proseWithoutHeaderPeriods =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. F4-PROSE.",
+            "AUTHOR. Mentions PROGRAM-ID without period and DATA",
+            "    DIVISION across newline, plus DATA DIVISION without period.",
+            "REMARKS. Mentions END",
+            "    PROGRAM F4-PROSE. and bare END PROGRAM and END PROGRAM. inline.",
+            "DATA DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-X PIC 9 VALUE 1.",
+            "PROCEDURE DIVISION.",
+            "    DISPLAY WS-X.",
+            "    STOP RUN.",
+            "END PROGRAM F4-PROSE.");
+
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess(
+            "f4_prose.cbl", proseWithoutHeaderPeriods, SourceFormat.FREE, bag);
+    List<Token> tokens = Lexer.tokenize(pre, bag);
+    var ast = Parser.parse(tokens, bag);
+    SemanticAnalyzer.analyze(ast, bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.all());
+    assertEquals("F4-PROSE", ast.programId());
+    assertEquals(1, tokens.stream().filter(t -> t.type() == TokenType.PROGRAM_ID).count());
+    assertEquals(1, tokens.stream().filter(t -> t.type() == TokenType.DATA).count());
+    assertTrue(
+        tokens.stream().anyMatch(t -> t.type() == TokenType.IDENT && t.lexeme().equals("PROGRAM")));
+
+    // Valid END PROGRAM <id>. terminates comment-entry skipping even right after REMARKS.
+    String endProgramTerminates =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. F4-END.",
+            "REMARKS. Prose before program end.",
+            "END PROGRAM F4-END.");
+    DiagnosticBag endBag = new DiagnosticBag();
+    PreprocessedSource endPre =
+        SourcePreprocessor.preprocess(
+            "f4_end.cbl", endProgramTerminates, SourceFormat.FREE, endBag);
+    List<Token> endTokens = Lexer.tokenize(endPre, endBag);
+    assertFalse(endBag.hasErrors(), () -> "Unexpected errors: " + endBag.all());
+    assertEquals(
+        List.of(
+            TokenType.IDENTIFICATION,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.PROGRAM_ID,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.IDENT,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.EOF),
+        types(endTokens));
+  }
 }

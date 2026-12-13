@@ -164,7 +164,7 @@ public record CliOptions(
 
     if (command == Command.CLASSPATH) {
       if (args.length > 1) {
-        if (args.length == 2 && (args[1].equals("-h") || args[1].equals("--help"))) {
+        if (args[1].equals("-h") || args[1].equals("--help")) {
           return helpOptions();
         }
         throw new ParseException("Unexpected argument '" + args[1] + "' for 'classpath' command.");
@@ -329,6 +329,10 @@ public record CliOptions(
         String val = extractFlagValue(arg, "--profile", args, i);
         if (arg.equals("--profile")) {
           i++;
+        }
+        if (val.isBlank() || !val.equals(val.trim())) {
+          throw new ParseException(
+              "Profile name must not be blank or have leading/trailing whitespace: '" + val + "'.");
         }
         profile = val;
       } else if (arg.equals("--compile")) {

@@ -6,6 +6,7 @@ import dev.cblang.codegen.GeneratedJava;
 import dev.cblang.compiler.CompileResult;
 import dev.cblang.compiler.JavaSourceCompiler;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
@@ -206,6 +207,8 @@ class ClasspathResolverTest {
           resolver.resolveClass("com.acme.varargs.GuardApi.CtorSubVar").orElseThrow();
       ClasspathResolver.CobolArg alphaArg =
           ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      ClasspathResolver.CobolArg intArg =
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
       ClasspathResolver.CobolArg pubSubArg = ClasspathResolver.CobolArg.objectRef(pubSubCls);
 
       assertInstanceOf(
@@ -345,6 +348,8 @@ class ClasspathResolverTest {
       Class<?> subMaker = resolver.resolveClass("com.acme.bridge.SubMaker").orElseThrow();
       ClasspathResolver.CobolArg alphaArg =
           ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      ClasspathResolver.CobolArg intArg =
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
 
       ClasspathResolver.ResolveResult makeRes =
           resolver.resolveMethod(subMaker, "make", false, List.of());
@@ -378,6 +383,190 @@ class ClasspathResolverTest {
       Method normalMethod =
           (Method) ((ClasspathResolver.ResolveResult.Found) normalRes).executable();
       assertEquals(String.class, normalMethod.getReturnType());
+    }
+  }
+
+  @Test
+  void distinguishesBoxedWrappersFromPrimitivesForS1(@TempDir Path tempDir) {
+    String helperSrc =
+        """
+        package com.acme.boxed;
+        public class BoxedApi {
+          public static int pick(Integer x) { return 1; }
+          public static int pick(double x) { return 2; }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.boxed", "BoxedApi", helperSrc), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.boxed.BoxedApi").orElseThrow();
+      ClasspathResolver.CobolArg intArg =
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+      ClasspathResolver.ResolveResult res =
+          resolver.resolveMethod(api, "pick", true, List.of(intArg));
+      assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, res);
+      assertEquals(
+          Integer.class,
+          ((ClasspathResolver.ResolveResult.Found) res).executable().getParameterTypes()[0]);
+
+      assertEquals(Integer.class, ClasspathResolver.emittedJavaArgType(intArg, Integer.class));
+      assertEquals(int.class, ClasspathResolver.emittedJavaArgType(intArg, int.class));
+      assertEquals(Byte.class, ClasspathResolver.emittedJavaArgType(intArg, Byte.class));
+      assertEquals(Short.class, ClasspathResolver.emittedJavaArgType(intArg, Short.class));
+      assertEquals(Long.class, ClasspathResolver.emittedJavaArgType(intArg, Long.class));
+      assertEquals(Boolean.class, ClasspathResolver.emittedJavaArgType(intArg, Boolean.class));
+      assertEquals(Float.class, ClasspathResolver.emittedJavaArgType(intArg, Float.class));
+      assertEquals(Double.class, ClasspathResolver.emittedJavaArgType(intArg, Double.class));
+    }
+  }
+
+  @Test
+  void handlesInaccessibleFixedParamsAndFixedArityShadowingForS2(@TempDir Path tempDir) {
+    String helperSrc =
+        """
+        package com.acme.s2;
+        class Hidden {}
+        public class S2Api {
+          public static class PubSub extends Hidden {}
+          public static int hiddenVsObj(Hidden h) { return 1; }
+          public static int hiddenVsObj(Object o) { return 2; }
+          public static int compVsVar(Comparable<?> c) { return 3; }
+          public static int compVsVar(String... xs) { return 4; }
+          public static int compNullRef(Comparable<?> c, String s, String t) { return 5; }
+          public static int compNullRef(String a, String... xs) { return 6; }
+          public static int compNullPrim(Comparable<?> c, int n, int u) { return 7; }
+          public static int compNullPrim(String a, Integer... xs) { return 8; }
+          public static int hiddenNull(Hidden h) { return 9; }
+          public static int hiddenNull(String... xs) { return 10; }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(new GeneratedJava("com.acme.s2", "S2Api", helperSrc), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.s2.S2Api").orElseThrow();
+      Class<?> pubSub = resolver.resolveClass("com.acme.s2.S2Api.PubSub").orElseThrow();
+      ClasspathResolver.CobolArg pubSubArg = ClasspathResolver.CobolArg.objectRef(pubSub);
+      ClasspathResolver.CobolArg nullArg =
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.NULL_LITERAL);
+      ClasspathResolver.CobolArg alphaArg =
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      ClasspathResolver.CobolArg intArg =
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+
+      // Non-NULL PubSub selects m(Hidden) over m(Object) in Phase 1
+      ClasspathResolver.ResolveResult hiddenRes =
+          resolver.resolveMethod(api, "hiddenVsObj", true, List.of(pubSubArg));
+      assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, hiddenRes);
+      assertEquals(
+          "Hidden",
+          ((ClasspathResolver.ResolveResult.Found) hiddenRes)
+              .executable()
+              .getParameterTypes()[0]
+              .getSimpleName());
+
+      // NULL selects m(Object) because Hidden is inaccessible for null cast
+      ClasspathResolver.ResolveResult nullRes =
+          resolver.resolveMethod(api, "hiddenVsObj", true, List.of(nullArg));
+      assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, nullRes);
+      assertEquals(
+          Object.class,
+          ((ClasspathResolver.ResolveResult.Found) nullRes).executable().getParameterTypes()[0]);
+
+      // m(Comparable<?>) shadows m(String...) for 1 ALPHA arg, but 2 ALPHA args resolves varargs
+      ClasspathResolver.ResolveResult shadowed =
+          resolver.resolveMethod(api, "compVsVar", true, List.of(alphaArg));
+      assertInstanceOf(ClasspathResolver.ResolveResult.NotFound.class, shadowed);
+      assertTrue(
+          ((ClasspathResolver.ResolveResult.NotFound) shadowed).reason().contains("shadowed"));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Found.class,
+          resolver.resolveMethod(api, "compVsVar", true, List.of(alphaArg, alphaArg)));
+
+      // Fixed-arity shadowing with NULL_LITERAL respects !params[i].isPrimitive()
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "compNullRef", true, List.of(alphaArg, nullArg, alphaArg)));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Found.class,
+          resolver.resolveMethod(api, "compNullPrim", true, List.of(alphaArg, nullArg, intArg)));
+      ClasspathResolver.ResolveResult hiddenNullRes =
+          resolver.resolveMethod(api, "hiddenNull", true, List.of(nullArg));
+      assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, hiddenNullRes);
+      assertEquals(
+          String[].class,
+          ((ClasspathResolver.ResolveResult.Found) hiddenNullRes)
+              .executable()
+              .getParameterTypes()[0]);
+    }
+  }
+
+  @Test
+  void resolvesObjectInstanceMethodsOnInterfacesForS6() {
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of())) {
+      Class<?> listCls = resolver.resolveClass("java.util.List").orElseThrow();
+      Class<?> runnableCls = resolver.resolveClass("java.lang.Runnable").orElseThrow();
+
+      ClasspathResolver.ResolveResult listToString =
+          resolver.resolveMethod(listCls, "toString", false, List.of());
+      assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, listToString);
+      assertEquals(
+          String.class,
+          ((Method) ((ClasspathResolver.ResolveResult.Found) listToString).executable())
+              .getReturnType());
+
+      ClasspathResolver.ResolveResult runHashCode =
+          resolver.resolveMethod(runnableCls, "hashCode", false, List.of());
+      assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, runHashCode);
+
+      // Static calls on interfaces must not resolve Object instance methods
+      ClasspathResolver.ResolveResult staticToString =
+          resolver.resolveMethod(listCls, "toString", true, List.of());
+      assertInstanceOf(ClasspathResolver.ResolveResult.NotFound.class, staticToString);
+    }
+  }
+
+  @Test
+  void handlesLinkageErrorWhenInspectingMethodsAndConstructorsForS8(@TempDir Path tempDir)
+      throws Exception {
+    String depSrc =
+        """
+        package com.acme.s8;
+        public class OptDep {}
+        """;
+    String apiSrc =
+        """
+        package com.acme.s8;
+        public class BrokenApi {
+          public BrokenApi(OptDep dep) {}
+          public static void ping(OptDep dep) {}
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava("com.acme.s8", "OptDep", depSrc),
+                new GeneratedJava("com.acme.s8", "BrokenApi", apiSrc)),
+            tempDir,
+            List.of());
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+    Files.delete(tempDir.resolve("com/acme/s8/OptDep.class"));
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> brokenApi = resolver.resolveClass("com.acme.s8.BrokenApi").orElseThrow();
+      ClasspathResolver.ResolveResult ctorRes = resolver.resolveConstructor(brokenApi, List.of());
+      assertInstanceOf(ClasspathResolver.ResolveResult.NotFound.class, ctorRes);
+      assertTrue(((ClasspathResolver.ResolveResult.NotFound) ctorRes).reason().contains("missing"));
+
+      ClasspathResolver.ResolveResult methodRes =
+          resolver.resolveMethod(brokenApi, "ping", true, List.of());
+      assertInstanceOf(ClasspathResolver.ResolveResult.NotFound.class, methodRes);
+      assertTrue(
+          ((ClasspathResolver.ResolveResult.NotFound) methodRes).reason().contains("missing"));
     }
   }
 }

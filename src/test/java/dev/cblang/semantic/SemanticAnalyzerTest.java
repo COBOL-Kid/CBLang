@@ -2727,4 +2727,394 @@ class SemanticAnalyzerTest {
         hasErrorContaining(
             badBag, "FUNCTION MAX arguments must be either all numeric or all alphanumeric"));
   }
+
+  @Test
+  void enforcesObjectRefComparisonRulesPerJls15213ForS3() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. S3-CMP.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS STR IS "java.lang.String"
+            CLASS INTG IS "java.lang.Integer"
+            CLASS JLIST IS "java.util.List"
+            CLASS JSET IS "java.util.Set".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ USAGE OBJECT REFERENCE.
+        01 WS-STR USAGE OBJECT REFERENCE STR.
+        01 WS-INT USAGE OBJECT REFERENCE INTG.
+        01 WS-LIST USAGE OBJECT REFERENCE JLIST.
+        01 WS-SET USAGE OBJECT REFERENCE JSET.
+        PROCEDURE DIVISION.
+            IF WS-OBJ = WS-STR CONTINUE END-IF.
+            IF WS-STR NOT = WS-OBJ CONTINUE END-IF.
+            IF WS-LIST = WS-SET CONTINUE END-IF.
+            IF WS-LIST = WS-OBJ CONTINUE END-IF.
+            IF WS-STR = NULL CONTINUE END-IF.
+            IF WS-STR = WS-INT CONTINUE END-IF.
+            IF WS-STR NOT = WS-INT CONTINUE END-IF.
+            IF WS-LIST = WS-STR CONTINUE END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("s3.cbl", cobol, SourceFormat.FREE, bag), bag),
+            bag),
+        bag);
+    assertEquals(3, bag.errors().size(), () -> "Errors: " + bag.errors());
+    assertTrue(hasErrorContaining(bag, "Incompatible object reference types in comparison"));
+  }
+
+  @Test
+  void rejectsInvalidLevel88AndDuplicateOccursKeysForSc1AndS10() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SC1-S10.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OK-X PIC X(1) VALUE "A".
+           88 COND-OK-X VALUE "A".
+        01 WS-OK-9 PIC 9(1) VALUE 1.
+           88 COND-OK-9 VALUE 1.
+        01 WS-OBJ USAGE OBJECT REFERENCE.
+           88 COND-OBJ VALUE NULL.
+        01 WS-IDX USAGE INDEX.
+           88 COND-IDX VALUE 1.
+        01 WS-GRP-IDX USAGE INDEX.
+           05 WS-SUB-IDX.
+              88 COND-SUB-IDX VALUE 1.
+        01 WS-JUST-88 PIC X(2).
+           88 COND-JUST JUSTIFIED RIGHT VALUE "AB".
+        01 WS-BWZ-88 PIC 9(2).
+           88 COND-BWZ BLANK WHEN ZERO VALUE 0.
+        01 WS-TBL-SAME.
+           05 WS-ROW-1 OCCURS 5 TIMES
+              ASCENDING KEY K1 K1
+              INDEXED BY I1.
+              10 K1 PIC 9(2).
+        01 WS-TBL-CROSS.
+           05 WS-ROW-2 OCCURS 5 TIMES
+              ASCENDING KEY K2
+              DESCENDING KEY K2
+              INDEXED BY I2.
+              10 K2 PIC 9(2).
+        01 WS-TBL-OK.
+           05 WS-ROW-3 OCCURS 5 TIMES
+              ASCENDING KEY K3A
+              DESCENDING KEY K3B
+              INDEXED BY I3.
+              10 K3A PIC 9(2).
+              10 K3B PIC 9(2).
+        PROCEDURE DIVISION.
+            IF COND-OK-X AND COND-OK-9
+                CONTINUE
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("sc1-s10.cbl", cobol, SourceFormat.FREE, bag), bag),
+            bag),
+        bag);
+    assertEquals(7, bag.errors().size(), () -> "Errors: " + bag.errors());
+    assertTrue(hasErrorContaining(bag, "COND-OBJ"));
+    assertTrue(hasErrorContaining(bag, "COND-IDX"));
+    assertTrue(hasErrorContaining(bag, "COND-SUB-IDX"));
+    assertTrue(hasErrorContaining(bag, "JUSTIFIED"));
+    assertTrue(hasErrorContaining(bag, "BLANK WHEN ZERO"));
+    assertEquals(
+        2, bag.errors().stream().filter(d -> d.message().contains("Duplicate OCCURS KEY")).count());
+  }
+
+  @Test
+  void rejectsUsageIndexTargetInWriteRewriteFromForS5AndInvalidFileStatusForS7() {
+    String badCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. S5-S7.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat"
+                ORGANIZATION IS SEQUENTIAL
+                FILE STATUS IS WS-BAD-ST.
+            SELECT F2 ASSIGN TO "f2.dat"
+                ORGANIZATION IS SEQUENTIAL
+                FILE STATUS IS WS-OK-ST9.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 F1-IDX USAGE INDEX.
+        FD F2.
+        01 F2-REC PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 WS-BAD-ST PIC 9P.
+        01 WS-OK-ST9 PIC 99.
+        01 WS-SRC PIC 9(4) VALUE 1.
+        PROCEDURE DIVISION.
+            WRITE F1-IDX FROM WS-SRC.
+            REWRITE F1-IDX FROM WS-SRC.
+            WRITE F2-REC FROM "ABCD".
+            REWRITE F2-REC FROM "EFGH".
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("s5-s7.cbl", badCobol, SourceFormat.FREE, bag), bag),
+            bag),
+        bag);
+    assertEquals(3, bag.errors().size(), () -> "Errors: " + bag.errors());
+    assertTrue(hasErrorContaining(bag, "FILE STATUS item 'WS-BAD-ST'"));
+    assertEquals(
+        2, bag.errors().stream().filter(d -> d.message().contains("cannot be target of")).count());
+  }
+
+  @Test
+  void toleratesMissingOptionalDependencyInUnusedRepositoryClassForS8(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path cpDir) throws Exception {
+    java.nio.file.Path pkgDir = cpDir.resolve("p");
+    java.nio.file.Files.createDirectories(pkgDir);
+    java.nio.file.Path depSrc = pkgDir.resolve("OptDep.java");
+    java.nio.file.Path apiSrc = pkgDir.resolve("BrokenApi.java");
+    java.nio.file.Files.writeString(depSrc, "package p; public class OptDep {}\n");
+    java.nio.file.Files.writeString(
+        apiSrc,
+        """
+        package p;
+        public class BrokenApi {
+          public BrokenApi(OptDep dep) {}
+          public static void ping(OptDep dep) {}
+        }
+        """);
+    int rc =
+        javax.tools.ToolProvider.getSystemJavaCompiler()
+            .run(null, null, null, "-d", cpDir.toString(), depSrc.toString(), apiSrc.toString());
+    assertEquals(0, rc);
+    java.nio.file.Files.delete(pkgDir.resolve("OptDep.class"));
+
+    String okCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. S8-OK.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS BROKEN IS "p.BrokenApi".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("s8-ok.cbl", okCobol, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag,
+        List.of(cpDir));
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+
+    String badCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. S8-BAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS BROKEN IS "p.BrokenApi".
+        PROCEDURE DIVISION.
+            INVOKE BROKEN "ping".
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("s8-bad.cbl", badCobol, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag,
+        List.of(cpDir));
+    assertEquals(1, badBag.errors().size(), () -> "Errors: " + badBag.errors());
+    assertTrue(hasErrorContaining(badBag, "missing dependency"));
+  }
+
+  @Test
+  void rejectsNonIntegerNumericFunctionsInIntegerContextsForS9() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. S9-TEST.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat" ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 F1-REC PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC X(5) VALUE "3.5".
+        01 WS-TBL.
+           05 WS-ITEM OCCURS 5 TIMES INDEXED BY IDX PIC X.
+        PROCEDURE DIVISION.
+            PERFORM PARA-1 VARYING IDX FROM FUNCTION INTEGER(3.5) BY FUNCTION LENGTH(WS-X)
+                UNTIL IDX > 5.
+            WRITE F1-REC AFTER ADVANCING FUNCTION INTEGER(3.5) LINES.
+            PERFORM PARA-1 VARYING IDX FROM FUNCTION NUMVAL(WS-X) BY FUNCTION NUMVAL("1.5")
+                UNTIL IDX > 5.
+            WRITE F1-REC AFTER ADVANCING FUNCTION NUMVAL("2.5") LINES.
+            STOP RUN.
+        PARA-1.
+            CONTINUE.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("s9.cbl", cobol, SourceFormat.FREE, bag), bag),
+            bag),
+        bag);
+    assertEquals(3, bag.errors().size(), () -> "Errors: " + bag.errors());
+    assertTrue(hasErrorContaining(bag, "must return an integer"));
+  }
+
+  @Test
+  void matchesCodegenLongRangeExclusionForNegatedEightByteComp5InInvokeForG5(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path cpDir) throws Exception {
+    java.nio.file.Path pkgDir = cpDir.resolve("p");
+    java.nio.file.Files.createDirectories(pkgDir);
+    java.nio.file.Path apiSrc = pkgDir.resolve("IntPick.java");
+    java.nio.file.Files.writeString(
+        apiSrc,
+        """
+        package p;
+        import java.math.BigDecimal;
+        public class IntPick {
+          public static int pick(long v) { return 1; }
+          public static int pick(BigDecimal v) { return 2; }
+        }
+        """);
+    int rc =
+        javax.tools.ToolProvider.getSystemJavaCompiler()
+            .run(null, null, null, "-d", cpDir.toString(), apiSrc.toString());
+    assertEquals(0, rc);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. G5-PARITY.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS IPICK IS "p.IntPick".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-MIN PIC S9(18) COMP-5 VALUE 0.
+        01 WS-S18 PIC S9(18) COMP VALUE 0.
+        01 WS-RES PIC S9(9) VALUE 0.
+        PROCEDURE DIVISION.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(-WS-MIN) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION MAX(-WS-MIN, 0) RETURNING WS-RES.
+            INVOKE IPICK "pick"
+                USING BY VALUE FUNCTION INTEGER(-(FUNCTION MAX(WS-MIN, 0))) RETURNING WS-RES.
+            INVOKE IPICK "pick"
+                USING BY VALUE FUNCTION INTEGER(-(FUNCTION INTEGER(WS-MIN))) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(WS-MIN) RETURNING WS-RES.
+            INVOKE IPICK "pick" USING BY VALUE FUNCTION INTEGER(-WS-S18) RETURNING WS-RES.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program ast =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("g5.cbl", cobol, SourceFormat.FREE, bag), bag),
+            bag);
+    AnalyzedProgram analyzed = SemanticAnalyzer.analyze(ast, bag, List.of(cpDir));
+    assertFalse(bag.hasErrors(), () -> bag.all().toString());
+    List<String> selectedTypes =
+        ast.statements().stream()
+            .filter(dev.cblang.ast.InvokeStmt.class::isInstance)
+            .map(s ->
+                analyzed
+                    .resolvedInvokes()
+                    .get((dev.cblang.ast.InvokeStmt) s)
+                    .args()
+                    .getFirst()
+                    .targetJavaTypeName())
+            .toList();
+    assertEquals(
+        List.of(
+            "java.math.BigDecimal",
+            "java.math.BigDecimal",
+            "java.math.BigDecimal",
+            "java.math.BigDecimal",
+            "long",
+            "long"),
+        selectedTypes);
+  }
+
+  @Test
+  void validatesElementaryNumericReadIntoCompatibilityForG3() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. G3-SEM.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-DEC ASSIGN TO "fdec.dat" ORGANIZATION IS SEQUENTIAL.
+            SELECT F-FLT ASSIGN TO "fflt.dat" ORGANIZATION IS SEQUENTIAL.
+            SELECT F-INT ASSIGN TO "fint.dat" ORGANIZATION IS SEQUENTIAL.
+            SELECT F-COMP ASSIGN TO "fcomp.dat" ORGANIZATION IS SEQUENTIAL.
+            SELECT F-C3 ASSIGN TO "fc3.dat" ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-DEC.
+        01 REC-DEC PIC 9V99.
+        FD F-FLT.
+        01 REC-FLT USAGE COMP-1.
+        FD F-INT.
+        01 REC-INT PIC S9(4).
+        FD F-COMP.
+        01 REC-COMP PIC S9(4) COMP.
+        FD F-C3.
+        01 REC-C3 PIC S9(4) COMP-3.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC X(4).
+        01 WS-A PIC A(4).
+        01 WS-GRP.
+           05 WS-G1 PIC X(4).
+        PROCEDURE DIVISION.
+            READ F-INT INTO WS-X.
+            READ F-COMP INTO WS-X.
+            READ F-C3 INTO WS-X.
+            READ F-DEC INTO WS-GRP.
+            READ F-DEC INTO WS-X.
+            READ F-FLT INTO WS-X.
+            READ F-DEC INTO WS-GRP(1:4).
+            READ F-INT INTO WS-A.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("g3.cbl", cobol, SourceFormat.FREE, bag), bag),
+            bag),
+        bag);
+    assertEquals(4, bag.errors().size(), () -> "Errors: " + bag.errors());
+    assertTrue(hasErrorContaining(bag, "Cannot MOVE non-integer numeric"));
+    assertTrue(hasErrorContaining(bag, "Cannot MOVE numeric data item"));
+  }
 }
