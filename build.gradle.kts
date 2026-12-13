@@ -68,6 +68,11 @@ tasks.register<Test>("e2eTest") {
 
     testClassesDirs = e2eTest.output.classesDirs
     classpath = e2eTest.runtimeClasspath
+    maxParallelForks =
+        providers.gradleProperty("e2eMaxParallelForks")
+            .map { it.toInt().coerceAtLeast(1) }
+            .orElse((Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4))
+            .get()
 
     dependsOn("installDist")
     // Track installed CLI outputs as task inputs (without adding them to classpath)
