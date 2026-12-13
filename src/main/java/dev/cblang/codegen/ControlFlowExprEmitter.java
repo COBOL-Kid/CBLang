@@ -1708,13 +1708,17 @@ final class ControlFlowExprEmitter {
                 + ") "
                 + opSym
                 + " 0)";
-      } else if (isNonSpaceFigurative(lOperand) && isDynamicAlphaOperand(rOperand)) {
-        String pat = em.emitFigurativeSingleChar((FigurativeLiteral) lOperand);
+      } else if (lOperand instanceof FigurativeLiteral lFig
+          && isNonSpaceFigurative(lFig)
+          && isDynamicAlphaOperand(rOperand)) {
+        String pat = em.emitFigurativeSingleChar(lFig);
         String rightStr = emitAlphaCompareOperand(rOperand, null);
         result = "(CblData.cmpAlphaFigurative(" + pat + ", " + rightStr + ") " + opSym + " 0)";
-      } else if (isDynamicAlphaOperand(lOperand) && isNonSpaceFigurative(rOperand)) {
+      } else if (rOperand instanceof FigurativeLiteral rFig
+          && isNonSpaceFigurative(rFig)
+          && isDynamicAlphaOperand(lOperand)) {
         String leftStr = emitAlphaCompareOperand(lOperand, null);
-        String pat = em.emitFigurativeSingleChar((FigurativeLiteral) rOperand);
+        String pat = em.emitFigurativeSingleChar(rFig);
         result = "(CblData.cmpAlphaToFigurative(" + leftStr + ", " + pat + ") " + opSym + " 0)";
       } else {
         String leftStr = emitAlphaCompareOperand(lOperand, rOperand);
@@ -1726,10 +1730,8 @@ final class ControlFlowExprEmitter {
     return cmp.negated() ? "!" + result : result;
   }
 
-  private static boolean isNonSpaceFigurative(Operand op) {
-    return op instanceof FigurativeLiteral fig
-        && fig.kind() != FigurativeKind.SPACE
-        && fig.kind() != FigurativeKind.NULL;
+  private static boolean isNonSpaceFigurative(FigurativeLiteral fig) {
+    return fig.kind() != FigurativeKind.SPACE && fig.kind() != FigurativeKind.NULL;
   }
 
   private static boolean isDynamicAlphaOperand(Operand op) {

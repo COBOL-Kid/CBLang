@@ -1677,7 +1677,7 @@ public final class CopybookExpander {
     int pIdx = index;
     int lastMatchedIdx = index;
     boolean matched = true;
-    for (int k = 0; matched && k < pattern.size(); k++) {
+    for (int k = 0; k < pattern.size(); k++) {
       MatchToken expected = pattern.get(k);
       if (k > 0 && !expected.requireAdjacent()) {
         int beforeTrivia = pIdx;

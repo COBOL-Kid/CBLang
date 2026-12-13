@@ -739,7 +739,7 @@ public final class SemanticAnalyzer {
     while (base.isArray()) {
       base = base.getComponentType();
     }
-    if (base == null || base.isPrimitive()) {
+    if (base.isPrimitive()) {
       return null;
     }
     for (Class<?> c = base; c != null; c = c.getEnclosingClass()) {

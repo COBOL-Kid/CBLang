@@ -215,7 +215,8 @@ final class LocalIndexedHandle implements CblFileHandle {
       return "39";
     }
     if (upgradeFromV1) {
-      try (FileChannel ignored = FileChannel.open(path, StandardOpenOption.WRITE)) {
+      try {
+        FileChannel.open(path, StandardOpenOption.WRITE).close();
       } catch (IOException e) {
         return "30";
       }

@@ -584,7 +584,7 @@ public final class ClasspathResolver implements AutoCloseable {
       case DECIMAL_UNSCALED, DECIMAL_SCALED -> BigDecimal.class;
       case FLOAT -> float.class;
       case DOUBLE -> double.class;
-      case OBJECT_REF, NULL_LITERAL -> targetParamType;
+      default -> targetParamType;
     };
   }
 

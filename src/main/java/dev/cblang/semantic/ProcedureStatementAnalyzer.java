@@ -1449,13 +1449,13 @@ final class ProcedureStatementAnalyzer {
               sem.diagnostics.error(str.span(), "SET ... BY operand cannot be a string literal");
           case FunctionCall fn -> {
             SemanticAnalyzer.ExprKind k = analyzeFunctionCall(fn);
-            if (k == SemanticAnalyzer.ExprKind.UNKNOWN) {
-              // Error already reported.
-            } else if (k != SemanticAnalyzer.ExprKind.NUMERIC) {
-              sem.diagnostics.error(fn.span(), "SET ... BY operand FUNCTION must be numeric");
-            } else if (!isIntegerFunctionCall(fn)) {
-              sem.diagnostics.error(
-                  fn.span(), "SET ... BY operand FUNCTION '" + fn.name() + "' must be integer");
+            if (k != SemanticAnalyzer.ExprKind.UNKNOWN) {
+              if (k != SemanticAnalyzer.ExprKind.NUMERIC) {
+                sem.diagnostics.error(fn.span(), "SET ... BY operand FUNCTION must be numeric");
+              } else if (!isIntegerFunctionCall(fn)) {
+                sem.diagnostics.error(
+                    fn.span(), "SET ... BY operand FUNCTION '" + fn.name() + "' must be integer");
+              }
             }
           }
         }

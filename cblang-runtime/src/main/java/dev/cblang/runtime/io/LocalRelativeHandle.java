@@ -32,12 +32,11 @@ final class LocalRelativeHandle implements CblFileHandle {
     if (slot <= 0L) {
       throw new ArithmeticException("Relative slot must be positive: " + slot);
     }
-    long offset =
-        Math.addExact(
-            LocalFileBackend.RELATIVE_HEADER_BYTES, Math.multiplyExact(slot - 1L, slotStride));
-    // Ensure the slot's end offset does not overflow Long.MAX_VALUE / RandomAccessFile.length().
-    Math.addExact(offset, slotStride);
-    return offset;
+    // Compute end offset first to ensure it does not overflow Long.MAX_VALUE /
+    // RandomAccessFile.length().
+    long endOffset =
+        Math.addExact(LocalFileBackend.RELATIVE_HEADER_BYTES, Math.multiplyExact(slot, slotStride));
+    return endOffset - slotStride;
   }
 
   private long slotCount() throws IOException {
