@@ -33,6 +33,7 @@ import dev.cblang.ast.FileAccessMode;
 import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
+import dev.cblang.ast.InvokeStmt;
 import dev.cblang.ast.LogicalCondition;
 import dev.cblang.ast.LogicalOp;
 import dev.cblang.ast.MoveStmt;
@@ -48,6 +49,7 @@ import dev.cblang.ast.StartStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
 import dev.cblang.ast.StringLiteral;
+import dev.cblang.ast.StringStmt;
 import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.UnaryOp;
@@ -2538,5 +2540,191 @@ class ParserTest {
         () -> "Errors: " + missingDotBag.errors());
     assertEquals(1, missingDot.workingStorage().size());
     assertEquals(1, missingDot.statements().size());
+  }
+
+  @Test
+  void guardedIdentifierRefSitesDiagnoseEofBlankLiteralAndPeriodWithoutCrashing() {
+    String[] cases = {
+      // SELECT RELATIVE KEY / RECORD KEY / ALTERNATE RECORD KEY / FILE STATUS
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. ENVIRONMENT DIVISION. INPUT-OUTPUT SECTION."
+          + " FILE-CONTROL. SELECT F ASSIGN TO \"a\" RELATIVE KEY IS",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. ENVIRONMENT DIVISION. INPUT-OUTPUT SECTION."
+          + " FILE-CONTROL. SELECT F ASSIGN TO \"a\" RECORD KEY IS \"\".",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. ENVIRONMENT DIVISION. INPUT-OUTPUT SECTION."
+          + " FILE-CONTROL. SELECT F ASSIGN TO \"a\" ALTERNATE RECORD KEY IS .",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. ENVIRONMENT DIVISION. INPUT-OUTPUT SECTION."
+          + " FILE-CONTROL. SELECT F ASSIGN TO \"a\" FILE STATUS IS",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. ENVIRONMENT DIVISION. INPUT-OUTPUT SECTION."
+          + " FILE-CONTROL. SELECT F ASSIGN TO \"a\" FILE STATUS IS \"\".",
+      // FD RECORD VARYING DEPENDING ON
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. DATA DIVISION. FILE SECTION."
+          + " FD F RECORD IS VARYING IN SIZE FROM 1 TO 10 DEPENDING ON",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. DATA DIVISION. FILE SECTION."
+          + " FD F RECORD IS VARYING IN SIZE FROM 1 TO 10 DEPENDING ON \"\".",
+      // READ INTO / READ KEY IS / WRITE / REWRITE / START KEY
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. READ F INTO",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. READ F INTO \"\".",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. READ F KEY IS .",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. WRITE",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. WRITE \"\".",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. WRITE .",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. REWRITE",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. REWRITE .",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. START F KEY =",
+      "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION. START F KEY = \"\"."
+    };
+
+    for (String src : cases) {
+      DiagnosticBag bag = new DiagnosticBag();
+      PreprocessedSource pre =
+          SourcePreprocessor.preprocess("guard.cbl", src, SourceFormat.FREE, bag);
+      Parser.parse(Lexer.tokenize(pre, bag), bag);
+      assertTrue(bag.hasErrors(), () -> "Expected diagnostic for malformed input: " + src);
+    }
+  }
+
+  @Test
+  void bareDataAndEnvironmentKeywordsDoNotExitProcedureDivisionDuringRecovery() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DIV-RECOV.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X(10).
+        PROCEDURE DIVISION.
+            INITIALIZE WS-A REPLACING ALPHANUMERIC DATA BY .
+            ACCEPT WS-A FROM ENVIRONMENT .
+            DISPLAY "AFTER".
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("recov.cbl", src, SourceFormat.FREE, bag), bag),
+            bag);
+    assertTrue(bag.hasErrors(), "Expected syntax errors for truncated INITIALIZE/ACCEPT");
+    assertTrue(
+        prog.statements().stream().anyMatch(s -> s instanceof DisplayStmt),
+        () ->
+            "Expected DISPLAY after recovery to remain in PROCEDURE DIVISION: "
+                + prog.statements());
+    assertTrue(
+        prog.statements().stream().anyMatch(s -> s instanceof StopRunStmt),
+        () ->
+            "Expected STOP RUN after recovery to remain in PROCEDURE DIVISION: "
+                + prog.statements());
+  }
+
+  @Test
+  void overflowAndExceptionClausesEnforceTerminationOrderingEmptyBodiesAndNesting() {
+    // 1. Unterminated STRING ON OVERFLOW and INVOKE ON EXCEPTION at EOF emit diagnostics.
+    String untermString =
+        "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION."
+            + " STRING A DELIMITED BY SIZE INTO B ON OVERFLOW DISPLAY \"X\"";
+    DiagnosticBag sBag = new DiagnosticBag();
+    Parser.parse(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("s.cbl", untermString, SourceFormat.FREE, sBag), sBag),
+        sBag);
+    assertTrue(
+        hasErrorContaining(sBag, "Unterminated STRING statement"),
+        () -> "Errors: " + sBag.errors());
+
+    String untermInvoke =
+        "IDENTIFICATION DIVISION. PROGRAM-ID. T. PROCEDURE DIVISION."
+            + " INVOKE OBJ \"m\" ON EXCEPTION DISPLAY \"X\"";
+    DiagnosticBag iBag = new DiagnosticBag();
+    Parser.parse(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("i.cbl", untermInvoke, SourceFormat.FREE, iBag), iBag),
+        iBag);
+    assertTrue(
+        hasErrorContaining(iBag, "Unterminated INVOKE statement"),
+        () -> "Errors: " + iBag.errors());
+
+    // 2. Empty bodies and reversed ordering emit diagnostics.
+    String badClauses =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. T.
+        PROCEDURE DIVISION.
+            STRING A DELIMITED BY SIZE INTO B
+                ON OVERFLOW
+            END-STRING.
+            STRING A DELIMITED BY SIZE INTO B
+                NOT ON OVERFLOW
+                    DISPLAY "N"
+                ON OVERFLOW
+                    DISPLAY "O"
+            END-STRING.
+            INVOKE OBJ "m"
+                ON EXCEPTION
+            END-INVOKE.
+            INVOKE OBJ "m"
+                NOT ON EXCEPTION
+                    DISPLAY "N"
+                ON EXCEPTION
+                    DISPLAY "E"
+            END-INVOKE.
+            STOP RUN.
+        """;
+    DiagnosticBag bBag = new DiagnosticBag();
+    Parser.parse(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("bad.cbl", badClauses, SourceFormat.FREE, bBag), bBag),
+        bBag);
+    assertTrue(
+        hasErrorContaining(bBag, "'ON OVERFLOW' clause requires at least one statement"),
+        () -> "Errors: " + bBag.errors());
+    assertTrue(
+        hasErrorContaining(bBag, "'ON OVERFLOW' must precede 'NOT ON OVERFLOW'"),
+        () -> "Errors: " + bBag.errors());
+    assertTrue(
+        hasErrorContaining(bBag, "'ON EXCEPTION' clause requires at least one statement"),
+        () -> "Errors: " + bBag.errors());
+    assertTrue(
+        hasErrorContaining(bBag, "'ON EXCEPTION' must precede 'NOT ON EXCEPTION'"),
+        () -> "Errors: " + bBag.errors());
+
+    // 3. Nested STRING / INVOKE without own ON clause yields outer NOT ON clause to outer stmt.
+    String nested =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. T.
+        PROCEDURE DIVISION.
+            STRING A DELIMITED BY SIZE INTO B
+                ON OVERFLOW
+                    STRING C DELIMITED BY SIZE INTO D
+                NOT ON OVERFLOW
+                    DISPLAY "OUTER-OVF"
+            END-STRING.
+            INVOKE OBJ "outer"
+                ON EXCEPTION
+                    INVOKE OBJ "inner"
+                NOT ON EXCEPTION
+                    DISPLAY "OUTER-EX"
+            END-INVOKE.
+            STOP RUN.
+        """;
+    DiagnosticBag nBag = new DiagnosticBag();
+    Program nProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("nest.cbl", nested, SourceFormat.FREE, nBag), nBag),
+            nBag);
+    assertFalse(nBag.hasErrors(), () -> "Unexpected errors: " + nBag.errors());
+    StringStmt outerString = (StringStmt) nProg.statements().get(0);
+    assertEquals(1, outerString.onOverflow().size());
+    assertEquals(1, outerString.notOnOverflow().size());
+    StringStmt innerString = (StringStmt) outerString.onOverflow().get(0);
+    assertTrue(innerString.notOnOverflow().isEmpty());
+
+    InvokeStmt outerInvoke = (InvokeStmt) nProg.statements().get(1);
+    assertEquals(1, outerInvoke.onException().size());
+    assertEquals(1, outerInvoke.notOnException().size());
+    InvokeStmt innerInvoke = (InvokeStmt) outerInvoke.onException().get(0);
+    assertTrue(innerInvoke.notOnException().isEmpty());
   }
 }

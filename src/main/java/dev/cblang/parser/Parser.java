@@ -737,7 +737,14 @@ public final class Parser {
         }
         seenRelativeKey = true;
         match(TokenType.IS);
-        relativeKey = exprParser.parseIdentifierRef();
+        if (at(TokenType.IDENT) && !isDivisionStart() && !isDataSectionStart()) {
+          relativeKey = exprParser.parseIdentifierRef();
+        } else {
+          diagnostics.error(
+              peek().span(),
+              "Expected data item name after 'RELATIVE KEY', found " + describeFound(peek()));
+          valid = false;
+        }
       } else if (isIdentAt(0, "RECORD") && isIdentAt(1, "KEY")) {
         Token recTok = advance();
         advance(); // KEY
@@ -746,7 +753,14 @@ public final class Parser {
         }
         seenRecordKey = true;
         match(TokenType.IS);
-        recordKey = exprParser.parseIdentifierRef();
+        if (at(TokenType.IDENT) && !isDivisionStart() && !isDataSectionStart()) {
+          recordKey = exprParser.parseIdentifierRef();
+        } else {
+          diagnostics.error(
+              peek().span(),
+              "Expected data item name after 'RECORD KEY', found " + describeFound(peek()));
+          valid = false;
+        }
       } else if (isIdentAt(0, "ALTERNATE")) {
         Token altTok = advance();
         if (isIdentAt(0, "RECORD")) {
@@ -762,6 +776,14 @@ public final class Parser {
           continue;
         }
         match(TokenType.IS);
+        if (!at(TokenType.IDENT) || isDivisionStart() || isDataSectionStart()) {
+          diagnostics.error(
+              peek().span(),
+              "Expected data item name after 'ALTERNATE RECORD KEY', found "
+                  + describeFound(peek()));
+          valid = false;
+          continue;
+        }
         IdentifierRef ref = exprParser.parseIdentifierRef();
         SourceSpan altEnd = ref.span();
         boolean withDuplicates = false;
@@ -785,7 +807,14 @@ public final class Parser {
         }
         seenFileStatus = true;
         match(TokenType.IS);
-        fileStatus = exprParser.parseIdentifierRef();
+        if (at(TokenType.IDENT) && !isDivisionStart() && !isDataSectionStart()) {
+          fileStatus = exprParser.parseIdentifierRef();
+        } else {
+          diagnostics.error(
+              peek().span(),
+              "Expected data item name after 'FILE STATUS', found " + describeFound(peek()));
+          valid = false;
+        }
       } else {
         Token bad = advance();
         diagnostics.error(bad.span(), "Unexpected " + describeFound(bad) + " in SELECT entry");
@@ -1107,7 +1136,14 @@ public final class Parser {
             if (isIdentAt(0, "ON")) {
               advance();
             }
-            dependingOn = exprParser.parseIdentifierRef();
+            if (at(TokenType.IDENT) && !isDivisionStart() && !isDataSectionStart()) {
+              dependingOn = exprParser.parseIdentifierRef();
+            } else {
+              diagnostics.error(
+                  peek().span(),
+                  "Expected data item name after 'DEPENDING ON' in RECORD VARYING clause, found "
+                      + describeFound(peek()));
+            }
           }
           if (recordVarying != null) {
             diagnostics.error(recTok.span(), "Duplicate RECORD VARYING clause in FD entry");
@@ -2433,7 +2469,7 @@ public final class Parser {
     return startTok;
   }
 
-  private boolean isOnOverflowStart() {
+  boolean isOnOverflowStart() {
     return (isIdentAt(0, "ON") && isIdentAt(1, "OVERFLOW")) || isIdentAt(0, "OVERFLOW");
   }
 
@@ -2461,7 +2497,7 @@ public final class Parser {
     return startTok;
   }
 
-  private boolean isOnExceptionStart() {
+  boolean isOnExceptionStart() {
     return (isIdentAt(0, "ON") && isIdentAt(1, "EXCEPTION")) || isIdentAt(0, "EXCEPTION");
   }
 
@@ -2695,7 +2731,7 @@ public final class Parser {
 
   boolean isDivisionStart() {
     return switch (peek().type()) {
-      case IDENTIFICATION, ENVIRONMENT, DATA, PROCEDURE -> true;
+      case IDENTIFICATION, ENVIRONMENT, DATA, PROCEDURE -> atOffset(1, TokenType.DIVISION);
       default -> false;
     };
   }

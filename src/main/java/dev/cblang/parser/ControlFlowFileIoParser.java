@@ -169,6 +169,14 @@ final class ControlFlowFileIoParser {
 
     IdentifierRef intoTarget = null;
     if (p.match(TokenType.INTO)) {
+      if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+        p.diagnostics.error(
+            p.peek().span(),
+            "Expected target identifier after 'INTO' in READ statement, found "
+                + Parser.describeFound(p.peek()));
+        p.synchronizeToStatementOrPeriod();
+        return null;
+      }
       intoTarget = p.exprParser.parseIdentifierRef();
     }
 
@@ -176,6 +184,14 @@ final class ControlFlowFileIoParser {
     if (p.isIdentAt(0, "KEY")) {
       p.advance();
       p.match(TokenType.IS);
+      if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+        p.diagnostics.error(
+            p.peek().span(),
+            "Expected key identifier after 'KEY' in READ statement, found "
+                + Parser.describeFound(p.peek()));
+        p.synchronizeToStatementOrPeriod();
+        return null;
+      }
       keyRef = p.exprParser.parseIdentifierRef();
     }
 
@@ -467,6 +483,13 @@ final class ControlFlowFileIoParser {
 
   Statement parseWriteStmt() {
     Token startTok = p.consumeAreaB();
+    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+      p.diagnostics.error(
+          p.peek().span(),
+          "Expected record name after 'WRITE', found " + Parser.describeFound(p.peek()));
+      p.synchronizeToStatementOrPeriod();
+      return null;
+    }
     IdentifierRef recordName = p.exprParser.parseIdentifierRef();
 
     Operand fromSource = null;
@@ -518,6 +541,13 @@ final class ControlFlowFileIoParser {
 
   Statement parseRewriteStmt() {
     Token startTok = p.consumeAreaB();
+    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+      p.diagnostics.error(
+          p.peek().span(),
+          "Expected record name after 'REWRITE', found " + Parser.describeFound(p.peek()));
+      p.synchronizeToStatementOrPeriod();
+      return null;
+    }
     IdentifierRef recordName = p.exprParser.parseIdentifierRef();
 
     Operand fromSource = null;
@@ -594,6 +624,13 @@ final class ControlFlowFileIoParser {
             p.peek().span(),
             "Expected relational operator in START KEY clause, found "
                 + Parser.describeFound(p.peek()));
+        p.synchronizeToStatementOrPeriod();
+        return null;
+      }
+      if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+        p.diagnostics.error(
+            p.peek().span(),
+            "Expected key identifier in START KEY clause, found " + Parser.describeFound(p.peek()));
         p.synchronizeToStatementOrPeriod();
         return null;
       }
@@ -1461,61 +1498,119 @@ final class ControlFlowFileIoParser {
   }
 
   private ExceptionResult parseExceptionClauses(Token startTok) {
-    if (!p.isExceptionStart()) {
-      p.matchAreaBClause(TokenType.END_INVOKE);
+    if (!p.isExceptionStart() || (p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
+      if (!p.isNotOnExceptionStart()) {
+        p.matchAreaBClause(TokenType.END_INVOKE);
+      }
       return new ExceptionResult(List.of(), List.of());
     }
     if (!p.enterNesting(startTok)) {
-      p.synchronizeToStatementOrPeriod();
+      p.synchronizeToPeriod();
       return new ExceptionResult(List.of(), List.of());
     }
-    List<Statement> onException = new ArrayList<>();
-    List<Statement> notOnException = new ArrayList<>();
-    boolean seenOn = false;
-    boolean seenNotOn = false;
-    boolean holdingNotSlot = false;
     p.activeTerminators.push(TokenType.END_INVOKE);
     p.activeExceptionDepth++;
+    boolean holdingNotSlot = false;
     try {
-      while (p.isExceptionStart()) {
-        boolean isNot = p.isNotOnExceptionStart();
-        Token headerTok = p.consumeExceptionHeader();
-        if (isNot) {
-          if (holdingNotSlot) {
-            p.openExceptionAwaitingNot--;
-            holdingNotSlot = false;
-          }
-          if (seenNotOn) {
-            p.diagnostics.error(
-                headerTok.span(), "Duplicate 'NOT ON EXCEPTION' clause in INVOKE statement");
-          }
-          seenNotOn = true;
-        } else {
-          if (seenOn) {
-            p.diagnostics.error(
-                headerTok.span(), "Duplicate 'ON EXCEPTION' clause in INVOKE statement");
-          }
-          seenOn = true;
-          if (!seenNotOn && !holdingNotSlot) {
-            p.openExceptionAwaitingNot++;
-            holdingNotSlot = true;
-          }
-        }
-        List<Statement> target = isNot ? notOnException : onException;
-        while (!p.at(TokenType.END_INVOKE)
+      List<Statement> onException = new ArrayList<>();
+      List<Statement> notOnException = new ArrayList<>();
+      boolean sawOn = false;
+
+      if (p.isOnExceptionStart()) {
+        sawOn = true;
+        Token clauseStart = p.consumeExceptionHeader();
+        boolean onAttempted = false;
+        p.openExceptionAwaitingNot++;
+        holdingNotSlot = true;
+        while (!p.isAtProcedureEnd()
             && !p.at(TokenType.PERIOD)
-            && !p.isAtProcedureEnd()
-            && !p.isExceptionStart()
+            && !p.at(TokenType.END_INVOKE)
+            && !p.isNotOnExceptionStart()
             && !p.isEnclosingScopeBoundary(TokenType.END_INVOKE)) {
+          if (p.isOnExceptionStart()) {
+            Token dup = p.consumeExceptionHeader();
+            p.diagnostics.error(dup.span(), "Duplicate 'ON EXCEPTION' clause in INVOKE statement");
+            onAttempted = true;
+            continue;
+          }
+          int before = p.pos;
           Statement s = p.stmtParser.parseStatement();
           if (s != null) {
-            target.add(s);
+            onException.add(s);
+          }
+          onAttempted = true;
+          if (p.pos == before && !p.isAtProcedureEnd()) {
+            p.advance();
           }
         }
+        if (onException.isEmpty() && !onAttempted) {
+          p.diagnostics.error(
+              clauseStart.span(), "'ON EXCEPTION' clause requires at least one statement");
+        }
       }
-      if (!p.matchAreaBClause(TokenType.END_INVOKE) && p.isAtProcedureEnd()) {
+
+      if (p.isNotOnExceptionStart()) {
+        if (holdingNotSlot) {
+          p.openExceptionAwaitingNot--;
+          holdingNotSlot = false;
+        }
+        Token clauseStart = p.consumeExceptionHeader();
+        boolean notOnAttempted = false;
+        while (!p.isAtProcedureEnd()
+            && !p.at(TokenType.PERIOD)
+            && !p.at(TokenType.END_INVOKE)
+            && !p.isEnclosingScopeBoundary(TokenType.END_INVOKE)
+            && !(p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
+          if (p.isOnExceptionStart()) {
+            Token badOn = p.consumeExceptionHeader();
+            p.diagnostics.error(
+                badOn.span(),
+                sawOn
+                    ? "Duplicate 'ON EXCEPTION' clause in INVOKE statement"
+                    : "'ON EXCEPTION' must precede 'NOT ON EXCEPTION' in INVOKE statement");
+            notOnAttempted = true;
+            continue;
+          }
+          if (p.isNotOnExceptionStart()) {
+            Token dupNot = p.consumeExceptionHeader();
+            p.diagnostics.error(
+                dupNot.span(), "Duplicate 'NOT ON EXCEPTION' clause in INVOKE statement");
+            notOnAttempted = true;
+            continue;
+          }
+          int before = p.pos;
+          Statement s = p.stmtParser.parseStatement();
+          if (s != null) {
+            notOnException.add(s);
+          }
+          notOnAttempted = true;
+          if (p.pos == before && !p.isAtProcedureEnd()) {
+            p.advance();
+          }
+        }
+        if (notOnException.isEmpty() && !notOnAttempted) {
+          p.diagnostics.error(
+              clauseStart.span(), "'NOT ON EXCEPTION' clause requires at least one statement");
+        }
+      }
+
+      if (holdingNotSlot) {
+        p.openExceptionAwaitingNot--;
+        holdingNotSlot = false;
+      }
+
+      if (p.at(TokenType.END_INVOKE)) {
+        p.consumeAreaB();
+      } else if (!p.at(TokenType.PERIOD)
+          && !p.isEnclosingScopeBoundary(TokenType.END_INVOKE)
+          && !(p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
+        p.diagnostics.error(
+            startTok.span(),
+            "Unterminated INVOKE statement: expected 'END-INVOKE' or '.' before "
+                + Parser.describeFound(p.peek()));
         p.unterminatedBlockAtProcedureEnd = true;
       }
+
       return new ExceptionResult(onException, notOnException);
     } finally {
       if (holdingNotSlot) {
