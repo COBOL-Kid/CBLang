@@ -222,11 +222,15 @@ public final class JavaCodeGenerator {
         out.append(fieldsBuf).append('\n');
       }
       out.append("    public ").append(className).append("() {\n");
-      out.append("        this(CblRuntimeContext.resolveDefault());\n");
+      out.append("        this(CblRuntimeContext.resolveDefault(")
+          .append(className)
+          .append(".class));\n");
       out.append("    }\n\n");
       out.append("    public ").append(className).append("(CblRuntimeContext context) {\n");
       out.append(
-          "        this._cblCtx = context != null ? context : CblRuntimeContext.resolveDefault();\n");
+              "        this._cblCtx = context != null ? context : CblRuntimeContext.resolveDefault(")
+          .append(className)
+          .append(".class);\n");
       if (hasFiles) {
         for (ResolvedFile file : files.files()) {
           out.append("        this.")
@@ -258,7 +262,9 @@ public final class JavaCodeGenerator {
           .append(className)
           .append(" program = new ")
           .append(className)
-          .append("(CblRuntimeContext.fromMainArgs(args));\n");
+          .append("(CblRuntimeContext.fromMainArgs(args, ")
+          .append(className)
+          .append(".class));\n");
       out.append("        program.run();\n");
       out.append("        int rc = program.getReturnCode();\n");
       out.append("        if (rc != 0) {\n");

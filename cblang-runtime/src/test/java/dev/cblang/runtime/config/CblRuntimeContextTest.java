@@ -1,21 +1,42 @@
 package dev.cblang.runtime.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import dev.cblang.runtime.io.CblConsole;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.MalformedURLException;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.CodeSource;
+import java.security.ProtectionDomain;
+import java.security.cert.Certificate;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+import java.util.jar.Manifest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class CblRuntimeContextTest {
 
   @TempDir Path tempDir;
+
+  static final class DummyOwnerA {}
+
+  static final class DummyOwnerB {}
 
   @Test
   void resolvesFourTierConfigPrecedenceAndDdNames() throws Exception {
@@ -125,10 +146,770 @@ class CblRuntimeContextTest {
       @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) {
     java.util.Properties props = new java.util.Properties();
     props.setProperty("cblang.profile", "prod");
-    org.junit.jupiter.api.Assertions.assertThrows(
+    assertThrows(
         IllegalArgumentException.class,
         () ->
             CblRuntimeContext.resolveFromEnvironment(
                 java.util.List.of(), props, java.util.Map.of(), tempDir, null));
+  }
+
+  @Test
+  void resolvesCodeSourceJarBeforeSharedClassLoaderAndHonorsOverrides() throws Exception {
+    Path emptyWorkDir = Files.createDirectory(tempDir.resolve("empty-work"));
+    Path jarA =
+        writeOwnerJar(
+            tempDir.resolve("progA.jar"),
+            DummyOwnerA.class,
+            """
+            [runtime.files]
+            DATAIN = "a-base.txt"
+
+            [profile.pa.runtime.files]
+            DATAIN = "a-pa.txt"
+
+            [profile.alt.runtime.files]
+            DATAIN = "a-alt.txt"
+            """,
+            "pa\n",
+            "alt");
+    Path jarB =
+        writeOwnerJar(
+            tempDir.resolve("progB.jar"),
+            DummyOwnerB.class,
+            """
+            [runtime.files]
+            DATAIN = "b-base.txt"
+
+            [profile.pb.runtime.files]
+            DATAIN = "b-pb.txt"
+            """,
+            null,
+            "pb");
+
+    try (URLClassLoader shared =
+        new URLClassLoader(
+            new URL[] {jarB.toUri().toURL(), jarA.toUri().toURL()},
+            ClassLoader.getPlatformClassLoader())) {
+      Class<?> ownerA = Class.forName(DummyOwnerA.class.getName(), false, shared);
+      Class<?> ownerB = Class.forName(DummyOwnerB.class.getName(), false, shared);
+
+      // jarB is earlier on the shared URLClassLoader, yet ownerA must load jarA + default-profile
+      // 'pa' (taking precedence over jarA's MANIFEST.MF 'alt').
+      CblRuntimeContext ctxA =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, ownerA);
+      assertEquals("a-pa.txt", ctxA.resolveFileTarget("DATAIN", true));
+
+      // ownerB loads jarB and falls back to MANIFEST.MF CBLang-Default-Profile 'pb'.
+      CblRuntimeContext ctxB =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, ownerB);
+      assertEquals("b-pb.txt", ctxB.resolveFileTarget("DATAIN", true));
+
+      // -Dcblang.profile overrides embedded default-profile.
+      Properties propOverride = new Properties();
+      propOverride.setProperty("cblang.profile", "alt");
+      CblRuntimeContext ctxProp =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), propOverride, Map.of(), emptyWorkDir, null, ownerA);
+      assertEquals("a-alt.txt", ctxProp.resolveFileTarget("DATAIN", true));
+
+      // CBLANG_PROFILE overrides embedded default-profile.
+      CblRuntimeContext ctxEnv =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(),
+              new Properties(),
+              Map.of("CBLANG_PROFILE", "alt"),
+              emptyWorkDir,
+              null,
+              ownerA);
+      assertEquals("a-alt.txt", ctxEnv.resolveFileTarget("DATAIN", true));
+
+      // External -Dcblang.config ignores jarA's embedded default-profile 'pa'.
+      Path extCfg = tempDir.resolve("ext.toml");
+      Files.writeString(
+          extCfg,
+          """
+          [runtime.files]
+          DATAIN = "ext-base.txt"
+          """,
+          StandardCharsets.UTF_8);
+      Properties extProps = new Properties();
+      extProps.setProperty("cblang.config", extCfg.toString());
+      CblRuntimeContext ctxExt =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), extProps, Map.of(), emptyWorkDir, null, ownerA);
+      assertEquals(
+          tempDir.resolve("ext-base.txt").toString(), ctxExt.resolveFileTarget("DATAIN", true));
+
+      // Local ./cblang.toml ignores jarA's embedded default-profile 'pa'.
+      Path cwdDir = Files.createDirectory(tempDir.resolve("cwd-override"));
+      Files.writeString(
+          cwdDir.resolve("cblang.toml"),
+          """
+          [runtime.files]
+          DATAIN = "cwd-base.txt"
+          """,
+          StandardCharsets.UTF_8);
+      CblRuntimeContext ctxCwd =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), cwdDir, null, ownerA);
+      assertEquals("cwd-base.txt", ctxCwd.resolveFileTarget("DATAIN", true));
+
+      // -Dcblang.noConfig=true skips embedded config and default-profile completely.
+      Properties noCfgProps = new Properties();
+      noCfgProps.setProperty("cblang.noConfig", "true");
+      CblRuntimeContext ctxNoCfg =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), noCfgProps, Map.of(), emptyWorkDir, null, ownerA);
+      assertEquals("DATAIN", ctxNoCfg.resolveFileTarget("DATAIN", true));
+    }
+
+    // Backwards-compatible 0-arg and 1-arg entrypoints remain operational.
+    assertEquals("local", CblRuntimeContext.resolveDefault().fileBackend());
+    assertEquals(
+        List.of("x", "y"),
+        CblRuntimeContext.fromMainArgs(new String[] {"x", "y"}).commandLineArgs());
+  }
+
+  @Test
+  void resolvesExplodedDirectoryCodeSourceWithSpacesAndIsolatesClassLoaderRoots() throws Exception {
+    Path emptyWorkDir = Files.createDirectory(tempDir.resolve("empty-dir-work"));
+    Path spacedClasses = Files.createDirectory(tempDir.resolve("spaced classes dir"));
+    writeClassFile(spacedClasses, DummyOwnerA.class);
+    Path metaCblang = Files.createDirectories(spacedClasses.resolve("META-INF/cblang"));
+    Files.writeString(
+        metaCblang.resolve("cblang.toml"),
+        """
+        [runtime.files]
+        DATAIN = "dir-base.txt"
+
+        [profile.qa.runtime.files]
+        DATAIN = "dir-qa.txt"
+
+        [profile.dev.runtime.files]
+        DATAIN = "dir-dev.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Manifest mf = new Manifest();
+    mf.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    mf.getMainAttributes().putValue(CblRuntimeContext.MANIFEST_DEFAULT_PROFILE_ATTRIBUTE, "qa");
+    try (OutputStream out = Files.newOutputStream(spacedClasses.resolve("META-INF/MANIFEST.MF"))) {
+      mf.write(out);
+    }
+
+    try (URLClassLoader dirLoader =
+        new URLClassLoader(
+            new URL[] {spacedClasses.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
+      Class<?> dirOwner = Class.forName(DummyOwnerA.class.getName(), false, dirLoader);
+      CblRuntimeContext fromManifest =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, dirOwner);
+      assertEquals("dir-qa.txt", fromManifest.resolveFileTarget("DATAIN", true));
+
+      // default-profile resource takes precedence over MANIFEST.MF in the same directory root.
+      Files.writeString(metaCblang.resolve("default-profile"), "dev\n", StandardCharsets.UTF_8);
+      CblRuntimeContext fromResource =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, dirOwner);
+      assertEquals("dir-dev.txt", fromResource.resolveFileTarget("DATAIN", true));
+    }
+
+    // ClassLoader fallback must read default-profile strictly from the same JAR as cblang.toml.
+    Path strayProfileJar =
+        writeOwnerJar(tempDir.resolve("stray.jar"), null, null, "stray", "stray");
+    Path baseOnlyJar =
+        writeOwnerJar(
+            tempDir.resolve("base-only.jar"),
+            null,
+            """
+            [runtime.files]
+            DATAIN = "fallback-base.txt"
+            """,
+            null,
+            null);
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try (URLClassLoader tccl =
+        new URLClassLoader(
+            new URL[] {strayProfileJar.toUri().toURL(), baseOnlyJar.toUri().toURL()},
+            ClassLoader.getPlatformClassLoader())) {
+      Thread.currentThread().setContextClassLoader(tccl);
+      CblRuntimeContext fallbackCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, null);
+      assertEquals("fallback-base.txt", fallbackCtx.resolveFileTarget("DATAIN", true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+  }
+
+  @Test
+  void propagatesErrorsForCorruptEmbeddedTomlAndUnknownEmbeddedDefaultProfile() throws Exception {
+    Path emptyWorkDir = Files.createDirectory(tempDir.resolve("err-work"));
+    Path corruptJar =
+        writeOwnerJar(
+            tempDir.resolve("corrupt.jar"), DummyOwnerA.class, "[runtime\nbroken = ", null, null);
+    Path unknownProfileJar =
+        writeOwnerJar(
+            tempDir.resolve("unknown-prof.jar"),
+            DummyOwnerB.class,
+            """
+            [runtime.files]
+            DATAIN = "base.txt"
+            """,
+            "nonexistent",
+            null);
+
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {corruptJar.toUri().toURL(), unknownProfileJar.toUri().toURL()},
+            ClassLoader.getPlatformClassLoader())) {
+      Class<?> corruptOwner = Class.forName(DummyOwnerA.class.getName(), false, loader);
+      Class<?> unknownOwner = Class.forName(DummyOwnerB.class.getName(), false, loader);
+
+      assertThrows(
+          TomlParseException.class,
+          () ->
+              CblRuntimeContext.resolveFromEnvironment(
+                  List.of(), new Properties(), Map.of(), emptyWorkDir, null, corruptOwner));
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              CblRuntimeContext.resolveFromEnvironment(
+                  List.of(), new Properties(), Map.of(), emptyWorkDir, null, unknownOwner));
+    }
+  }
+
+  @Test
+  void loadsClasspathConfigFromCustomUrlStreamHandlerWithoutCrashing() throws Exception {
+    Path emptyWorkDir = Files.createDirectory(tempDir.resolve("custom-proto-work"));
+    byte[] tomlBytes =
+        """
+        [runtime.files]
+        DATAIN = "custom-mem.txt"
+        """
+            .getBytes(StandardCharsets.UTF_8);
+    URLStreamHandler memHandler =
+        new URLStreamHandler() {
+          @Override
+          protected URLConnection openConnection(URL url) {
+            return new URLConnection(url) {
+              @Override
+              public void connect() {}
+
+              @Override
+              public InputStream getInputStream() {
+                return new ByteArrayInputStream(tomlBytes);
+              }
+            };
+          }
+        };
+    URL memTomlUrl =
+        URL.of(URI.create("mem://host/" + CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE), memHandler);
+    ClassLoader memLoader =
+        new ClassLoader(ClassLoader.getPlatformClassLoader()) {
+          @Override
+          public URL getResource(String name) {
+            return CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE.equals(name) ? memTomlUrl : null;
+          }
+        };
+
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try {
+      Thread.currentThread().setContextClassLoader(memLoader);
+      CblRuntimeContext ctx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, null);
+      assertEquals("custom-mem.txt", ctx.resolveFileTarget("DATAIN", true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+  }
+
+  @Test
+  void handlesUnencodedRawSpaceFileUrlsAndPreservesEncodedLiteralPercent20Paths() throws Exception {
+    Path emptyWorkDir = Files.createDirectory(tempDir.resolve("unenc-work"));
+
+    // (a) Two-JAR CodeSource isolation with raw-space file: URLs (UnencB.jar before UnencA.jar).
+    Path unencDirA = Files.createDirectory(tempDir.resolve("unenc dir a"));
+    Path unencDirB = Files.createDirectory(tempDir.resolve("unenc dir b"));
+    Path unencJarA =
+        writeOwnerJar(
+            unencDirA.resolve("UnencA.jar"),
+            DummyOwnerA.class,
+            """
+            [runtime.files]
+            DATAIN = "unenc-a-base.txt"
+
+            [profile.pa.runtime.files]
+            DATAIN = "unenc-a-pa.txt"
+            """,
+            "pa\n",
+            null);
+    Path unencJarB =
+        writeOwnerJar(
+            unencDirB.resolve("UnencB.jar"),
+            DummyOwnerB.class,
+            """
+            [runtime.files]
+            DATAIN = "unenc-b-base.txt"
+
+            [profile.pb.runtime.files]
+            DATAIN = "unenc-b-pb.txt"
+            """,
+            "pb\n",
+            null);
+    try (URLClassLoader rawSpaceJars =
+        new URLClassLoader(
+            new URL[] {unencodedFileUrl(unencJarB), unencodedFileUrl(unencJarA)},
+            ClassLoader.getPlatformClassLoader())) {
+      Class<?> ownerA = Class.forName(DummyOwnerA.class.getName(), false, rawSpaceJars);
+      Class<?> ownerB = Class.forName(DummyOwnerB.class.getName(), false, rawSpaceJars);
+
+      CblRuntimeContext ctxA =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, ownerA);
+      assertEquals("unenc-a-pa.txt", ctxA.resolveFileTarget("DATAIN", true));
+
+      CblRuntimeContext ctxB =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, ownerB);
+      assertEquals("unenc-b-pb.txt", ctxB.resolveFileTarget("DATAIN", true));
+    }
+
+    // (b) Exploded directory with raw-space file: URL + default-profile (both CodeSource & TCCL).
+    Path explodedUnenc = Files.createDirectory(tempDir.resolve("exploded unencoded spaces"));
+    writeClassFile(explodedUnenc, DummyOwnerA.class);
+    Path explodedMeta = Files.createDirectories(explodedUnenc.resolve("META-INF/cblang"));
+    Files.writeString(
+        explodedMeta.resolve("cblang.toml"),
+        """
+        [runtime.files]
+        DATAIN = "unenc-dir-base.txt"
+
+        [profile.fileprof.runtime.files]
+        DATAIN = "unenc-dir-fileprof.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        explodedMeta.resolve("default-profile"), "fileprof\n", StandardCharsets.UTF_8);
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try (URLClassLoader rawSpaceDir =
+        new URLClassLoader(
+            new URL[] {unencodedFileUrl(explodedUnenc)}, ClassLoader.getPlatformClassLoader())) {
+      Class<?> dirOwner = Class.forName(DummyOwnerA.class.getName(), false, rawSpaceDir);
+      CblRuntimeContext fromCodeSource =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, dirOwner);
+      assertEquals("unenc-dir-fileprof.txt", fromCodeSource.resolveFileTarget("DATAIN", true));
+
+      Thread.currentThread().setContextClassLoader(rawSpaceDir);
+      CblRuntimeContext fromTccl =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, null);
+      assertEquals("unenc-dir-fileprof.txt", fromTccl.resolveFileTarget("DATAIN", true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    // (c) TCCL JAR with raw-space file: URL + MANIFEST.MF CBLang-Default-Profile.
+    Path spaceJarDir = Files.createDirectory(tempDir.resolve("space jar dir"));
+    Path spJar =
+        writeOwnerJar(
+            spaceJarDir.resolve("sp.jar"),
+            null,
+            """
+            [runtime.files]
+            DATAIN = "sp-base.txt"
+
+            [profile.qa.runtime.files]
+            DATAIN = "sp-qa.txt"
+            """,
+            null,
+            "qa");
+    try (URLClassLoader tcclJar =
+        new URLClassLoader(
+            new URL[] {unencodedFileUrl(spJar)}, ClassLoader.getPlatformClassLoader())) {
+      Thread.currentThread().setContextClassLoader(tcclJar);
+      CblRuntimeContext fromTcclJar =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, null);
+      assertEquals("sp-qa.txt", fromTcclJar.resolveFileTarget("DATAIN", true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    // (d) Properly encoded literal %20 directory ("dir%20lit") must NOT be double-decoded.
+    Path litDir = Files.createDirectory(tempDir.resolve("dir%20lit"));
+    writeClassFile(litDir, DummyOwnerA.class);
+    Path litMeta = Files.createDirectories(litDir.resolve("META-INF/cblang"));
+    Files.writeString(
+        litMeta.resolve("cblang.toml"),
+        """
+        [runtime.files]
+        DATAIN = "lit-base.txt"
+
+        [profile.lit.runtime.files]
+        DATAIN = "lit-dir.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(litMeta.resolve("default-profile"), "lit\n", StandardCharsets.UTF_8);
+    Path litJar =
+        writeOwnerJar(
+            litDir.resolve("lit.jar"),
+            DummyOwnerB.class,
+            """
+            [runtime.files]
+            DATAIN = "lit-jar-base.txt"
+
+            [profile.litjar.runtime.files]
+            DATAIN = "lit-jar.txt"
+            """,
+            "litjar\n",
+            null);
+    try (URLClassLoader litLoader =
+        new URLClassLoader(
+            new URL[] {litDir.toUri().toURL(), litJar.toUri().toURL()},
+            ClassLoader.getPlatformClassLoader())) {
+      Class<?> litDirOwner = Class.forName(DummyOwnerA.class.getName(), false, litLoader);
+      Class<?> litJarOwner = Class.forName(DummyOwnerB.class.getName(), false, litLoader);
+
+      CblRuntimeContext litDirCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, litDirOwner);
+      assertEquals("lit-dir.txt", litDirCtx.resolveFileTarget("DATAIN", true));
+
+      CblRuntimeContext litJarCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, litJarOwner);
+      assertEquals("lit-jar.txt", litJarCtx.resolveFileTarget("DATAIN", true));
+    }
+  }
+
+  @Test
+  void handlesRfc8089LocalhostFileUrlsWithoutBreakingCodeSourceIsolation() throws Exception {
+    Path emptyWorkDir = Files.createDirectory(tempDir.resolve("lh-work"));
+    Path decoyJar =
+        writeOwnerJar(
+            tempDir.resolve("decoy.jar"),
+            null,
+            """
+            [runtime.files]
+            DATAIN = "decoy.txt"
+            """,
+            null,
+            null);
+
+    // (a) Encoded file://localhost/... JAR CodeSource isolation + literal %20 directory with live
+    // space-decoded decoy ("jar lit/Lit.jar") proving zero double-decoding.
+    Path lhJarDir = Files.createDirectory(tempDir.resolve("lh jar dir"));
+    Path lhJar =
+        writeOwnerJar(
+            lhJarDir.resolve("Lh.jar"),
+            DummyOwnerA.class,
+            """
+            [runtime.files]
+            DATAIN = "lh-jar-base.txt"
+
+            [profile.lh.runtime.files]
+            DATAIN = "lh-jar-prof.txt"
+            """,
+            "lh\n",
+            null);
+    Path litPct20Dir = Files.createDirectory(tempDir.resolve("jar%20lit"));
+    Path litPct20Jar =
+        writeOwnerJar(
+            litPct20Dir.resolve("Lit.jar"),
+            DummyOwnerB.class,
+            """
+            [runtime.files]
+            DATAIN = "lit-pct20-base.txt"
+
+            [profile.lit.runtime.files]
+            DATAIN = "lit-pct20-jar.txt"
+            """,
+            "lit\n",
+            null);
+    Path liveSpaceDecoyDir = Files.createDirectory(tempDir.resolve("jar lit"));
+    writeOwnerJar(
+        liveSpaceDecoyDir.resolve("Lit.jar"),
+        DummyOwnerB.class,
+        """
+        [runtime.files]
+        DATAIN = "wrong-decoded-space-decoy.txt"
+        """,
+        null,
+        null);
+
+    try (URLClassLoader encJarLoader =
+        new URLClassLoader(
+            new URL[] {
+              decoyJar.toUri().toURL(),
+              encodedHostFileUrl("localhost", lhJar, false),
+              encodedHostFileUrl("localhost", litPct20Jar, false)
+            },
+            ClassLoader.getPlatformClassLoader())) {
+      Class<?> lhOwner = Class.forName(DummyOwnerA.class.getName(), false, encJarLoader);
+      Class<?> litOwner = Class.forName(DummyOwnerB.class.getName(), false, encJarLoader);
+
+      CblRuntimeContext lhCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, lhOwner);
+      assertEquals("lh-jar-prof.txt", lhCtx.resolveFileTarget("DATAIN", true));
+
+      CblRuntimeContext litCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, litOwner);
+      assertEquals("lit-pct20-jar.txt", litCtx.resolveFileTarget("DATAIN", true));
+    }
+
+    // (b) Encoded file://LOCALHOST/... (case-insensitive) exploded directory CodeSource isolation.
+    Path lhExplodedDir = Files.createDirectory(tempDir.resolve("lh dir"));
+    writeClassFile(lhExplodedDir, DummyOwnerA.class);
+    Path lhDirMeta = Files.createDirectories(lhExplodedDir.resolve("META-INF/cblang"));
+    Files.writeString(
+        lhDirMeta.resolve("cblang.toml"),
+        """
+        [runtime.files]
+        DATAIN = "lh-dir-base.txt"
+
+        [profile.dirprof.runtime.files]
+        DATAIN = "lh-dir-prof.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(lhDirMeta.resolve("default-profile"), "dirprof\n", StandardCharsets.UTF_8);
+    try (URLClassLoader upperDirLoader =
+        new URLClassLoader(
+            new URL[] {
+              decoyJar.toUri().toURL(), encodedHostFileUrl("LOCALHOST", lhExplodedDir, true)
+            },
+            ClassLoader.getPlatformClassLoader())) {
+      Class<?> dirOwner = Class.forName(DummyOwnerA.class.getName(), false, upperDirLoader);
+      CblRuntimeContext dirCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, dirOwner);
+      assertEquals("lh-dir-prof.txt", dirCtx.resolveFileTarget("DATAIN", true));
+    }
+
+    // (c) Raw-space file://localhost/... JAR & exploded dir via CodeSource and TCCL.
+    Path rawJarDir = Files.createDirectory(tempDir.resolve("lh raw jar dir"));
+    Path rawLhJar =
+        writeOwnerJar(
+            rawJarDir.resolve("RawLh.jar"),
+            DummyOwnerA.class,
+            """
+            [runtime.files]
+            DATAIN = "raw-lh-base.txt"
+
+            [profile.rawmf.runtime.files]
+            DATAIN = "raw-lh-mf.txt"
+            """,
+            null,
+            "rawmf");
+    Path rawExplodedDir = Files.createDirectory(tempDir.resolve("lh raw dir"));
+    writeClassFile(rawExplodedDir, DummyOwnerB.class);
+    Path rawDirMeta = Files.createDirectories(rawExplodedDir.resolve("META-INF/cblang"));
+    Files.writeString(
+        rawDirMeta.resolve("cblang.toml"),
+        """
+        [runtime.files]
+        DATAIN = "raw-dir-base.txt"
+
+        [profile.rawdir.runtime.files]
+        DATAIN = "raw-dir-prof.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(rawDirMeta.resolve("default-profile"), "rawdir\n", StandardCharsets.UTF_8);
+
+    try (URLClassLoader rawCsLoader =
+        new URLClassLoader(
+            new URL[] {
+              decoyJar.toUri().toURL(),
+              rawLocalhostFileUrl(rawLhJar, false),
+              rawLocalhostFileUrl(rawExplodedDir, true)
+            },
+            ClassLoader.getPlatformClassLoader())) {
+      Class<?> rawJarOwner = Class.forName(DummyOwnerA.class.getName(), false, rawCsLoader);
+      Class<?> rawDirOwner = Class.forName(DummyOwnerB.class.getName(), false, rawCsLoader);
+
+      CblRuntimeContext rawJarCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, rawJarOwner);
+      assertEquals("raw-lh-mf.txt", rawJarCtx.resolveFileTarget("DATAIN", true));
+
+      CblRuntimeContext rawDirCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, rawDirOwner);
+      assertEquals("raw-dir-prof.txt", rawDirCtx.resolveFileTarget("DATAIN", true));
+    }
+
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try (URLClassLoader rawTcclJar =
+        new URLClassLoader(
+            new URL[] {rawLocalhostFileUrl(rawLhJar, false)},
+            ClassLoader.getPlatformClassLoader())) {
+      Thread.currentThread().setContextClassLoader(rawTcclJar);
+      CblRuntimeContext tcclJarCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, null);
+      assertEquals("raw-lh-mf.txt", tcclJarCtx.resolveFileTarget("DATAIN", true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    try (URLClassLoader rawTcclDir =
+        new URLClassLoader(
+            new URL[] {rawLocalhostFileUrl(rawExplodedDir, true)},
+            ClassLoader.getPlatformClassLoader())) {
+      Thread.currentThread().setContextClassLoader(rawTcclDir);
+      CblRuntimeContext tcclDirCtx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, null);
+      assertEquals("raw-dir-prof.txt", tcclDirCtx.resolveFileTarget("DATAIN", true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    // (d) Non-localhost authority (file://otherhost/..., both encoded and raw-space) and
+    // port-qualified localhost (file://localhost:8080/...) must NOT be stripped to the local
+    // filesystem.
+    Path localTargetJar =
+        writeOwnerJar(
+            tempDir.resolve("remote-authority-guard.jar"),
+            DummyOwnerA.class,
+            """
+            [runtime.files]
+            DATAIN = "should-not-load.txt"
+            """,
+            null,
+            null);
+    URL otherHostUrl = encodedHostFileUrl("otherhost", localTargetJar, false);
+    URL rawOtherHostUrl = rawHostFileUrl("otherhost", rawLhJar, false);
+    URL portLocalhostUrl =
+        new URI(
+                "file",
+                null,
+                "localhost",
+                8080,
+                localTargetJar.toAbsolutePath().toUri().getPath(),
+                null,
+                null)
+            .toURL();
+    Class<?> otherHostOwner = defineClassWithCodeSource(DummyOwnerA.class, otherHostUrl);
+    Class<?> rawOtherHostOwner = defineClassWithCodeSource(DummyOwnerA.class, rawOtherHostUrl);
+    Class<?> portLocalhostOwner = defineClassWithCodeSource(DummyOwnerA.class, portLocalhostUrl);
+
+    CblRuntimeContext otherHostCtx =
+        CblRuntimeContext.resolveFromEnvironment(
+            List.of(), new Properties(), Map.of(), emptyWorkDir, null, otherHostOwner);
+    assertEquals("DATAIN", otherHostCtx.resolveFileTarget("DATAIN", true));
+
+    CblRuntimeContext rawOtherHostCtx =
+        CblRuntimeContext.resolveFromEnvironment(
+            List.of(), new Properties(), Map.of(), emptyWorkDir, null, rawOtherHostOwner);
+    assertEquals("DATAIN", rawOtherHostCtx.resolveFileTarget("DATAIN", true));
+
+    CblRuntimeContext portLocalhostCtx =
+        CblRuntimeContext.resolveFromEnvironment(
+            List.of(), new Properties(), Map.of(), emptyWorkDir, null, portLocalhostOwner);
+    assertEquals("DATAIN", portLocalhostCtx.resolveFileTarget("DATAIN", true));
+  }
+
+  private static URL encodedHostFileUrl(String host, Path path, boolean directory)
+      throws Exception {
+    String uriPath = path.toAbsolutePath().toUri().getPath();
+    if (directory && !uriPath.endsWith("/")) {
+      uriPath = uriPath + "/";
+    }
+    return new URI("file", host, uriPath, null).toURL();
+  }
+
+  private static URL rawLocalhostFileUrl(Path path, boolean directory)
+      throws MalformedURLException {
+    return rawHostFileUrl("localhost", path, directory);
+  }
+
+  @SuppressWarnings("deprecation")
+  private static URL rawHostFileUrl(String host, Path path, boolean directory)
+      throws MalformedURLException {
+    String rawPath = path.toAbsolutePath().toString().replace('\\', '/');
+    if (!rawPath.startsWith("/")) {
+      rawPath = "/" + rawPath;
+    }
+    if (directory && !rawPath.endsWith("/")) {
+      rawPath = rawPath + "/";
+    }
+    return new URL("file", host, rawPath);
+  }
+
+  private static Class<?> defineClassWithCodeSource(Class<?> template, URL codeSourceUrl)
+      throws IOException {
+    byte[] bytes = readClassBytes(template);
+    ProtectionDomain pd =
+        new ProtectionDomain(new CodeSource(codeSourceUrl, (Certificate[]) null), null);
+    var isolated =
+        new ClassLoader(ClassLoader.getPlatformClassLoader()) {
+          Class<?> load() {
+            return defineClass(template.getName(), bytes, 0, bytes.length, pd);
+          }
+        };
+    return isolated.load();
+  }
+
+  @SuppressWarnings("deprecation")
+  private static URL unencodedFileUrl(Path path) throws MalformedURLException {
+    return path.toFile().toURL();
+  }
+
+  private static Path writeOwnerJar(
+      Path jarPath,
+      Class<?> ownerClass,
+      String configToml,
+      String defaultProfileResource,
+      String manifestDefaultProfile)
+      throws IOException {
+    Manifest mf = new Manifest();
+    mf.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    if (manifestDefaultProfile != null) {
+      mf.getMainAttributes()
+          .putValue(CblRuntimeContext.MANIFEST_DEFAULT_PROFILE_ATTRIBUTE, manifestDefaultProfile);
+    }
+    try (OutputStream fileOut = Files.newOutputStream(jarPath);
+        JarOutputStream jarOut = new JarOutputStream(fileOut, mf)) {
+      if (ownerClass != null) {
+        String classEntry = ownerClass.getName().replace('.', '/') + ".class";
+        jarOut.putNextEntry(new JarEntry(classEntry));
+        jarOut.write(readClassBytes(ownerClass));
+        jarOut.closeEntry();
+      }
+      if (configToml != null) {
+        jarOut.putNextEntry(new JarEntry(CblRuntimeContext.CLASSPATH_CONFIG_RESOURCE));
+        jarOut.write(configToml.getBytes(StandardCharsets.UTF_8));
+        jarOut.closeEntry();
+      }
+      if (defaultProfileResource != null) {
+        jarOut.putNextEntry(new JarEntry(CblRuntimeContext.CLASSPATH_DEFAULT_PROFILE_RESOURCE));
+        jarOut.write(defaultProfileResource.getBytes(StandardCharsets.UTF_8));
+        jarOut.closeEntry();
+      }
+    }
+    return jarPath;
+  }
+
+  private static void writeClassFile(Path classesRoot, Class<?> ownerClass) throws IOException {
+    String rel = ownerClass.getName().replace('.', '/') + ".class";
+    Path target = classesRoot.resolve(rel);
+    Files.createDirectories(target.getParent());
+    Files.write(target, readClassBytes(ownerClass));
+  }
+
+  private static byte[] readClassBytes(Class<?> clazz) throws IOException {
+    String res = "/" + clazz.getName().replace('.', '/') + ".class";
+    try (InputStream in = clazz.getResourceAsStream(res)) {
+      if (in == null) {
+        throw new IOException("Class resource not found: " + res);
+      }
+      return in.readAllBytes();
+    }
   }
 }

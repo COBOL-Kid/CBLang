@@ -2894,4 +2894,78 @@ class JavaCodeGeneratorTest {
     assertNoUnusedImports(zeroOnly);
     assertEquals("Z=Z\n", compileAndRun(zeroOnly).replace("\r\n", "\n"));
   }
+
+  @Test
+  void emitsOwnerClassLiteralInRuntimeContextConstructorsAndMain() throws Exception {
+    String src =
+        fixedLines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. OWNER-CTX."),
+            areaA("PROCEDURE DIVISION."),
+            areaB("DISPLAY \"CTX-OK\"."),
+            areaB("STOP RUN."));
+
+    DiagnosticBag bag1 = new DiagnosticBag();
+    AnalyzedProgram analyzed1 =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("owner_ctx.cbl", src, SourceFormat.FIXED, bag1),
+                    bag1),
+                bag1),
+            bag1);
+    assertFalse(bag1.hasErrors(), () -> "Errors: " + bag1.errors());
+    GeneratedJava unnamed = JavaCodeGenerator.generate(analyzed1);
+    assertTrue(
+        unnamed.sourceCode().contains("this(CblRuntimeContext.resolveDefault(OwnerCtx.class));"));
+    assertTrue(
+        unnamed
+            .sourceCode()
+            .contains(
+                "this._cblCtx = context != null ? context : CblRuntimeContext.resolveDefault(OwnerCtx.class);"));
+    assertTrue(
+        unnamed
+            .sourceCode()
+            .contains(
+                "OwnerCtx program = new OwnerCtx(CblRuntimeContext.fromMainArgs(args, OwnerCtx.class));"));
+    assertFalse(unnamed.sourceCode().contains("import java."));
+    assertStandaloneInvariants(unnamed);
+    assertNoUnusedImports(unnamed);
+    assertEquals("CTX-OK\n", compileAndRun(unnamed).replace("\r\n", "\n"));
+
+    DiagnosticBag bag2 = new DiagnosticBag();
+    AnalyzedProgram analyzed2 =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "owner_ctx_pkg.cbl", src, SourceFormat.FIXED, bag2),
+                    bag2),
+                bag2),
+            bag2,
+            List.of(),
+            "com.example.cobol");
+    assertFalse(bag2.hasErrors(), () -> "Errors: " + bag2.errors());
+    GeneratedJava packaged = JavaCodeGenerator.generate(analyzed2, "com.example.cobol");
+    assertTrue(packaged.sourceCode().contains("package com.example.cobol;"));
+    assertTrue(
+        packaged.sourceCode().contains("this(CblRuntimeContext.resolveDefault(OwnerCtx.class));"));
+    assertTrue(
+        packaged
+            .sourceCode()
+            .contains(
+                "this._cblCtx = context != null ? context : CblRuntimeContext.resolveDefault(OwnerCtx.class);"));
+    assertTrue(
+        packaged
+            .sourceCode()
+            .contains(
+                "OwnerCtx program = new OwnerCtx(CblRuntimeContext.fromMainArgs(args, OwnerCtx.class));"));
+    assertFalse(packaged.sourceCode().contains("import java."));
+    assertFalse(
+        packaged.sourceCode().matches("(?s).*\\bdev\\.cblang\\.(?!runtime\\.).*"),
+        () -> "Unexpected compiler-internal reference:\n" + packaged.sourceCode());
+    assertNoUnusedImports(packaged);
+    Path pkgDir = compileIsolated(packaged);
+    assertEquals("CTX-OK\n", runIsolated(pkgDir, packaged.fqcn()).replace("\r\n", "\n"));
+  }
 }

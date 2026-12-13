@@ -2,22 +2,32 @@ package dev.cblang.cli;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.cblang.compiler.JarPackager;
+import dev.cblang.runtime.config.CblangConfig;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -557,6 +567,247 @@ class CliTest {
     } finally {
       System.setOut(origOut);
       System.setErr(origErr);
+    }
+  }
+
+  @Test
+  void preparesEmbeddedConfigWithCwdRebasingAndPackagesDefaultProfile() throws Exception {
+    assertNull(Main.prepareEmbeddedConfig(null, null, tempDir));
+
+    Path projDir = Files.createDirectory(tempDir.resolve("proj"));
+    Path cfgDir = Files.createDirectory(projDir.resolve("config"));
+    Path subCfgPath = cfgDir.resolve("cblang.toml");
+    String subToml =
+        """
+        [project]
+        entrypoint = "src/job.cbl"
+
+        [compiler]
+        format = "free"
+
+        [runtime.files]
+        INFILE = "data/base.txt"
+        SHARED = "../shared/common.txt"
+        ABS = "/abs/file.txt"
+        DDREF = "//DD:INFILE"
+        DDLOW = "dd:outfile"
+        URIREF = "file:///tmp/example.txt"
+
+        [profile.qa.runtime.files]
+        infile = "data/qa.txt"
+
+        [profile.prod.runtime.files]
+        INFILE = "data/prod.txt"
+        """;
+    Files.writeString(subCfgPath, subToml, StandardCharsets.UTF_8);
+    CblangConfig unmerged = CblangConfig.load(subCfgPath);
+
+    byte[] rebasedBytes = Main.prepareEmbeddedConfig(subCfgPath, unmerged, projDir);
+    assertNotNull(rebasedBytes);
+    String rebasedText = new String(rebasedBytes, StandardCharsets.UTF_8);
+    String normProj = projDir.toAbsolutePath().normalize().toString();
+    assertFalse(rebasedText.contains(normProj), () -> "Leaked build CWD:\n" + rebasedText);
+    assertFalse(
+        rebasedText.contains(normProj.replace('\\', '/')),
+        () -> "Leaked normalized build CWD:\n" + rebasedText);
+
+    CblangConfig parsed = CblangConfig.parse(rebasedText);
+    assertEquals("config/src/job.cbl", parsed.project().entrypoint());
+    assertEquals("config/data/base.txt", parsed.runtime().files().get("INFILE"));
+    assertEquals("shared/common.txt", parsed.runtime().files().get("SHARED"));
+    assertEquals("/abs/file.txt", parsed.runtime().files().get("ABS"));
+    assertEquals("//DD:INFILE", parsed.runtime().files().get("DDREF"));
+    assertEquals("dd:outfile", parsed.runtime().files().get("DDLOW"));
+    assertEquals("file:///tmp/example.txt", parsed.runtime().files().get("URIREF"));
+    assertEquals("config/data/qa.txt", parsed.withProfile("qa").runtime().files().get("infile"));
+    assertEquals(
+        "config/data/prod.txt", parsed.withProfile("prod").runtime().files().get("INFILE"));
+
+    // CWD-root config returns raw bytes verbatim.
+    Path rootCfgPath = projDir.resolve("cblang.toml");
+    String rawRoot = "# verbatim comment\n[runtime.files]\nINFILE = \"data/root.txt\"\n";
+    Files.writeString(rootCfgPath, rawRoot, StandardCharsets.UTF_8);
+    assertEquals(
+        rawRoot,
+        new String(
+            Main.prepareEmbeddedConfig(rootCfgPath, CblangConfig.load(rootCfgPath), projDir),
+            StandardCharsets.UTF_8));
+
+    // Outside-CWD config returns raw bytes verbatim without rebasing.
+    Path extDir = Files.createDirectory(tempDir.resolve("outside"));
+    Path extCfgPath = extDir.resolve("cblang.toml");
+    String rawExt = "# outside\n[runtime.files]\nINFILE = \"data/ext.txt\"\n";
+    Files.writeString(extCfgPath, rawExt, StandardCharsets.UTF_8);
+    assertEquals(
+        rawExt,
+        new String(
+            Main.prepareEmbeddedConfig(extCfgPath, CblangConfig.load(extCfgPath), projDir),
+            StandardCharsets.UTF_8));
+
+    // End-to-end CLI build with --config config/cblang.toml --profile qa --jar dist/app.jar.
+    Path srcDir = Files.createDirectories(cfgDir.resolve("src"));
+    Files.writeString(
+        srcDir.resolve("job.cbl"),
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-CFG-JOB.
+        PROCEDURE DIVISION.
+            DISPLAY "OK".
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    CliResult buildRes =
+        spawnMainJvm(
+            projDir,
+            null,
+            "build",
+            "--config",
+            "config/cblang.toml",
+            "--profile",
+            "qa",
+            "--jar",
+            "dist/app.jar",
+            "--copy-runtime");
+    assertEquals(0, buildRes.exitCode(), () -> "stderr:\n" + buildRes.stderr());
+    Path jarPath = projDir.resolve("dist/app.jar");
+    try (JarFile jf = new JarFile(jarPath.toFile())) {
+      Attributes attrs = jf.getManifest().getMainAttributes();
+      assertEquals("SubCfgJob", attrs.getValue(Attributes.Name.MAIN_CLASS));
+      assertEquals("qa", attrs.getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+      assertEquals("qa", readJarEntry(jf, JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY).trim());
+      String embeddedToml = readJarEntry(jf, JarPackager.EMBEDDED_CONFIG_ENTRY);
+      assertTrue(embeddedToml.contains("config/data/qa.txt"), embeddedToml);
+      assertTrue(embeddedToml.contains("config/data/prod.txt"), embeddedToml);
+      assertFalse(embeddedToml.contains(normProj), embeddedToml);
+    }
+  }
+
+  @Test
+  void deduplicatesProjectSourcesWithoutEntrypointAndFormatsMultiFileJarWarnings()
+      throws Exception {
+    Path projDir = Files.createDirectory(tempDir.resolve("dedup-proj"));
+    Path srcDir = Files.createDirectory(projDir.resolve("src"));
+    Files.writeString(
+        srcDir.resolve("a.cbl"),
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DEDUP-A.
+        PROCEDURE DIVISION.
+            DISPLAY "A".
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        srcDir.resolve("b.cbl"),
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DEDUP-B.
+        PROCEDURE DIVISION.
+            DISPLAY "B".
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        projDir.resolve("cblang.toml"),
+        """
+        [project]
+        sources = ["src/a.cbl", "./src/a.cbl", "src/b.cbl"]
+
+        [compiler]
+        format = "free"
+        """,
+        StandardCharsets.UTF_8);
+
+    // 1. project.sources deduplicates even when project.entrypoint is unset.
+    CliResult javaBuild = spawnMainJvm(projDir, null, "build", "-o", "out");
+    assertEquals(0, javaBuild.exitCode(), () -> "stderr:\n" + javaBuild.stderr());
+    assertEquals("", javaBuild.stderr());
+    assertTrue(Files.isRegularFile(projDir.resolve("out/DedupA.java")));
+    assertTrue(Files.isRegularFile(projDir.resolve("out/DedupB.java")));
+
+    // 2. Zero-arg multi-file JAR warns with "project.entrypoint" and omits Main-Class.
+    CliResult tomlJar = spawnMainJvm(projDir, null, "build", "--jar", "dist/toml.jar");
+    assertEquals(0, tomlJar.exitCode(), () -> "stderr:\n" + tomlJar.stderr());
+    assertTrue(tomlJar.stderr().contains("without project.entrypoint"), tomlJar.stderr());
+    assertTrue(tomlJar.stderr().contains("Main-Class"), tomlJar.stderr());
+    try (JarFile jf = new JarFile(projDir.resolve("dist/toml.jar").toFile())) {
+      assertNull(jf.getManifest().getMainAttributes().getValue(Attributes.Name.MAIN_CLASS));
+    }
+
+    // 3. Explicit CLI multi-file JAR deduplicates args, ignores CWD project.entrypoint, and omits
+    //    "project.entrypoint" from the warning.
+    Files.writeString(
+        projDir.resolve("cblang.toml"),
+        """
+        [project]
+        entrypoint = "src/a.cbl"
+
+        [compiler]
+        format = "free"
+        """,
+        StandardCharsets.UTF_8);
+    CliResult cliJar =
+        spawnMainJvm(
+            projDir,
+            null,
+            "build",
+            "src/a.cbl",
+            "./src/a.cbl",
+            "src/b.cbl",
+            "--free",
+            "--jar",
+            "dist/cli.jar");
+    assertEquals(0, cliJar.exitCode(), () -> "stderr:\n" + cliJar.stderr());
+    assertTrue(cliJar.stderr().contains("warning:"), cliJar.stderr());
+    assertTrue(cliJar.stderr().contains("Main-Class"), cliJar.stderr());
+    assertFalse(cliJar.stderr().contains("project.entrypoint"), cliJar.stderr());
+    try (JarFile jf = new JarFile(projDir.resolve("dist/cli.jar").toFile())) {
+      assertNull(jf.getManifest().getMainAttributes().getValue(Attributes.Name.MAIN_CLASS));
+    }
+
+    // 4. Distinct files producing the same FQCN are still rejected.
+    Files.copy(srcDir.resolve("a.cbl"), srcDir.resolve("a_dup.cbl"));
+    CliResult dupFqcn =
+        spawnMainJvm(
+            projDir, null, "build", "src/a.cbl", "src/a_dup.cbl", "--free", "-o", "out-dup");
+    assertTrue(dupFqcn.exitCode() != 0);
+    assertTrue(dupFqcn.stderr().contains("duplicate generated Java class"), dupFqcn.stderr());
+  }
+
+  @Test
+  void computesRuntimeClassPathWithRelativeEncodingAndCrossRootUriFallback() throws Exception {
+    assertEquals(
+        JarPackager.DEFAULT_RUNTIME_CLASS_PATH, Main.computeRuntimeClassPath(tempDir, null));
+
+    Path jarDir = tempDir.resolve("dist");
+    Path sameDirTarget = jarDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+    assertEquals("cblang-runtime.jar", Main.computeRuntimeClassPath(jarDir, sameDirTarget));
+
+    Path spacedTarget =
+        tempDir.resolve("spaced libs").resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+    assertEquals(
+        "../spaced%20libs/cblang-runtime.jar", Main.computeRuntimeClassPath(jarDir, spacedTarget));
+
+    assertEquals(
+        sameDirTarget.toUri().toASCIIString(), Main.computeRuntimeClassPath(null, sameDirTarget));
+
+    // Cross-filesystem relativize triggers real ProviderMismatchException
+    // (IllegalArgumentException).
+    Path zipPath = tempDir.resolve("other-root.zip");
+    URI zipUri = URI.create("jar:" + zipPath.toUri());
+    try (FileSystem zipFs = FileSystems.newFileSystem(zipUri, Map.of("create", "true"))) {
+      Path foreignJarParent = zipFs.getPath("/dist");
+      assertEquals(
+          sameDirTarget.toUri().toASCIIString(),
+          Main.computeRuntimeClassPath(foreignJarParent, sameDirTarget));
+    }
+  }
+
+  private static String readJarEntry(JarFile jf, String name) throws IOException {
+    JarEntry entry = jf.getJarEntry(name);
+    assertNotNull(entry, () -> "Missing JAR entry: " + name);
+    try (InputStream in = jf.getInputStream(entry)) {
+      return new String(in.readAllBytes(), StandardCharsets.UTF_8);
     }
   }
 

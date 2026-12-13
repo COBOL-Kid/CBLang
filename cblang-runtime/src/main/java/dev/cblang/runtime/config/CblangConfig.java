@@ -475,6 +475,9 @@ public record CblangConfig(
         return raw;
       }
       String normalized = baseDir.resolve(p).normalize().toString();
+      if (!baseDir.isAbsolute() && java.io.File.separatorChar != '/') {
+        normalized = normalized.replace(java.io.File.separatorChar, '/');
+      }
       return normalized.isEmpty() ? "." : normalized;
     } catch (InvalidPathException e) {
       return raw;

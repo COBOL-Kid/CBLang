@@ -1,16 +1,32 @@
 package dev.cblang.runtime.config;
 
 import dev.cblang.runtime.io.CblConsole;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.net.JarURLConnection;
+import java.net.MalformedURLException;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.net.URLConnection;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemNotFoundException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.security.CodeSource;
+import java.security.ProtectionDomain;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 
 /**
  * Runtime execution context for generated CBLang programs.
@@ -29,6 +45,12 @@ import java.util.Map;
 public final class CblRuntimeContext {
   public static final String DEFAULT_FILE_BACKEND = "local";
   public static final String CLASSPATH_CONFIG_RESOURCE = "META-INF/cblang/cblang.toml";
+  public static final String CLASSPATH_DEFAULT_PROFILE_RESOURCE = "META-INF/cblang/default-profile";
+  public static final String MANIFEST_DEFAULT_PROFILE_ATTRIBUTE = "CBLang-Default-Profile";
+
+  private static final String MANIFEST_RESOURCE = "META-INF/MANIFEST.MF";
+
+  private record EmbeddedConfig(CblangConfig config, String defaultProfile) {}
 
   private final String fileBackend;
   private final Map<String, String> fileBindings;
@@ -58,13 +80,21 @@ public final class CblRuntimeContext {
   }
 
   public static CblRuntimeContext resolveDefault() {
-    return fromMainArgs(new String[0]);
+    return resolveDefault(null);
+  }
+
+  public static CblRuntimeContext resolveDefault(Class<?> ownerClass) {
+    return fromMainArgs(new String[0], ownerClass);
   }
 
   public static CblRuntimeContext fromMainArgs(String[] args) {
+    return fromMainArgs(args, null);
+  }
+
+  public static CblRuntimeContext fromMainArgs(String[] args, Class<?> ownerClass) {
     List<String> argList = args == null ? List.of() : List.of(args);
     return resolveFromEnvironment(
-        argList, System.getProperties(), System.getenv(), Path.of("."), null);
+        argList, System.getProperties(), System.getenv(), Path.of("."), null, ownerClass);
   }
 
   static CblRuntimeContext resolveFromEnvironment(
@@ -73,9 +103,20 @@ public final class CblRuntimeContext {
       Map<String, String> env,
       Path workingDir,
       CblConsole console) {
+    return resolveFromEnvironment(args, sysProps, env, workingDir, console, null);
+  }
+
+  static CblRuntimeContext resolveFromEnvironment(
+      List<String> args,
+      java.util.Properties sysProps,
+      Map<String, String> env,
+      Path workingDir,
+      CblConsole console,
+      Class<?> ownerClass) {
     boolean noConfig = "true".equalsIgnoreCase(trimToNull(sysProps.getProperty("cblang.noConfig")));
     CblangConfig config = CblangConfig.defaults();
     boolean configLoaded = false;
+    String embeddedDefaultProfile = null;
     Path rebaseDir = null;
     Path effectiveWorkDir = workingDir != null ? workingDir : Path.of(".");
     Path normWorkDir = effectiveWorkDir.toAbsolutePath().normalize();
@@ -105,10 +146,11 @@ public final class CblRuntimeContext {
             throw new UncheckedIOException("Failed to load cblang.toml from " + cwdConfig, e);
           }
         } else {
-          CblangConfig cpConfig = loadClasspathConfig();
-          if (cpConfig != null) {
-            config = cpConfig;
+          EmbeddedConfig embedded = loadClasspathConfig(ownerClass);
+          if (embedded != null) {
+            config = embedded.config();
             configLoaded = true;
+            embeddedDefaultProfile = trimToNull(embedded.defaultProfile());
           }
         }
       }
@@ -118,6 +160,9 @@ public final class CblRuntimeContext {
     String profile = propProfile;
     if (profile == null && !noConfig && env != null) {
       profile = trimToNull(env.get("CBLANG_PROFILE"));
+    }
+    if (profile == null && !noConfig) {
+      profile = embeddedDefaultProfile;
     }
     if (profile != null) {
       if (!configLoaded) {
@@ -144,31 +189,278 @@ public final class CblRuntimeContext {
     return new CblRuntimeContext(backend, Map.of(), config.runtime().files(), args, env, console);
   }
 
-  private static CblangConfig loadClasspathConfig() {
-    ClassLoader tccl = Thread.currentThread().getContextClassLoader();
-    ClassLoader own = CblRuntimeContext.class.getClassLoader();
-    ClassLoader[] loaders =
-        (tccl != null && tccl != own) ? new ClassLoader[] {tccl, own} : new ClassLoader[] {own};
-    for (ClassLoader cl : loaders) {
-      if (cl == null) {
-        continue;
+  private static EmbeddedConfig loadClasspathConfig(Class<?> ownerClass) {
+    if (ownerClass != null) {
+      EmbeddedConfig ownConfig = loadFromCodeSource(ownerClass);
+      if (ownConfig != null) {
+        return ownConfig;
       }
-      try (InputStream in = cl.getResourceAsStream(CLASSPATH_CONFIG_RESOURCE)) {
-        if (in != null) {
-          return CblangConfig.load(in);
+    }
+
+    List<ClassLoader> loaders = new ArrayList<>(4);
+    addUniqueLoader(loaders, Thread.currentThread().getContextClassLoader());
+    if (ownerClass != null) {
+      addUniqueLoader(loaders, ownerClass.getClassLoader());
+    }
+    addUniqueLoader(loaders, CblRuntimeContext.class.getClassLoader());
+    ClassLoader systemLoader = ClassLoader.getSystemClassLoader();
+    addUniqueLoader(loaders, systemLoader);
+
+    for (ClassLoader cl : loaders) {
+      URL url = cl.getResource(CLASSPATH_CONFIG_RESOURCE);
+      if (url != null) {
+        return loadFromResourceUrl(url);
+      }
+    }
+    if (systemLoader == null) {
+      URL sysUrl = ClassLoader.getSystemResource(CLASSPATH_CONFIG_RESOURCE);
+      if (sysUrl != null) {
+        return loadFromResourceUrl(sysUrl);
+      }
+    }
+    return null;
+  }
+
+  private static void addUniqueLoader(List<ClassLoader> loaders, ClassLoader candidate) {
+    if (candidate != null && !loaders.contains(candidate)) {
+      loaders.add(candidate);
+    }
+  }
+
+  private static EmbeddedConfig loadFromCodeSource(Class<?> ownerClass) {
+    ProtectionDomain pd;
+    try {
+      pd = ownerClass.getProtectionDomain();
+    } catch (SecurityException ignored) {
+      return null;
+    }
+    if (pd == null) {
+      return null;
+    }
+    CodeSource cs = pd.getCodeSource();
+    if (cs == null) {
+      return null;
+    }
+    URL location = cs.getLocation();
+    if (location == null || !"file".equalsIgnoreCase(location.getProtocol())) {
+      return null;
+    }
+    Path path = toFilePath(location);
+    if (path == null) {
+      return null;
+    }
+    if (Files.isDirectory(path)) {
+      return loadFromDirectory(path);
+    }
+    if (Files.isRegularFile(path)) {
+      return loadFromJar(path, true);
+    }
+    return null;
+  }
+
+  private static EmbeddedConfig loadFromDirectory(Path rootDir) {
+    Path tomlPath = rootDir.resolve(CLASSPATH_CONFIG_RESOURCE);
+    if (!Files.isRegularFile(tomlPath)) {
+      return null;
+    }
+    CblangConfig cfg;
+    try {
+      cfg = CblangConfig.load(tomlPath);
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to load classpath " + CLASSPATH_CONFIG_RESOURCE, e);
+    }
+    String defaultProfile = null;
+    Path profilePath = rootDir.resolve(CLASSPATH_DEFAULT_PROFILE_RESOURCE);
+    if (Files.isRegularFile(profilePath)) {
+      try {
+        defaultProfile = trimToNull(Files.readString(profilePath, StandardCharsets.UTF_8));
+      } catch (IOException e) {
+        throw new UncheckedIOException(
+            "Failed to load classpath " + CLASSPATH_DEFAULT_PROFILE_RESOURCE, e);
+      }
+    }
+    if (defaultProfile == null) {
+      Path manifestPath = rootDir.resolve(MANIFEST_RESOURCE);
+      if (Files.isRegularFile(manifestPath)) {
+        try (InputStream in = Files.newInputStream(manifestPath)) {
+          Manifest manifest = new Manifest(in);
+          defaultProfile =
+              trimToNull(manifest.getMainAttributes().getValue(MANIFEST_DEFAULT_PROFILE_ATTRIBUTE));
+        } catch (IOException e) {
+          throw new UncheckedIOException("Failed to load classpath " + MANIFEST_RESOURCE, e);
+        }
+      }
+    }
+    return new EmbeddedConfig(cfg, defaultProfile);
+  }
+
+  private static EmbeddedConfig loadFromJar(Path jarPath, boolean ignoreOpenFailure) {
+    JarFile openedJar;
+    try {
+      openedJar = new JarFile(jarPath.toFile());
+    } catch (IOException e) {
+      if (ignoreOpenFailure) {
+        return null;
+      }
+      throw new UncheckedIOException("Failed to open JAR " + jarPath, e);
+    }
+    try (JarFile jar = openedJar) {
+      JarEntry tomlEntry = jar.getJarEntry(CLASSPATH_CONFIG_RESOURCE);
+      if (tomlEntry == null || tomlEntry.isDirectory()) {
+        return null;
+      }
+      CblangConfig cfg;
+      try (InputStream in = jar.getInputStream(tomlEntry)) {
+        cfg = CblangConfig.load(in);
+      }
+      String defaultProfile = null;
+      JarEntry profileEntry = jar.getJarEntry(CLASSPATH_DEFAULT_PROFILE_RESOURCE);
+      if (profileEntry != null && !profileEntry.isDirectory()) {
+        try (InputStream in = jar.getInputStream(profileEntry)) {
+          defaultProfile = trimToNull(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+        }
+      }
+      if (defaultProfile == null) {
+        Manifest manifest = jar.getManifest();
+        if (manifest != null) {
+          defaultProfile =
+              trimToNull(manifest.getMainAttributes().getValue(MANIFEST_DEFAULT_PROFILE_ATTRIBUTE));
+        }
+      }
+      return new EmbeddedConfig(cfg, defaultProfile);
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to load classpath " + CLASSPATH_CONFIG_RESOURCE, e);
+    }
+  }
+
+  private static EmbeddedConfig loadFromResourceUrl(URL tomlUrl) {
+    String protocol = tomlUrl.getProtocol();
+    if ("file".equalsIgnoreCase(protocol)) {
+      Path tomlPath = toFilePath(tomlUrl);
+      if (tomlPath != null) {
+        Path cblangDir = tomlPath.getParent();
+        Path metaInfDir = cblangDir != null ? cblangDir.getParent() : null;
+        Path rootDir = metaInfDir != null ? metaInfDir.getParent() : null;
+        if (rootDir != null
+            && rootDir
+                .resolve(CLASSPATH_CONFIG_RESOURCE)
+                .normalize()
+                .equals(tomlPath.normalize())) {
+          return loadFromDirectory(rootDir);
+        }
+      }
+    } else if ("jar".equalsIgnoreCase(protocol)) {
+      try {
+        URLConnection rawConn = tomlUrl.openConnection();
+        if (rawConn instanceof JarURLConnection jarConn
+            && "file".equalsIgnoreCase(jarConn.getJarFileURL().getProtocol())
+            && CLASSPATH_CONFIG_RESOURCE.equals(jarConn.getEntryName())) {
+          Path jarPath = toFilePath(jarConn.getJarFileURL());
+          if (jarPath != null && Files.isRegularFile(jarPath)) {
+            return loadFromJar(jarPath, false);
+          }
         }
       } catch (IOException e) {
         throw new UncheckedIOException("Failed to load classpath " + CLASSPATH_CONFIG_RESOURCE, e);
       }
     }
-    try (InputStream sysIn = ClassLoader.getSystemResourceAsStream(CLASSPATH_CONFIG_RESOURCE)) {
-      if (sysIn != null) {
-        return CblangConfig.load(sysIn);
+
+    // Fallback for non-file/custom URL protocols: read default-profile/MANIFEST from the same root.
+    CblangConfig cfg;
+    try {
+      URLConnection conn = tomlUrl.openConnection();
+      conn.setUseCaches(false);
+      try (InputStream in = conn.getInputStream()) {
+        cfg = CblangConfig.load(in);
       }
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to load classpath " + CLASSPATH_CONFIG_RESOURCE, e);
     }
-    return null;
+
+    String defaultProfile = null;
+    String ext = tomlUrl.toExternalForm();
+    String suffix = "/" + CLASSPATH_CONFIG_RESOURCE;
+    if (ext.endsWith(suffix)) {
+      String rootPrefix = ext.substring(0, ext.length() - CLASSPATH_CONFIG_RESOURCE.length());
+      defaultProfile = readOptionalProfileUrl(rootPrefix + CLASSPATH_DEFAULT_PROFILE_RESOURCE);
+      if (defaultProfile == null) {
+        defaultProfile = readOptionalManifestProfileUrl(rootPrefix + MANIFEST_RESOURCE);
+      }
+    }
+    return new EmbeddedConfig(cfg, defaultProfile);
+  }
+
+  private static String readOptionalProfileUrl(String urlText) {
+    try {
+      URLConnection conn = URI.create(urlText).toURL().openConnection();
+      conn.setUseCaches(false);
+      try (InputStream in = conn.getInputStream()) {
+        return trimToNull(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+      }
+    } catch (FileNotFoundException
+        | NoSuchFileException
+        | MalformedURLException
+        | IllegalArgumentException ignored) {
+      return null;
+    } catch (IOException e) {
+      throw new UncheckedIOException(
+          "Failed to load classpath " + CLASSPATH_DEFAULT_PROFILE_RESOURCE, e);
+    }
+  }
+
+  private static String readOptionalManifestProfileUrl(String urlText) {
+    try {
+      URLConnection conn = URI.create(urlText).toURL().openConnection();
+      conn.setUseCaches(false);
+      try (InputStream in = conn.getInputStream()) {
+        Manifest manifest = new Manifest(in);
+        return trimToNull(
+            manifest.getMainAttributes().getValue(MANIFEST_DEFAULT_PROFILE_ATTRIBUTE));
+      }
+    } catch (FileNotFoundException
+        | NoSuchFileException
+        | MalformedURLException
+        | IllegalArgumentException ignored) {
+      return null;
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to load classpath " + MANIFEST_RESOURCE, e);
+    }
+  }
+
+  private static Path toFilePath(URL url) {
+    boolean isFile = "file".equalsIgnoreCase(url.getProtocol());
+    String host = isFile ? url.getHost() : null;
+    boolean localHost =
+        (host == null || host.isEmpty() || "localhost".equalsIgnoreCase(host))
+            && url.getPort() == -1
+            && url.getUserInfo() == null;
+    try {
+      URI uri = url.toURI();
+      if (isFile
+          && localHost
+          && uri.getRawAuthority() != null
+          && uri.getRawQuery() == null
+          && uri.getRawFragment() == null) {
+        uri = new URI("file", null, uri.getPath(), null);
+      }
+      return Path.of(uri);
+    } catch (URISyntaxException e) {
+      // Fallback for legacy unencoded file: URLs (e.g. File.toURL() with raw spaces) without
+      // double-decoding valid percent-encoded URLs handled by url.toURI() above.
+      if (isFile && url.getQuery() == null && url.getRef() == null) {
+        try {
+          String authority = localHost ? null : url.getAuthority();
+          return Path.of(new URI("file", authority, url.getPath(), null));
+        } catch (URISyntaxException
+            | IllegalArgumentException
+            | FileSystemNotFoundException ignored) {
+          return null;
+        }
+      }
+      return null;
+    } catch (IllegalArgumentException | FileSystemNotFoundException ignored) {
+      return null;
+    }
   }
 
   public static Builder builder() {

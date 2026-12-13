@@ -91,6 +91,7 @@ public final class Main {
 
     // Discover and load cblang.toml (CWD only unless --config / --no-config is set).
     CblangConfig config;
+    CblangConfig unmergedConfig = null;
     boolean configLoaded = false;
     Path loadedConfigPath = null;
     if (options.noConfig()) {
@@ -106,7 +107,8 @@ public final class Main {
         return EXIT_ERROR;
       }
       try {
-        config = CblangConfig.load(cfgPath);
+        unmergedConfig = CblangConfig.load(cfgPath);
+        config = unmergedConfig;
         loadedConfigPath = cfgPath;
         configLoaded = true;
         Path cfgParent = cfgPath.normalize().getParent();
@@ -124,7 +126,8 @@ public final class Main {
       Path cwdConfig = Path.of("cblang.toml");
       if (Files.isRegularFile(cwdConfig)) {
         try {
-          config = CblangConfig.load(cwdConfig);
+          unmergedConfig = CblangConfig.load(cwdConfig);
+          config = unmergedConfig;
           loadedConfigPath = cwdConfig;
           configLoaded = true;
         } catch (TomlParseException e) {
@@ -209,13 +212,9 @@ public final class Main {
     String runEntrySource = null;
     if (options.command() == CliOptions.Command.BUILD) {
       if (!options.sourceFiles().isEmpty()) {
-        sourceFiles = options.sourceFiles();
+        sourceFiles = deduplicateSources(options.sourceFiles(), null);
       } else if (!config.project().sources().isEmpty()) {
-        String entry = config.project().entrypoint();
-        sourceFiles =
-            (entry != null && !entry.isBlank())
-                ? deduplicateSources(config.project().sources(), entry)
-                : config.project().sources();
+        sourceFiles = deduplicateSources(config.project().sources(), config.project().entrypoint());
       } else if (config.project().entrypoint() != null
           && !config.project().entrypoint().isBlank()) {
         sourceFiles = List.of(config.project().entrypoint());
@@ -229,17 +228,18 @@ public final class Main {
         runEntrySource = options.sourceFiles().get(0);
         sourceFiles = List.of(runEntrySource);
       } else {
+        List<String> dedupedConfigSources = deduplicateSources(config.project().sources(), null);
         if (config.project().entrypoint() != null && !config.project().entrypoint().isBlank()) {
           runEntrySource = config.project().entrypoint();
-        } else if (config.project().sources().size() == 1) {
-          runEntrySource = config.project().sources().get(0);
+        } else if (dedupedConfigSources.size() == 1) {
+          runEntrySource = dedupedConfigSources.get(0);
         } else {
           err.println("error: Missing required COBOL source file.");
           err.println(CliOptions.usage());
           return EXIT_ERROR;
         }
-        if (!config.project().sources().isEmpty()) {
-          sourceFiles = deduplicateSources(config.project().sources(), runEntrySource);
+        if (!dedupedConfigSources.isEmpty()) {
+          sourceFiles = deduplicateSources(dedupedConfigSources, runEntrySource);
         } else {
           sourceFiles = List.of(runEntrySource);
         }
@@ -296,7 +296,8 @@ public final class Main {
       String mainClass = null;
       if (generatedUnits.size() == 1) {
         mainClass = generatedUnits.get(0).fqcn();
-      } else if (config.project().entrypoint() != null
+      } else if (options.sourceFiles().isEmpty()
+          && config.project().entrypoint() != null
           && !config.project().entrypoint().isBlank()) {
         try {
           mainClass =
@@ -314,6 +315,7 @@ public final class Main {
           mainClass,
           extraClasspath,
           loadedConfigPath,
+          unmergedConfig,
           err);
     }
 
@@ -342,13 +344,15 @@ public final class Main {
     return executeRun(generatedUnits, entryClassName, runOptions, out, err, inheritStdIo);
   }
 
-  private static List<String> deduplicateSources(List<String> configSources, String entrySource) {
-    List<String> combined = new ArrayList<>(configSources.size() + 1);
+  private static List<String> deduplicateSources(List<String> sources, String entrySource) {
+    List<String> combined = new ArrayList<>(sources.size() + 1);
     Set<Path> seenNormalized = new LinkedHashSet<>();
-    for (String src : configSources) {
+    for (String src : sources) {
       addUniqueSource(src, combined, seenNormalized);
     }
-    addUniqueSource(entrySource, combined, seenNormalized);
+    if (entrySource != null && !entrySource.isBlank()) {
+      addUniqueSource(entrySource, combined, seenNormalized);
+    }
     return combined;
   }
 
@@ -516,6 +520,7 @@ public final class Main {
       String mainClass,
       List<Path> extraClasspath,
       Path loadedConfigPath,
+      CblangConfig unmergedConfig,
       PrintStream err) {
     if (options.compile()) {
       CompileResult compileResult =
@@ -537,8 +542,13 @@ public final class Main {
 
     if (options.jarFile() != null) {
       if (generatedUnits.size() > 1 && mainClass == null) {
-        err.println(
-            "warning: multiple source files packaged into JAR without project.entrypoint; omitting Main-Class from MANIFEST.MF");
+        if (!options.sourceFiles().isEmpty()) {
+          err.println(
+              "warning: multiple source files packaged into JAR; omitting Main-Class from MANIFEST.MF");
+        } else {
+          err.println(
+              "warning: multiple source files packaged into JAR without project.entrypoint; omitting Main-Class from MANIFEST.MF");
+        }
       }
       Path normalizedJar = options.jarFile().toAbsolutePath().normalize();
       Path jarParent = normalizedJar.getParent();
@@ -546,15 +556,11 @@ public final class Main {
           options.copyRuntime()
               ? (options.explicitOutputDir() ? outputDir.toAbsolutePath().normalize() : jarParent)
               : null;
-      String runtimeCpEntry = JarPackager.DEFAULT_RUNTIME_CLASS_PATH;
-      if (jarParent != null && runtimeTargetDir != null) {
-        Path runtimeJarTarget = runtimeTargetDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
-        try {
-          runtimeCpEntry = encodeRelativeClassPathUri(jarParent.relativize(runtimeJarTarget));
-        } catch (IllegalArgumentException ignored) {
-          runtimeCpEntry = JarPackager.DEFAULT_RUNTIME_CLASS_PATH;
-        }
-      }
+      Path runtimeJarTarget =
+          runtimeTargetDir != null
+              ? runtimeTargetDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH)
+              : null;
+      String runtimeCpEntry = computeRuntimeClassPath(jarParent, runtimeJarTarget);
       List<String> jarClassPathEntries = new ArrayList<>();
       jarClassPathEntries.add(runtimeCpEntry);
       for (Path cpEntry : extraClasspath) {
@@ -594,8 +600,15 @@ public final class Main {
           }
           return EXIT_ERROR;
         }
+        byte[] embeddedConfigBytes =
+            prepareEmbeddedConfig(loadedConfigPath, unmergedConfig, Path.of(""));
         JarPackager.packageJar(
-            tempDir, options.jarFile(), mainClass, jarClassPath, loadedConfigPath);
+            tempDir,
+            options.jarFile(),
+            mainClass,
+            jarClassPath,
+            embeddedConfigBytes,
+            options.profile());
       } catch (IOException e) {
         err.println(
             "error: failed to create JAR '" + options.jarFile() + "': " + describeIoError(e));
@@ -737,6 +750,40 @@ public final class Main {
         sb.append(Character.toUpperCase(Character.forDigit(c & 0xF, 16)));
       }
     }
+  }
+
+  static byte[] prepareEmbeddedConfig(
+      Path loadedConfigPath, CblangConfig unmergedConfig, Path buildCwd) throws IOException {
+    if (loadedConfigPath == null) {
+      return null;
+    }
+    Path cwdAbs = buildCwd.toAbsolutePath().normalize();
+    Path cfgParentAbs = loadedConfigPath.toAbsolutePath().normalize().getParent();
+    if (unmergedConfig != null
+        && cfgParentAbs != null
+        && cfgParentAbs.startsWith(cwdAbs)
+        && !cfgParentAbs.equals(cwdAbs)) {
+      Path relPrefix = cwdAbs.relativize(cfgParentAbs);
+      return unmergedConfig
+          .resolveRelativePaths(relPrefix)
+          .toToml()
+          .getBytes(StandardCharsets.UTF_8);
+    }
+    return Files.readAllBytes(loadedConfigPath);
+  }
+
+  static String computeRuntimeClassPath(Path jarParent, Path runtimeJarTarget) {
+    if (runtimeJarTarget == null) {
+      return JarPackager.DEFAULT_RUNTIME_CLASS_PATH;
+    }
+    if (jarParent != null) {
+      try {
+        return encodeRelativeClassPathUri(jarParent.relativize(runtimeJarTarget));
+      } catch (IllegalArgumentException ignored) {
+        // Cross-root or cross-filesystem target; fall back to absolute URI below.
+      }
+    }
+    return runtimeJarTarget.toUri().toASCIIString();
   }
 
   private static String describeIoError(IOException e) {

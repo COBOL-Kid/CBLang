@@ -82,10 +82,12 @@ Generated `.java` files link against the pure-JDK `cblang-runtime.jar` (unnamed 
 CP=$(./build/install/cblang/bin/cblang classpath)
 javac -cp "$CP" out/HelloWorld.java && java -cp "out:$CP" HelloWorld
 
-# Or package a runnable JAR alongside cblang-runtime.jar (embedding cblang.toml as META-INF/cblang/cblang.toml when loaded)
+# Or package a runnable JAR alongside cblang-runtime.jar (embedding cblang.toml when loaded)
 ./build/install/cblang/bin/cblang build HelloWorld.cbl --jar dist/app.jar --copy-runtime
 java -jar dist/app.jar
 ```
+
+When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is embedded as `META-INF/cblang/cblang.toml` (rebasing subdirectory `--config` paths relative to the build working directory without baking absolute build paths); if `--profile <name>` is also passed, `<name>` is recorded as the JAR's default profile (`CBLang-Default-Profile` in `META-INF/MANIFEST.MF` and `META-INF/cblang/default-profile`). At runtime, each program resolves config in order `-Dcblang.config` > `./cblang.toml` > its own `CodeSource` JAR/directory `META-INF/cblang/cblang.toml` (before general classpath fallback) > built-in defaults, and the embedded default profile applies only when that embedded config is loaded without `-Dcblang.profile` or `CBLANG_PROFILE`.
 
 **Diagnostics:** Area A/B placement warnings print to `stderr` (`<file>:<line>:<col>: warning: ...`) without aborting execution. Diagnostics originating inside copybooks include the full include chain (`<copybook>:<line>:<col> (included from <parent>:<line>:<col>): <level>: ...`). Lex, parse, semantic, and Java compilation errors print to `stderr` and exit with a non-zero status code without emitting broken `.java` files.
 

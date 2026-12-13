@@ -1,0 +1,158 @@
+package dev.cblang.compiler;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class JarPackagerTest {
+
+  @TempDir Path tempDir;
+
+  @Test
+  void delegatesOverloadsAndWritesManifestAndOptionalConfigFile() throws Exception {
+    Path classesDir = Files.createDirectory(tempDir.resolve("classes"));
+    Files.writeString(classesDir.resolve("Hello.class"), "bytecode", StandardCharsets.UTF_8);
+
+    Path jar3 = tempDir.resolve("out/three.jar");
+    JarPackager.packageJar(classesDir, jar3, "Hello");
+    try (JarFile jf = new JarFile(jar3.toFile())) {
+      Attributes attrs = jf.getManifest().getMainAttributes();
+      assertEquals("Hello", attrs.getValue(Attributes.Name.MAIN_CLASS));
+      assertEquals(
+          JarPackager.DEFAULT_RUNTIME_CLASS_PATH, attrs.getValue(Attributes.Name.CLASS_PATH));
+      assertNull(attrs.getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+      assertNotNull(jf.getJarEntry("Hello.class"));
+      assertNull(jf.getJarEntry(JarPackager.EMBEDDED_CONFIG_ENTRY));
+      assertNull(jf.getJarEntry(JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+    }
+
+    Path jar4 = tempDir.resolve("out/four.jar");
+    JarPackager.packageJar(classesDir, jar4, null, "libs/cblang-runtime.jar extra.jar");
+    try (JarFile jf = new JarFile(jar4.toFile())) {
+      Attributes attrs = jf.getManifest().getMainAttributes();
+      assertNull(attrs.getValue(Attributes.Name.MAIN_CLASS));
+      assertEquals("libs/cblang-runtime.jar extra.jar", attrs.getValue(Attributes.Name.CLASS_PATH));
+    }
+
+    Path cfgFile = tempDir.resolve("cblang.toml");
+    String toml = "[runtime]\nfile-backend = \"local\"\n";
+    Files.writeString(cfgFile, toml, StandardCharsets.UTF_8);
+    Path jar5 = tempDir.resolve("out/five.jar");
+    JarPackager.packageJar(classesDir, jar5, "Hello", "cblang-runtime.jar", cfgFile);
+    try (JarFile jf = new JarFile(jar5.toFile())) {
+      assertEquals(toml, readEntry(jf, JarPackager.EMBEDDED_CONFIG_ENTRY));
+      assertNull(jf.getJarEntry(JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+      assertNull(
+          jf.getManifest().getMainAttributes().getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+    }
+
+    Path jar5Missing = tempDir.resolve("out/five-missing.jar");
+    JarPackager.packageJar(
+        classesDir, jar5Missing, "Hello", "cblang-runtime.jar", tempDir.resolve("nope.toml"));
+    try (JarFile jf = new JarFile(jar5Missing.toFile())) {
+      assertNull(jf.getJarEntry(JarPackager.EMBEDDED_CONFIG_ENTRY));
+    }
+  }
+
+  @Test
+  void embedsConfigBytesAndDefaultProfileInManifestAndResource() throws Exception {
+    Path classesDir = Files.createDirectory(tempDir.resolve("classes6"));
+    Files.writeString(classesDir.resolve("App.class"), "bytecode", StandardCharsets.UTF_8);
+    byte[] cfgBytes = "[runtime]\nfile-backend = \"local\"\n".getBytes(StandardCharsets.UTF_8);
+
+    Path withProfile = tempDir.resolve("with-profile.jar");
+    JarPackager.packageJar(classesDir, withProfile, "App", "cblang-runtime.jar", cfgBytes, "  qa ");
+    try (JarFile jf = new JarFile(withProfile.toFile())) {
+      Attributes attrs = jf.getManifest().getMainAttributes();
+      assertEquals("qa", attrs.getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+      assertEquals(
+          "[runtime]\nfile-backend = \"local\"\n",
+          readEntry(jf, JarPackager.EMBEDDED_CONFIG_ENTRY));
+      assertEquals("qa", readEntry(jf, JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+    }
+
+    Path blankProfile = tempDir.resolve("blank-profile.jar");
+    JarPackager.packageJar(classesDir, blankProfile, "App", "cblang-runtime.jar", cfgBytes, "   ");
+    try (JarFile jf = new JarFile(blankProfile.toFile())) {
+      assertNotNull(jf.getJarEntry(JarPackager.EMBEDDED_CONFIG_ENTRY));
+      assertNull(jf.getJarEntry(JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+      assertNull(
+          jf.getManifest().getMainAttributes().getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+    }
+
+    // Non-blank defaultProfile without embedded config writes neither config nor profile metadata.
+    Path nullConfig = tempDir.resolve("null-config.jar");
+    JarPackager.packageJar(classesDir, nullConfig, "App", "cblang-runtime.jar", null, "qa");
+    try (JarFile jf = new JarFile(nullConfig.toFile())) {
+      assertNull(jf.getJarEntry(JarPackager.EMBEDDED_CONFIG_ENTRY));
+      assertNull(jf.getJarEntry(JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+      assertNull(
+          jf.getManifest().getMainAttributes().getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+    }
+
+    // CR/LF inside defaultProfile must not corrupt MANIFEST.MF.
+    Path crlfProfile = tempDir.resolve("crlf-profile.jar");
+    JarPackager.packageJar(
+        classesDir, crlfProfile, "App", "cblang-runtime.jar", cfgBytes, "qa\r\nInjected: bad");
+    try (JarFile jf = new JarFile(crlfProfile.toFile())) {
+      Attributes attrs = jf.getManifest().getMainAttributes();
+      assertNull(attrs.getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+      assertNull(attrs.getValue("Injected"));
+      assertEquals(
+          "qa\r\nInjected: bad", readEntry(jf, JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+    }
+  }
+
+  @Test
+  void skipsDuplicateManifestAndEmbeddedConfigEntriesFromClassesDir() throws Exception {
+    Path classesDir = Files.createDirectory(tempDir.resolve("dup-classes"));
+    Files.createDirectories(classesDir.resolve("META-INF/cblang"));
+    Files.writeString(
+        classesDir.resolve("META-INF/MANIFEST.MF"),
+        "Manifest-Version: 1.0\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        classesDir.resolve("META-INF/cblang/cblang.toml"),
+        "[runtime]\nfile-backend = \"preexisting\"\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        classesDir.resolve("META-INF/cblang/default-profile"), "existing", StandardCharsets.UTF_8);
+    Files.writeString(classesDir.resolve("App.class"), "bytecode", StandardCharsets.UTF_8);
+
+    Path jarPath = tempDir.resolve("dup-safe.jar");
+    JarPackager.packageJar(
+        classesDir,
+        jarPath,
+        "App",
+        "cblang-runtime.jar",
+        "[runtime]\nfile-backend = \"new\"\n".getBytes(StandardCharsets.UTF_8),
+        "qa");
+    try (JarFile jf = new JarFile(jarPath.toFile())) {
+      assertEquals(
+          "App", jf.getManifest().getMainAttributes().getValue(Attributes.Name.MAIN_CLASS));
+      assertEquals(
+          "[runtime]\nfile-backend = \"preexisting\"\n",
+          readEntry(jf, JarPackager.EMBEDDED_CONFIG_ENTRY));
+      assertEquals("existing", readEntry(jf, JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+    }
+  }
+
+  private static String readEntry(JarFile jf, String name) throws IOException {
+    JarEntry entry = jf.getJarEntry(name);
+    assertNotNull(entry, () -> "Missing JAR entry: " + name);
+    try (InputStream in = jf.getInputStream(entry)) {
+      return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+    }
+  }
+}

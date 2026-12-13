@@ -91,9 +91,11 @@ OUTFILE = "//DD:OUTFILE"
 ### "Build Once, Run Anywhere" Runtime Resolution
 Generated `.java` files do **not** hardcode `[runtime]` `file-backend` or `[runtime.files]` paths from `cblang.toml`. Instead, `cblang-runtime` resolves runtime settings dynamically on startup so the same compiled `.jar` can run locally in development and move to z/OS JCL (`STDENV`) without recompilation:
 1. Programmatic `CblRuntimeContext` passed to the generated program constructor (highest precedence)
-2. JVM system properties (`-Dcblang.file.backend=...`, `-Dcblang.profile=...`, `-Dcblang.config=...`) and environment variables (`CBLANG_FILE_BACKEND`, `CBLANG_PROFILE`, `DD_<NAME>`, `<NAME>`)
-3. Active `[runtime]` / `[profile.<name>.runtime]` section from `cblang.toml` (located via `-Dcblang.config`, `./cblang.toml`, or `META-INF/cblang/cblang.toml` on the classpath)
+2. JVM system properties (`-Dcblang.file.backend=...`, `-Dcblang.profile=...`, `-Dcblang.config=...`, `-Dcblang.noConfig=true`) and environment variables (`CBLANG_FILE_BACKEND`, `CBLANG_PROFILE`, `DD_<NAME>`, `<NAME>`)
+3. Active `[runtime]` / `[profile.<name>.runtime]` section from `cblang.toml`, located in order: `-Dcblang.config` > `./cblang.toml` > the program class's own `ProtectionDomain` `CodeSource` (JAR or directory) `META-INF/cblang/cblang.toml` > general `ClassLoader` fallback (preventing multi-JAR collisions when multiple CBLang JARs share `-cp`)
 4. Built-in default (`file-backend = "local"`)
+
+When `cblang build --jar <out.jar>` loads a `cblang.toml`, it embeds the unmerged config as `META-INF/cblang/cblang.toml` (rebasing relative paths from `--config <subdir>/cblang.toml` against the build working directory without baking absolute build paths). If `--profile <name>` is also passed, it writes `CBLang-Default-Profile: <name>` to `META-INF/MANIFEST.MF` and UTF-8 `<name>` to `META-INF/cblang/default-profile`. At runtime, that embedded default profile is applied **only** when the embedded config was loaded and neither `-Dcblang.profile` nor `CBLANG_PROFILE` was set (so `-Dcblang.config`, `./cblang.toml`, `-Dcblang.noConfig=true`, and explicit profile overrides are unaffected).
 
 When invoked via `cblang run`, the CLI forwards active `--config`, `--no-config`, and `--profile` settings to the child JVM automatically.
 
@@ -188,7 +190,7 @@ Phase 3 uses standard IBM/ISO OO COBOL surface syntax so programs remain familia
 ### Calling CBLang from Java (Minimal Phase 3 Surface)
 With `LINKAGE SECTION` deferred to Phase 4, Phase 3 keeps the Java-calls-CBLang API intentionally minimal and clean:
 - Named package support via `--package`
-- No-arg constructor `new MyProgram()` (resolving `CblRuntimeContext` automatically) plus `new MyProgram(CblRuntimeContext ctx)` for programmatic embedding and test injection
+- No-arg constructor `new MyProgram()` (resolving `CblRuntimeContext.resolveDefault(MyProgram.class)` automatically) plus `new MyProgram(CblRuntimeContext ctx)` for programmatic embedding and test injection
 - `public void run()`, `public int getReturnCode()`, and `public static void main(String[] args)`
 - Typed `01` record views and parameterized `call(...)` methods are deferred to Phase 4 alongside `LINKAGE SECTION` and `PROCEDURE DIVISION USING`.
 
@@ -233,7 +235,7 @@ cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>]
 cblang classpath
 ```
 
-All Phase 1 and Phase 2 flags and defaults (`fixed` format, unnamed package, `.java` output from `build`) remain unchanged. `cblang build --compile` emits `.class` files into `-o <output-dir>` (and `--jar <out.jar>` packages a `.jar` alongside `--copy-runtime` when bundling `cblang-runtime.jar` for deployment).
+All Phase 1 and Phase 2 flags and defaults (`fixed` format, unnamed package, `.java` output from `build`) remain unchanged. `cblang build --compile` emits `.class` files into `-o <output-dir>`, and `--jar <out.jar>` packages a `.jar` (embedding any loaded `cblang.toml` plus `--profile <name>` default-profile metadata) alongside `--copy-runtime` when bundling `cblang-runtime.jar` for deployment.
 
 ### Milestone Delivery Plan
 

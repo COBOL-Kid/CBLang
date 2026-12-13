@@ -2,6 +2,7 @@ package dev.cblang.compiler;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -13,11 +14,14 @@ import java.util.jar.Manifest;
 import java.util.stream.Stream;
 
 /**
- * Packages compiled classes into a deterministic JAR file with optional {@code Main-Class} and
- * {@code Class-Path} manifest headers.
+ * Packages compiled classes into a deterministic JAR file with optional {@code Main-Class}, {@code
+ * Class-Path}, embedded {@code cblang.toml}, and default profile metadata.
  */
 public final class JarPackager {
   public static final String DEFAULT_RUNTIME_CLASS_PATH = "cblang-runtime.jar";
+  public static final String EMBEDDED_CONFIG_ENTRY = "META-INF/cblang/cblang.toml";
+  public static final String EMBEDDED_DEFAULT_PROFILE_ENTRY = "META-INF/cblang/default-profile";
+  public static final String MANIFEST_DEFAULT_PROFILE_ATTR = "CBLang-Default-Profile";
 
   private JarPackager() {}
 
@@ -28,11 +32,28 @@ public final class JarPackager {
 
   public static void packageJar(Path classesDir, Path jarPath, String mainClass, String classPath)
       throws IOException {
-    packageJar(classesDir, jarPath, mainClass, classPath, null);
+    packageJar(classesDir, jarPath, mainClass, classPath, (Path) null);
   }
 
   public static void packageJar(
       Path classesDir, Path jarPath, String mainClass, String classPath, Path configToml)
+      throws IOException {
+    Objects.requireNonNull(classesDir, "classesDir");
+    Objects.requireNonNull(jarPath, "jarPath");
+    byte[] embeddedConfig =
+        (configToml != null && Files.isRegularFile(configToml))
+            ? Files.readAllBytes(configToml)
+            : null;
+    packageJar(classesDir, jarPath, mainClass, classPath, embeddedConfig, null);
+  }
+
+  public static void packageJar(
+      Path classesDir,
+      Path jarPath,
+      String mainClass,
+      String classPath,
+      byte[] embeddedConfigToml,
+      String defaultProfile)
       throws IOException {
     Objects.requireNonNull(classesDir, "classesDir");
     Objects.requireNonNull(jarPath, "jarPath");
@@ -43,6 +64,11 @@ public final class JarPackager {
       Files.createDirectories(normalizedJar.getParent());
     }
 
+    String normalizedProfile =
+        (embeddedConfigToml != null && defaultProfile != null && !defaultProfile.isBlank())
+            ? defaultProfile.trim()
+            : null;
+
     Manifest manifest = new Manifest();
     Attributes attrs = manifest.getMainAttributes();
     attrs.put(Attributes.Name.MANIFEST_VERSION, "1.0");
@@ -52,6 +78,11 @@ public final class JarPackager {
     if (classPath != null && !classPath.isBlank()) {
       attrs.put(Attributes.Name.CLASS_PATH, classPath);
     }
+    if (normalizedProfile != null
+        && normalizedProfile.indexOf('\r') < 0
+        && normalizedProfile.indexOf('\n') < 0) {
+      attrs.putValue(MANIFEST_DEFAULT_PROFILE_ATTR, normalizedProfile);
+    }
 
     List<Path> files;
     try (Stream<Path> walk = Files.walk(normalizedClasses)) {
@@ -59,21 +90,32 @@ public final class JarPackager {
     }
 
     boolean wroteConfig = false;
+    boolean wroteDefaultProfile = false;
     try (OutputStream fileOut = Files.newOutputStream(normalizedJar);
         JarOutputStream jarOut = new JarOutputStream(fileOut, manifest)) {
       for (Path file : files) {
         String entryName = normalizedClasses.relativize(file).toString().replace('\\', '/');
-        if (entryName.equals("META-INF/cblang/cblang.toml")) {
+        if (entryName.equalsIgnoreCase("META-INF/MANIFEST.MF")) {
+          continue;
+        }
+        if (entryName.equals(EMBEDDED_CONFIG_ENTRY)) {
           wroteConfig = true;
+        } else if (entryName.equals(EMBEDDED_DEFAULT_PROFILE_ENTRY)) {
+          wroteDefaultProfile = true;
         }
         JarEntry entry = new JarEntry(entryName);
         jarOut.putNextEntry(entry);
         Files.copy(file, jarOut);
         jarOut.closeEntry();
       }
-      if (configToml != null && !wroteConfig && Files.isRegularFile(configToml)) {
-        jarOut.putNextEntry(new JarEntry("META-INF/cblang/cblang.toml"));
-        Files.copy(configToml, jarOut);
+      if (embeddedConfigToml != null && !wroteConfig) {
+        jarOut.putNextEntry(new JarEntry(EMBEDDED_CONFIG_ENTRY));
+        jarOut.write(embeddedConfigToml);
+        jarOut.closeEntry();
+      }
+      if (normalizedProfile != null && !wroteDefaultProfile) {
+        jarOut.putNextEntry(new JarEntry(EMBEDDED_DEFAULT_PROFILE_ENTRY));
+        jarOut.write(normalizedProfile.getBytes(StandardCharsets.UTF_8));
         jarOut.closeEntry();
       }
     }
