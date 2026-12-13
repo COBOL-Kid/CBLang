@@ -175,4 +175,46 @@ class Phase2Milestone1E2eTest {
             ">>SOURCE FORMAT FREE\nIDENTIFICATION DIVISION.\nPROGRAM-ID. BAD.\nPROCEDURE DIVISION.\nDISPLAY \"A\" & 123.\nSTOP RUN.\n");
     assertSourceErrorOnBuildAndRun(badConcat, workDir);
   }
+
+  @Test
+  @Tag("phase3")
+  void singleLineFreeFormatIdCommentParagraphDoesNotSwallowProcedure(@TempDir Path tmp)
+      throws Exception {
+    String source =
+        "IDENTIFICATION DIVISION. PROGRAM-ID. SINGLE-FREE. AUTHOR. Alice ' $ 2026- ==."
+            + " PROCEDURE DIVISION. DISPLAY \"FREE-SINGLE-OK\". STOP RUN.\n";
+    Path cbl = writeCobol(tmp, "single_free.cbl", source);
+    Path workDir = Files.createDirectories(tmp.resolve("work"));
+    Path outDir = tmp.resolve("out");
+
+    ProcessResult runRes = runRawCli(workDir, "run", "--free", cbl.toString());
+    assertEquals(0, runRes.exitCode(), () -> "stderr: " + runRes.stderr());
+    assertEquals("", runRes.normalizedStderr());
+    assertEquals("FREE-SINGLE-OK\n", runRes.normalizedStdout());
+
+    ProcessResult buildRes =
+        runRawCli(workDir, "build", "--free", cbl.toString(), "-o", outDir.toString());
+    assertEquals(0, buildRes.exitCode(), () -> "stderr: " + buildRes.stderr());
+    assertEquals("", buildRes.normalizedStderr());
+
+    Path javaFile = outDir.resolve("SingleFree.java");
+    assertTrue(Files.isRegularFile(javaFile));
+    String javaSource = Files.readString(javaFile, StandardCharsets.UTF_8);
+    assertStandaloneJavaContract(javaSource, "SingleFree", true);
+
+    ProcessResult javacRes = javacStandalone(javaFile, outDir);
+    assertEquals(0, javacRes.exitCode(), () -> "javac stderr: " + javacRes.stderr());
+    ProcessResult javaRes = javaStandalone("SingleFree", outDir);
+    assertEquals(0, javaRes.exitCode(), () -> "java stderr: " + javaRes.stderr());
+    assertEquals("FREE-SINGLE-OK\n", javaRes.normalizedStdout());
+
+    String secSingleSource =
+        "IDENTIFICATION DIVISION. PROGRAM-ID. SECURITY. AUTHOR. Alice ' $ 2026- ==."
+            + " PROCEDURE DIVISION. DISPLAY \"SEC-SINGLE-OK\". STOP RUN.\n";
+    Path secSingleCbl = writeCobol(tmp, "single_free_sec.cbl", secSingleSource);
+    ProcessResult secRunRes = runRawCli(workDir, "run", "--free", secSingleCbl.toString());
+    assertEquals(0, secRunRes.exitCode(), () -> "stderr: " + secRunRes.stderr());
+    assertEquals("", secRunRes.normalizedStderr());
+    assertEquals("SEC-SINGLE-OK\n", secRunRes.normalizedStdout());
+  }
 }

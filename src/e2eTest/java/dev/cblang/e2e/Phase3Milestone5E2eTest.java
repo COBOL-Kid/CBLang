@@ -4,10 +4,19 @@ import static dev.cblang.e2e.CblangCliHarness.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -514,5 +523,672 @@ class Phase3Milestone5E2eTest {
     assertEquals(0, envRes.exitCode(), () -> "stderr:\n" + envRes.stderr());
     assertEquals("GOT=C001ALICE   |00\n", envRes.normalizedStdout());
     assertTrue(Files.exists(envIdx));
+  }
+
+  @Test
+  void relativeKey64BitOverflowGuardsAndOneArgVaryingRewrite(@TempDir Path tmp) throws Exception {
+    Path relFile = tmp.resolve("rel_ovf.dat");
+    Path varFile = tmp.resolve("seq_var_io.dat");
+    Path cbl =
+        Files.writeString(
+            tmp.resolve("REL_OVF.cbl"),
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. REL-OVF.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT REL-F ASSIGN TO RELDD
+                    ORGANIZATION IS RELATIVE
+                    ACCESS MODE IS DYNAMIC
+                    RELATIVE KEY IS WS-RKEY
+                    FILE STATUS IS WS-ST.
+                SELECT VAR-F ASSIGN TO VARDD
+                    ORGANIZATION IS SEQUENTIAL
+                    FILE STATUS IS WS-VST.
+            DATA DIVISION.
+            FILE SECTION.
+            FD REL-F.
+            01 REL-REC PIC X(10).
+            FD VAR-F
+               RECORD IS VARYING IN SIZE FROM 2 TO 12 CHARACTERS
+               DEPENDING ON WS-VLEN.
+            01 VAR-REC PIC X(12).
+            WORKING-STORAGE SECTION.
+            01 WS-RKEY PIC 9(18) VALUE 0.
+            01 WS-ST   PIC XX    VALUE SPACES.
+            01 WS-VLEN PIC 9(4)  VALUE 0.
+            01 WS-VST  PIC XX    VALUE SPACES.
+            PROCEDURE DIVISION.
+                OPEN OUTPUT REL-F.
+                MOVE 1 TO WS-RKEY.
+                MOVE "SLOT-00001" TO REL-REC.
+                WRITE REL-REC INVALID KEY DISPLAY "BAD-W1" NOT INVALID KEY DISPLAY "W1=" WS-ST END-WRITE.
+                MOVE 999999999999999999 TO WS-RKEY.
+                MOVE "OVERFLOW01" TO REL-REC.
+                WRITE REL-REC INVALID KEY DISPLAY "OVF-W=" WS-ST NOT INVALID KEY DISPLAY "BAD-W=" WS-ST END-WRITE.
+                CLOSE REL-F.
+
+                OPEN I-O REL-F.
+                MOVE 1 TO WS-RKEY.
+                READ REL-F INVALID KEY DISPLAY "BAD-R1=" WS-ST NOT INVALID KEY DISPLAY "R1=" REL-REC "|" WS-ST END-READ.
+                MOVE 999999999999999999 TO WS-RKEY.
+                READ REL-F INVALID KEY DISPLAY "OVF-R=" WS-ST NOT INVALID KEY DISPLAY "BAD-R=" WS-ST END-READ.
+                REWRITE REL-REC INVALID KEY DISPLAY "OVF-RW=" WS-ST NOT INVALID KEY DISPLAY "BAD-RW=" WS-ST END-REWRITE.
+                DELETE REL-F RECORD INVALID KEY DISPLAY "OVF-D=" WS-ST NOT INVALID KEY DISPLAY "BAD-D=" WS-ST END-DELETE.
+                CLOSE REL-F.
+
+                OPEN OUTPUT VAR-F.
+                MOVE 4 TO WS-VLEN.
+                MOVE "ABCD" TO VAR-REC.
+                WRITE VAR-REC.
+                MOVE 6 TO WS-VLEN.
+                MOVE "123456" TO VAR-REC.
+                WRITE VAR-REC.
+                CLOSE VAR-F.
+
+                OPEN I-O VAR-F.
+                READ VAR-F.
+                MOVE "WXYZ" TO VAR-REC.
+                REWRITE VAR-REC.
+                DISPLAY "VAR-IO-RW=" WS-VST.
+                CLOSE VAR-F.
+
+                OPEN INPUT VAR-F.
+                READ VAR-F.
+                DISPLAY "VR1=" WS-VLEN ":" VAR-REC(1:WS-VLEN) "|" WS-VST.
+                READ VAR-F.
+                DISPLAY "VR2=" WS-VLEN ":" VAR-REC(1:WS-VLEN) "|" WS-VST.
+                CLOSE VAR-F.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+
+    ProcessResult cobolRes =
+        runRawCliWithEnv(
+            tmp,
+            Map.of(
+                "DD_RELDD", relFile.toAbsolutePath().toString(),
+                "DD_VARDD", varFile.toAbsolutePath().toString()),
+            "run",
+            cbl.toString());
+    assertEquals(0, cobolRes.exitCode(), cobolRes.stderr());
+    String expected =
+        String.join(
+                "\n",
+                "W1=00",
+                "OVF-W=24",
+                "R1=SLOT-00001|00",
+                "OVF-R=23",
+                "OVF-RW=23",
+                "OVF-D=23",
+                "VAR-IO-RW=00",
+                "VR1=0004:WXYZ|00",
+                "VR2=0006:123456|00")
+            + "\n";
+    assertEquals(expected, cobolRes.normalizedStdout());
+
+    // Out-of-process Java CblFileBackend check exercising 1-arg CblFileHandle.rewrite(byte[]) on
+    // variable-length RELATIVE & INDEXED files against cblang-runtime.jar.
+    Path apiDir = Files.createDirectory(tmp.resolve("rt-rewrite-api"));
+    Path driver = apiDir.resolve("VaryingRewriteApiDriver.java");
+    Files.writeString(
+        driver,
+        """
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import dev.cblang.runtime.io.CblFileBackend;
+        import dev.cblang.runtime.io.CblFileHandle;
+        import dev.cblang.runtime.io.CblFileSpec;
+        import dev.cblang.runtime.io.CblOpenMode;
+        import java.nio.charset.StandardCharsets;
+        import java.nio.file.Path;
+        import java.util.List;
+        import java.util.ServiceLoader;
+
+        public class VaryingRewriteApiDriver {
+          public static void main(String[] args) {
+            CblFileBackend backend =
+                ServiceLoader.load(CblFileBackend.class).stream()
+                    .map(ServiceLoader.Provider::get)
+                    .filter(b -> "local".equals(b.name()))
+                    .findFirst()
+                    .orElseThrow();
+            CblRuntimeContext ctx = CblRuntimeContext.resolveDefault();
+
+            String relTarget = Path.of("api_rel.dat").toAbsolutePath().toString();
+            CblFileSpec relSpec =
+                new CblFileSpec(
+                    CblFileSpec.Organization.RELATIVE,
+                    CblFileSpec.AccessMode.SEQUENTIAL,
+                    false,
+                    10,
+                    2,
+                    10,
+                    null,
+                    List.of());
+            CblFileBackend.OpenResult rOut = backend.open(relSpec, CblOpenMode.OUTPUT, relTarget, ctx);
+            assertStatus("00", rOut.status(), "rel-out");
+            assertStatus(
+                "00",
+                rOut.handle().write("ABCD".getBytes(StandardCharsets.ISO_8859_1), 4, 0, 1),
+                "rel-write");
+            assertStatus("00", rOut.handle().close(), "rel-out-close");
+
+            CblFileBackend.OpenResult rIo = backend.open(relSpec, CblOpenMode.IO, relTarget, ctx);
+            assertStatus("00", rIo.status(), "rel-io");
+            CblFileHandle relIo = rIo.handle();
+            byte[] relBuf = new byte[10];
+            assertStatus("00", relIo.read(relBuf), "rel-io-read");
+            if (relIo.lastReadLength() != 4) {
+              throw new AssertionError("rel initial len=" + relIo.lastReadLength());
+            }
+            System.arraycopy("WXYZ      ".getBytes(StandardCharsets.ISO_8859_1), 0, relBuf, 0, 10);
+            assertStatus("00", relIo.rewrite(relBuf), "rel-1arg-rewrite");
+            assertStatus("00", relIo.close(), "rel-io-close");
+
+            CblFileBackend.OpenResult rIn = backend.open(relSpec, CblOpenMode.INPUT, relTarget, ctx);
+            assertStatus("00", rIn.status(), "rel-in");
+            byte[] relVerify = new byte[10];
+            assertStatus("00", rIn.handle().read(relVerify), "rel-in-read");
+            if (rIn.handle().lastReadLength() != 4
+                || !"WXYZ".equals(new String(relVerify, 0, 4, StandardCharsets.ISO_8859_1))) {
+              throw new AssertionError("rel post-rewrite len=" + rIn.handle().lastReadLength());
+            }
+            assertStatus("00", rIn.handle().close(), "rel-in-close");
+
+            String idxTarget = Path.of("api_idx.idx").toAbsolutePath().toString();
+            CblFileSpec idxSpec =
+                new CblFileSpec(
+                    CblFileSpec.Organization.INDEXED,
+                    CblFileSpec.AccessMode.SEQUENTIAL,
+                    false,
+                    10,
+                    4,
+                    10,
+                    new CblFileSpec.KeySpec("PK", 0, 4, false),
+                    List.of());
+            CblFileBackend.OpenResult iOut = backend.open(idxSpec, CblOpenMode.OUTPUT, idxTarget, ctx);
+            assertStatus("00", iOut.status(), "idx-out");
+            assertStatus(
+                "00",
+                iOut.handle().write("K001AB".getBytes(StandardCharsets.ISO_8859_1), 6, 0, 1),
+                "idx-write");
+            assertStatus("00", iOut.handle().close(), "idx-out-close");
+
+            CblFileBackend.OpenResult iIo = backend.open(idxSpec, CblOpenMode.IO, idxTarget, ctx);
+            assertStatus("00", iIo.status(), "idx-io");
+            CblFileHandle idxIo = iIo.handle();
+            byte[] idxBuf = new byte[10];
+            assertStatus("00", idxIo.read(idxBuf), "idx-io-read");
+            if (idxIo.lastReadLength() != 6) {
+              throw new AssertionError("idx initial len=" + idxIo.lastReadLength());
+            }
+            System.arraycopy("K001XY    ".getBytes(StandardCharsets.ISO_8859_1), 0, idxBuf, 0, 10);
+            assertStatus("00", idxIo.rewrite(idxBuf), "idx-1arg-rewrite");
+            assertStatus("00", idxIo.close(), "idx-io-close");
+
+            CblFileBackend.OpenResult iIn = backend.open(idxSpec, CblOpenMode.INPUT, idxTarget, ctx);
+            assertStatus("00", iIn.status(), "idx-in");
+            byte[] idxVerify = new byte[10];
+            assertStatus("00", iIn.handle().read(idxVerify), "idx-in-read");
+            if (iIn.handle().lastReadLength() != 6
+                || !"K001XY".equals(new String(idxVerify, 0, 6, StandardCharsets.ISO_8859_1))) {
+              throw new AssertionError("idx post-rewrite len=" + iIn.handle().lastReadLength());
+            }
+            assertStatus("00", iIn.handle().close(), "idx-in-close");
+
+            System.out.println("ONE-ARG-REWRITE-OK");
+          }
+
+          private static void assertStatus(String expected, String actual, String label) {
+            if (!expected.equals(actual)) {
+              throw new AssertionError(label + ": expected " + expected + " got " + actual);
+            }
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    ProcessResult jc = javacStandalone(driver, apiDir);
+    assertEquals(0, jc.exitCode(), jc.stderr());
+    ProcessResult jr = javaStandalone("VaryingRewriteApiDriver", apiDir);
+    assertEquals(0, jr.exitCode(), jr.stderr());
+    assertEquals("ONE-ARG-REWRITE-OK\n", jr.normalizedStdout());
+  }
+
+  @Test
+  void indexedReadOnlyOpenIoReturns30AndCorruptV2Returns39(@TempDir Path tmp) throws Exception {
+    Path seedCbl =
+        Files.writeString(
+            tmp.resolve("KSDS_SEED.cbl"),
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. KSDS-SEED.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT IDX-F ASSIGN TO IDXDD
+                    ORGANIZATION IS INDEXED
+                    ACCESS MODE IS DYNAMIC
+                    RECORD KEY IS REC-ID
+                    ALTERNATE RECORD KEY IS REC-CODE
+                    FILE STATUS IS WS-ST.
+            DATA DIVISION.
+            FILE SECTION.
+            FD IDX-F.
+            01 IDX-REC.
+               05 REC-ID   PIC X(4).
+               05 REC-CODE PIC X(4).
+               05 REC-BODY PIC X(4).
+            WORKING-STORAGE SECTION.
+            01 WS-ST PIC XX VALUE SPACES.
+            PROCEDURE DIVISION.
+                OPEN OUTPUT IDX-F.
+                MOVE "1001C001AAAA" TO IDX-REC.
+                WRITE IDX-REC.
+                MOVE "1002C002BBBB" TO IDX-REC.
+                WRITE IDX-REC.
+                CLOSE IDX-F.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+
+    Path seedIdx = tmp.resolve("seed.idx");
+    ProcessResult seedRes =
+        runRawCliWithEnv(
+            tmp,
+            Map.of("DD_IDXDD", seedIdx.toAbsolutePath().toString()),
+            "run",
+            seedCbl.toString());
+    assertEquals(0, seedRes.exitCode(), seedRes.stderr());
+    byte[] seedBytes = Files.readAllBytes(seedIdx);
+    // 42-byte header (magic, ver=2, recLen=12, var=false, min=0, max=0, pk=0..4, altCnt=1,
+    // ak=4..4 uniq) + two 29-byte OP_SNAPSHOT frames = 100 bytes.
+    assertEquals(100, seedBytes.length);
+    byte[] header42 = Arrays.copyOf(seedBytes, 42);
+
+    // Compile reusable checker COBOL program once to test OPEN INPUT and OPEN I-O fast.
+    Path chkCbl =
+        Files.writeString(
+            tmp.resolve("KSDS_CHECK.cbl"),
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. KSDS-CHECK.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT IDX-F ASSIGN TO IDXDD
+                    ORGANIZATION IS INDEXED
+                    ACCESS MODE IS DYNAMIC
+                    RECORD KEY IS REC-ID
+                    ALTERNATE RECORD KEY IS REC-CODE
+                    FILE STATUS IS WS-ST.
+            DATA DIVISION.
+            FILE SECTION.
+            FD IDX-F.
+            01 IDX-REC.
+               05 REC-ID   PIC X(4).
+               05 REC-CODE PIC X(4).
+               05 REC-BODY PIC X(4).
+            WORKING-STORAGE SECTION.
+            01 WS-ST    PIC XX VALUE SPACES.
+            01 WS-IN-ST PIC XX VALUE SPACES.
+            01 WS-IO-ST PIC XX VALUE SPACES.
+            PROCEDURE DIVISION.
+                OPEN INPUT IDX-F.
+                MOVE WS-ST TO WS-IN-ST.
+                IF WS-ST = "00"
+                    CLOSE IDX-F
+                END-IF.
+                OPEN I-O IDX-F.
+                MOVE WS-ST TO WS-IO-ST.
+                IF WS-ST = "00"
+                    CLOSE IDX-F
+                END-IF.
+                DISPLAY WS-IN-ST "|" WS-IO-ST.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+    Path chkOut = Files.createDirectory(tmp.resolve("chk-classes"));
+    ProcessResult buildChk =
+        runRawCli(tmp, "build", chkCbl.toString(), "--compile", "-o", chkOut.toString());
+    assertEquals(0, buildChk.exitCode(), buildChk.stderr());
+
+    // 1. Read-only .idx fails OPEN I-O immediately with status "30" while OPEN INPUT succeeds.
+    Path roIdx = tmp.resolve("ro.idx");
+    Files.write(roIdx, seedBytes);
+    Set<PosixFilePermission> origPerms = Files.getPosixFilePermissions(roIdx);
+    Files.setPosixFilePermissions(roIdx, PosixFilePermissions.fromString("r--r--r--"));
+    try {
+      Assumptions.assumeFalse(Files.isWritable(roIdx));
+      ProcessResult roRes =
+          javaStandaloneWithEnv(
+              "KsdsCheck", chkOut, tmp, Map.of("DD_IDXDD", roIdx.toAbsolutePath().toString()));
+      assertEquals(0, roRes.exitCode(), roRes.stderr());
+      assertEquals("00|30\n", roRes.normalizedStdout());
+    } finally {
+      Files.setPosixFilePermissions(roIdx, origPerms);
+    }
+
+    // 2. Corrupted CBLI v2 variants across OP_SNAPSHOT, OP_INSERT, OP_REWRITE, truncated, bad
+    // opcode must all return "39" on both OPEN INPUT and OPEN I-O.
+    byte opSnap = 1;
+    byte opInsert = 2;
+    byte opRewrite = 3;
+    Map<String, byte[]> corruptVariants = new LinkedHashMap<>();
+
+    corruptVariants.put(
+        "snap_bad_len", buildCbliV2(header42, dos -> writeFrame(dos, opSnap, 1, 1L, "1001C")));
+    corruptVariants.put(
+        "snap_id_zero",
+        buildCbliV2(header42, dos -> writeFrame(dos, opSnap, 0, 1L, "1001C001AAAA")));
+    corruptVariants.put(
+        "snap_id_max",
+        buildCbliV2(
+            header42, dos -> writeFrame(dos, opSnap, Integer.MAX_VALUE, 1L, "1001C001AAAA")));
+    corruptVariants.put(
+        "snap_seq_neg",
+        buildCbliV2(header42, dos -> writeFrame(dos, opSnap, 1, -1L, "1001C001AAAA")));
+    corruptVariants.put(
+        "snap_seq_max",
+        buildCbliV2(header42, dos -> writeFrame(dos, opSnap, 1, Long.MAX_VALUE, "1001C001AAAA")));
+    corruptVariants.put(
+        "snap_dup_id",
+        buildCbliV2(
+            header42,
+            dos -> {
+              writeFrame(dos, opSnap, 1, 1L, "1001C001AAAA");
+              writeFrame(dos, opSnap, 1, 2L, "1002C002BBBB");
+            }));
+    corruptVariants.put(
+        "snap_dup_pk",
+        buildCbliV2(
+            header42,
+            dos -> {
+              writeFrame(dos, opSnap, 1, 1L, "1001C001AAAA");
+              writeFrame(dos, opSnap, 2, 2L, "1001C002BBBB");
+            }));
+    corruptVariants.put(
+        "snap_dup_ak",
+        buildCbliV2(
+            header42,
+            dos -> {
+              writeFrame(dos, opSnap, 1, 1L, "1001C001AAAA");
+              writeFrame(dos, opSnap, 2, 2L, "1002C001BBBB");
+            }));
+
+    corruptVariants.put(
+        "ins_bad_len", buildCbliV2(seedBytes, dos -> writeFrame(dos, opInsert, 3, 3L, "1003C")));
+    corruptVariants.put(
+        "ins_id_neg",
+        buildCbliV2(seedBytes, dos -> writeFrame(dos, opInsert, -1, 3L, "1003C003CCCC")));
+    corruptVariants.put(
+        "ins_id_max",
+        buildCbliV2(
+            seedBytes, dos -> writeFrame(dos, opInsert, Integer.MAX_VALUE, 3L, "1003C003CCCC")));
+    corruptVariants.put(
+        "ins_seq_neg",
+        buildCbliV2(seedBytes, dos -> writeFrame(dos, opInsert, 3, -1L, "1003C003CCCC")));
+    corruptVariants.put(
+        "ins_seq_max",
+        buildCbliV2(
+            seedBytes, dos -> writeFrame(dos, opInsert, 3, Long.MAX_VALUE, "1003C003CCCC")));
+    corruptVariants.put(
+        "ins_dup_id",
+        buildCbliV2(seedBytes, dos -> writeFrame(dos, opInsert, 1, 3L, "1003C003CCCC")));
+    corruptVariants.put(
+        "ins_dup_pk",
+        buildCbliV2(seedBytes, dos -> writeFrame(dos, opInsert, 3, 3L, "1001C003CCCC")));
+    corruptVariants.put(
+        "ins_dup_ak",
+        buildCbliV2(seedBytes, dos -> writeFrame(dos, opInsert, 3, 3L, "1003C001CCCC")));
+
+    corruptVariants.put(
+        "rew_bad_len", buildCbliV2(seedBytes, dos -> writeFrame(dos, opRewrite, 2, 3L, "1002C")));
+    corruptVariants.put(
+        "rew_id_zero",
+        buildCbliV2(seedBytes, dos -> writeFrame(dos, opRewrite, 0, 3L, "1002C009BBBB")));
+    corruptVariants.put(
+        "rew_seq_neg",
+        buildCbliV2(seedBytes, dos -> writeFrame(dos, opRewrite, 2, -1L, "1002C009BBBB")));
+    corruptVariants.put(
+        "rew_seq_max",
+        buildCbliV2(
+            seedBytes, dos -> writeFrame(dos, opRewrite, 2, Long.MAX_VALUE, "1002C009BBBB")));
+    corruptVariants.put(
+        "rew_dup_pk",
+        buildCbliV2(seedBytes, dos -> writeFrame(dos, opRewrite, 2, 3L, "1001C009BBBB")));
+    corruptVariants.put(
+        "rew_dup_ak",
+        buildCbliV2(seedBytes, dos -> writeFrame(dos, opRewrite, 2, 3L, "1002C001BBBB")));
+
+    corruptVariants.put("truncated", Arrays.copyOf(seedBytes, seedBytes.length - 3));
+    corruptVariants.put("bad_opcode", buildCbliV2(seedBytes, dos -> dos.writeByte(0x7F)));
+
+    for (Map.Entry<String, byte[]> variant : corruptVariants.entrySet()) {
+      Path corruptFile = tmp.resolve("corrupt_" + variant.getKey() + ".idx");
+      Files.write(corruptFile, variant.getValue());
+      ProcessResult res =
+          javaStandaloneWithEnv(
+              "KsdsCheck",
+              chkOut,
+              tmp,
+              Map.of("DD_IDXDD", corruptFile.toAbsolutePath().toString()));
+      assertEquals(0, res.exitCode(), () -> variant.getKey() + ": " + res.stderr());
+      assertEquals(
+          "39|39\n",
+          res.normalizedStdout(),
+          () -> "Expected 39|39 for corrupt variant " + variant.getKey());
+    }
+  }
+
+  @Test
+  void writeAndRewriteFromFunctionAndValidOperands(@TempDir Path tmp) throws Exception {
+    Path seqFile = tmp.resolve("from_fn.dat");
+    Path cbl =
+        Files.writeString(
+            tmp.resolve("WRITE_FROM_FN.cbl"),
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. WRITE-FROM-FN.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT IO-F ASSIGN TO IODD
+                    ORGANIZATION IS SEQUENTIAL
+                    FILE STATUS IS WS-ST.
+            DATA DIVISION.
+            FILE SECTION.
+            FD IO-F.
+            01 IO-REC PIC X(8).
+            WORKING-STORAGE SECTION.
+            01 WS-ST   PIC XX    VALUE SPACES.
+            01 WS-IN1  PIC X(8)  VALUE "hello   ".
+            01 WS-IN2  PIC X(8)  VALUE "world   ".
+            01 WS-PAD1 PIC X(8)  VALUE "  hi    ".
+            01 WS-PAD2 PIC X(8)  VALUE "  bye   ".
+            PROCEDURE DIVISION.
+                OPEN OUTPUT IO-F.
+                WRITE IO-REC FROM FUNCTION UPPER-CASE(WS-IN1).
+                WRITE IO-REC FROM FUNCTION TRIM(WS-PAD1).
+                WRITE IO-REC FROM FUNCTION LENGTH("ABCDE").
+                CLOSE IO-F.
+
+                OPEN INPUT IO-F.
+                READ IO-F. DISPLAY "W1[" IO-REC "]".
+                READ IO-F. DISPLAY "W2[" IO-REC "]".
+                READ IO-F. DISPLAY "W3[" IO-REC "]".
+                CLOSE IO-F.
+
+                OPEN I-O IO-F.
+                READ IO-F.
+                REWRITE IO-REC FROM FUNCTION UPPER-CASE(WS-IN2).
+                READ IO-F.
+                REWRITE IO-REC FROM FUNCTION TRIM(WS-PAD2).
+                READ IO-F.
+                REWRITE IO-REC FROM FUNCTION LENGTH("XYZ").
+                CLOSE IO-F.
+
+                OPEN INPUT IO-F.
+                READ IO-F. DISPLAY "1[" IO-REC "]".
+                READ IO-F. DISPLAY "2[" IO-REC "]".
+                READ IO-F. DISPLAY "3[" IO-REC "]".
+                CLOSE IO-F.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+
+    ProcessResult res =
+        runRawCliWithEnv(
+            tmp, Map.of("DD_IODD", seqFile.toAbsolutePath().toString()), "run", cbl.toString());
+    assertEquals(0, res.exitCode(), res.stderr());
+    assertEquals(
+        "W1[HELLO   ]\nW2[hi      ]\nW3[5       ]\n1[WORLD   ]\n2[bye     ]\n3[3       ]\n",
+        res.normalizedStdout());
+  }
+
+  @Test
+  void readIntoGroupMulti01AndVaryingNumericDecode(@TempDir Path tmp) throws Exception {
+    Path grpFile = tmp.resolve("grp.dat");
+    Path grp2File = tmp.resolve("grp2.dat");
+    Path multiFile = tmp.resolve("multi01.dat");
+    Path vnumFile = tmp.resolve("vnum.dat");
+    Path cbl =
+        Files.writeString(
+            tmp.resolve("READ_INTO_FIX.cbl"),
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. READ-INTO-FIX.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT GRP-F ASSIGN TO GRPDD
+                    ORGANIZATION IS SEQUENTIAL
+                    FILE STATUS IS WS-ST.
+                SELECT GRP2-F ASSIGN TO GRP2DD
+                    ORGANIZATION IS SEQUENTIAL
+                    FILE STATUS IS WS-ST.
+                SELECT MULTI-F ASSIGN TO MULTIDD
+                    ORGANIZATION IS SEQUENTIAL
+                    FILE STATUS IS WS-ST.
+                SELECT VNUM-F ASSIGN TO VNUMDD
+                    ORGANIZATION IS SEQUENTIAL
+                    FILE STATUS IS WS-ST.
+            DATA DIVISION.
+            FILE SECTION.
+            FD GRP-F.
+            01 GRP-REC.
+               05 GR-A PIC X(2).
+               05 GR-B PIC X(3).
+            FD GRP2-F.
+            01 GRP2-REC.
+               05 G2-S PIC X(1).
+               05 G2-V PIC X(6).
+            FD MULTI-F.
+            01 M-NUM   PIC 9(5).
+            01 M-ALPHA PIC X(5).
+            FD VNUM-F
+               RECORD IS VARYING IN SIZE FROM 2 TO 6 CHARACTERS
+               DEPENDING ON WS-VLEN.
+            01 VNUM-REC PIC 9(6).
+            WORKING-STORAGE SECTION.
+            01 WS-ST       PIC XX   VALUE SPACES.
+            01 WS-VLEN     PIC 9(4) VALUE 0.
+            01 WS-AE-OUT   PIC XX/XX.
+            01 WS-NE-OUT   PIC $ZZ9.99.
+            01 WS-VNUM-OUT PIC 9(6).
+            PROCEDURE DIVISION.
+                OPEN OUTPUT GRP-F.
+                MOVE "AB123" TO GRP-REC.
+                WRITE GRP-REC.
+                CLOSE GRP-F.
+                OPEN INPUT GRP-F.
+                READ GRP-F INTO WS-AE-OUT.
+                CLOSE GRP-F.
+                DISPLAY "GRP-AE[" WS-AE-OUT "]".
+
+                OPEN OUTPUT GRP2-F.
+                MOVE "$ 12.34" TO GRP2-REC.
+                WRITE GRP2-REC.
+                CLOSE GRP2-F.
+                OPEN INPUT GRP2-F.
+                READ GRP2-F INTO WS-NE-OUT.
+                CLOSE GRP2-F.
+                DISPLAY "GRP-NE[" WS-NE-OUT "]".
+
+                OPEN OUTPUT MULTI-F.
+                MOVE "AB123" TO M-ALPHA.
+                WRITE M-ALPHA.
+                CLOSE MULTI-F.
+                OPEN INPUT MULTI-F.
+                READ MULTI-F INTO WS-AE-OUT.
+                CLOSE MULTI-F.
+                DISPLAY "MUL-AE[" WS-AE-OUT "]".
+
+                OPEN OUTPUT VNUM-F.
+                MOVE "123" TO VNUM-REC(1:3).
+                MOVE 3 TO WS-VLEN.
+                WRITE VNUM-REC.
+                MOVE 123456 TO VNUM-REC.
+                MOVE 6 TO WS-VLEN.
+                WRITE VNUM-REC.
+                CLOSE VNUM-F.
+                OPEN INPUT VNUM-F.
+                READ VNUM-F INTO WS-VNUM-OUT.
+                DISPLAY "VN1[" WS-VNUM-OUT "]".
+                READ VNUM-F INTO WS-VNUM-OUT.
+                DISPLAY "VN2[" WS-VNUM-OUT "]".
+                CLOSE VNUM-F.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+
+    Map<String, String> env =
+        Map.of(
+            "DD_GRPDD", grpFile.toAbsolutePath().toString(),
+            "DD_GRP2DD", grp2File.toAbsolutePath().toString(),
+            "DD_MULTIDD", multiFile.toAbsolutePath().toString(),
+            "DD_VNUMDD", vnumFile.toAbsolutePath().toString());
+    ProcessResult res = runRawCliWithEnv(tmp, env, "run", cbl.toString());
+    assertEquals(0, res.exitCode(), res.stderr());
+    String expected =
+        String.join(
+                "\n",
+                "GRP-AE[AB123]",
+                "GRP-NE[$ 12.34]",
+                "MUL-AE[AB123]",
+                "VN1[000123]",
+                "VN2[123456]")
+            + "\n";
+    assertEquals(expected, res.normalizedStdout());
+  }
+
+  @FunctionalInterface
+  private interface FrameWriter {
+    void write(DataOutputStream dos) throws IOException;
+  }
+
+  private static byte[] buildCbliV2(byte[] prefix, FrameWriter writer) throws IOException {
+    ByteArrayOutputStream baos = new ByteArrayOutputStream(prefix.length + 64);
+    baos.write(prefix);
+    try (DataOutputStream dos = new DataOutputStream(baos)) {
+      writer.write(dos);
+      dos.flush();
+    }
+    return baos.toByteArray();
+  }
+
+  private static void writeFrame(DataOutputStream dos, byte op, int id, long seq, String rec)
+      throws IOException {
+    byte[] bytes = rec.getBytes(StandardCharsets.ISO_8859_1);
+    dos.writeByte(op);
+    dos.writeInt(id);
+    dos.writeLong(seq);
+    dos.writeInt(bytes.length);
+    dos.write(bytes);
   }
 }

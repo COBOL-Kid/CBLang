@@ -226,7 +226,7 @@ final class ExpressionConditionParser {
       if (!p.at(TokenType.RPAREN)
           && !p.at(TokenType.EOF)
           && !p.at(TokenType.PERIOD)
-          && !p.isDivisionStart()) {
+          && !p.isDivisionOrEndProgramStart()) {
         length = parseExpr();
       }
       if (!p.match(TokenType.RPAREN)) {
@@ -253,7 +253,7 @@ final class ExpressionConditionParser {
           break;
         }
         p.advance();
-        if (p.at(TokenType.IDENT)) {
+        if (p.at(TokenType.IDENT) && !p.isIdDivisionStart() && !p.isEndProgramStart()) {
           qualifiers.add(p.advance().lexeme());
         } else {
           p.diagnostics.error(
@@ -280,7 +280,7 @@ final class ExpressionConditionParser {
             while (!p.at(TokenType.RPAREN)
                 && !p.at(TokenType.EOF)
                 && !p.at(TokenType.PERIOD)
-                && !p.isDivisionStart()) {
+                && !p.isDivisionOrEndProgramStart()) {
               if (parseExpr() == null) {
                 break;
               }
@@ -306,7 +306,7 @@ final class ExpressionConditionParser {
             while (!p.at(TokenType.RPAREN)
                 && !p.at(TokenType.EOF)
                 && !p.at(TokenType.PERIOD)
-                && !p.isDivisionStart()) {
+                && !p.isDivisionOrEndProgramStart()) {
               Expr sub = parseExpr();
               if (sub == null) {
                 break;
@@ -368,7 +368,7 @@ final class ExpressionConditionParser {
             while (!p.at(TokenType.RPAREN)
                 && !p.at(TokenType.EOF)
                 && !p.at(TokenType.PERIOD)
-                && !p.isDivisionStart()) {
+                && !p.isDivisionOrEndProgramStart()) {
               if (fnName.equals("TRIM")
                   && !args.isEmpty()
                   && (p.isIdentAt(0, "LEADING") || p.isIdentAt(0, "TRAILING"))) {
@@ -406,7 +406,13 @@ final class ExpressionConditionParser {
   Operand parseOperand() {
     Token tok = p.peek();
     return switch (tok.type()) {
-      case IDENT -> isFunctionCallStart() ? parseFunctionCall() : parseIdentifierRef();
+      case IDENT -> {
+        if (p.isIdDivisionStart() || p.isEndProgramStart()) {
+          p.diagnostics.error(tok.span(), "Expected operand, found " + Parser.describeFound(tok));
+          yield null;
+        }
+        yield isFunctionCallStart() ? parseFunctionCall() : parseIdentifierRef();
+      }
       case NUMBER -> {
         p.advance();
         yield NumericLiteral.of(tok.lexeme(), tok.span());

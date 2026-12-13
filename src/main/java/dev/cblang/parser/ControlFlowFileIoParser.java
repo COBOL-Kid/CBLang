@@ -140,7 +140,7 @@ final class ControlFlowFileIoParser {
 
   Statement parseReadStmt() {
     Token startTok = p.consumeAreaB();
-    if (!p.at(TokenType.IDENT)) {
+    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected file name after 'READ', found " + Parser.describeFound(p.peek()));
@@ -570,7 +570,7 @@ final class ControlFlowFileIoParser {
 
   Statement parseStartStmt() {
     Token startTok = p.consumeAreaB();
-    if (!p.at(TokenType.IDENT)) {
+    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected file name after 'START', found " + Parser.describeFound(p.peek()));
@@ -653,7 +653,7 @@ final class ControlFlowFileIoParser {
 
   Statement parseDeleteStmt() {
     Token startTok = p.consumeAreaB();
-    if (!p.at(TokenType.IDENT)) {
+    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected file name after 'DELETE', found " + Parser.describeFound(p.peek()));
@@ -678,7 +678,7 @@ final class ControlFlowFileIoParser {
   // -------------------------------------------------------------------------
 
   private ProcedureRef parseProcedureRef() {
-    if (!p.isProcedureNameToken(p.peek())) {
+    if (!p.isProcedureNameToken(p.peek()) || p.isDeferredKeywordAtCurrentPos(true, false)) {
       p.diagnostics.error(
           p.peek().span(), "Expected procedure name, found " + Parser.describeFound(p.peek()));
       return null;
@@ -687,7 +687,7 @@ final class ControlFlowFileIoParser {
     String sectionQualifier = null;
     if (p.at(TokenType.OF) || p.at(TokenType.IN)) {
       p.advance();
-      if (p.isProcedureNameToken(p.peek())) {
+      if (p.isProcedureNameToken(p.peek()) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
         sectionQualifier = p.advance().lexeme();
       } else {
         p.diagnostics.error(
@@ -803,7 +803,7 @@ final class ControlFlowFileIoParser {
   }
 
   private PerformStmt.VaryingClause parseVaryingClause(Token clauseStart) {
-    if (!p.at(TokenType.IDENT)) {
+    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected identifier in PERFORM VARYING, found " + Parser.describeFound(p.peek()));
@@ -942,7 +942,7 @@ final class ControlFlowFileIoParser {
       if (p.isIdentAt(0, "ON")) {
         p.advance(); // optional ON
       }
-      if (p.at(TokenType.IDENT)) {
+      if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
         dependingOn = p.exprParser.parseIdentifierRef();
       } else {
         p.diagnostics.error(

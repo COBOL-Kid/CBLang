@@ -377,4 +377,335 @@ class Phase3Milestone4E2eTest {
     assertEquals(
         lines, runToml.stdout().lines().map(String::trim).filter(s -> !s.isEmpty()).toList());
   }
+
+  @Test
+  void nestedInvokeExceptionClausesExecuteCleanly(@TempDir Path tempDir) throws IOException {
+    Path helperJar =
+        buildHelperJar(
+            tempDir,
+            "libs/nested-ex.jar",
+            Map.of(
+                "com/acme/ex/ExApi.java",
+                """
+                package com.acme.ex;
+
+                import java.io.IOException;
+
+                public class ExApi {
+                  public static String mayFail(boolean fail) throws IOException {
+                    if (fail) {
+                      throw new IOException("FAIL-NEST");
+                    }
+                    return "PASS";
+                  }
+                }
+                """));
+
+    Path cbl = tempDir.resolve("NESTED_INVOKE.cbl");
+    Files.writeString(
+        cbl,
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NESTED-INVOKE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS EXAPI IS "com.acme.ex.ExApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OUT  PIC X(10) VALUE SPACES.
+        01 WS-FLAG PIC 9 VALUE 0.
+        PROCEDURE DIVISION.
+            INVOKE EXAPI "mayFail" USING 1 RETURNING WS-OUT
+                ON EXCEPTION
+                    DISPLAY "OUTER-EX"
+                    IF WS-FLAG = 1
+                        DISPLAY "INNER-THEN"
+                NOT ON EXCEPTION
+                    DISPLAY "BAD-NO-EX"
+            END-INVOKE.
+            INVOKE EXAPI "mayFail" USING 0 RETURNING WS-OUT
+                ON EXCEPTION
+                    IF WS-FLAG = 1
+                        DISPLAY "INNER-SKIP"
+                NOT ON EXCEPTION
+                    DISPLAY "NOT-EX:" FUNCTION TRIM(WS-OUT)
+            END-INVOKE.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    CblangCliHarness.ProcessResult res =
+        CblangCliHarness.runRawCli(tempDir, "run", "-cp", helperJar.toString(), cbl.toString());
+    assertEquals(0, res.exitCode(), res.stderr());
+    assertEquals("OUTER-EX\nNOT-EX:PASS\n", res.normalizedStdout());
+  }
+
+  @Test
+  void invokeFloatReturnUsesFloatToDecPrecision(@TempDir Path tempDir) throws IOException {
+    Path helperJar =
+        buildHelperJar(
+            tempDir,
+            "libs/float-api.jar",
+            Map.of(
+                "com/acme/flt/FloatApi.java",
+                """
+                package com.acme.flt;
+
+                public class FloatApi {
+                  public static float primTenth() {
+                    return 0.1f;
+                  }
+
+                  public static Float boxedTenth() {
+                    return Float.valueOf(0.1f);
+                  }
+                }
+                """));
+
+    Path cbl = tempDir.resolve("FLOAT_RET.cbl");
+    Files.writeString(
+        cbl,
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FLOAT-RET.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS FAPI IS "com.acme.flt.FloatApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-D1 PIC 9V9(9) VALUE ZERO.
+        01 WS-D2 PIC 9V9(9) VALUE ZERO.
+        PROCEDURE DIVISION.
+            INVOKE FAPI "primTenth" RETURNING WS-D1.
+            INVOKE FAPI "boxedTenth" RETURNING WS-D2.
+            DISPLAY WS-D1 "|" WS-D2.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    CblangCliHarness.ProcessResult res =
+        CblangCliHarness.runRawCli(tempDir, "run", "-cp", helperJar.toString(), cbl.toString());
+    assertEquals(0, res.exitCode(), res.stderr());
+    assertEquals("0.100000000|0.100000000\n", res.normalizedStdout());
+  }
+
+  @Test
+  void invokeVarargsBridgeAndProgramIdShadowingGuards(@TempDir Path tempDir) throws IOException {
+    Path guardJar =
+        buildHelperJar(
+            tempDir,
+            "libs/guard-lib.jar",
+            Map.of(
+                "com/acme/lib/HiddenArg.java",
+                """
+                package com.acme.lib;
+
+                class HiddenArg {}
+                """,
+                "com/acme/lib/GuardApi.java",
+                """
+                package com.acme.lib;
+
+                public class GuardApi {
+                  public static String varCall(HiddenArg... xs) {
+                    return "BAD";
+                  }
+
+                  public static class Nested {
+                    public static String ok() {
+                      return "NESTED";
+                    }
+                  }
+                }
+                """,
+                "com/acme/lib/PubItem.java",
+                """
+                package com.acme.lib;
+
+                public class PubItem {
+                  public String label() {
+                    return "BRIDGE-OK";
+                  }
+                }
+                """,
+                "com/acme/lib/PrivItem.java",
+                """
+                package com.acme.lib;
+
+                class PrivItem extends PubItem {
+                  @Override
+                  public String label() {
+                    return "BRIDGE-OK";
+                  }
+                }
+                """,
+                "com/acme/lib/BaseMaker.java",
+                """
+                package com.acme.lib;
+
+                public class BaseMaker {
+                  public PubItem make() {
+                    return new PubItem();
+                  }
+                }
+                """,
+                "com/acme/lib/SubMaker.java",
+                """
+                package com.acme.lib;
+
+                public class SubMaker extends BaseMaker {
+                  @Override
+                  public PrivItem make() {
+                    return new PrivItem();
+                  }
+                }
+                """,
+                "Acme/lib/CapHelper.java",
+                """
+                package Acme.lib;
+
+                public class CapHelper {
+                  public static String ping() {
+                    return "CAP";
+                  }
+                }
+                """));
+
+    // 1. Positive accessible public bridge method SubMaker.make() -> PubItem.
+    Path bridgeSrc =
+        Files.writeString(
+            tempDir.resolve("bridge_ok.cbl"),
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BRIDGE-USER.
+            ENVIRONMENT DIVISION.
+            CONFIGURATION SECTION.
+            REPOSITORY.
+                CLASS SUBMAKER IS "com.acme.lib.SubMaker"
+                CLASS PUBITEM IS "com.acme.lib.PubItem".
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-MAKER USAGE OBJECT REFERENCE SUBMAKER.
+            01 WS-PUB   USAGE OBJECT REFERENCE PUBITEM.
+            01 WS-OUT   PIC X(12) VALUE SPACES.
+            PROCEDURE DIVISION.
+                INVOKE SUBMAKER "NEW" RETURNING WS-MAKER.
+                INVOKE WS-MAKER "make" RETURNING WS-PUB.
+                INVOKE WS-PUB "label" RETURNING WS-OUT.
+                DISPLAY FUNCTION TRIM(WS-OUT).
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+    CblangCliHarness.ProcessResult bridgeRes =
+        CblangCliHarness.runRawCli(
+            tempDir, "run", "-cp", guardJar.toString(), bridgeSrc.toString());
+    assertEquals(0, bridgeRes.exitCode(), bridgeRes.stderr());
+    assertEquals("BRIDGE-OK\n", bridgeRes.normalizedStdout());
+
+    // 2. Negative 0-arg INVOKE to inaccessible varargs GuardApi.varCall(HiddenArg...) rejected at
+    // semantic phase.
+    Path varDir = Files.createDirectory(tempDir.resolve("neg-varargs"));
+    Files.createDirectories(varDir.resolve("libs"));
+    Files.copy(guardJar, varDir.resolve("libs/guard-lib.jar"));
+    Files.writeString(
+        varDir.resolve("cblang.toml"),
+        """
+        [compiler]
+        format = "free"
+
+        [libraries]
+        lib-dirs = ["libs"]
+        """,
+        StandardCharsets.UTF_8);
+    Path varSrc =
+        Files.writeString(
+            varDir.resolve("varargs_neg.cbl"),
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. VARARGS-NEG.
+            ENVIRONMENT DIVISION.
+            CONFIGURATION SECTION.
+            REPOSITORY.
+                CLASS GUARD IS "com.acme.lib.GuardApi".
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-OUT PIC X(10).
+            PROCEDURE DIVISION.
+                INVOKE GUARD "varCall" RETURNING WS-OUT.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+    CblangCliHarness.assertSourceErrorOnBuildAndRun(varSrc, varDir);
+
+    // 3. Negative --package com.acme.lib PROGRAM-ID. GUARD-API. FQCN collision rejected
+    // semantically without reaching javac.
+    Path fqcnDir = Files.createDirectory(tempDir.resolve("neg-fqcn"));
+    Path fqcnOut = fqcnDir.resolve("out");
+    Path fqcnSrc =
+        Files.writeString(
+            fqcnDir.resolve("fqcn_coll.cbl"),
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. GUARD-API.
+            ENVIRONMENT DIVISION.
+            CONFIGURATION SECTION.
+            REPOSITORY.
+                CLASS GUARD IS "com.acme.lib.GuardApi".
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+    CblangCliHarness.ProcessResult fqcnBuild =
+        CblangCliHarness.runRawCli(
+            fqcnDir,
+            "build",
+            "--package",
+            "com.acme.lib",
+            "-cp",
+            guardJar.toString(),
+            "-o",
+            fqcnOut.toString(),
+            fqcnSrc.toString());
+    assertNotEquals(0, fqcnBuild.exitCode());
+    CblangCliHarness.assertHasFormattedError(fqcnBuild.stderr());
+    CblangCliHarness.assertNoUnhandledJavaCrash(fqcnBuild.stderr());
+    CblangCliHarness.assertNoJavaFiles(fqcnOut);
+
+    // 4. Negative PROGRAM-ID. ACME. capitalized package-prefix shadowing against
+    // "Acme.lib.CapHelper".
+    Path acmeDir = Files.createDirectory(tempDir.resolve("neg-cap-pkg"));
+    Files.createDirectories(acmeDir.resolve("libs"));
+    Files.copy(guardJar, acmeDir.resolve("libs/guard-lib.jar"));
+    Files.writeString(
+        acmeDir.resolve("cblang.toml"),
+        """
+        [compiler]
+        format = "free"
+
+        [libraries]
+        lib-dirs = ["libs"]
+        """,
+        StandardCharsets.UTF_8);
+    Path acmeSrc =
+        Files.writeString(
+            acmeDir.resolve("cap_shadow.cbl"),
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. ACME.
+            ENVIRONMENT DIVISION.
+            CONFIGURATION SECTION.
+            REPOSITORY.
+                CLASS CAP IS "Acme.lib.CapHelper".
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+    CblangCliHarness.assertSourceErrorOnBuildAndRun(acmeSrc, acmeDir);
+  }
 }

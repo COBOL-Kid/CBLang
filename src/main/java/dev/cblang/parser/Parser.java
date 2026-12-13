@@ -161,7 +161,7 @@ public final class Parser {
         seenEndProgram = true;
         String endId = null;
         SourceSpan endIdSpan = peek().span();
-        if (at(TokenType.IDENT)) {
+        if (at(TokenType.IDENT) && !isDivisionOrEndProgramStart()) {
           Token idTok = advance();
           endId = idTok.lexeme();
           endIdSpan = idTok.span();
@@ -184,20 +184,21 @@ public final class Parser {
         }
         continue;
       }
-      switch (peek().type()) {
-        case IDENTIFICATION -> {
-          if (seenIdentification) {
-            diagnostics.error(peek().span(), "Duplicate IDENTIFICATION DIVISION");
-          } else if (maxDivisionOrder > 1) {
-            diagnostics.error(
-                peek().span(),
-                "IDENTIFICATION DIVISION is out of order (must be the first division)");
-          }
-          seenIdentification = true;
-          maxDivisionOrder = Math.max(maxDivisionOrder, 1);
-          parseDivisionHeader("IDENTIFICATION");
-          parseIdentificationDivisionBody();
+      if (at(TokenType.IDENTIFICATION) || isIdDivisionStart()) {
+        if (seenIdentification) {
+          diagnostics.error(peek().span(), "Duplicate IDENTIFICATION DIVISION");
+        } else if (maxDivisionOrder > 1) {
+          diagnostics.error(
+              peek().span(),
+              "IDENTIFICATION DIVISION is out of order (must be the first division)");
         }
+        seenIdentification = true;
+        maxDivisionOrder = Math.max(maxDivisionOrder, 1);
+        parseDivisionHeader(at(TokenType.IDENTIFICATION) ? "IDENTIFICATION" : "ID");
+        parseIdentificationDivisionBody();
+        continue;
+      }
+      switch (peek().type()) {
         case ENVIRONMENT -> {
           boolean duplicate = seenEnvironment;
           if (duplicate) {
@@ -335,7 +336,7 @@ public final class Parser {
   }
 
   private void parseIdentificationDivisionBody() {
-    while (!at(TokenType.EOF) && !isDivisionStart() && !isEndProgramStart()) {
+    while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart()) {
       if (at(TokenType.PROGRAM_ID)) {
         parseProgramIdClause();
       } else if (isIdMetadataParagraphStart()) {
@@ -350,7 +351,7 @@ public final class Parser {
             peek().span(), "Unexpected " + describeFound(peek()) + " in IDENTIFICATION DIVISION");
         advance();
         while (!at(TokenType.EOF)
-            && !isDivisionStart()
+            && !isDivisionOrEndProgramStart()
             && !at(TokenType.PROGRAM_ID)
             && !isIdMetadataParagraphStart()) {
           if (at(TokenType.PERIOD)) {
@@ -381,7 +382,7 @@ public final class Parser {
     }
 
     boolean parsedName = false;
-    if (at(TokenType.IDENT)) {
+    if (at(TokenType.IDENT) && !isDivisionOrEndProgramStart()) {
       Token nameTok = advance();
       parsedName = true;
       if (!duplicate) {
@@ -395,11 +396,10 @@ public final class Parser {
       if (programIdSpan == null) {
         programIdSpan = progIdTok.span();
       }
-      // Avoid swallowing the next division header when the program name was simply omitted.
-      boolean nextIsDivisionHeader = isDivisionStart() && atOffset(1, TokenType.DIVISION);
+      // Avoid swallowing the next division header or END PROGRAM when the program name was omitted.
       if (!at(TokenType.PERIOD)
           && !at(TokenType.EOF)
-          && !nextIsDivisionHeader
+          && !isDivisionOrEndProgramStart()
           && !at(TokenType.PROGRAM_ID)) {
         advance();
       }
@@ -418,7 +418,7 @@ public final class Parser {
     boolean seenConfig = false;
     boolean seenInputOutput = false;
 
-    while (!at(TokenType.EOF) && !isDivisionStart()) {
+    while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart()) {
       if (at(TokenType.CONFIGURATION)) {
         Token tok = peek();
         checkAreaA(tok);
@@ -472,7 +472,7 @@ public final class Parser {
         do {
           advance();
         } while (!at(TokenType.EOF)
-            && !isDivisionStart()
+            && !isDivisionOrEndProgramStart()
             && !at(TokenType.CONFIGURATION)
             && !at(TokenType.INPUT_OUTPUT));
       }
@@ -491,7 +491,7 @@ public final class Parser {
     }
     boolean hadPeriod = false;
     while (!at(TokenType.EOF)
-        && !isDivisionStart()
+        && !isDivisionOrEndProgramStart()
         && !at(TokenType.CONFIGURATION)
         && !at(TokenType.INPUT_OUTPUT)
         && !at(TokenType.WORKING_STORAGE)
@@ -499,14 +499,14 @@ public final class Parser {
       if (isIdentAt(0, "CLASS")) {
         hadPeriod = false;
         Token classTok = consumeAreaB();
-        if (!at(TokenType.IDENT)) {
+        if (!at(TokenType.IDENT) || isDivisionOrEndProgramStart() || isDataSectionStart()) {
           diagnostics.error(
               peek().span(),
               "Expected class alias identifier after 'CLASS' in REPOSITORY, found "
                   + describeFound(peek()));
           while (!at(TokenType.EOF)
               && !at(TokenType.PERIOD)
-              && !isDivisionStart()
+              && !isDivisionOrEndProgramStart()
               && !at(TokenType.CONFIGURATION)
               && !at(TokenType.INPUT_OUTPUT)
               && !isIdentAt(0, "CLASS")) {
@@ -564,7 +564,7 @@ public final class Parser {
           advance();
         } while (!at(TokenType.EOF)
             && !at(TokenType.PERIOD)
-            && !isDivisionStart()
+            && !isDivisionOrEndProgramStart()
             && !at(TokenType.CONFIGURATION)
             && !at(TokenType.INPUT_OUTPUT)
             && !isIdentAt(0, "CLASS"));
@@ -580,7 +580,7 @@ public final class Parser {
 
   private void parseFileControlEntries(List<FileControlEntry> fileControls) {
     while (!at(TokenType.EOF)
-        && !isDivisionStart()
+        && !isDivisionOrEndProgramStart()
         && !at(TokenType.CONFIGURATION)
         && !at(TokenType.INPUT_OUTPUT)
         && !at(TokenType.WORKING_STORAGE)
@@ -610,7 +610,7 @@ public final class Parser {
       advance();
       optional = true;
     }
-    if (!at(TokenType.IDENT)) {
+    if (!at(TokenType.IDENT) || isDivisionOrEndProgramStart() || isDataSectionStart()) {
       diagnostics.error(
           peek().span(), "Expected file name after 'SELECT', found " + describeFound(peek()));
       recoverSelectEntry();
@@ -638,7 +638,7 @@ public final class Parser {
 
     while (!at(TokenType.EOF)
         && !at(TokenType.PERIOD)
-        && !isDivisionStart()
+        && !isDivisionOrEndProgramStart()
         && !at(TokenType.CONFIGURATION)
         && !at(TokenType.INPUT_OUTPUT)
         && !at(TokenType.WORKING_STORAGE)
@@ -656,7 +656,7 @@ public final class Parser {
           assignTarget = strTok.lexeme();
           assignIsLiteral = true;
           assignSpan = strTok.span();
-        } else if (at(TokenType.IDENT)) {
+        } else if (at(TokenType.IDENT) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
           Token idTok = advance();
           assignTarget = idTok.lexeme();
           assignIsLiteral = false;
@@ -737,7 +737,10 @@ public final class Parser {
         }
         seenRelativeKey = true;
         match(TokenType.IS);
-        if (at(TokenType.IDENT) && !isDivisionStart() && !isDataSectionStart()) {
+        if (at(TokenType.IDENT)
+            && !isDivisionStart()
+            && !isDataSectionStart()
+            && !isEndProgramStart()) {
           relativeKey = exprParser.parseIdentifierRef();
         } else {
           diagnostics.error(
@@ -753,7 +756,10 @@ public final class Parser {
         }
         seenRecordKey = true;
         match(TokenType.IS);
-        if (at(TokenType.IDENT) && !isDivisionStart() && !isDataSectionStart()) {
+        if (at(TokenType.IDENT)
+            && !isDivisionStart()
+            && !isDataSectionStart()
+            && !isEndProgramStart()) {
           recordKey = exprParser.parseIdentifierRef();
         } else {
           diagnostics.error(
@@ -776,7 +782,10 @@ public final class Parser {
           continue;
         }
         match(TokenType.IS);
-        if (!at(TokenType.IDENT) || isDivisionStart() || isDataSectionStart()) {
+        if (!at(TokenType.IDENT)
+            || isDivisionStart()
+            || isDataSectionStart()
+            || isEndProgramStart()) {
           diagnostics.error(
               peek().span(),
               "Expected data item name after 'ALTERNATE RECORD KEY', found "
@@ -807,7 +816,10 @@ public final class Parser {
         }
         seenFileStatus = true;
         match(TokenType.IS);
-        if (at(TokenType.IDENT) && !isDivisionStart() && !isDataSectionStart()) {
+        if (at(TokenType.IDENT)
+            && !isDivisionStart()
+            && !isDataSectionStart()
+            && !isEndProgramStart()) {
           fileStatus = exprParser.parseIdentifierRef();
         } else {
           diagnostics.error(
@@ -866,7 +878,7 @@ public final class Parser {
 
   private void recoverSelectEntry() {
     while (!at(TokenType.EOF)
-        && !isDivisionStart()
+        && !isDivisionOrEndProgramStart()
         && !at(TokenType.CONFIGURATION)
         && !at(TokenType.INPUT_OUTPUT)
         && !at(TokenType.WORKING_STORAGE)
@@ -901,7 +913,7 @@ public final class Parser {
     boolean seenFileSection = false;
     boolean seenWorkingStorage = false;
 
-    while (!at(TokenType.EOF) && !isDivisionStart()) {
+    while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart()) {
       if (at(TokenType.WORKING_STORAGE)) {
         Token wsTok = peek();
         checkAreaA(wsTok);
@@ -912,7 +924,7 @@ public final class Parser {
         }
         seenWorkingStorage = true;
         parseSectionHeaderTail("WORKING-STORAGE");
-        while (!at(TokenType.EOF) && !isDivisionStart() && !isDataSectionStart()) {
+        while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
           int before = pos;
           DataItem item = parseDataItem();
           if (item != null && !duplicate) {
@@ -934,7 +946,7 @@ public final class Parser {
         }
         seenFileSection = true;
         parseSectionHeaderTail("FILE");
-        while (!at(TokenType.EOF) && !isDivisionStart() && !isDataSectionStart()) {
+        while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
           int before = pos;
           if (isIdentAt(0, "FD")) {
             FileDescription fd = parseFileDescription();
@@ -947,7 +959,7 @@ public final class Parser {
             do {
               advance();
             } while (!at(TokenType.EOF)
-                && !isDivisionStart()
+                && !isDivisionOrEndProgramStart()
                 && !isDataSectionStart()
                 && !isIdentAt(0, "FD"));
           }
@@ -995,11 +1007,11 @@ public final class Parser {
     checkAreaA(fdTok);
     advance(); // FD
 
-    if (!at(TokenType.IDENT)) {
+    if (!at(TokenType.IDENT) || isDivisionOrEndProgramStart() || isDataSectionStart()) {
       diagnostics.error(
           peek().span(), "Expected file name after 'FD', found " + describeFound(peek()));
       while (!at(TokenType.EOF)
-          && !isDivisionStart()
+          && !isDivisionOrEndProgramStart()
           && !isDataSectionStart()
           && !isIdentAt(0, "FD")) {
         if (at(TokenType.PERIOD)) {
@@ -1016,7 +1028,7 @@ public final class Parser {
     // Parse optional FD clauses until period.
     while (!at(TokenType.EOF)
         && !at(TokenType.PERIOD)
-        && !isDivisionStart()
+        && !isDivisionOrEndProgramStart()
         && !isDataSectionStart()
         && !isIdentAt(0, "FD")
         && !(at(TokenType.NUMBER) && startsNewLine(pos) && isCobolLevelLexeme(peek().lexeme()))) {
@@ -1043,7 +1055,7 @@ public final class Parser {
           advance();
         }
         match(TokenType.IS);
-        if (at(TokenType.IDENT)) {
+        if (at(TokenType.IDENT) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
           advance();
         } else {
           diagnostics.error(
@@ -1136,7 +1148,10 @@ public final class Parser {
             if (isIdentAt(0, "ON")) {
               advance();
             }
-            if (at(TokenType.IDENT) && !isDivisionStart() && !isDataSectionStart()) {
+            if (at(TokenType.IDENT)
+                && !isDivisionStart()
+                && !isDataSectionStart()
+                && !isEndProgramStart()) {
               dependingOn = exprParser.parseIdentifierRef();
             } else {
               diagnostics.error(
@@ -1167,6 +1182,9 @@ public final class Parser {
           advance();
         }
         while (at(TokenType.IDENT)
+            && !isDivisionStart()
+            && !isDataSectionStart()
+            && !isEndProgramStart()
             && !isIdentAt(0, "LABEL")
             && !isIdentAt(0, "RECORDING")
             && !isIdentAt(0, "BLOCK")
@@ -1197,7 +1215,7 @@ public final class Parser {
     inFileSection = true;
     try {
       while (!at(TokenType.EOF)
-          && !isDivisionStart()
+          && !isDivisionOrEndProgramStart()
           && !isDataSectionStart()
           && !isIdentAt(0, "FD")) {
         int before = pos;
@@ -1237,7 +1255,7 @@ public final class Parser {
   }
 
   private void skipUntilDataSectionOrDivision() {
-    while (!at(TokenType.EOF) && !isDivisionStart() && !isDataSectionStart()) {
+    while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
       advance();
     }
   }
@@ -1287,6 +1305,9 @@ public final class Parser {
       name = null;
       filler = true;
     } else if (at(TokenType.IDENT)
+        && !isDivisionStart()
+        && !isDataSectionStart()
+        && !isEndProgramStart()
         && !(level == 88 && isIdentAt(0, "VALUES"))
         && !isContextualDataClauseStart()) {
       name = advance().lexeme();
@@ -1298,7 +1319,7 @@ public final class Parser {
       name = null;
       filler = true;
     } else {
-      if (at(TokenType.EOF) || isDivisionStart() || isDataSectionStart()) {
+      if (at(TokenType.EOF) || isDivisionStart() || isDataSectionStart() || isEndProgramStart()) {
         diagnostics.error(
             peek().span(), "Expected data item name after level number '" + rawLevel + "'");
       } else if (isKeywordToken(peek().type())) {
@@ -1361,7 +1382,10 @@ public final class Parser {
           diagnostics.error(
               redefKw.span(), "REDEFINES clause must immediately follow the data item name");
         }
-        if (at(TokenType.IDENT) && !isDataSectionStart()) {
+        if (at(TokenType.IDENT)
+            && !isDataSectionStart()
+            && !isDivisionStart()
+            && !isEndProgramStart()) {
           Token targetTok = advance();
           if (!seenRedefines) {
             redefinesTarget = targetTok.lexeme();
@@ -1435,7 +1459,10 @@ public final class Parser {
                 "Expected USAGE type (DISPLAY, COMP, COMP-1, COMP-2, COMP-3, COMP-4, COMP-5, "
                     + "BINARY, PACKED-DECIMAL, INDEX, OBJECT REFERENCE), found "
                     + describeFound(peek()));
-            if (at(TokenType.IDENT) && !isDataSectionStart()) {
+            if (at(TokenType.IDENT)
+                && !isDataSectionStart()
+                && !isDivisionStart()
+                && !isEndProgramStart()) {
               advance();
             }
           }
@@ -1657,7 +1684,10 @@ public final class Parser {
       if (isIdentAt(0, "ON")) {
         advance();
       }
-      if (at(TokenType.IDENT) && !isDataSectionStart()) {
+      if (at(TokenType.IDENT)
+          && !isDataSectionStart()
+          && !isDivisionStart()
+          && !isEndProgramStart()) {
         dependingOn = exprParser.parseIdentifierRef();
       } else {
         diagnostics.error(
@@ -1879,7 +1909,10 @@ public final class Parser {
         diagnostics.error(
             tok.span(),
             "Expected literal or figurative constant in VALUE clause, found " + describeFound(tok));
-        if (at(TokenType.IDENT) && !isDataSectionStart()) {
+        if (at(TokenType.IDENT)
+            && !isDataSectionStart()
+            && !isDivisionStart()
+            && !isEndProgramStart()) {
           advance();
         }
         yield null;
@@ -2327,6 +2360,9 @@ public final class Parser {
     if (!at(TokenType.IDENT)) {
       return false;
     }
+    if (isIdDivisionStart() || isEndProgramStart()) {
+      return true;
+    }
     String upper = peek().lexeme().toUpperCase(Locale.ROOT);
     if (stopOnGoTo && upper.equals("GO") && atOffset(1, TokenType.TO)) {
       return true;
@@ -2365,7 +2401,7 @@ public final class Parser {
   }
 
   boolean isStartStatementStart() {
-    if (!atOffset(1, TokenType.IDENT)) {
+    if (!atOffset(1, TokenType.IDENT) || isIdDivisionStartAt(1) || isEndProgramStartAt(1)) {
       return false;
     }
     String targetUpper = tokens.get(pos + 1).lexeme().toUpperCase(Locale.ROOT);
@@ -2395,7 +2431,7 @@ public final class Parser {
   }
 
   boolean isDeleteStatementStart() {
-    if (!atOffset(1, TokenType.IDENT)) {
+    if (!atOffset(1, TokenType.IDENT) || isIdDivisionStartAt(1) || isEndProgramStartAt(1)) {
       return false;
     }
     String targetUpper = tokens.get(pos + 1).lexeme().toUpperCase(Locale.ROOT);
@@ -2525,8 +2561,12 @@ public final class Parser {
     return startTok;
   }
 
-  private boolean isEndProgramStart() {
-    return isIdentAt(0, "END") && isIdentAt(1, "PROGRAM");
+  boolean isEndProgramStart() {
+    return isEndProgramStartAt(0);
+  }
+
+  private boolean isEndProgramStartAt(int offset) {
+    return isIdentAt(offset, "END") && isIdentAt(offset + 1, "PROGRAM");
   }
 
   boolean isOnAtEndStart() {
@@ -2665,7 +2705,9 @@ public final class Parser {
         if (t.lexeme().equalsIgnoreCase("DELIMITED")) {
           return true;
         }
-        if (t.lexeme().equalsIgnoreCase("STRING")) {
+        if (t.lexeme().equalsIgnoreCase("STRING")
+            || isIdDivisionStartAt(i - pos)
+            || isEndProgramStartAt(i - pos)) {
           return false;
         }
         continue;
@@ -2729,11 +2771,23 @@ public final class Parser {
     return false;
   }
 
+  boolean isIdDivisionStart() {
+    return isIdDivisionStartAt(0);
+  }
+
+  private boolean isIdDivisionStartAt(int offset) {
+    return isIdentAt(offset, "ID") && atOffset(offset + 1, TokenType.DIVISION);
+  }
+
   boolean isDivisionStart() {
     return switch (peek().type()) {
       case IDENTIFICATION, ENVIRONMENT, DATA, PROCEDURE -> atOffset(1, TokenType.DIVISION);
-      default -> false;
+      default -> isIdDivisionStart();
     };
+  }
+
+  boolean isDivisionOrEndProgramStart() {
+    return isDivisionStart() || isEndProgramStart();
   }
 
   boolean isDataSectionStart() {
