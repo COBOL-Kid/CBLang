@@ -335,7 +335,7 @@ public final class CblCodec {
       }
     }
     int signNibble = buf[off + byteLen - 1] & 0x0F;
-    if (signNibble < 0x0A || signNibble > 0x0F) {
+    if (signNibble < 0x0A) {
       return false;
     }
     return signed || (signNibble != 0x0B && signNibble != 0x0D);

@@ -987,17 +987,47 @@ final class ExpressionConditionParser {
         inner = cond == null ? null : new JustCondition(cond);
       } else if (p.at(TokenType.LPAREN)) {
         ExprOrCondition sub = parseParenExprOrCondition();
-        if (sub == null) {
-          inner = null;
-        } else if (sub instanceof JustCondition(Condition subCond)) {
+        if (sub instanceof JustCondition(Condition subCond)) {
           Condition full = parseOrTail(parseAndTail(subCond));
           inner = full == null ? null : new JustCondition(full);
-        } else {
+        } else if (sub != null) {
           Expr fullExpr = parseExprTail(((JustExpr) sub).expr());
-          if (fullExpr == null) {
-            inner = null;
-          } else if (isConditionTailStart()) {
-            Condition cmp = parseConditionTail(fullExpr);
+          if (fullExpr != null) {
+            if (isConditionTailStart()) {
+              Condition cmp = parseConditionTail(fullExpr);
+              Condition full = cmp == null ? null : parseOrTail(parseAndTail(cmp));
+              inner = full == null ? null : new JustCondition(full);
+            } else if (p.at(TokenType.AND) || p.at(TokenType.OR)) {
+              if (p.abbrevContext != null) {
+                p.lastCondHeight = p.lastExprHeight;
+                Condition abbrevCmp =
+                    new ComparisonCondition(
+                        p.abbrevContext.subject(),
+                        p.abbrevContext.op(),
+                        p.abbrevContext.negated(),
+                        fullExpr,
+                        fullExpr.span(),
+                        true,
+                        false);
+                Condition full = parseOrTail(parseAndTail(abbrevCmp));
+                inner = full == null ? null : new JustCondition(full);
+              } else if (fullExpr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
+                p.lastCondHeight = 0;
+                Condition full = parseOrTail(parseAndTail(new ConditionNameCondition(ref, s)));
+                inner = full == null ? null : new JustCondition(full);
+              } else {
+                inner = new JustExpr(fullExpr);
+              }
+            } else {
+              inner = new JustExpr(fullExpr);
+            }
+          }
+        }
+      } else {
+        Expr expr = parseExpr();
+        if (expr != null) {
+          if (isConditionTailStart()) {
+            Condition cmp = parseConditionTail(expr);
             Condition full = cmp == null ? null : parseOrTail(parseAndTail(cmp));
             inner = full == null ? null : new JustCondition(full);
           } else if (p.at(TokenType.AND) || p.at(TokenType.OR)) {
@@ -1008,54 +1038,22 @@ final class ExpressionConditionParser {
                       p.abbrevContext.subject(),
                       p.abbrevContext.op(),
                       p.abbrevContext.negated(),
-                      fullExpr,
-                      fullExpr.span(),
+                      expr,
+                      expr.span(),
                       true,
                       false);
               Condition full = parseOrTail(parseAndTail(abbrevCmp));
               inner = full == null ? null : new JustCondition(full);
-            } else if (fullExpr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
+            } else if (expr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
               p.lastCondHeight = 0;
               Condition full = parseOrTail(parseAndTail(new ConditionNameCondition(ref, s)));
               inner = full == null ? null : new JustCondition(full);
             } else {
-              inner = new JustExpr(fullExpr);
+              inner = new JustExpr(expr);
             }
-          } else {
-            inner = new JustExpr(fullExpr);
-          }
-        }
-      } else {
-        Expr expr = parseExpr();
-        if (expr == null) {
-          inner = null;
-        } else if (isConditionTailStart()) {
-          Condition cmp = parseConditionTail(expr);
-          Condition full = cmp == null ? null : parseOrTail(parseAndTail(cmp));
-          inner = full == null ? null : new JustCondition(full);
-        } else if (p.at(TokenType.AND) || p.at(TokenType.OR)) {
-          if (p.abbrevContext != null) {
-            p.lastCondHeight = p.lastExprHeight;
-            Condition abbrevCmp =
-                new ComparisonCondition(
-                    p.abbrevContext.subject(),
-                    p.abbrevContext.op(),
-                    p.abbrevContext.negated(),
-                    expr,
-                    expr.span(),
-                    true,
-                    false);
-            Condition full = parseOrTail(parseAndTail(abbrevCmp));
-            inner = full == null ? null : new JustCondition(full);
-          } else if (expr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
-            p.lastCondHeight = 0;
-            Condition full = parseOrTail(parseAndTail(new ConditionNameCondition(ref, s)));
-            inner = full == null ? null : new JustCondition(full);
           } else {
             inner = new JustExpr(expr);
           }
-        } else {
-          inner = new JustExpr(expr);
         }
       }
 

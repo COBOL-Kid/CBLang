@@ -287,10 +287,6 @@ public final class ClasspathResolver implements AutoCloseable {
           if (!existingDecl.equals(currentDecl) && existingDecl.isAssignableFrom(currentDecl)) {
             chosen = m;
             chosenVarArgs = m.isVarArgs();
-          } else if (!existingDecl.equals(currentDecl)
-              && currentDecl.isAssignableFrom(existingDecl)) {
-            chosen = existing;
-            chosenVarArgs = existingEntry.varArgs();
           }
         } else {
           // Prefer publicly accessible return types regardless of reflection order so accessible
@@ -1018,7 +1014,7 @@ public final class ClasspathResolver implements AutoCloseable {
         int levelSize = queue.size();
         dist++;
         for (int i = 0; i < levelSize; i++) {
-          Class<?> cur = queue.poll();
+          Class<?> cur = queue.remove();
           for (Class<?> iface : cur.getInterfaces()) {
             if (iface.equals(sup)) {
               return dist;
@@ -1057,7 +1053,7 @@ public final class ClasspathResolver implements AutoCloseable {
       int levelSize = queue.size();
       boolean pushed = false;
       for (int i = 0; i < levelSize; i++) {
-        Class<?> cur = queue.poll();
+        Class<?> cur = queue.remove();
         for (Class<?> superIface : cur.getInterfaces()) {
           if (visited.add(superIface)) {
             queue.add(superIface);

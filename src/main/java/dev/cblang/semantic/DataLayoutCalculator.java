@@ -412,7 +412,7 @@ final class DataLayoutCalculator {
         continue;
       }
       if (child.ast.redefinesTarget() != null) {
-        if (validateRedefinesTarget(child, lastBase, clusterRedefKeys)) {
+        if (validateRedefinesTarget(child, lastBase, clusterRedefKeys) && lastBase != null) {
           if (!lastBase.valid) {
             child.valid = false;
             markInvalidSubtree(child);

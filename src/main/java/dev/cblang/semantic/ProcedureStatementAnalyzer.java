@@ -814,11 +814,9 @@ final class ProcedureStatementAnalyzer {
     }
     if (dstRefMod || srcRefMod) {
       if ((target.isNumeric() || target.isNumericEdited()) && !dstRefMod) {
-        if (srcRefMod) {
-          sem.diagnostics.error(
-              targetSpan,
-              "Cannot MOVE reference-modified item to numeric target '" + target.cobolName() + "'");
-        }
+        sem.diagnostics.error(
+            targetSpan,
+            "Cannot MOVE reference-modified item to numeric target '" + target.cobolName() + "'");
         return;
       }
       if (source instanceof NumericLiteral num
