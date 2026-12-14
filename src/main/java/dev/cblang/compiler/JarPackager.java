@@ -5,6 +5,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.jar.Attributes;
@@ -71,7 +72,13 @@ public final class JarPackager {
 
     List<Path> files;
     try (Stream<Path> walk = Files.walk(normalizedClasses)) {
-      files = walk.filter(Files::isRegularFile).sorted().toList();
+      files =
+          walk.filter(Files::isRegularFile)
+              .filter(p -> !p.toAbsolutePath().normalize().equals(normalizedJar))
+              .sorted(
+                  Comparator.comparing(
+                      p -> normalizedClasses.relativize(p).toString().replace('\\', '/')))
+              .toList();
     }
     boolean hasExistingConfig = false;
     boolean hasExistingDefaultProfile = false;

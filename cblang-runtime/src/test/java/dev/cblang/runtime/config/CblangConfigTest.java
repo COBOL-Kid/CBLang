@@ -505,4 +505,37 @@ class CblangConfigTest {
                     """));
     assertEquals(1, trailingSpaceProfile.line());
   }
+
+  @Test
+  void preservesUriSchemesInResolvePathsAndRejectsInvalidDirectProfileNames() {
+    CblangConfig cfg =
+        CblangConfig.parse(
+            """
+            [runtime.files]
+            FILEURI = "file:/tmp/data.dat"
+            JARURI = "jar:file:/opt/app.jar!/data.dat"
+            RELFILE = "data/in.dat"
+            """);
+    CblangConfig resolved = cfg.resolveRelativePaths(Path.of("/work/base"));
+    assertEquals("file:/tmp/data.dat", resolved.runtime().files().get("FILEURI"));
+    assertEquals("jar:file:/opt/app.jar!/data.dat", resolved.runtime().files().get("JARURI"));
+    assertEquals(
+        Path.of("/work/base/data/in.dat").toAbsolutePath().normalize().toString(),
+        resolved.runtime().files().get("RELFILE"));
+
+    Map<String, CblangConfig.ProfileConfig> badProfiles = new LinkedHashMap<>();
+    badProfiles.put(
+        " qa ",
+        new CblangConfig.ProfileConfig(null, null, null, null, null, Map.of(), null, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new CblangConfig(
+                CblangConfig.ProjectConfig.EMPTY,
+                CblangConfig.CompilerConfig.EMPTY,
+                CblangConfig.CopybooksConfig.EMPTY,
+                CblangConfig.LibrariesConfig.EMPTY,
+                CblangConfig.RuntimeConfig.EMPTY,
+                badProfiles));
+  }
 }

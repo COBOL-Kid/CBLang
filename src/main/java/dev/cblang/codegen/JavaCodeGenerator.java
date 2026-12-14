@@ -52,6 +52,7 @@ import dev.cblang.semantic.ResolvedDataItem;
 import dev.cblang.semantic.ResolvedFile;
 import dev.cblang.semantic.ResolvedIndexName;
 import dev.cblang.semantic.ResolvedRef;
+import dev.cblang.semantic.SemanticAnalyzer;
 import dev.cblang.semantic.SymbolTable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -98,7 +99,35 @@ public final class JavaCodeGenerator {
   public static GeneratedJava generate(AnalyzedProgram program, String packageName) {
     Objects.requireNonNull(program, "program");
     Objects.requireNonNull(packageName, "packageName");
+    validateOverriddenPackage(program, packageName);
     return new Emitter(program, packageName).emit();
+  }
+
+  private static void validateOverriddenPackage(AnalyzedProgram program, String packageName) {
+    if (packageName.equals(program.targetPackage())) {
+      return;
+    }
+    String fqcn =
+        packageName.isEmpty()
+            ? program.javaClassName()
+            : packageName + "." + program.javaClassName();
+    for (ResolvedClass rc : program.resolvedClasses().values()) {
+      if (!packageName.isEmpty() && !rc.binaryName().contains(".")) {
+        throw new IllegalArgumentException(
+            "Cannot reference unnamed-package REPOSITORY class '"
+                + rc.javaSourceTypeName()
+                + "' when generating into package '"
+                + packageName
+                + "'");
+      }
+      String shadowReason =
+          SemanticAnalyzer.describeProgramIdShadowing(
+              rc.javaSourceTypeName(), rc.binaryName(), program.javaClassName(), fqcn);
+      if (shadowReason != null) {
+        throw new IllegalArgumentException(
+            "REPOSITORY class '" + rc.javaSourceTypeName() + "' " + shadowReason);
+      }
+    }
   }
 
   static final class Emitter {
@@ -178,7 +207,6 @@ public final class JavaCodeGenerator {
 
       boolean hasBuffers = !symbols.recordBuffers().isEmpty();
       if (hasBuffers) {
-        line(2, "_cblInitBuffers();");
         emitInitBuffersMethod();
       }
 
@@ -187,7 +215,10 @@ public final class JavaCodeGenerator {
       switch (mode) {
         case FLAT ->
             emitRunTryWrapper(
-                hasInvokes, hasFiles, indent -> emitStatements(program.ast().statements(), indent));
+                false,
+                hasInvokes,
+                hasFiles,
+                indent -> emitStatements(program.ast().statements(), indent));
         case STRUCTURED -> emitStructuredProcedures(hasFiles, hasInvokes);
         case DISPATCHER -> emitDispatcherProcedures(hasFiles, hasInvokes);
       }
@@ -231,6 +262,9 @@ public final class JavaCodeGenerator {
               "        this._cblCtx = context != null ? context : CblRuntimeContext.resolveDefault(")
           .append(className)
           .append(".class);\n");
+      if (hasBuffers) {
+        out.append("        _cblInitBuffers();\n");
+      }
       if (hasFiles) {
         for (ResolvedFile file : files.files()) {
           out.append("        this.")
@@ -287,24 +321,31 @@ public final class JavaCodeGenerator {
       currentBuf = prev;
     }
 
-    private void emitRunTryWrapper(boolean catchStop, boolean hasFiles, IntConsumer emitBody) {
-      if (catchStop) {
+    private void emitRunTryWrapper(
+        boolean catchStop, boolean catchControlFlowSignal, boolean hasFiles, IntConsumer emitBody) {
+      boolean catchAny = catchStop || catchControlFlowSignal;
+      String catchType = null;
+      if (catchControlFlowSignal) {
+        useImport(IMPORT_CBL_CONTROL_FLOW_SIGNAL);
+        catchType = "CblControlFlowSignal";
+      } else if (catchStop) {
         useImport(IMPORT_CBL_STOP_RUN);
+        catchType = "CblStopRun";
       }
-      boolean wrapTry = catchStop || hasFiles;
+      boolean wrapTry = catchAny || hasFiles;
       int baseIndent = wrapTry ? 3 : 2;
       if (wrapTry) {
         line(2, "try {");
       }
       emitBody.accept(baseIndent);
-      if (catchStop && hasFiles) {
-        line(2, "} catch (CblStopRun _stop) {");
+      if (catchAny && hasFiles) {
+        line(2, "} catch (" + catchType + " _stop) {");
         line(3, "return;");
         line(2, "} finally {");
         line(3, "_cblCloseAll();");
         line(2, "}");
-      } else if (catchStop) {
-        line(2, "} catch (CblStopRun _stop) {");
+      } else if (catchAny) {
+        line(2, "} catch (" + catchType + " _stop) {");
         line(3, "return;");
         line(2, "}");
       } else if (hasFiles) {
@@ -327,7 +368,8 @@ public final class JavaCodeGenerator {
       currentBuf = bodyBuf;
 
       emitRunTryWrapper(
-          emittedStopRun || hasInvokes,
+          emittedStopRun,
+          hasInvokes,
           hasFiles,
           indent -> emitStructuredCallRange(0, procedures.units().size() - 1, indent));
     }
@@ -342,7 +384,6 @@ public final class JavaCodeGenerator {
         int secIdx = unit.sectionIndex();
         if (wrapSections && secIdx >= 0) {
           useImport(IMPORT_CBL_EXIT_SECTION);
-          emittedExitSection = true;
           line(indent, "try {");
           while (pc <= endPc && units.get(pc).sectionIndex() == secIdx) {
             line(indent + 1, units.get(pc).javaMethodName() + "();");
@@ -427,6 +468,7 @@ public final class JavaCodeGenerator {
       currentBuf = bodyBuf;
       if (!units.isEmpty()) {
         emitRunTryWrapper(
+            false,
             hasInvokes,
             hasFiles,
             indent -> line(indent, "_cblExec(0, " + (units.size() - 1) + ");"));
@@ -581,7 +623,8 @@ public final class JavaCodeGenerator {
       if (controlFlowExprEmitter.exprContainsFloatingPoint(expr)) {
         return "((long) (" + controlFlowExprEmitter.emitDoubleExpr(expr) + "))";
       }
-      return controlFlowExprEmitter.emitBigDecimalExpr(expr).concat(".longValue()");
+      useImport(IMPORT_CBL_DATA);
+      return "CblData.clampToLong(" + controlFlowExprEmitter.emitBigDecimalExpr(expr) + ")";
     }
 
     String emitReadAsLong(ResolvedDataItem item, String offExpr) {
@@ -589,7 +632,10 @@ public final class JavaCodeGenerator {
       return switch (item.javaType()) {
         case LONG -> read;
         case INT -> "((long) " + read + ")";
-        case BIG_DECIMAL -> read + ".longValue()";
+        case BIG_DECIMAL -> {
+          useImport(IMPORT_CBL_DATA);
+          yield "CblData.clampToLong(" + read + ")";
+        }
         case FLOAT, DOUBLE -> "((long) " + read + ")";
         case STRING, OBJECT_REF ->
             throw new IllegalArgumentException("Expected numeric item: " + item.cobolName());

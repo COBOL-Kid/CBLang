@@ -22,6 +22,7 @@ import dev.cblang.parser.Parser;
 import dev.cblang.runtime.config.CblangConfig;
 import dev.cblang.runtime.config.TomlParseException;
 import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.ResolvedClass;
 import dev.cblang.semantic.SemanticAnalyzer;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -247,16 +248,18 @@ public final class Main {
     }
 
     // Transpile all resolved source files before creating output dirs or writing any files.
+    List<TranspiledUnit> transpiledUnits = new ArrayList<>(sourceFiles.size());
     List<GeneratedJava> generatedUnits = new ArrayList<>(sourceFiles.size());
     Map<Path, String> sourceToClass = new LinkedHashMap<>();
     Map<String, String> seenClassToSource = new LinkedHashMap<>();
     for (String sourceFile : sourceFiles) {
-      GeneratedJava generated =
+      TranspiledUnit unit =
           transpileSource(
               sourceFile, effectiveFormat, copybookResolver, extraClasspath, effectivePackage, err);
-      if (generated == null) {
+      if (unit == null) {
         return EXIT_ERROR;
       }
+      GeneratedJava generated = unit.generated();
       String prevSource = seenClassToSource.putIfAbsent(generated.fqcn(), sourceFile);
       if (prevSource != null) {
         err.println(
@@ -269,8 +272,39 @@ public final class Main {
                 + "'");
         return EXIT_ERROR;
       }
+      transpiledUnits.add(unit);
       generatedUnits.add(generated);
       sourceToClass.put(Path.of(sourceFile).toAbsolutePath().normalize(), generated.fqcn());
+    }
+    if (transpiledUnits.size() > 1) {
+      for (TranspiledUnit unit : transpiledUnits) {
+        for (ResolvedClass rc : unit.analyzed().resolvedClasses().values()) {
+          for (TranspiledUnit other : transpiledUnits) {
+            if (other == unit) {
+              continue;
+            }
+            String reason =
+                SemanticAnalyzer.describeProgramIdShadowing(
+                    rc.javaSourceTypeName(),
+                    rc.binaryName(),
+                    other.generated().className(),
+                    other.generated().fqcn());
+            if (reason != null) {
+              err.println(
+                  "error: "
+                      + unit.sourceFile()
+                      + ": REPOSITORY class '"
+                      + rc.javaSourceTypeName()
+                      + "' "
+                      + reason
+                      + " from '"
+                      + other.sourceFile()
+                      + "'");
+              return EXIT_ERROR;
+            }
+          }
+        }
+      }
     }
 
     if (options.command() == CliOptions.Command.BUILD) {
@@ -444,7 +478,10 @@ public final class Main {
         cliCopybookPaths, configLibraries, configPaths, System::getenv, extraClasspath);
   }
 
-  private static GeneratedJava transpileSource(
+  private record TranspiledUnit(
+      String sourceFile, AnalyzedProgram analyzed, GeneratedJava generated) {}
+
+  private static TranspiledUnit transpileSource(
       String sourceFile,
       SourceFormat format,
       CopybookResolver copybookResolver,
@@ -510,7 +547,8 @@ public final class Main {
       return null;
     }
 
-    return JavaCodeGenerator.generate(analyzed, packageName);
+    return new TranspiledUnit(
+        sourceFile, analyzed, JavaCodeGenerator.generate(analyzed, packageName));
   }
 
   private static int executeBuild(

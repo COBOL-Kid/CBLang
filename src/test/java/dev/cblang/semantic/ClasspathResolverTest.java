@@ -569,4 +569,73 @@ class ClasspathResolverTest {
           ((ClasspathResolver.ResolveResult.NotFound) methodRes).reason().contains("missing"));
     }
   }
+
+  @Test
+  void enforcesClosedGuardStaticHidingInterfaceObjectDistanceAndPhase1Specificity(
+      @TempDir Path tempDir) throws Exception {
+    String helperSrc =
+        """
+        package com.acme.rev;
+        import java.io.Serializable;
+        public class RevApi {
+          public static class Base {
+            public static String hide(String... xs) { return "base"; }
+          }
+          public static class Sub extends Base {
+            public static String hide(String[] xs) { return "sub"; }
+          }
+          public interface IBase {}
+          public interface ISub extends IBase {}
+          public static int ifaceDist(IBase x) { return 1; }
+          public static int ifaceDist(Object x) { return 2; }
+          public static int phase1Amb(Comparable<?> c) { return 1; }
+          public static int phase1Amb(Serializable s) { return 2; }
+          public static int phase1Amb(Object o) { return 3; }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(new GeneratedJava("com.acme.rev", "RevApi", helperSrc), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    ClasspathResolver closedResolver = ClasspathResolver.createLazy(List.of(tempDir));
+    try {
+      Class<?> sub = closedResolver.resolveClass("com.acme.rev.RevApi.Sub").orElseThrow();
+      Class<?> api = closedResolver.resolveClass("com.acme.rev.RevApi").orElseThrow();
+      Class<?> iSub = closedResolver.resolveClass("com.acme.rev.RevApi.ISub").orElseThrow();
+      Class<?> iBase = closedResolver.resolveClass("com.acme.rev.RevApi.IBase").orElseThrow();
+
+      // Static hiding: Sub.hide(String[]) does NOT inherit varargs from Base.hide(String...).
+      ClasspathResolver.ResolveResult hideRes =
+          closedResolver.resolveMethod(
+              sub,
+              "hide",
+              true,
+              List.of(
+                  ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA),
+                  ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA)));
+      assertInstanceOf(ClasspathResolver.ResolveResult.NotFound.class, hideRes);
+
+      // Interface -> Object distance ranks strictly behind superinterfaces.
+      ClasspathResolver.ResolveResult ifaceRes =
+          closedResolver.resolveMethod(
+              api, "ifaceDist", true, List.of(ClasspathResolver.CobolArg.objectRef(iSub)));
+      assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, ifaceRes);
+      assertEquals(
+          iBase,
+          ((ClasspathResolver.ResolveResult.Found) ifaceRes).executable().getParameterTypes()[0]);
+
+      // Phase 1 JLS specificity catches ambiguity against Comparable<?> / Serializable in javac.
+      ClasspathResolver.ResolveResult p1Res =
+          closedResolver.resolveMethod(
+              api,
+              "phase1Amb",
+              true,
+              List.of(ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA)));
+      assertInstanceOf(ClasspathResolver.ResolveResult.Ambiguous.class, p1Res);
+    } finally {
+      closedResolver.close();
+    }
+    assertThrows(
+        IllegalStateException.class, () -> closedResolver.resolveClass("java.lang.String"));
+  }
 }

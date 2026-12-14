@@ -3,6 +3,7 @@ package dev.cblang.semantic;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FileControlEntry;
 import dev.cblang.ast.FileDescription;
+import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.InvokeStmt;
 import dev.cblang.ast.Paragraph;
@@ -19,6 +20,7 @@ import dev.cblang.semantic.DataLayoutCalculator.FdBuildGroup;
 import java.lang.reflect.Modifier;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -54,6 +56,8 @@ public final class SemanticAnalyzer {
 
   final Set<String> invalidFiles;
 
+  final Set<RecordBuffer> invalidFdBuffers = Collections.newSetFromMap(new IdentityHashMap<>());
+
   final Map<String, ResolvedClass> resolvedClasses;
 
   final Map<String, Class<?>> loadedClasses;
@@ -81,6 +85,9 @@ public final class SemanticAnalyzer {
   final Map<SearchStmt, AnalyzedProgram.ResolvedSearch> resolvedSearches = new IdentityHashMap<>();
 
   final Map<InvokeStmt, ResolvedInvoke> resolvedInvokes = new IdentityHashMap<>();
+
+  final Set<FunctionCall> longRangeIntegerCalls =
+      Collections.newSetFromMap(new IdentityHashMap<>());
 
   final Map<String, ProcedureTable.ResolvedSection> sectionsByKey = new HashMap<>();
 
@@ -189,46 +196,59 @@ public final class SemanticAnalyzer {
             continue;
           }
           Class<?> cls = resolved.get();
-          if (!ClasspathResolver.isPubliclyAccessible(cls)) {
+          try {
+            if (!ClasspathResolver.isPubliclyAccessible(cls)) {
+              diagnostics.error(
+                  entry.classNameSpan(),
+                  "Class '"
+                      + entry.className()
+                      + "' in REPOSITORY entry '"
+                      + entry.alias()
+                      + "' is not publicly accessible");
+              invalidRepositoryAliases.add(aliasKey);
+              continue;
+            }
+            if (!effectivePackage.isEmpty() && cls.getPackageName().isEmpty()) {
+              diagnostics.error(
+                  entry.classNameSpan(),
+                  "Cannot reference unnamed-package class '"
+                      + entry.className()
+                      + "' when compiling into package '"
+                      + effectivePackage
+                      + "'");
+              invalidRepositoryAliases.add(aliasKey);
+              continue;
+            }
+            String shadowReason = describeProgramIdShadowing(cls, javaClassName, programFqcn);
+            if (shadowReason != null) {
+              diagnostics.error(
+                  entry.classNameSpan(),
+                  "REPOSITORY class '" + entry.className() + "' " + shadowReason);
+              invalidRepositoryAliases.add(aliasKey);
+              continue;
+            }
+            resolvedClasses.put(
+                aliasKey,
+                new ResolvedClass(
+                    entry.alias(),
+                    cls.getName(),
+                    ClasspathResolver.javaSourceTypeName(cls),
+                    cls.getTypeParameters().length > 0,
+                    cls.isInterface(),
+                    Modifier.isAbstract(cls.getModifiers())));
+            loadedClasses.put(aliasKey, cls);
+          } catch (LinkageError | TypeNotPresentException e) {
             diagnostics.error(
                 entry.classNameSpan(),
-                "Class '"
+                "Cannot inspect class '"
                     + entry.className()
                     + "' in REPOSITORY entry '"
                     + entry.alias()
-                    + "' is not publicly accessible");
+                    + "': missing dependency ("
+                    + e.getMessage()
+                    + ")");
             invalidRepositoryAliases.add(aliasKey);
-            continue;
           }
-          if (!effectivePackage.isEmpty() && cls.getPackageName().isEmpty()) {
-            diagnostics.error(
-                entry.classNameSpan(),
-                "Cannot reference unnamed-package class '"
-                    + entry.className()
-                    + "' when compiling into package '"
-                    + effectivePackage
-                    + "'");
-            invalidRepositoryAliases.add(aliasKey);
-            continue;
-          }
-          String shadowReason = describeProgramIdShadowing(cls, javaClassName, programFqcn);
-          if (shadowReason != null) {
-            diagnostics.error(
-                entry.classNameSpan(),
-                "REPOSITORY class '" + entry.className() + "' " + shadowReason);
-            invalidRepositoryAliases.add(aliasKey);
-            continue;
-          }
-          resolvedClasses.put(
-              aliasKey,
-              new ResolvedClass(
-                  entry.alias(),
-                  cls.getName(),
-                  ClasspathResolver.javaSourceTypeName(cls),
-                  cls.getTypeParameters().length > 0,
-                  cls.isInterface(),
-                  Modifier.isAbstract(cls.getModifiers())));
-          loadedClasses.put(aliasKey, cls);
         }
       }
       Set<String> reservedPackageRoots =
@@ -385,19 +405,25 @@ public final class SemanticAnalyzer {
       // Stage 4: Build procedure table (if paragraphs/sections exist) and analyze statements.
       if (!program.hasProcedures()) {
         analyzer.stmtAnalyzer.analyzeStatements(program.statements());
+        ProcedureTable flatProcedures =
+            analyzer.hasStopRun
+                ? new ProcedureTable(List.of(), List.of(), ControlFlowMode.FLAT, true, false)
+                : ProcedureTable.empty();
         return new AnalyzedProgram(
             program,
             javaClassName,
             symbols,
             analyzer.resolvedRefs,
-            ProcedureTable.empty(),
+            flatProcedures,
             analyzer.resolvedProcedures,
             fileTable,
             analyzer.correspondingPairs,
             analyzer.resolvedSearches,
             resolvedClasses,
             analyzer.resolvedInvokes,
-            analyzer.usesExceptionObject);
+            analyzer.usesExceptionObject,
+            effectivePackage,
+            analyzer.longRangeIntegerCalls);
       }
 
       ProcedureTable procedures = analyzer.buildAndAnalyzeProcedures(program, usedJavaFieldNames);
@@ -413,7 +439,9 @@ public final class SemanticAnalyzer {
           analyzer.resolvedSearches,
           resolvedClasses,
           analyzer.resolvedInvokes,
-          analyzer.usesExceptionObject);
+          analyzer.usesExceptionObject,
+          effectivePackage,
+          analyzer.longRangeIntegerCalls);
     }
   }
 
@@ -730,7 +758,7 @@ public final class SemanticAnalyzer {
     return describeProgramIdShadowing(cls, programSimpleClassName, programFqcn);
   }
 
-  static String describeProgramIdShadowing(
+  public static String describeProgramIdShadowing(
       Class<?> cls, String programSimpleClassName, String programFqcn) {
     if (cls == null) {
       return null;
@@ -742,19 +770,82 @@ public final class SemanticAnalyzer {
     if (base.isPrimitive()) {
       return null;
     }
-    for (Class<?> c = base; c != null; c = c.getEnclosingClass()) {
-      if (programFqcn.equals(c.getCanonicalName())) {
-        return "collides with generated program class '" + programFqcn + "'";
+    Class<?> topLevel = base;
+    try {
+      for (Class<?> c = base; c != null; c = c.getEnclosingClass()) {
+        topLevel = c;
+        if (programFqcn.equals(c.getCanonicalName())) {
+          return "collides with generated program class '" + programFqcn + "'";
+        }
       }
+    } catch (LinkageError | TypeNotPresentException e) {
+      return "cannot be inspected due to missing dependency (" + e.getMessage() + ")";
     }
     String clsPkg = base.getPackageName();
+    return describePackageOrTopNameShadowing(
+        clsPkg, topLevel.getSimpleName(), programSimpleClassName);
+  }
+
+  public static String describeProgramIdShadowing(
+      String candidateCanonicalName,
+      String candidateBinaryName,
+      String programSimpleClassName,
+      String programFqcn) {
+    if (candidateCanonicalName == null || candidateCanonicalName.isEmpty()) {
+      return null;
+    }
+    if (programFqcn.equals(candidateCanonicalName)) {
+      return "collides with generated program class '" + programFqcn + "'";
+    }
+    // Check enclosing class prefixes for nested types (e.g. pkg.Outer.Inner vs pkg.Outer).
+    if (candidateBinaryName != null && candidateBinaryName.indexOf('$') >= 0) {
+      String cur = candidateCanonicalName;
+      int dollarCount = 0;
+      for (int i = 0; i < candidateBinaryName.length(); i++) {
+        if (candidateBinaryName.charAt(i) == '$') {
+          dollarCount++;
+        }
+      }
+      for (int k = 0; k < dollarCount; k++) {
+        int lastDot = cur.lastIndexOf('.');
+        if (lastDot <= 0) {
+          break;
+        }
+        cur = cur.substring(0, lastDot);
+        if (programFqcn.equals(cur)) {
+          return "collides with generated program class '" + programFqcn + "'";
+        }
+      }
+    }
+    String binary = candidateBinaryName != null ? candidateBinaryName : candidateCanonicalName;
+    int pkgDot = binary.lastIndexOf('.');
+    String clsPkg = pkgDot >= 0 ? binary.substring(0, pkgDot) : "";
+    String topClassBinary = pkgDot >= 0 ? binary.substring(pkgDot + 1) : binary;
+    int dollar = topClassBinary.indexOf('$');
+    String topSimple = dollar >= 0 ? topClassBinary.substring(0, dollar) : topClassBinary;
+    return describePackageOrTopNameShadowing(clsPkg, topSimple, programSimpleClassName);
+  }
+
+  private static String describePackageOrTopNameShadowing(
+      String clsPkg, String topSimpleName, String programSimpleClassName) {
     int pkgDot = clsPkg.indexOf('.');
     String pkgRoot = pkgDot >= 0 ? clsPkg.substring(0, pkgDot) : clsPkg;
-    if (!pkgRoot.isEmpty() && pkgRoot.equals(programSimpleClassName)) {
-      return "package prefix '"
-          + pkgRoot
-          + "' is shadowed by generated program class '"
-          + programSimpleClassName
+    if (!pkgRoot.isEmpty()) {
+      if (pkgRoot.equals(programSimpleClassName)) {
+        return "package prefix '"
+            + pkgRoot
+            + "' is shadowed by generated program class '"
+            + programSimpleClassName
+            + "'";
+      }
+      if (NamingUtil.isShadowedTypeName(pkgRoot)) {
+        return "package prefix '" + pkgRoot + "' is shadowed by imported type '" + pkgRoot + "'";
+      }
+    } else if (!topSimpleName.isEmpty() && NamingUtil.isShadowedTypeName(topSimpleName)) {
+      return "unnamed-package type '"
+          + topSimpleName
+          + "' is shadowed by imported type '"
+          + topSimpleName
           + "'";
     }
     return null;
@@ -772,6 +863,11 @@ public final class SemanticAnalyzer {
   }
 
   static boolean areObjectRefTypesComparable(Class<?> left, Class<?> right) {
+    return areObjectRefTypesComparable(left, right, new HashSet<>());
+  }
+
+  private static boolean areObjectRefTypesComparable(
+      Class<?> left, Class<?> right, Set<String> visited) {
     if (left == null || right == null) {
       return true;
     }
@@ -779,10 +875,41 @@ public final class SemanticAnalyzer {
       return true;
     }
     if (left.isArray() && right.isArray()) {
-      return areObjectRefTypesComparable(left.getComponentType(), right.getComponentType());
+      return areObjectRefTypesComparable(
+          left.getComponentType(), right.getComponentType(), visited);
     }
     if (left.isArray() || right.isArray()) {
       return false;
+    }
+    String pairKey = left.getName() + "<>" + right.getName();
+    if (!visited.add(pairKey)) {
+      return false;
+    }
+    try {
+      if (left.isSealed()) {
+        Class<?>[] permitted = left.getPermittedSubclasses();
+        if (permitted != null) {
+          for (Class<?> sub : permitted) {
+            if (areObjectRefTypesComparable(sub, right, visited)) {
+              return true;
+            }
+          }
+          return false;
+        }
+      }
+      if (right.isSealed()) {
+        Class<?>[] permitted = right.getPermittedSubclasses();
+        if (permitted != null) {
+          for (Class<?> sub : permitted) {
+            if (areObjectRefTypesComparable(left, sub, visited)) {
+              return true;
+            }
+          }
+          return false;
+        }
+      }
+    } catch (LinkageError | TypeNotPresentException e) {
+      // Fall back to non-sealed comparability if a permitted subtype is absent from classpath.
     }
     if (left.isInterface() && right.isInterface()) {
       return true;

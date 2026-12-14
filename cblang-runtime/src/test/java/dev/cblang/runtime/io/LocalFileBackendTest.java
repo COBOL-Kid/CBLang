@@ -1854,4 +1854,109 @@ class LocalFileBackendTest {
       path.toFile().setWritable(true, false);
     }
   }
+
+  @Test
+  void phase3ReviewIoRegressionsLineSeqPageSeqPartialRelCorruptAndIndexedLock() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+
+    // 1. LINE SEQUENTIAL: reads \f-delimited page records and enforces record length bounds ("44").
+    Path lsFile = tempDir.resolve("page-delim.txt");
+    Files.writeString(lsFile, "PAGE1\fPAGE2\n\fPAGE3\n", StandardCharsets.ISO_8859_1);
+    CblFileSpec lsSpec = CblFileSpec.lineSequential(6);
+    byte[] lsBuf = new byte[6];
+    CblFile ls = new CblFile(ctx, lsSpec, lsBuf);
+    assertEquals("00", ls.open(CblOpenMode.INPUT, lsFile.toString(), false));
+    assertEquals("00", ls.read());
+    assertEquals("PAGE1 ", CblCodec.getAlpha(lsBuf, 0, 6));
+    assertEquals("00", ls.read());
+    assertEquals("PAGE2 ", CblCodec.getAlpha(lsBuf, 0, 6));
+    assertEquals("00", ls.read());
+    assertEquals("PAGE3 ", CblCodec.getAlpha(lsBuf, 0, 6));
+    assertEquals("10", ls.read());
+    assertEquals("00", ls.close());
+
+    Path lsOut = tempDir.resolve("ls-bounds.txt");
+    CblFile lsWriter = new CblFile(ctx, lsSpec, lsBuf);
+    assertEquals("00", lsWriter.open(CblOpenMode.OUTPUT, lsOut.toString(), false));
+    assertEquals("44", lsWriter.write(7));
+    assertEquals("44", lsWriter.write(-1));
+    assertEquals("00", lsWriter.close());
+
+    // 2. SEQUENTIAL fixed-length truncated trailing partial record returns "04" then EOF "10".
+    Path seqPartial = tempDir.resolve("partial.seq");
+    Files.writeString(seqPartial, "123456AB", StandardCharsets.ISO_8859_1);
+    byte[] seqBuf = new byte[6];
+    CblFile seq = new CblFile(ctx, CblFileSpec.sequential(6), seqBuf);
+    assertEquals("00", seq.open(CblOpenMode.INPUT, seqPartial.toString(), false));
+    assertEquals("00", seq.read());
+    assertEquals("123456", CblCodec.getAlpha(seqBuf, 0, 6));
+    assertEquals("04", seq.read());
+    assertEquals("AB    ", CblCodec.getAlpha(seqBuf, 0, 6));
+    assertEquals("10", seq.read());
+    assertEquals("00", seq.close());
+
+    // 3. RELATIVE corrupt slot actualLen > slotLen returns "39".
+    Path relCorrupt = tempDir.resolve("corrupt-slot.rel");
+    CblFileSpec relSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            4,
+            0,
+            0,
+            null,
+            List.of());
+    byte[] relBuf = new byte[4];
+    CblFile relWriter = new CblFile(ctx, relSpec, relBuf);
+    assertEquals("00", relWriter.open(CblOpenMode.OUTPUT, relCorrupt.toString(), false));
+    CblCodec.putAlpha(relBuf, 0, 4, "ABCD");
+    assertEquals("00", relWriter.writeRelative(4, 1L));
+    assertEquals("00", relWriter.close());
+    byte[] rawRel = Files.readAllBytes(relCorrupt);
+    // Corrupt slot 1 actualLen (bytes 17..20 after 16-byte header + 1-byte occupied flag) to 99.
+    rawRel[17] = 0;
+    rawRel[18] = 0;
+    rawRel[19] = 0;
+    rawRel[20] = 99;
+    Files.write(relCorrupt, rawRel);
+    CblFile relReader = new CblFile(ctx, relSpec, relBuf);
+    assertEquals("00", relReader.open(CblOpenMode.INPUT, relCorrupt.toString(), false));
+    assertEquals("39", relReader.readRelative(1L));
+    assertEquals("00", relReader.close());
+
+    // 4. INDEXED concurrent writer lock returns "30", and alt-changing OP_REWRITE with seq==0 is
+    //    rejected as "39".
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec.KeySpec alt = new CblFileSpec.KeySpec("GRP", 4, 2, true);
+    CblFileSpec idxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            8,
+            0,
+            0,
+            pk,
+            List.of(alt));
+    Path idxLocked = tempDir.resolve("locked.idx");
+    byte[] idxBuf1 = new byte[8];
+    byte[] idxBuf2 = new byte[8];
+    CblFile w1 = new CblFile(ctx, idxSpec, idxBuf1);
+    CblFile w2 = new CblFile(ctx, idxSpec, idxBuf2);
+    assertEquals("00", w1.open(CblOpenMode.OUTPUT, idxLocked.toString(), false));
+    assertEquals("30", w2.open(CblOpenMode.IO, idxLocked.toString(), false));
+    assertEquals("00", w1.close());
+    assertEquals("00", w2.open(CblOpenMode.IO, idxLocked.toString(), false));
+    assertEquals("00", w2.close());
+
+    assertCorruptV2(
+        idxSpec,
+        "alt-rewrite-zero-seq.idx",
+        out -> {
+          writeSnapshotFrame(
+              out, 1, new long[] {1L}, "0001AA  ".getBytes(StandardCharsets.ISO_8859_1));
+          writeRewriteFrame(out, 1, 0L, "0001BB  ".getBytes(StandardCharsets.ISO_8859_1));
+        });
+  }
 }

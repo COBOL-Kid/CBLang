@@ -194,118 +194,139 @@ final class FileInteropAnalyzer {
                 java.lang.reflect.Executable exec,
                 boolean usedVarArgs,
                 int fixedParamCount) -> {
-          Class<?>[] paramTypes = exec.getParameterTypes();
-          List<ResolvedInvoke.ResolvedInvokeArg> resolvedArgs =
-              new ArrayList<>(stmt.arguments().size());
-          boolean usesRawTypes = ownerClass.getTypeParameters().length > 0;
-          for (int i = 0; i < stmt.arguments().size(); i++) {
-            InvokeStmt.UsingArg uArg = stmt.arguments().get(i);
-            ClasspathResolver.CobolArg cArg = cobolArgs.get(i);
-            ResolvedDataItem argItem = argDataItems.get(i);
-            Class<?> paramType =
-                usedVarArgs && i >= fixedParamCount
-                    ? paramTypes[fixedParamCount].getComponentType()
-                    : paramTypes[i];
-            if (cArg.kind() == ClasspathResolver.CobolArgKind.NULL_LITERAL) {
-              String argShadowReason = sem.describeProgramIdShadowing(paramType);
-              if (argShadowReason != null) {
-                sem.diagnostics.error(
-                    uArg.operand().span(),
-                    "Parameter type '"
-                        + ClasspathResolver.javaSourceTypeName(paramType)
-                        + "' for NULL argument of '"
-                        + stmt.methodName()
-                        + "' "
-                        + argShadowReason);
+          try {
+            Class<?>[] paramTypes = exec.getParameterTypes();
+            List<ResolvedInvoke.ResolvedInvokeArg> resolvedArgs =
+                new ArrayList<>(stmt.arguments().size());
+            boolean usesRawTypes = ownerClass.getTypeParameters().length > 0;
+            String varArgComponentJavaTypeName = null;
+            if (usedVarArgs) {
+              Class<?> varArgComp = paramTypes[fixedParamCount].getComponentType();
+              varArgComponentJavaTypeName = ClasspathResolver.javaSourceTypeName(varArgComp);
+              if (varArgComp.getTypeParameters().length > 0) {
+                usesRawTypes = true;
               }
             }
-            if (paramType.getTypeParameters().length > 0) {
+            for (int i = 0; i < stmt.arguments().size(); i++) {
+              InvokeStmt.UsingArg uArg = stmt.arguments().get(i);
+              ClasspathResolver.CobolArg cArg = cobolArgs.get(i);
+              ResolvedDataItem argItem = argDataItems.get(i);
+              Class<?> paramType =
+                  usedVarArgs && i >= fixedParamCount
+                      ? paramTypes[fixedParamCount].getComponentType()
+                      : paramTypes[i];
+              if (cArg.kind() == ClasspathResolver.CobolArgKind.NULL_LITERAL) {
+                String argShadowReason = sem.describeProgramIdShadowing(paramType);
+                if (argShadowReason != null) {
+                  sem.diagnostics.error(
+                      uArg.operand().span(),
+                      "Parameter type '"
+                          + ClasspathResolver.javaSourceTypeName(paramType)
+                          + "' for NULL argument of '"
+                          + stmt.methodName()
+                          + "' "
+                          + argShadowReason);
+                }
+              }
+              if (paramType.getTypeParameters().length > 0) {
+                usesRawTypes = true;
+              }
+              ResolvedInvoke.MarshalKind mk = marshalKindForArg(cArg, paramType);
+              boolean copyBack =
+                  uArg.mode() == InvokeStmt.PassingMode.BY_REFERENCE
+                      && paramType == byte[].class
+                      && argItem != null
+                      && (argItem.isGroup() || argItem.isString());
+              resolvedArgs.add(
+                  new ResolvedInvoke.ResolvedInvokeArg(
+                      uArg, ClasspathResolver.javaSourceTypeName(paramType), mk, copyBack));
+            }
+
+            Class<?> returnType =
+                isConstructor ? ownerClass : ((java.lang.reflect.Method) exec).getReturnType();
+            if (returnType.getTypeParameters().length > 0) {
               usesRawTypes = true;
             }
-            ResolvedInvoke.MarshalKind mk = marshalKindForArg(cArg, paramType);
-            boolean copyBack =
-                uArg.mode() == InvokeStmt.PassingMode.BY_REFERENCE
-                    && paramType == byte[].class
-                    && argItem != null
-                    && (argItem.isGroup() || argItem.isString());
-            resolvedArgs.add(
-                new ResolvedInvoke.ResolvedInvokeArg(
-                    uArg, ClasspathResolver.javaSourceTypeName(paramType), mk, copyBack));
-          }
-
-          Class<?> returnType =
-              isConstructor ? ownerClass : ((java.lang.reflect.Method) exec).getReturnType();
-          if (returnType.getTypeParameters().length > 0) {
-            usesRawTypes = true;
-          }
-          ResolvedInvoke.MarshalKind retMarshal = ResolvedInvoke.MarshalKind.VOID;
-          boolean retBoxed = false;
-          if (stmt.returningTarget() != null && returningValid && returningItem != null) {
-            if (returnType == void.class) {
-              sem.diagnostics.error(
-                  stmt.returningTarget().span(),
-                  "Cannot use RETURNING with void method '" + stmt.methodName() + "'");
-            } else if (!ClasspathResolver.isAccessibleReturnType(returnType)) {
-              sem.diagnostics.error(
-                  stmt.returningTarget().span(),
-                  "Return type '"
-                      + returnType.getTypeName()
-                      + "' of method '"
-                      + stmt.methodName()
-                      + "' is not publicly accessible from COBOL program");
-            } else {
-              String returnShadowReason = sem.describeProgramIdShadowing(returnType);
-              if (returnShadowReason != null) {
+            ResolvedInvoke.MarshalKind retMarshal = ResolvedInvoke.MarshalKind.VOID;
+            boolean retBoxed = false;
+            if (stmt.returningTarget() != null && returningValid && returningItem != null) {
+              if (returnType == void.class) {
+                sem.diagnostics.error(
+                    stmt.returningTarget().span(),
+                    "Cannot use RETURNING with void method '" + stmt.methodName() + "'");
+              } else if (!ClasspathResolver.isAccessibleReturnType(returnType)) {
                 sem.diagnostics.error(
                     stmt.returningTarget().span(),
                     "Return type '"
-                        + ClasspathResolver.javaSourceTypeName(returnType)
+                        + returnType.getTypeName()
                         + "' of method '"
                         + stmt.methodName()
-                        + "' "
-                        + returnShadowReason);
+                        + "' is not publicly accessible from COBOL program");
               } else {
-                retMarshal =
-                    validateAndClassifyReturn(
-                        returnType, returningItem, stmt.returningTarget().span());
-                retBoxed = isBoxedReturnType(returnType);
+                String returnShadowReason = sem.describeProgramIdShadowing(returnType);
+                if (returnShadowReason != null) {
+                  sem.diagnostics.error(
+                      stmt.returningTarget().span(),
+                      "Return type '"
+                          + ClasspathResolver.javaSourceTypeName(returnType)
+                          + "' of method '"
+                          + stmt.methodName()
+                          + "' "
+                          + returnShadowReason);
+                } else {
+                  retMarshal =
+                      validateAndClassifyReturn(
+                          returnType, returningItem, stmt.returningTarget().span());
+                  retBoxed = isBoxedReturnType(returnType);
+                }
               }
             }
-          }
 
-          boolean throwsChecked = false;
-          boolean throwsThrowable = false;
-          for (Class<?> exType : exec.getExceptionTypes()) {
-            if (!RuntimeException.class.isAssignableFrom(exType)
-                && !Error.class.isAssignableFrom(exType)) {
-              throwsChecked = true;
-              if (!Exception.class.isAssignableFrom(exType)) {
-                throwsThrowable = true;
+            boolean throwsChecked = false;
+            boolean throwsThrowable = false;
+            for (Class<?> exType : exec.getExceptionTypes()) {
+              if (!RuntimeException.class.isAssignableFrom(exType)
+                  && !Error.class.isAssignableFrom(exType)) {
+                throwsChecked = true;
+                if (!Exception.class.isAssignableFrom(exType)) {
+                  throwsThrowable = true;
+                }
               }
             }
-          }
 
-          ResolvedInvoke.InvokeKind kind =
-              isConstructor
-                  ? ResolvedInvoke.InvokeKind.CONSTRUCTOR
-                  : (isClassAliasTarget
-                      ? ResolvedInvoke.InvokeKind.STATIC_METHOD
-                      : ResolvedInvoke.InvokeKind.INSTANCE_METHOD);
-          sem.resolvedInvokes.put(
-              stmt,
-              new ResolvedInvoke(
-                  kind,
-                  ClasspathResolver.javaSourceTypeName(ownerClass),
-                  stmt.methodName(),
-                  resolvedArgs,
-                  usedVarArgs,
-                  fixedParamCount,
-                  ClasspathResolver.javaSourceTypeName(returnType),
-                  retMarshal,
-                  retBoxed,
-                  throwsChecked,
-                  throwsThrowable,
-                  usesRawTypes));
+            ResolvedInvoke.InvokeKind kind =
+                isConstructor
+                    ? ResolvedInvoke.InvokeKind.CONSTRUCTOR
+                    : (isClassAliasTarget
+                        ? ResolvedInvoke.InvokeKind.STATIC_METHOD
+                        : ResolvedInvoke.InvokeKind.INSTANCE_METHOD);
+            sem.resolvedInvokes.put(
+                stmt,
+                new ResolvedInvoke(
+                    kind,
+                    ClasspathResolver.javaSourceTypeName(ownerClass),
+                    stmt.methodName(),
+                    resolvedArgs,
+                    usedVarArgs,
+                    fixedParamCount,
+                    ClasspathResolver.javaSourceTypeName(returnType),
+                    retMarshal,
+                    retBoxed,
+                    throwsChecked,
+                    throwsThrowable,
+                    usesRawTypes,
+                    varArgComponentJavaTypeName));
+          } catch (LinkageError | TypeNotPresentException e) {
+            sem.diagnostics.error(
+                stmt.methodNameSpan(),
+                "Cannot inspect signature of '"
+                    + stmt.methodName()
+                    + "' on '"
+                    + ClasspathResolver.javaSourceTypeName(ownerClass)
+                    + "': missing dependency ("
+                    + e.getMessage()
+                    + ")");
+          }
         }
       }
     }
@@ -641,7 +662,11 @@ final class FileInteropAnalyzer {
           && !file.records().getFirst().isGroup()
           && (stmt.intoTarget().hasRefMod() || !target.isGroup())) {
         ResolvedDataItem firstRec = file.records().getFirst();
-        if (firstRec.isNumeric()) {
+        boolean alphaIntoNumeric =
+            firstRec.isAlphanumeric()
+                && !stmt.intoTarget().hasRefMod()
+                && (target.isNumeric() || target.isNumericEdited());
+        if (!alphaIntoNumeric) {
           sem.stmtAnalyzer.validateMoveCompatibility(
               new IdentifierRef(firstRec.cobolName(), stmt.intoTarget().span()),
               firstRec,
@@ -744,7 +769,7 @@ final class FileInteropAnalyzer {
     ResolvedFile file = null;
     if (recItem != null) {
       file = sem.files.fileForRecord(recItem);
-      if (file == null) {
+      if (file == null && !sem.invalidFdBuffers.contains(recItem.recordBuffer())) {
         sem.diagnostics.error(
             stmt.recordName().span(),
             "WRITE target '"
@@ -794,11 +819,13 @@ final class FileInteropAnalyzer {
     if (recItem != null) {
       file = sem.files.fileForRecord(recItem);
       if (file == null) {
-        sem.diagnostics.error(
-            stmt.recordName().span(),
-            "REWRITE target '"
-                + recItem.cobolName()
-                + "' must be a level 01 record defined in an FD (FILE SECTION)");
+        if (!sem.invalidFdBuffers.contains(recItem.recordBuffer())) {
+          sem.diagnostics.error(
+              stmt.recordName().span(),
+              "REWRITE target '"
+                  + recItem.cobolName()
+                  + "' must be a level 01 record defined in an FD (FILE SECTION)");
+        }
       } else if (file.organization() == FileOrganization.LINE_SEQUENTIAL) {
         sem.diagnostics.error(
             stmt.recordName().span(),

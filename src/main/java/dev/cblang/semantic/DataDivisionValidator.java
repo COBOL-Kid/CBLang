@@ -26,6 +26,7 @@ import dev.cblang.semantic.DataLayoutCalculator.FdLayoutResult;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.RecordComponent;
+import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -79,7 +80,23 @@ final class DataDivisionValidator {
       c = c.getComponentType();
     }
     if (c != null && !c.isPrimitive()) {
-      addPackageRoot(roots, c.getPackageName());
+      String pkg = c.getPackageName();
+      if (!pkg.isEmpty()) {
+        addPackageRoot(roots, pkg);
+      } else {
+        Class<?> top = c;
+        try {
+          while (top.getEnclosingClass() != null) {
+            top = top.getEnclosingClass();
+          }
+        } catch (LinkageError | TypeNotPresentException ignored) {
+          // Best-effort enclosing class lookup.
+        }
+        String simple = top.getSimpleName();
+        if (!simple.isEmpty()) {
+          roots.add(simple);
+        }
+      }
     }
   }
 
@@ -199,6 +216,23 @@ final class DataDivisionValidator {
           continue;
         }
         String condKey = NamingUtil.canonicalCobolKey(item.name());
+        if (!lastDataNode.valid) {
+          invalidSymbols.add(condKey);
+          continue;
+        }
+        if (!lastDataNode.ast.filler()
+            && lastDataNode.ast.name() != null
+            && NamingUtil.canonicalCobolKey(lastDataNode.ast.name()).equals(condKey)) {
+          diagnostics.error(
+              item.span(),
+              "Level 88 condition name '"
+                  + item.name()
+                  + "' cannot have the same name as its parent data item '"
+                  + lastDataNode.ast.name()
+                  + "'");
+          invalidSymbols.add(condKey);
+          continue;
+        }
         Set<String> siblingConds = condNameKeys.computeIfAbsent(lastDataNode, k -> new HashSet<>());
         if (!siblingConds.add(condKey)) {
           diagnostics.error(item.span(), "Duplicate condition name '" + item.name() + "'");
@@ -282,7 +316,10 @@ final class DataDivisionValidator {
           String key = NamingUtil.canonicalCobolKey(item.name());
           if (!rootSiblingKeys.add(key)) {
             diagnostics.error(item.span(), "Duplicate data item '" + item.name() + "'");
-            lastDataNode = null;
+            BuildNode placeholder = new BuildNode(item, null);
+            placeholder.valid = false;
+            stack.push(placeholder);
+            lastDataNode = placeholder;
             continue;
           }
         }
@@ -335,11 +372,25 @@ final class DataDivisionValidator {
           continue;
         }
         BuildNode parent = stack.peek();
+        if (!parent.valid) {
+          BuildNode placeholder = new BuildNode(item, parent);
+          placeholder.valid = false;
+          if (!item.filler() && item.name() != null) {
+            invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
+          }
+          stack.push(placeholder);
+          lastDataNode = placeholder;
+          continue;
+        }
         if (!item.filler() && item.name() != null) {
           String key = NamingUtil.canonicalCobolKey(item.name());
           Set<String> siblings = childSiblingKeys.computeIfAbsent(parent, k -> new HashSet<>());
           if (!siblings.add(key)) {
             diagnostics.error(item.span(), "Duplicate data item '" + item.name() + "'");
+            BuildNode placeholder = new BuildNode(item, parent);
+            placeholder.valid = false;
+            stack.push(placeholder);
+            lastDataNode = placeholder;
             continue;
           }
         }
@@ -567,6 +618,12 @@ final class DataDivisionValidator {
             markNodeInvalid(node, invalidSymbols);
             continue;
           }
+          if (effective == Usage.COMP_5 && pic.scalingPositions() != 0) {
+            diagnostics.error(
+                pic.span(), "COMP-5 data item '" + item.displayName() + "' cannot use 'P' scaling");
+            markNodeInvalid(node, invalidSymbols);
+            continue;
+          }
           if (item.justifiedRight()) {
             if (effective != Usage.DISPLAY
                 || (pic.category() != DataCategory.ALPHANUMERIC
@@ -732,6 +789,15 @@ final class DataDivisionValidator {
                   + "' with VALUE clause cannot contain subordinate VALUE, OCCURS, or REDEFINES");
           continue;
         }
+        if (hasSubordinateNonDisplayOrJustified(item)) {
+          diagnostics.error(
+              init.span(),
+              "Group item '"
+                  + item.cobolName()
+                  + "' with VALUE clause cannot contain subordinate non-DISPLAY or JUSTIFIED"
+                  + " items");
+          continue;
+        }
       }
       validateInitialValue(item, init, diagnostics);
     }
@@ -778,6 +844,7 @@ final class DataDivisionValidator {
         if (select.assignTarget().isBlank()) {
           sem.diagnostics.error(select.assignSpan(), "ASSIGN TO path literal must not be blank");
           sem.invalidFiles.add(key);
+          sem.invalidFdBuffers.add(fdLayout.buffer());
           continue;
         }
         assign = new ResolvedAssign.LiteralPath(select.assignTarget());
@@ -791,6 +858,7 @@ final class DataDivisionValidator {
                 select.assignSpan(),
                 "Ambiguous ASSIGN TO data item '" + select.assignTarget() + "'");
             sem.invalidFiles.add(key);
+            sem.invalidFdBuffers.add(fdLayout.buffer());
             continue;
           }
           case SymbolTable.ResolutionResult.Found(ResolvedRef found) -> {
@@ -802,6 +870,7 @@ final class DataDivisionValidator {
                         + item.cobolName()
                         + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
                 sem.invalidFiles.add(key);
+                sem.invalidFdBuffers.add(fdLayout.buffer());
                 continue;
               }
               if (!item.isString()) {
@@ -811,6 +880,7 @@ final class DataDivisionValidator {
                         + item.cobolName()
                         + "' must be an alphanumeric or group item");
                 sem.invalidFiles.add(key);
+                sem.invalidFdBuffers.add(fdLayout.buffer());
                 continue;
               }
               if (!item.dimensions().isEmpty()) {
@@ -818,6 +888,7 @@ final class DataDivisionValidator {
                     select.assignSpan(),
                     "ASSIGN TO data item '" + item.cobolName() + "' cannot be an OCCURS item");
                 sem.invalidFiles.add(key);
+                sem.invalidFdBuffers.add(fdLayout.buffer());
                 continue;
               }
               assign = new ResolvedAssign.DynamicItem(item);
@@ -828,6 +899,7 @@ final class DataDivisionValidator {
                       + select.assignTarget()
                       + "' cannot reference a condition name or index name");
               sem.invalidFiles.add(key);
+              sem.invalidFdBuffers.add(fdLayout.buffer());
               continue;
             }
           }
@@ -952,6 +1024,7 @@ final class DataDivisionValidator {
 
       // RECORD KEY validation.
       ResolvedFile.ResolvedFileKey primaryKey = null;
+      Set<ResolvedDataItem> seenKeyItems = Collections.newSetFromMap(new IdentityHashMap<>());
       Set<String> seenKeyNames = new HashSet<>();
       if (select.recordKey() != null) {
         IdentifierRef recKeyRef = select.recordKey();
@@ -964,6 +1037,7 @@ final class DataDivisionValidator {
               validateIndexedKey(
                   recKeyRef, "RECORD KEY", false, fdLayout.buffer(), select.fileName());
           if (primaryKey != null) {
+            seenKeyItems.add(primaryKey.item());
             seenKeyNames.add(primaryKey.canonicalName());
           }
         }
@@ -992,7 +1066,7 @@ final class DataDivisionValidator {
                 fdLayout.buffer(),
                 select.fileName());
         if (resolvedAlt != null) {
-          if (!seenKeyNames.add(resolvedAlt.canonicalName())) {
+          if (!seenKeyItems.add(resolvedAlt.item())) {
             sem.diagnostics.error(
                 altSpec.span(),
                 "Duplicate key '"
@@ -1001,6 +1075,18 @@ final class DataDivisionValidator {
                     + select.fileName()
                     + "'");
           } else {
+            String keyName = resolvedAlt.canonicalName();
+            if (!seenKeyNames.add(keyName)) {
+              keyName = uniqueQualifiedKeyName(resolvedAlt.item(), seenKeyNames);
+              seenKeyNames.add(keyName);
+              resolvedAlt =
+                  new ResolvedFile.ResolvedFileKey(
+                      resolvedAlt.item(),
+                      keyName,
+                      resolvedAlt.byteOffset(),
+                      resolvedAlt.byteLength(),
+                      resolvedAlt.withDuplicates());
+            }
             alternateKeys.add(resolvedAlt);
           }
         }
@@ -1183,12 +1269,44 @@ final class DataDivisionValidator {
     return false;
   }
 
+  private static String uniqueQualifiedKeyName(ResolvedDataItem item, Set<String> usedNames) {
+    StringBuilder sb = new StringBuilder(NamingUtil.canonicalCobolKey(item.cobolName()));
+    for (ResolvedDataItem p = item.parent(); p != null; p = p.parent()) {
+      if (!p.isFiller() && p.ast().name() != null) {
+        sb.append(" OF ").append(NamingUtil.canonicalCobolKey(p.ast().name()));
+        if (!usedNames.contains(sb.toString())) {
+          return sb.toString();
+        }
+      }
+    }
+    String base = sb.toString();
+    String candidate = base + "@" + item.byteOffset();
+    int suffix = 2;
+    while (usedNames.contains(candidate)) {
+      candidate = base + "@" + item.byteOffset() + "#" + suffix++;
+    }
+    return candidate;
+  }
+
   private static boolean hasSubordinateValueOrOccursOrRedefines(ResolvedDataItem group) {
     for (ResolvedDataItem child : group.children()) {
       if (child.ast().initialValue() != null
           || child.ast().occurs() != null
           || child.isRedefines()
           || hasSubordinateValueOrOccursOrRedefines(child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasSubordinateNonDisplayOrJustified(ResolvedDataItem group) {
+    for (ResolvedDataItem child : group.children()) {
+      if (child.isGroup()) {
+        if (hasSubordinateNonDisplayOrJustified(child)) {
+          return true;
+        }
+      } else if (child.effectiveUsage() != Usage.DISPLAY || child.ast().justifiedRight()) {
         return true;
       }
     }
@@ -1211,9 +1329,11 @@ final class DataDivisionValidator {
         continue;
       }
       for (ConditionValue cv : cond.values()) {
+        int errorsBefore = diagnostics.errors().size();
         validateInitialValue(cond.parent(), cv.low(), diagnostics);
         if (cv.isRange()) {
           validateInitialValue(cond.parent(), cv.high(), diagnostics);
+          boolean rangeLiteralsValid = diagnostics.errors().size() == errorsBefore;
           if (cond.parent().isNumericEdited()
               && isValidNumericEditedLiteral(cv.low())
               && isValidNumericEditedLiteral(cv.high())
@@ -1224,10 +1344,83 @@ final class DataDivisionValidator {
                 "Level 88 THRU range on numeric-edited item '"
                     + cond.parent().cobolName()
                     + "' cannot mix numeric and alphanumeric literals");
+            rangeLiteralsValid = false;
+          }
+          if (rangeLiteralsValid && isInvertedConditionRange(cond.parent(), cv.low(), cv.high())) {
+            diagnostics.error(
+                cv.low().span(),
+                "Level 88 THRU range low value must not exceed high value on '"
+                    + cond.parent().cobolName()
+                    + "'");
           }
         }
       }
     }
+  }
+
+  private static boolean isInvertedConditionRange(
+      ResolvedDataItem parent, Literal low, Literal high) {
+    if (parent.isNumeric()
+        || (parent.isNumericEdited()
+            && isNumericEditedNumericLiteral(low)
+            && isNumericEditedNumericLiteral(high))) {
+      BigDecimal lowNum = numericLiteralValue(low);
+      BigDecimal highNum = numericLiteralValue(high);
+      return lowNum != null && highNum != null && lowNum.compareTo(highNum) > 0;
+    }
+    int width = Math.max(1, parent.isGroup() ? parent.byteLength() : parent.length());
+    String lowStr = stringLiteralValue(low, width);
+    String highStr = stringLiteralValue(high, width);
+    if (lowStr == null || highStr == null) {
+      return false;
+    }
+    int cmpLen = Math.max(lowStr.length(), highStr.length());
+    for (int i = 0; i < cmpLen; i++) {
+      char lc = i < lowStr.length() ? lowStr.charAt(i) : ' ';
+      char hc = i < highStr.length() ? highStr.charAt(i) : ' ';
+      if (lc != hc) {
+        return lc > hc;
+      }
+    }
+    return false;
+  }
+
+  private static BigDecimal numericLiteralValue(Literal lit) {
+    if (lit instanceof NumericLiteral num) {
+      return num.value();
+    }
+    if (lit instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.ZERO) {
+      return BigDecimal.ZERO;
+    }
+    return null;
+  }
+
+  private static String stringLiteralValue(Literal lit, int width) {
+    if (lit instanceof StringLiteral str) {
+      return str.value();
+    }
+    if (lit instanceof FigurativeLiteral fig) {
+      return switch (fig.kind()) {
+        case SPACE -> " ".repeat(width);
+        case ZERO -> "0".repeat(width);
+        case HIGH_VALUE -> "\u00FF".repeat(width);
+        case LOW_VALUE -> "\u0000".repeat(width);
+        case QUOTE -> "\"".repeat(width);
+        case ALL -> {
+          String pattern = fig.allLiteral();
+          if (pattern == null || pattern.isEmpty()) {
+            yield "";
+          }
+          StringBuilder sb = new StringBuilder(width);
+          while (sb.length() < width) {
+            sb.append(pattern);
+          }
+          yield sb.substring(0, width);
+        }
+        case NULL -> null;
+      };
+    }
+    return null;
   }
 
   private static boolean isValidNumericEditedLiteral(Literal lit) {

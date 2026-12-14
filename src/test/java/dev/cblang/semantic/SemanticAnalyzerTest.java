@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -3116,5 +3117,114 @@ class SemanticAnalyzerTest {
     assertEquals(4, bag.errors().size(), () -> "Errors: " + bag.errors());
     assertTrue(hasErrorContaining(bag, "Cannot MOVE non-integer numeric"));
     assertTrue(hasErrorContaining(bag, "Cannot MOVE numeric data item"));
+  }
+
+  @Test
+  void phase3ReviewSemanticRegressionsComp5PGroupValueL88IndexedKeysAndStatements() {
+    String badCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEM-REV-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-C5P PIC 99PPP COMP-5.
+        01 WS-GVAL VALUE "1234".
+           05 WS-GC PIC S9(4) COMP.
+        01 WS-GJUST VALUE "ABCD".
+           05 WS-GJ PIC X(4) JUSTIFIED RIGHT.
+        01 WS-L88 PIC 9(2).
+           88 WS-L88 VALUE 1.
+           88 INV-NUM VALUE 10 THRU 5.
+        01 WS-STR PIC X(4).
+           88 INV-STR VALUE "Z" THRU "A".
+        01 WS-ED PIC ZZZ9.
+        01 WS-IX USAGE INDEX.
+        01 WS-A PIC A(4).
+        01 WS-F1 USAGE COMP-1.
+        01 WS-P PIC 99PPP.
+        01 WS-IN PIC X(10).
+        01 WS-GRP.
+           05 WS-G1 PIC 9.
+        PROCEDURE DIVISION.
+            INSPECT WS-ED REPLACING ALL "" BY "".
+            INITIALIZE WS-IX.
+            UNSTRING WS-IN DELIMITED BY "," INTO WS-F1 DELIMITER IN WS-A.
+            UNSTRING WS-IN INTO WS-P.
+            ADD CORRESPONDING WS-IN TO WS-GRP.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "sem_rev_bad.cbl", badCobol, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    assertTrue(hasErrorContaining(badBag, "cannot use 'P' scaling"), () -> "" + badBag.errors());
+    assertTrue(hasErrorContaining(badBag, "non-DISPLAY or JUSTIFIED"), () -> "" + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "cannot have the same name as its parent"),
+        () -> "" + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "low value must not exceed high value"),
+        () -> "" + badBag.errors());
+    assertTrue(hasErrorContaining(badBag, "INSPECT target"), () -> "" + badBag.errors());
+    assertTrue(hasErrorContaining(badBag, "pattern must not be empty"), () -> "" + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "cannot be used in INITIALIZE"), () -> "" + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "cannot be floating-point or P-scaled"),
+        () -> "" + badBag.errors());
+    assertTrue(hasErrorContaining(badBag, "UNSTRING DELIMITER IN"), () -> "" + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "ADD CORRESPONDING source 'WS-IN' must be a group"),
+        () -> "" + badBag.errors());
+
+    // Distinct qualified INDEXED keys sharing leaf name ID + MOVE fractional numeric to GROUP.
+    String okCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEM-REV-OK.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.idx"
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS ID OF CUST
+                ALTERNATE RECORD KEY IS ID OF VEND WITH DUPLICATES.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 F1-REC.
+           05 CUST.
+              10 ID PIC X(4).
+           05 VEND.
+              10 ID PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 WS-DEC PIC 99V99 VALUE 12.34.
+        01 WS-GRP.
+           05 WS-X PIC X(4).
+        PROCEDURE DIVISION.
+            MOVE WS-DEC TO WS-GRP.
+            READ F1 KEY IS ID OF VEND INVALID KEY CONTINUE END-READ.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    AnalyzedProgram okProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "sem_rev_ok.cbl", okCobol, SourceFormat.FREE, okBag),
+                    okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+    ResolvedFile f1 = okProg.files().lookupFile("F1");
+    assertNotNull(f1);
+    assertNotEquals(f1.primaryKey().canonicalName(), f1.alternateKeys().getFirst().canonicalName());
   }
 }

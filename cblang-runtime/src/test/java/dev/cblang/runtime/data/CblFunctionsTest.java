@@ -100,5 +100,16 @@ class CblFunctionsTest {
     assertThrows(
         ArithmeticException.class,
         () -> CblFunctions.integer(new BigDecimal("-9223372036854775808.1")));
+
+    // integer(double) overflow, NUMVAL validation, and commutative NaN max/min.
+    assertThrows(ArithmeticException.class, () -> CblFunctions.integer(1e20d));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.integer(-1e20d));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("1E5"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("1,23"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("$100", "1"));
+    assertTrue(Double.isNaN(CblFunctions.max(Double.NaN, 5.0d)));
+    assertTrue(Double.isNaN(CblFunctions.max(5.0d, Double.NaN)));
+    assertTrue(Double.isNaN(CblFunctions.min(Double.NaN, 5.0d)));
+    assertTrue(Double.isNaN(CblFunctions.min(5.0d, Double.NaN)));
   }
 }

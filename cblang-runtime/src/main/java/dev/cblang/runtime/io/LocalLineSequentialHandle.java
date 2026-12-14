@@ -7,6 +7,7 @@ import java.util.Arrays;
 
 /** Package-private {@link CblFileHandle} for {@code LINE SEQUENTIAL} local text files. */
 final class LocalLineSequentialHandle implements CblFileHandle {
+  private final CblFileSpec spec;
   private final int recLen;
   private final CblOpenMode mode;
   private boolean atEof;
@@ -14,6 +15,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
   private boolean afterCarriageReturn;
   private boolean needCloseNewline;
   private int lastReadLength = -1;
+  private int peekedChar = -2;
   private BufferedReader reader;
   private BufferedWriter writer;
 
@@ -23,11 +25,52 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       BufferedReader reader,
       BufferedWriter writer,
       boolean atFreshLine) {
+    this.spec = spec;
     this.recLen = spec.recordLength();
     this.mode = mode;
     this.reader = reader;
     this.writer = writer;
     this.atFreshLine = atFreshLine;
+  }
+
+  private int nextChar() throws IOException {
+    if (peekedChar != -2) {
+      int ch = peekedChar;
+      peekedChar = -2;
+      return ch;
+    }
+    return reader.read();
+  }
+
+  private int peekChar() throws IOException {
+    if (peekedChar == -2) {
+      peekedChar = reader.read();
+    }
+    return peekedChar;
+  }
+
+  private String readNextRecord() throws IOException {
+    int c = nextChar();
+    if (c < 0) {
+      return null;
+    }
+    if (c == '\f') {
+      int next = peekChar();
+      if (next < 0 || next == '\n' || next == '\r' || next == '\f') {
+        return "";
+      }
+      // Leading form-feed from AFTER ADVANCING PAGE prefixes the next record.
+      c = nextChar();
+    }
+    StringBuilder sb = new StringBuilder(recLen);
+    while (c >= 0 && c != '\n' && c != '\r' && c != '\f') {
+      sb.append((char) c);
+      c = nextChar();
+    }
+    if (c == '\r' && peekChar() == '\n') {
+      nextChar();
+    }
+    return sb.toString();
   }
 
   @Override
@@ -38,20 +81,29 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     if (atEof) {
       return "46";
     }
+    if (buf == null) {
+      return "30";
+    }
     try {
-      String line = reader.readLine();
+      String line = readNextRecord();
       if (line == null) {
         atEof = true;
         return "10";
       }
-      int n = Math.min(line.length(), recLen);
+      int targetWidth = Math.min(recLen, buf.length);
+      int n = Math.min(line.length(), targetWidth);
       for (int i = 0; i < n; i++) {
         buf[i] = (byte) line.charAt(i);
       }
-      if (n < recLen) {
-        Arrays.fill(buf, n, recLen, (byte) 0x20);
+      if (n < targetWidth) {
+        Arrays.fill(buf, n, targetWidth, (byte) 0x20);
       }
-      lastReadLength = n;
+      int recordLen = Math.min(line.length(), recLen);
+      lastReadLength = recordLen;
+      if (spec.isVariableLength()
+          && (recordLen < spec.minRecordLength() || recordLen > spec.maxRecordLength())) {
+        return "04";
+      }
       return "00";
     } catch (IOException e) {
       return "30";
@@ -69,8 +121,12 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     if (mode != CblOpenMode.OUTPUT && mode != CblOpenMode.EXTEND) {
       return "48";
     }
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+      return "44";
+    }
     try {
-      int end = Math.min(Math.max(0, writeLen), Math.min(recLen, buf.length));
+      int maxAllowed = spec.isVariableLength() ? spec.maxRecordLength() : recLen;
+      int end = Math.min(Math.max(0, writeLen), Math.min(maxAllowed, buf.length));
       while (end > 0 && buf[end - 1] == (byte) 0x20) {
         end--;
       }
@@ -169,6 +225,9 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     if (mode != CblOpenMode.OUTPUT && mode != CblOpenMode.EXTEND) {
       return "48";
     }
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+      return "44";
+    }
     try {
       if (!atFreshLine) {
         writer.write('\n');
@@ -176,7 +235,8 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       for (int i = 0; i < beforeAdv; i++) {
         writer.write('\n');
       }
-      int end = Math.min(Math.max(0, writeLen), Math.min(recLen, buf.length));
+      int maxAllowed = spec.isVariableLength() ? spec.maxRecordLength() : recLen;
+      int end = Math.min(Math.max(0, writeLen), Math.min(maxAllowed, buf.length));
       while (end > 0 && buf[end - 1] == (byte) 0x20) {
         end--;
       }

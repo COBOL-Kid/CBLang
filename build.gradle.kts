@@ -70,6 +70,12 @@ tasks.register<Test>("e2eTest") {
     classpath = e2eTest.runtimeClasspath
     maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
 
+    val toolchainLauncher = javaToolchains.launcherFor(java.toolchain)
+    javaLauncher = toolchainLauncher
+    doFirst {
+        environment("JAVA_HOME", toolchainLauncher.get().metadata.installationPath.asFile.absolutePath)
+    }
+
     dependsOn("installDist")
     // Track installed CLI outputs as task inputs (without adding them to classpath)
     // so edits under src/main invalidate UP-TO-DATE checks for e2eTest.

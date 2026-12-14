@@ -33,6 +33,9 @@ final class LocalSequentialHandle implements CblFileHandle {
     if (atEof) {
       return "46";
     }
+    if (buf == null) {
+      return "30";
+    }
     lastReadPos = -1L;
     try {
       long pos = raf.getFilePointer();
@@ -47,6 +50,7 @@ final class LocalSequentialHandle implements CblFileHandle {
         }
         int len = raf.readInt();
         if (len < 0 || pos + 4L + len > fileLen) {
+          raf.seek(pos);
           return "30";
         }
         int toCopy = Math.min(len, buf.length);
@@ -68,23 +72,37 @@ final class LocalSequentialHandle implements CblFileHandle {
         lastReadLength = len;
         return (len < spec.minRecordLength() || len > spec.maxRecordLength()) ? "04" : "00";
       }
+      int targetWidth = Math.min(recLen, buf.length);
       int total = 0;
-      while (total < recLen) {
-        int r = raf.read(buf, total, recLen - total);
+      while (total < targetWidth) {
+        int r = raf.read(buf, total, targetWidth - total);
         if (r < 0) {
           break;
         }
         total += r;
       }
-      if (total == 0) {
+      int skipped = 0;
+      if (targetWidth < recLen && total == targetWidth) {
+        long remaining = recLen - targetWidth;
+        long available = Math.max(0L, raf.length() - raf.getFilePointer());
+        skipped = (int) Math.min(remaining, available);
+        if (skipped > 0) {
+          raf.seek(raf.getFilePointer() + skipped);
+        }
+      }
+      int recordBytesRead = total + skipped;
+      if (recordBytesRead == 0) {
         atEof = true;
         return "10";
       }
-      if (total < recLen) {
-        Arrays.fill(buf, total, recLen, (byte) 0x20);
+      if (total < targetWidth) {
+        Arrays.fill(buf, total, targetWidth, (byte) 0x20);
       }
       lastReadPos = pos;
-      lastReadLength = total;
+      lastReadLength = recordBytesRead;
+      if (recordBytesRead < recLen) {
+        return "04";
+      }
       return "00";
     } catch (IOException e) {
       return "30";
@@ -117,24 +135,32 @@ final class LocalSequentialHandle implements CblFileHandle {
     if (mode != CblOpenMode.OUTPUT && mode != CblOpenMode.EXTEND) {
       return "48";
     }
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+      return "44";
+    }
     lastReadPos = -1L;
+    long posBefore = -1L;
+    long lenBefore = -1L;
     try {
+      posBefore = raf.getFilePointer();
+      lenBefore = raf.length();
       if (variableLength) {
-        if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
-          return "44";
-        }
         raf.writeInt(writeLen);
         if (writeLen > 0) {
           raf.write(buf, 0, writeLen);
         }
         return "00";
       }
-      if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
-        return "44";
-      }
       writeFixedPadded(buf, writeLen);
       return "00";
     } catch (IOException e) {
+      if (posBefore >= 0L && lenBefore >= 0L) {
+        try {
+          raf.setLength(lenBefore);
+          raf.seek(posBefore);
+        } catch (IOException ignored) {
+        }
+      }
       return "30";
     }
   }
@@ -152,7 +178,7 @@ final class LocalSequentialHandle implements CblFileHandle {
     if (lastReadPos < 0L) {
       return "43";
     }
-    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
       return "44";
     }
     try {

@@ -1,6 +1,7 @@
 package dev.cblang.runtime.data;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -158,5 +159,32 @@ class CblDataTest {
     assertTrue(CblData.cmpFigurativeToFigurative("", " A") < 0);
     assertEquals(0, CblData.cmpFigurativeToFigurative("", null));
     assertTrue(CblData.cmpFigurativeToFigurative("\u0000", "\u00ff\u00ff") < 0);
+  }
+
+  @Test
+  void clampsBigDecimalAndLongAndFixesAlphaTruncationAndComp5Unsigned() {
+    assertEquals(Long.MAX_VALUE, CblData.clampToLong(new BigDecimal("99999999999999999999")));
+    assertEquals(Long.MIN_VALUE, CblData.clampToLong(new BigDecimal("-99999999999999999999")));
+    assertEquals(42L, CblData.clampToLong(new BigDecimal("42.9")));
+    assertEquals(Integer.MAX_VALUE, CblData.clampToInt(Long.MAX_VALUE));
+    assertEquals(Integer.MIN_VALUE, CblData.clampToInt(Long.MIN_VALUE));
+
+    // intToAlpha / decIntToAlpha right-truncate when digits exceed target width m.
+    assertEquals("123", CblData.intToAlpha(12345L, 5, 3));
+    assertEquals("123", CblData.decIntToAlpha(new BigDecimal("12345"), 5, 3));
+
+    // Unsigned 8-byte COMP-5 masks bit 63 consistently and signed Long.MIN_VALUE stays valid.
+    assertEquals(
+        0L, CblData.decToComp5Long(new BigDecimal("9223372036854775808"), 8, false, false));
+    assertEquals(Long.MIN_VALUE, CblData.fixComp5Long(Long.MIN_VALUE, 8, true));
+    assertEquals(0L, CblData.fixComp5Long(Long.MIN_VALUE, 8, false));
+
+    // CblCodec.isValidComp3 checks digit nibbles, leading zero nibble for even digits, and sign.
+    byte[] validPacked = new byte[3];
+    CblCodec.putComp3Long(validPacked, 0, 4, true, -1234L);
+    assertTrue(CblCodec.isValidComp3(validPacked, 0, 4, true));
+    assertFalse(CblCodec.isValidComp3(validPacked, 0, 4, false));
+    assertFalse(CblCodec.isValidComp3(new byte[] {0x12, 0x34, 0x5C}, 0, 4, true));
+    assertFalse(CblCodec.isValidComp3(new byte[] {0x0A, 0x34, 0x5C}, 0, 4, true));
   }
 }

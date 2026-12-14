@@ -169,7 +169,27 @@ final class FileIoInteropEmitter {
       }
     }
 
-    String joinedArgs = String.join(", ", argExprs);
+    String joinedArgs;
+    if (resolved.varArgs() && resolved.varArgComponentJavaTypeName() != null) {
+      int fixed = resolved.fixedParamCount();
+      List<String> finalArgs = new ArrayList<>(fixed + 1);
+      for (int i = 0; i < fixed; i++) {
+        finalArgs.add(argExprs.get(i));
+      }
+      StringBuilder varArgArr = new StringBuilder();
+      varArgArr.append("new ").append(resolved.varArgComponentJavaTypeName()).append("[] {");
+      for (int i = fixed; i < argExprs.size(); i++) {
+        if (i > fixed) {
+          varArgArr.append(", ");
+        }
+        varArgArr.append(argExprs.get(i));
+      }
+      varArgArr.append('}');
+      finalArgs.add(varArgArr.toString());
+      joinedArgs = String.join(", ", finalArgs);
+    } else {
+      joinedArgs = String.join(", ", argExprs);
+    }
     String callExpr =
         switch (resolved.kind()) {
           case CONSTRUCTOR -> "new " + resolved.ownerJavaTypeName() + "(" + joinedArgs + ")";
@@ -865,7 +885,11 @@ final class FileIoInteropEmitter {
     String offExpr = em.emitOffsetExpr(target, intoRef.subscripts());
     if (firstRec.isNumericEdited()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
-      em.moveArithEmitter.emitMoveFromItem(firstRec, alphaExpr, target, offExpr, indent);
+      if (target.isNumeric() || target.isNumericEdited()) {
+        em.moveArithEmitter.emitMoveFromItem(firstRec, alphaExpr, target, offExpr, indent);
+      } else {
+        em.moveArithEmitter.emitMoveStringExprToTarget(alphaExpr, target, offExpr, indent);
+      }
     } else if (firstRec.isNumeric()) {
       if (!file.isVariableLength()) {
         em.moveArithEmitter.emitMoveFromItem(

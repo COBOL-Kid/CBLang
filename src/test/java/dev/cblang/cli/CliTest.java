@@ -843,6 +843,48 @@ class CliTest {
     assertEquals("", shortHelpExtra.stderr());
   }
 
+  @Test
+  void rejectsCrossFileProgramIdShadowingOfRepositoryClass() throws Exception {
+    Path progA =
+        writeCobol(
+            "ProgA.cbl",
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. HOLDER-PROG.
+            ENVIRONMENT DIVISION.
+            CONFIGURATION SECTION.
+            REPOSITORY.
+                CLASS LIST-CLS IS "java.util.ArrayList".
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """);
+    Path progB =
+        writeCobol(
+            "ProgB.cbl",
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. ARRAY-LIST.
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """);
+    Path outDir = Files.createDirectory(tempDir.resolve("cross-shadow-out"));
+    CliResult res =
+        runCli(
+            "build",
+            "--free",
+            "--compile",
+            "--package",
+            "java.util",
+            "-o",
+            outDir.toString(),
+            progA.toString(),
+            progB.toString());
+    assertTrue(res.exitCode() != 0, () -> "Expected error, stdout=" + res.stdout());
+    assertTrue(
+        res.stderr().contains("collides with generated program class"),
+        () -> "Unexpected stderr: " + res.stderr());
+  }
+
   private static String readJarEntry(JarFile jf, String name) throws IOException {
     JarEntry entry = jf.getJarEntry(name);
     assertNotNull(entry, () -> "Missing JAR entry: " + name);

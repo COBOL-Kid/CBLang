@@ -1059,6 +1059,74 @@ class CblRuntimeContextTest {
     return jarPath;
   }
 
+  @Test
+  void isolatesPackagedJarWithoutEmbeddedConfigAndPrioritizesOwnerClassLoader() throws Exception {
+    Path emptyWorkDir = Files.createDirectory(tempDir.resolve("iso-work"));
+    Path ownerJarWithoutConfig =
+        writeOwnerJar(tempDir.resolve("owner-no-cfg.jar"), DummyOwnerA.class, null, null, null);
+    Path otherJarWithConfig =
+        writeOwnerJar(
+            tempDir.resolve("other-with-cfg.jar"),
+            null,
+            """
+            [runtime.files]
+            DATAIN = "leaked-from-other.txt"
+            """,
+            null,
+            null);
+
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {ownerJarWithoutConfig.toUri().toURL(), otherJarWithConfig.toUri().toURL()},
+            ClassLoader.getPlatformClassLoader())) {
+      Thread.currentThread().setContextClassLoader(loader);
+      Class<?> isolatedOwner = Class.forName(DummyOwnerA.class.getName(), false, loader);
+      CblRuntimeContext ctx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, isolatedOwner);
+      assertEquals("DATAIN", ctx.resolveFileTarget("DATAIN", true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    // Unpacked directory owner class prioritizes ownerClass.getClassLoader() ahead of TCCL.
+    Path ownerDir = Files.createDirectory(tempDir.resolve("owner-dir"));
+    writeClassFile(ownerDir, DummyOwnerB.class);
+    Path ownerMeta = Files.createDirectories(ownerDir.resolve("META-INF/cblang"));
+    Files.writeString(
+        ownerMeta.resolve("cblang.toml"),
+        """
+        [runtime.files]
+        DATAIN = "from-owner-loader.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Path tcclDir = Files.createDirectory(tempDir.resolve("tccl-dir"));
+    Path tcclMeta = Files.createDirectories(tcclDir.resolve("META-INF/cblang"));
+    Files.writeString(
+        tcclMeta.resolve("cblang.toml"),
+        """
+        [runtime.files]
+        DATAIN = "from-tccl.txt"
+        """,
+        StandardCharsets.UTF_8);
+    try (URLClassLoader ownerLoader =
+            new URLClassLoader(
+                new URL[] {ownerDir.toUri().toURL()}, ClassLoader.getPlatformClassLoader());
+        URLClassLoader tcclLoader =
+            new URLClassLoader(
+                new URL[] {tcclDir.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
+      Thread.currentThread().setContextClassLoader(tcclLoader);
+      Class<?> dirOwner = Class.forName(DummyOwnerB.class.getName(), false, ownerLoader);
+      CblRuntimeContext ctx =
+          CblRuntimeContext.resolveFromEnvironment(
+              List.of(), new Properties(), Map.of(), emptyWorkDir, null, dirOwner);
+      assertEquals("from-owner-loader.txt", ctx.resolveFileTarget("DATAIN", true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+  }
+
   private static void writeClassFile(Path classesRoot, Class<?> ownerClass) throws IOException {
     String rel = ownerClass.getName().replace('.', '/') + ".class";
     Path target = classesRoot.resolve(rel);

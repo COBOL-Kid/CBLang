@@ -96,17 +96,19 @@ final class StringTableEmitter {
     for (UnstringStmt.IntoTarget t : stmt.intoTargets()) {
       ResolvedDataItem item = em.resolve(t.target());
       if (t.target().hasRefMod()) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
         int refModBaseWidth = item.storageByteLength();
         IdentifierRef.RefMod rm = t.target().refMod();
         if (rm.length() != null) {
-          lenExprs.add("(int) (" + em.emitSubscriptLongExpr(rm.length()) + ")");
+          lenExprs.add(
+              "Math.max(0, CblData.clampToInt(" + em.emitSubscriptLongExpr(rm.length()) + "))");
         } else {
           lenExprs.add(
-              "(int) ("
+              "Math.max(0, CblData.clampToInt("
                   + refModBaseWidth
                   + "L - ("
                   + em.emitSubscriptLongExpr(rm.start())
-                  + ") + 1L)");
+                  + ") + 1L))");
         }
       } else {
         int itemWidth = item.isGroup() ? item.byteLength() : item.length();

@@ -178,6 +178,12 @@ public final class CblEdit {
         } else if (s == ',' || s == 'B' || s == '0' || s == '/') {
           boolean enclosedInFloat =
               pm.floatingChar != 0 && i > pm.firstFloatBeforeDec && i <= pm.lastFloatBeforeDec;
+          boolean precedesFloat =
+              pm.floatingChar != 0
+                  && pm.firstFloatBeforeDec >= 0
+                  && i < pm.firstFloatBeforeDec
+                  && (s == ','
+                      || (digitIdx < unscaled.length() && unscaled.charAt(digitIdx) == '0'));
           boolean enclosedInSuppress =
               pm.floatingChar == 0
                   && pm.firstSuppressBeforeDec >= 0
@@ -187,12 +193,14 @@ public final class CblEdit {
               pm.floatingChar == 0
                   && pm.firstSuppressBeforeDec >= 0
                   && i < pm.firstSuppressBeforeDec
-                  && digitIdx < unscaled.length()
-                  && unscaled.charAt(digitIdx) == '0';
+                  && (s == ','
+                      || (digitIdx < unscaled.length() && unscaled.charAt(digitIdx) == '0'));
           if (enclosedInFloat && !significant) {
             if (!floatPlaced) {
               lastFloatPos = outIdx;
             }
+            out[outIdx++] = ' ';
+          } else if (precedesFloat && !significant) {
             out[outIdx++] = ' ';
           } else if ((enclosedInSuppress || precedesSuppress) && !significant) {
             out[outIdx++] = pm.suppressChar;
@@ -215,6 +223,12 @@ public final class CblEdit {
             floatPlaced = true;
           }
           out[outIdx++] = unscaled.charAt(digitIdx++);
+        } else if (pm.floatingChar != 0
+            && seenFirstFloat
+            && !floatPlaced
+            && (s == ',' || s == 'B' || s == '0' || s == '/')) {
+          lastFloatPos = outIdx;
+          out[outIdx++] = ' ';
         } else if (s == '+') {
           out[outIdx++] = neg ? '-' : '+';
         } else if (s == '-') {

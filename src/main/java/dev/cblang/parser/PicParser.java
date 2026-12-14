@@ -541,7 +541,8 @@ public final class PicParser {
 
     // Validate placement of fixed/floating signs, fixed '$', and 9-before-suppress
     boolean afterDec = false;
-    boolean seenNineBeforeDec = false;
+    boolean seenNine = false;
+    boolean seenSuppressAfterDec = false;
     boolean seenAnyDigitBeforeDec = false;
     boolean seenFirstFloat = false;
     int intDigits = 0;
@@ -592,39 +593,42 @@ public final class PicParser {
               || (floatingMinus && tok.kind == Kind.MINUS);
 
       if (tok.kind == Kind.NINE) {
+        if (afterDec && seenSuppressAfterDec) {
+          diagnostics.error(
+              span,
+              "Invalid PIC '" + rawPic + "': '9' cannot follow 'Z' or '*' after decimal point");
+          return null;
+        }
+        seenNine = true;
         if (afterDec) {
           fracDigits += (int) tok.count;
         } else {
-          seenNineBeforeDec = true;
           seenAnyDigitBeforeDec = true;
           intDigits += (int) tok.count;
         }
       } else if (tok.kind == Kind.Z || tok.kind == Kind.STAR) {
-        if (!afterDec && seenNineBeforeDec) {
+        if (seenNine) {
           diagnostics.error(
               span,
-              "Invalid PIC '"
-                  + rawPic
-                  + "': '"
-                  + tokenSymbol(tok.kind)
-                  + "' cannot follow '9' before decimal point");
+              "Invalid PIC '" + rawPic + "': '" + tokenSymbol(tok.kind) + "' cannot follow '9'");
           return null;
         }
         if (afterDec) {
+          seenSuppressAfterDec = true;
           fracDigits += (int) tok.count;
         } else {
           seenAnyDigitBeforeDec = true;
           intDigits += (int) tok.count;
         }
       } else if (isFloatingTok) {
-        if (!afterDec && seenNineBeforeDec) {
+        if (seenNine) {
           diagnostics.error(
               span,
               "Invalid PIC '"
                   + rawPic
                   + "': floating '"
                   + tokenSymbol(tok.kind)
-                  + "' cannot follow '9' before decimal point");
+                  + "' cannot follow '9'");
           return null;
         }
         if (!seenFirstFloat && seenAnyDigitBeforeDec) {

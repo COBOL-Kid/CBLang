@@ -509,7 +509,7 @@ final class ExpressionConditionParser {
     return parseAddTail(parseMulExpr(stopOnSizeError), stopOnSizeError);
   }
 
-  private boolean isFunctionArgSignStart(Expr left) {
+  private boolean isFunctionArgSignStart() {
     if (!p.inFunctionArgList) {
       return false;
     }
@@ -520,17 +520,11 @@ final class ExpressionConditionParser {
     if (opTok.precededByComma()) {
       return true;
     }
-    // Space-separated signed literal (e.g. FUNCTION MAX(10 -5)): whitespace before sign,
-    // no whitespace between sign and numeric literal.
+    // Space-separated signed literal (e.g. FUNCTION MAX(10 -5) or FUNCTION MAX((10) -5)):
+    // whitespace before sign, no whitespace between sign and numeric literal.
     if (p.atOffset(1, TokenType.NUMBER)) {
       Token numTok = p.peekAt(1);
-      boolean signAdjacentToNum =
-          opTok.span().endLine() == numTok.span().startLine()
-              && opTok.span().endColumn() + 1 == numTok.span().startColumn();
-      boolean leftAdjacentToSign =
-          left.span().endLine() == opTok.span().startLine()
-              && left.span().endColumn() + 1 == opTok.span().startColumn();
-      if (signAdjacentToNum && !leftAdjacentToSign) {
+      if (opTok.precededByWhitespace() && !numTok.precededByWhitespace()) {
         return true;
       }
     }
@@ -542,7 +536,7 @@ final class ExpressionConditionParser {
       return null;
     }
     int leftHeight = p.lastExprHeight;
-    while ((p.at(TokenType.PLUS) || p.at(TokenType.MINUS)) && !isFunctionArgSignStart(left)) {
+    while ((p.at(TokenType.PLUS) || p.at(TokenType.MINUS)) && !isFunctionArgSignStart()) {
       Token opTok = p.advance();
       if (p.nestingDepth + leftHeight >= Parser.MAX_NESTING_DEPTH) {
         p.diagnostics.error(
@@ -683,9 +677,10 @@ final class ExpressionConditionParser {
           }
           if (!p.match(TokenType.RPAREN)) {
             p.diagnostics.error(p.peek().span(), "Expected ')' to close parenthesized expression");
+            yield inner.withSpan(Parser.span(lparen.span(), inner.span()));
           }
           // Preserve lastExprHeight from inner so enclosing tail loops see true subtree height.
-          yield inner;
+          yield inner.withSpan(Parser.span(lparen.span(), p.lastConsumed().span()));
         } finally {
           p.inFunctionArgList = savedInFnArg;
           p.nestingDepth--;
@@ -979,10 +974,13 @@ final class ExpressionConditionParser {
       return null;
     }
     Parser.AbbrevContext savedAbbrev = p.abbrevContext;
-    p.abbrevContext = null;
+    ExprOrCondition inner = null;
     try {
-      ExprOrCondition inner;
-      if (p.at(TokenType.NOT)) {
+      if (p.abbrevContext != null && isAbbrevExplicitRelOpStart()) {
+        Condition cmp = parseComparisonTail(p.abbrevContext.subject());
+        Condition full = cmp == null ? null : parseOrTail(parseAndTail(cmp));
+        inner = full == null ? null : new JustCondition(full);
+      } else if (p.at(TokenType.NOT)) {
         // Arithmetic expressions can never start with NOT, so this is deterministically a
         // condition.
         Condition cond = parseOrCondition();
@@ -1002,11 +1000,27 @@ final class ExpressionConditionParser {
             Condition cmp = parseConditionTail(fullExpr);
             Condition full = cmp == null ? null : parseOrTail(parseAndTail(cmp));
             inner = full == null ? null : new JustCondition(full);
-          } else if ((p.at(TokenType.AND) || p.at(TokenType.OR))
-              && fullExpr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
-            p.lastCondHeight = 0;
-            Condition full = parseOrTail(parseAndTail(new ConditionNameCondition(ref, s)));
-            inner = full == null ? null : new JustCondition(full);
+          } else if (p.at(TokenType.AND) || p.at(TokenType.OR)) {
+            if (p.abbrevContext != null) {
+              p.lastCondHeight = p.lastExprHeight;
+              Condition abbrevCmp =
+                  new ComparisonCondition(
+                      p.abbrevContext.subject(),
+                      p.abbrevContext.op(),
+                      p.abbrevContext.negated(),
+                      fullExpr,
+                      fullExpr.span(),
+                      true,
+                      false);
+              Condition full = parseOrTail(parseAndTail(abbrevCmp));
+              inner = full == null ? null : new JustCondition(full);
+            } else if (fullExpr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
+              p.lastCondHeight = 0;
+              Condition full = parseOrTail(parseAndTail(new ConditionNameCondition(ref, s)));
+              inner = full == null ? null : new JustCondition(full);
+            } else {
+              inner = new JustExpr(fullExpr);
+            }
           } else {
             inner = new JustExpr(fullExpr);
           }
@@ -1019,11 +1033,27 @@ final class ExpressionConditionParser {
           Condition cmp = parseConditionTail(expr);
           Condition full = cmp == null ? null : parseOrTail(parseAndTail(cmp));
           inner = full == null ? null : new JustCondition(full);
-        } else if ((p.at(TokenType.AND) || p.at(TokenType.OR))
-            && expr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
-          p.lastCondHeight = 0;
-          Condition full = parseOrTail(parseAndTail(new ConditionNameCondition(ref, s)));
-          inner = full == null ? null : new JustCondition(full);
+        } else if (p.at(TokenType.AND) || p.at(TokenType.OR)) {
+          if (p.abbrevContext != null) {
+            p.lastCondHeight = p.lastExprHeight;
+            Condition abbrevCmp =
+                new ComparisonCondition(
+                    p.abbrevContext.subject(),
+                    p.abbrevContext.op(),
+                    p.abbrevContext.negated(),
+                    expr,
+                    expr.span(),
+                    true,
+                    false);
+            Condition full = parseOrTail(parseAndTail(abbrevCmp));
+            inner = full == null ? null : new JustCondition(full);
+          } else if (expr instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
+            p.lastCondHeight = 0;
+            Condition full = parseOrTail(parseAndTail(new ConditionNameCondition(ref, s)));
+            inner = full == null ? null : new JustCondition(full);
+          } else {
+            inner = new JustExpr(expr);
+          }
         } else {
           inner = new JustExpr(expr);
         }
@@ -1036,10 +1066,14 @@ final class ExpressionConditionParser {
       if (!p.match(TokenType.RPAREN)) {
         p.diagnostics.error(
             p.peek().span(), "Expected ')' to close parenthesized expression or condition");
+      } else if (inner instanceof JustExpr(Expr e)) {
+        inner = new JustExpr(e.withSpan(Parser.span(lparen.span(), p.lastConsumed().span())));
       }
       return inner;
     } finally {
-      p.abbrevContext = savedAbbrev;
+      if (inner == null || inner instanceof JustExpr) {
+        p.abbrevContext = savedAbbrev;
+      }
       p.nestingDepth--;
     }
   }

@@ -179,9 +179,13 @@ public final class Parser {
           diagnostics.error(
               peek().span(),
               "Expected program name after END PROGRAM, found " + describeFound(peek()));
+          // Skip a single unexpected keyword token so a trailing '.' matches cleanly.
+          if (!at(TokenType.PERIOD) && !at(TokenType.EOF) && !isDivisionOrEndProgramStart()) {
+            advance();
+          }
         }
         if (endId != null) {
-          if (seenProgramId && !endId.equalsIgnoreCase(programId)) {
+          if (seenProgramId && !programId.isEmpty() && !endId.equalsIgnoreCase(programId)) {
             diagnostics.error(
                 endIdSpan,
                 "END PROGRAM name '" + endId + "' does not match PROGRAM-ID '" + programId + "'");
@@ -294,6 +298,7 @@ public final class Parser {
     }
 
     if (seenProgramId
+        && !programId.isEmpty()
         && firstEndProgramId != null
         && !firstEndProgramId.equalsIgnoreCase(programId)) {
       diagnostics.error(
@@ -422,7 +427,7 @@ public final class Parser {
     }
 
     boolean parsedName = false;
-    if (at(TokenType.IDENT) && !isDivisionOrEndProgramStart()) {
+    if ((at(TokenType.IDENT) && !isDivisionOrEndProgramStart()) || at(TokenType.STRING)) {
       Token nameTok = advance();
       parsedName = true;
       if (!duplicate) {
@@ -1754,6 +1759,9 @@ public final class Parser {
             && !isIdentAt(0, "ASCENDING")
             && !isIdentAt(0, "DESCENDING")
             && !isIdentAt(0, "INDEXED")
+            && !isIdentAt(0, "JUSTIFIED")
+            && !isIdentAt(0, "JUST")
+            && !isIdentAt(0, "BLANK")
             && !isContextualDataClauseStart()
             && !isMissingDataItemPeriodBoundary()) {
           keyNames.add(advance().lexeme());
@@ -1779,6 +1787,9 @@ public final class Parser {
             && !isIdentAt(0, "ASCENDING")
             && !isIdentAt(0, "DESCENDING")
             && !isIdentAt(0, "INDEXED")
+            && !isIdentAt(0, "JUSTIFIED")
+            && !isIdentAt(0, "JUST")
+            && !isIdentAt(0, "BLANK")
             && !isContextualDataClauseStart()
             && !isMissingDataItemPeriodBoundary()) {
           indexedBy.add(advance().lexeme());
@@ -2081,7 +2092,7 @@ public final class Parser {
       return isIdentAt(1, "RIGHT");
     }
     if (u.equals("BLANK")) {
-      return isIdentAt(1, "WHEN")
+      return atOffset(1, TokenType.WHEN)
           || atOffset(1, TokenType.ZERO)
           || atOffset(1, TokenType.ZEROS)
           || atOffset(1, TokenType.ZEROES);
@@ -2334,7 +2345,7 @@ public final class Parser {
         || (tok.type() == TokenType.NUMBER && isIntegerLexeme(tok.lexeme()));
   }
 
-  private boolean isProcedureHeaderStart() {
+  boolean isProcedureHeaderStart() {
     return !isDeferredStatementOrTerminatorStart()
         && isProcedureNameToken(peek())
         && (atOffset(1, TokenType.SECTION) || atOffset(1, TokenType.PERIOD));
@@ -2764,7 +2775,7 @@ public final class Parser {
     // is never misclassified as a STRING statement. Stop at another STRING token or any
     // statement-starting verb / scope terminator so e.g. DISPLAY STRING followed by STRING ...
     // does not misclassify the operand STRING.
-    for (int i = pos + 1; i < tokens.size() && i < pos + 64; i++) {
+    for (int i = pos + 1; i < tokens.size(); i++) {
       Token t = tokens.get(i);
       TokenType tt = t.type();
       if (tt == TokenType.PERIOD || tt == TokenType.EOF) {

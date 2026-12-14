@@ -85,12 +85,20 @@ public final class CblFunctions {
       s = trim(s.substring(1));
     }
 
-    if (currency != null && !currency.isEmpty() && s.startsWith(currency)) {
-      s = trim(s.substring(currency.length()));
-      if (!hasSign && (s.startsWith("+") || s.startsWith("-"))) {
-        neg = s.charAt(0) == '-';
-        hasSign = true;
-        s = trim(s.substring(1));
+    if (currency != null && !currency.isEmpty()) {
+      for (int i = 0; i < currency.length(); i++) {
+        char cc = currency.charAt(i);
+        if ((cc >= '0' && cc <= '9') || cc == '+' || cc == '-' || cc == '.' || cc == ',') {
+          throw new ArithmeticException("Invalid NUMVAL-C currency string: '" + currency + "'");
+        }
+      }
+      if (s.startsWith(currency)) {
+        s = trim(s.substring(currency.length()));
+        if (!hasSign && (s.startsWith("+") || s.startsWith("-"))) {
+          neg = s.charAt(0) == '-';
+          hasSign = true;
+          s = trim(s.substring(1));
+        }
       }
     }
 
@@ -111,10 +119,23 @@ public final class CblFunctions {
       }
     }
 
-    if (currency != null) {
+    if (currency != null && s.indexOf(',') >= 0) {
+      int dotIdx = s.indexOf('.');
+      if (dotIdx >= 0 && s.indexOf(',', dotIdx) >= 0) {
+        throw new ArithmeticException("Invalid NUMVAL input: '" + raw + "'");
+      }
+      String intPart = dotIdx >= 0 ? s.substring(0, dotIdx) : s;
+      if (intPart.startsWith(",") || intPart.endsWith(",") || intPart.contains(",,")) {
+        throw new ArithmeticException("Invalid NUMVAL input: '" + raw + "'");
+      }
       s = s.replace(",", "");
     }
-    if (s.isEmpty() || s.indexOf(' ') >= 0 || s.startsWith("+") || s.startsWith("-")) {
+    if (s.isEmpty()
+        || s.indexOf(' ') >= 0
+        || s.indexOf('e') >= 0
+        || s.indexOf('E') >= 0
+        || s.startsWith("+")
+        || s.startsWith("-")) {
       throw new ArithmeticException("Invalid NUMVAL input: '" + raw + "'");
     }
     try {
@@ -161,7 +182,11 @@ public final class CblFunctions {
     if (!Double.isFinite(v)) {
       throw new ArithmeticException("Non-finite argument to FUNCTION INTEGER");
     }
-    return (long) Math.floor(v);
+    double floored = Math.floor(v);
+    if (floored < -0x1.0p63d || floored >= 0x1.0p63d) {
+      throw new ArithmeticException("Overflow in FUNCTION INTEGER: " + v);
+    }
+    return (long) floored;
   }
 
   public static long integer(long v) {
@@ -205,7 +230,13 @@ public final class CblFunctions {
 
   public static double max(double... vals) {
     double best = vals[0];
+    if (Double.isNaN(best)) {
+      return Double.NaN;
+    }
     for (int i = 1; i < vals.length; i++) {
+      if (Double.isNaN(vals[i])) {
+        return Double.NaN;
+      }
       if (vals[i] > best) {
         best = vals[i];
       }
@@ -245,7 +276,13 @@ public final class CblFunctions {
 
   public static double min(double... vals) {
     double best = vals[0];
+    if (Double.isNaN(best)) {
+      return Double.NaN;
+    }
     for (int i = 1; i < vals.length; i++) {
+      if (Double.isNaN(vals[i])) {
+        return Double.NaN;
+      }
       if (vals[i] < best) {
         best = vals[i];
       }

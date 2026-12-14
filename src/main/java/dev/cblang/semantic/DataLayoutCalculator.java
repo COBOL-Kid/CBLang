@@ -156,6 +156,11 @@ final class DataLayoutCalculator {
     for (List<BuildNode> cluster : clusters) {
       BuildNode base = cluster.getFirst();
       if (!base.valid) {
+        for (int i = 1; i < cluster.size(); i++) {
+          BuildNode redef = cluster.get(i);
+          redef.valid = false;
+          markInvalidSubtree(redef);
+        }
         continue;
       }
       boolean isPlain =
@@ -305,6 +310,11 @@ final class DataLayoutCalculator {
       }
     }
     if (!base.valid) {
+      for (int i = 1; i < cluster.size(); i++) {
+        BuildNode redef = cluster.get(i);
+        redef.valid = false;
+        markInvalidSubtree(redef);
+      }
       return;
     }
 
@@ -395,10 +405,19 @@ final class DataLayoutCalculator {
 
     for (BuildNode child : siblings) {
       if (!child.valid) {
+        if (child.ast.redefinesTarget() == null) {
+          lastBase = child;
+          clusterRedefKeys = new HashSet<>();
+        }
         continue;
       }
       if (child.ast.redefinesTarget() != null) {
         if (validateRedefinesTarget(child, lastBase, clusterRedefKeys)) {
+          if (!lastBase.valid) {
+            child.valid = false;
+            markInvalidSubtree(child);
+            continue;
+          }
           child.redefinesTarget = lastBase;
           markInsideRedefines(child);
           layoutNode(child, clusterStart);

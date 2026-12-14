@@ -11,10 +11,14 @@ import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Isolated compile-time classpath resolver for OO COBOL {@code REPOSITORY} and {@code INVOKE}.
@@ -75,6 +79,7 @@ public final class ClasspathResolver implements AutoCloseable {
 
   private final List<Path> extraClasspath;
   private URLClassLoader classLoader;
+  private boolean closed;
 
   private ClasspathResolver(URLClassLoader classLoader) {
     this.extraClasspath = null;
@@ -92,10 +97,23 @@ public final class ClasspathResolver implements AutoCloseable {
 
   public static ClasspathResolver createLazy(List<Path> extraClasspath) {
     Objects.requireNonNull(extraClasspath, "extraClasspath");
-    return new ClasspathResolver(extraClasspath);
+    List<Path> filtered = new ArrayList<>(extraClasspath.size());
+    for (Path p : extraClasspath) {
+      if (p != null) {
+        filtered.add(p);
+      }
+    }
+    return new ClasspathResolver(filtered);
+  }
+
+  private void ensureOpen() {
+    if (closed) {
+      throw new IllegalStateException("ClasspathResolver has been closed");
+    }
   }
 
   private URLClassLoader ensureClassLoader() {
+    ensureOpen();
     if (classLoader == null) {
       classLoader = buildClassLoader(extraClasspath);
     }
@@ -119,6 +137,7 @@ public final class ClasspathResolver implements AutoCloseable {
 
   @Override
   public void close() {
+    closed = true;
     if (classLoader == null) {
       return;
     }
@@ -126,10 +145,13 @@ public final class ClasspathResolver implements AutoCloseable {
       classLoader.close();
     } catch (IOException ignored) {
       // Best-effort close of compile-time URLClassLoader.
+    } finally {
+      classLoader = null;
     }
   }
 
   public Optional<Class<?>> resolveClass(String name) {
+    ensureOpen();
     if (name == null || name.isBlank()) {
       return Optional.empty();
     }
@@ -182,6 +204,7 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   public ResolveResult resolveConstructor(Class<?> targetClass, List<CobolArg> args) {
+    ensureOpen();
     Objects.requireNonNull(targetClass, "targetClass");
     Objects.requireNonNull(args, "args");
     if (targetClass.isInterface()) {
@@ -222,6 +245,7 @@ public final class ClasspathResolver implements AutoCloseable {
 
   public ResolveResult resolveMethod(
       Class<?> targetClass, String methodName, boolean staticCall, List<CobolArg> args) {
+    ensureOpen();
     Objects.requireNonNull(targetClass, "targetClass");
     Objects.requireNonNull(methodName, "methodName");
     Objects.requireNonNull(args, "args");
@@ -255,27 +279,45 @@ public final class ClasspathResolver implements AutoCloseable {
         byParamTypes.put(key, new CandidateExecutable(m, m.isVarArgs()));
       } else {
         Method existing = (Method) existingEntry.executable();
-        // javac omits ACC_VARARGS on synthetic bridge methods; preserve varargs from either member.
-        boolean combinedVarArgs = existingEntry.varArgs() || m.isVarArgs();
-        // Prefer publicly accessible return types regardless of reflection order so accessible
-        // bridge methods are retained when a covariant override returns an inaccessible subtype.
-        boolean existingAccessible = isAccessibleReturnType(existing.getReturnType());
-        boolean currentAccessible = isAccessibleReturnType(m.getReturnType());
         Method chosen = existing;
-        if (!existingAccessible && currentAccessible) {
-          chosen = m;
-        } else if (existingAccessible == currentAccessible) {
-          boolean existingBridge = existing.isBridge() || existing.isSynthetic();
-          boolean currentBridge = m.isBridge() || m.isSynthetic();
-          if (existingBridge && !currentBridge) {
+        boolean chosenVarArgs = existingEntry.varArgs();
+        if (staticCall) {
+          Class<?> existingDecl = existing.getDeclaringClass();
+          Class<?> currentDecl = m.getDeclaringClass();
+          if (!existingDecl.equals(currentDecl) && existingDecl.isAssignableFrom(currentDecl)) {
             chosen = m;
-          } else if (existingBridge == currentBridge
-              && existing.getReturnType().isAssignableFrom(m.getReturnType())
-              && !m.getReturnType().equals(existing.getReturnType())) {
-            chosen = m;
+            chosenVarArgs = m.isVarArgs();
+          } else if (!existingDecl.equals(currentDecl)
+              && currentDecl.isAssignableFrom(existingDecl)) {
+            chosen = existing;
+            chosenVarArgs = existingEntry.varArgs();
           }
+        } else {
+          // Prefer publicly accessible return types regardless of reflection order so accessible
+          // bridge methods are retained when a covariant override returns an inaccessible subtype.
+          boolean existingAccessible = isAccessibleReturnType(existing.getReturnType());
+          boolean currentAccessible = isAccessibleReturnType(m.getReturnType());
+          if (!existingAccessible && currentAccessible) {
+            chosen = m;
+          } else if (existingAccessible == currentAccessible) {
+            boolean existingBridge = existing.isBridge() || existing.isSynthetic();
+            boolean currentBridge = m.isBridge() || m.isSynthetic();
+            if (existingBridge && !currentBridge) {
+              chosen = m;
+            } else if (existingBridge == currentBridge
+                && existing.getReturnType().isAssignableFrom(m.getReturnType())
+                && !m.getReturnType().equals(existing.getReturnType())) {
+              chosen = m;
+            }
+          }
+          // javac omits ACC_VARARGS on synthetic bridge methods; preserve varargs across bridges
+          // while letting a non-bridge override/hiding method control its own varargs bit.
+          boolean anyBridge =
+              existing.isBridge() || existing.isSynthetic() || m.isBridge() || m.isSynthetic();
+          chosenVarArgs =
+              anyBridge ? (existingEntry.varArgs() || m.isVarArgs()) : chosen.isVarArgs();
         }
-        byParamTypes.put(key, new CandidateExecutable(chosen, combinedVarArgs));
+        byParamTypes.put(key, new CandidateExecutable(chosen, chosenVarArgs));
       }
     }
     if (targetClass.isInterface() && !staticCall) {
@@ -333,10 +375,17 @@ public final class ClasspathResolver implements AutoCloseable {
     // Phase 1: Fixed-arity match
     List<ScoredCandidate> phase1 = new ArrayList<>();
     boolean anyArityMatched = false;
+    boolean trailingNull =
+        !args.isEmpty() && args.get(args.size() - 1).kind() == CobolArgKind.NULL_LITERAL;
     for (CandidateExecutable cand : candidates) {
       Executable exec = cand.executable();
       Class<?>[] params = exec.getParameterTypes();
       if (params.length != args.size()) {
+        continue;
+      }
+      if (cand.varArgs() && trailingNull) {
+        // Route single-NULL varargs through Phase 2 so it emits `new T[] { (T) null }` rather
+        // than `(T[]) null` and competes cleanly against fixed-arity overloads.
         continue;
       }
       anyArityMatched = true;
@@ -346,7 +395,7 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
     if (!phase1.isEmpty()) {
-      return resolveBestFromScored(phase1);
+      return resolvePhase1(candidates, phase1, args, memberLabel, ownerName);
     }
 
     // Phase 2: Varargs match (only if Phase 1 yielded 0 compatible candidates)
@@ -506,13 +555,88 @@ public final class ClasspathResolver implements AutoCloseable {
     return new ResolveResult.Found(finalWinner.executable, true, finalWinner.fixedParamCount);
   }
 
-  private ResolveResult resolveBestFromScored(List<ScoredCandidate> scored) {
-    List<ScoredCandidate> tied = bestScoredCandidates(scored);
-    ScoredCandidate winner = pickMostSpecific(tied);
-    if (winner != null) {
-      return new ResolveResult.Found(winner.executable, winner.usedVarArgs, winner.fixedParamCount);
+  private ResolveResult resolvePhase1(
+      List<CandidateExecutable> allCandidates,
+      List<ScoredCandidate> phase1,
+      List<CobolArg> args,
+      String memberLabel,
+      String ownerName) {
+    List<ScoredCandidate> tied = bestScoredCandidates(phase1);
+    ScoredCandidate initialWinner = pickMostSpecific(tied);
+    if (initialWinner == null) {
+      return new ResolveResult.Ambiguous(formatSignatures(tied));
     }
-    return new ResolveResult.Ambiguous(formatSignatures(tied));
+
+    // Re-check JLS §15.12.2.2 (strict) / §15.12.2.3 (loose) + §15.12.2.5 specificity across all
+    // fixed-arity overloads applicable in javac to the actual emitted Java argument types.
+    Class<?>[] emittedArgTypes = new Class<?>[args.size()];
+    for (int i = 0; i < args.size(); i++) {
+      emittedArgTypes[i] = emittedJavaArgType(args.get(i), initialWinner.effectiveParamTypes[i]);
+    }
+    List<ScoredCandidate> strictApplicable = new ArrayList<>();
+    List<ScoredCandidate> looseApplicable = new ArrayList<>();
+    for (CandidateExecutable cand : allCandidates) {
+      Executable exec = cand.executable();
+      Class<?>[] params = exec.getParameterTypes();
+      if (params.length != args.size()) {
+        continue;
+      }
+      boolean strictOk = true;
+      boolean looseOk = true;
+      for (int i = 0; i < args.size(); i++) {
+        boolean isNull = args.get(i).kind() == CobolArgKind.NULL_LITERAL;
+        boolean sOk =
+            isNull
+                ? !params[i].isPrimitive() && params[i].isAssignableFrom(emittedArgTypes[i])
+                : isSubtype(emittedArgTypes[i], params[i]);
+        if (!sOk) {
+          strictOk = false;
+        }
+        boolean lOk =
+            isNull
+                ? !params[i].isPrimitive() && params[i].isAssignableFrom(emittedArgTypes[i])
+                : isJavaVarArgsArgApplicable(emittedArgTypes[i], params[i]);
+        if (!lOk) {
+          looseOk = false;
+          break;
+        }
+      }
+      if (strictOk) {
+        strictApplicable.add(
+            exec == initialWinner.executable
+                ? initialWinner
+                : new ScoredCandidate(exec, false, params.length, 0, params));
+      }
+      if (looseOk) {
+        looseApplicable.add(
+            exec == initialWinner.executable
+                ? initialWinner
+                : new ScoredCandidate(exec, false, params.length, 0, params));
+      }
+    }
+
+    List<ScoredCandidate> javaApplicable =
+        !strictApplicable.isEmpty() ? strictApplicable : looseApplicable;
+    if (javaApplicable.size() > 1) {
+      ScoredCandidate finalWinner = pickMostSpecific(javaApplicable);
+      if (finalWinner == null) {
+        return new ResolveResult.Ambiguous(formatSignatures(javaApplicable));
+      }
+      if (finalWinner.executable != initialWinner.executable) {
+        return new ResolveResult.NotFound(
+            "Overload '"
+                + formatSignature(initialWinner.executable)
+                + "' of "
+                + memberLabel
+                + " on '"
+                + ownerName
+                + "' is shadowed in Java by '"
+                + formatSignature(finalWinner.executable)
+                + "'");
+      }
+    }
+    return new ResolveResult.Found(
+        initialWinner.executable, initialWinner.usedVarArgs, initialWinner.fixedParamCount);
   }
 
   private static List<ScoredCandidate> bestScoredCandidates(List<ScoredCandidate> scored) {
@@ -885,18 +1009,34 @@ public final class ClasspathResolver implements AutoCloseable {
       return 0;
     }
     if (sup.isInterface()) {
-      int dist = 1;
-      Class<?> c = sub;
-      while (c != null) {
-        for (Class<?> iface : c.getInterfaces()) {
-          if (sup.isAssignableFrom(iface)) {
-            return dist;
+      Deque<Class<?>> queue = new ArrayDeque<>();
+      Set<Class<?>> visited = new HashSet<>();
+      queue.add(sub);
+      visited.add(sub);
+      int dist = 0;
+      while (!queue.isEmpty()) {
+        int levelSize = queue.size();
+        dist++;
+        for (int i = 0; i < levelSize; i++) {
+          Class<?> cur = queue.poll();
+          for (Class<?> iface : cur.getInterfaces()) {
+            if (iface.equals(sup)) {
+              return dist;
+            }
+            if (visited.add(iface)) {
+              queue.add(iface);
+            }
+          }
+          Class<?> superCls = cur.getSuperclass();
+          if (superCls != null && visited.add(superCls)) {
+            queue.add(superCls);
           }
         }
-        c = c.getSuperclass();
-        dist++;
       }
-      return dist;
+      return dist + 1;
+    }
+    if (sub.isInterface() && sup == Object.class) {
+      return maxInterfaceDepth(sub) + 1;
     }
     int dist = 0;
     Class<?> c = sub;
@@ -905,6 +1045,31 @@ public final class ClasspathResolver implements AutoCloseable {
       dist++;
     }
     return dist;
+  }
+
+  private static int maxInterfaceDepth(Class<?> iface) {
+    Deque<Class<?>> queue = new ArrayDeque<>();
+    Set<Class<?>> visited = new HashSet<>();
+    queue.add(iface);
+    visited.add(iface);
+    int depth = 0;
+    while (!queue.isEmpty()) {
+      int levelSize = queue.size();
+      boolean pushed = false;
+      for (int i = 0; i < levelSize; i++) {
+        Class<?> cur = queue.poll();
+        for (Class<?> superIface : cur.getInterfaces()) {
+          if (visited.add(superIface)) {
+            queue.add(superIface);
+            pushed = true;
+          }
+        }
+      }
+      if (pushed) {
+        depth++;
+      }
+    }
+    return depth;
   }
 
   private static String formatSignature(Executable exec) {

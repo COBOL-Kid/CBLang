@@ -118,10 +118,39 @@ public final class CblData {
     return a < b ? -1 : (a > b ? 1 : 0);
   }
 
+  private static final BigDecimal BIG_LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
+  private static final BigDecimal BIG_LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+
+  public static long clampToLong(BigDecimal v) {
+    if (v == null) {
+      return 0L;
+    }
+    BigDecimal t = v.setScale(0, RoundingMode.DOWN);
+    if (t.compareTo(BIG_LONG_MAX) >= 0) {
+      return Long.MAX_VALUE;
+    }
+    if (t.compareTo(BIG_LONG_MIN) <= 0) {
+      return Long.MIN_VALUE;
+    }
+    return t.longValue();
+  }
+
+  public static int clampToInt(long v) {
+    if (v > Integer.MAX_VALUE) {
+      return Integer.MAX_VALUE;
+    }
+    if (v < Integer.MIN_VALUE) {
+      return Integer.MIN_VALUE;
+    }
+    return (int) v;
+  }
+
   public static String intToAlpha(long v, int m, int n) {
     String d = v < 0L ? Long.toString(v).substring(1) : Long.toString(v);
     if (d.length() < m) {
       d = "0".repeat(m - d.length()) + d;
+    } else if (d.length() > m) {
+      d = d.substring(d.length() - m);
     }
     return d.length() >= n ? d.substring(0, n) : d + " ".repeat(n - d.length());
   }
@@ -130,6 +159,8 @@ public final class CblData {
     String d = v.setScale(0, RoundingMode.DOWN).abs().toPlainString();
     if (d.length() < m) {
       d = "0".repeat(m - d.length()) + d;
+    } else if (d.length() > m) {
+      d = d.substring(d.length() - m);
     }
     return d.length() >= n ? d.substring(0, n) : d + " ".repeat(n - d.length());
   }
@@ -311,8 +342,13 @@ public final class CblData {
   }
 
   public static long fixComp5Long(long v, int bytes, boolean signed) {
-    if (!signed && v < 0L) {
-      v = -v;
+    if (!signed) {
+      if (v == Long.MIN_VALUE) {
+        return 0L;
+      }
+      if (v < 0L) {
+        v = -v;
+      }
     }
     return switch (bytes) {
       case 2 -> signed ? (short) v : (v & 0xFFFFL);
@@ -329,7 +365,12 @@ public final class CblData {
     if (!signed && scaled.signum() < 0) {
       scaled = scaled.abs();
     }
-    return fixComp5Long(scaled.longValue(), bytes, signed);
+    long lowBits = scaled.toBigInteger().longValue();
+    return switch (bytes) {
+      case 2 -> signed ? (short) lowBits : (lowBits & 0xFFFFL);
+      case 4 -> signed ? (int) lowBits : (lowBits & 0xFFFFFFFFL);
+      default -> (!signed && lowBits < 0L) ? (lowBits & Long.MAX_VALUE) : lowBits;
+    };
   }
 
   public static long checkDecToComp5Long(BigDecimal v, int bytes, boolean signed, boolean rounded) {

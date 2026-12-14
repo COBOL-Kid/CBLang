@@ -1,14 +1,21 @@
 package dev.cblang.runtime.io;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.ServiceLoader;
+import java.util.WeakHashMap;
 
 /**
  * High-level COBOL file handle used by generated programs. Resolves DD-name/path targets via {@link
  * CblRuntimeContext} and dispatches I/O through the active {@link CblFileBackend} SPI provider.
  */
 public final class CblFile {
+  private static final Map<ClassLoader, Map<String, CblFileBackend>> BACKEND_CACHE =
+      new WeakHashMap<>();
+
   private final CblRuntimeContext context;
   private final CblFileSpec spec;
   private final byte[] buf;
@@ -29,25 +36,44 @@ public final class CblFile {
         (backendName == null || backendName.isBlank())
             ? CblRuntimeContext.DEFAULT_FILE_BACKEND
             : backendName.trim();
+    String key = name.toLowerCase(Locale.ROOT);
     ClassLoader ownLoader = CblFile.class.getClassLoader();
-    for (CblFileBackend candidate : ServiceLoader.load(CblFileBackend.class, ownLoader)) {
-      if (name.equalsIgnoreCase(candidate.name())) {
-        return candidate;
-      }
+    CblFileBackend ownBackend = lookupCachedBackend(ownLoader, key, false);
+    if (ownBackend != null) {
+      return ownBackend;
     }
     ClassLoader tccl = Thread.currentThread().getContextClassLoader();
     if (tccl != null && tccl != ownLoader) {
-      try {
-        for (CblFileBackend candidate : ServiceLoader.load(CblFileBackend.class, tccl)) {
-          if (name.equalsIgnoreCase(candidate.name())) {
-            return candidate;
-          }
-        }
-      } catch (java.util.ServiceConfigurationError ignored) {
-        // Ignore mismatched classloader copies when invoked inside isolated test URLClassLoaders.
+      CblFileBackend tcclBackend = lookupCachedBackend(tccl, key, true);
+      if (tcclBackend != null) {
+        return tcclBackend;
       }
     }
     throw new IllegalStateException("No CblFileBackend registered for name: '" + name + "'");
+  }
+
+  private static CblFileBackend lookupCachedBackend(
+      ClassLoader loader, String lowerName, boolean ignoreConfigError) {
+    synchronized (BACKEND_CACHE) {
+      Map<String, CblFileBackend> map = BACKEND_CACHE.get(loader);
+      if (map == null) {
+        map = new LinkedHashMap<>();
+        try {
+          for (CblFileBackend candidate : ServiceLoader.load(CblFileBackend.class, loader)) {
+            String cname = candidate.name();
+            if (cname != null) {
+              map.putIfAbsent(cname.toLowerCase(Locale.ROOT), candidate);
+            }
+          }
+        } catch (java.util.ServiceConfigurationError e) {
+          if (!ignoreConfigError) {
+            throw e;
+          }
+        }
+        BACKEND_CACHE.put(loader, map);
+      }
+      return map.get(lowerName);
+    }
   }
 
   public String open(CblOpenMode openMode, String target, boolean ddName) {
@@ -181,11 +207,14 @@ public final class CblFile {
   }
 
   public long lastRelativeKey() {
-    if (handle == null) {
+    if (handle == null || handle instanceof OptionalEmptyHandle) {
       return 0L;
     }
     long key = handle.lastRelativeKey();
     if (key <= 0L && spec.organization() == CblFileSpec.Organization.RELATIVE) {
+      if (handle instanceof LocalRelativeHandle) {
+        return 0L;
+      }
       throw new IllegalStateException(
           "CblFileHandle for RELATIVE file did not report a valid lastRelativeKey()");
     }

@@ -300,6 +300,10 @@ public final class NamingUtil {
     return sb == null ? cobolName : sb.toString();
   }
 
+  static boolean isShadowedTypeName(String simpleName) {
+    return JDK_SHADOWED_TYPES.contains(simpleName) || RUNTIME_SHADOWED_TYPES.contains(simpleName);
+  }
+
   private static boolean isReservedFieldName(String candidate) {
     return JAVA_KEYWORDS_AND_RESTRICTED.contains(candidate)
         || RESERVED_CLASS_MEMBERS.contains(candidate)

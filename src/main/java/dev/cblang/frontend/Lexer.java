@@ -171,6 +171,7 @@ public final class Lexer {
   private int pos;
   private PicState picState = PicState.NONE;
   private boolean pendingComma = false;
+  private boolean pendingWhitespace = true;
   private IdDivState idDivState = IdDivState.NONE;
 
   private Lexer(PreprocessedSource source, DiagnosticBag diagnostics) {
@@ -218,6 +219,7 @@ public final class Lexer {
     char ch = peek();
     if (isValidSeparatorAt(pos)) {
       pendingComma = true;
+      pendingWhitespace = true;
       pos++;
       return;
     }
@@ -550,8 +552,14 @@ public final class Lexer {
   private void emit(TokenType type, String lexeme, int start, int end) {
     tokens.add(
         new Token(
-            type, lexeme, source.span(start, end), source.isFreeFormatAt(start), pendingComma));
+            type,
+            lexeme,
+            source.span(start, end),
+            source.isFreeFormatAt(start),
+            pendingComma,
+            pendingWhitespace));
     pendingComma = false;
+    pendingWhitespace = false;
   }
 
   private void emitSingle(TokenType type, String lexeme) {
@@ -562,6 +570,7 @@ public final class Lexer {
 
   private void skipWhitespace() {
     while (!eof() && isWhitespace(peek())) {
+      pendingWhitespace = true;
       pos++;
     }
   }
@@ -569,6 +578,7 @@ public final class Lexer {
   private void skipWhitespaceAndValidSeparators() {
     while (!eof()) {
       if (isWhitespace(peek()) || isValidSeparatorAt(pos)) {
+        pendingWhitespace = true;
         pos++;
       } else {
         break;
@@ -728,17 +738,25 @@ public final class Lexer {
         pos++;
         continue;
       }
-      // Scan full digit-led words so tokens like "2026-AUTHOR." never match a paragraph header.
+      // Scan full digit-led words so tokens like "2026-AUTHOR." or "2026_PROGRAM-ID." never match a
+      // paragraph or division header.
       if (isAsciiDigit(ch)) {
-        while (!eof() && source.isFreeFormatAt(pos) && isWordChar(peek())) {
+        while (!eof() && source.isFreeFormatAt(pos) && (isWordChar(peek()) || peek() == '_')) {
           pos++;
         }
         atLineStart = false;
         continue;
       }
       if (!isAsciiLetter(ch)) {
-        atLineStart = false;
+        // Consume attached identifier/word suffix so tokens like "X_PROGRAM-ID." or "_PROGRAM-ID."
+        // never expose a mid-word header after non-word punctuation.
         pos++;
+        if (ch != '.') {
+          while (!eof() && source.isFreeFormatAt(pos) && (isWordChar(peek()) || peek() == '_')) {
+            pos++;
+          }
+        }
+        atLineStart = false;
         continue;
       }
       int wordStart = pos;
@@ -759,6 +777,7 @@ public final class Lexer {
           || (upper.equals("END") && isFreeEndProgramHeaderAfter(pos))
           || (atLineStart && isIdMetadataParagraphName(upper) && hasFreePeriodAfter(pos))) {
         pos = wordStart;
+        pendingWhitespace = true;
         return;
       }
       atLineStart = false;

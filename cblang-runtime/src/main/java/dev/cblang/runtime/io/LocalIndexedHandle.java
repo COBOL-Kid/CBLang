@@ -9,6 +9,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,7 +24,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Package-private {@link CblFileHandle} for local {@code INDEXED} (KSDS v2 journal) files. */
 final class LocalIndexedHandle implements CblFileHandle {
@@ -31,7 +35,8 @@ final class LocalIndexedHandle implements CblFileHandle {
   private static final byte OP_REWRITE = 3;
   private static final byte OP_DELETE = 4;
   private static final Comparator<AltEntry> ALT_ENTRY_COMPARATOR =
-      Comparator.comparingLong(AltEntry::seq);
+      Comparator.comparingLong(AltEntry::seq).thenComparingInt(AltEntry::recordId);
+  private static final Set<Path> ACTIVE_WRITERS = ConcurrentHashMap.newKeySet();
 
   private static final class ByteKey implements Comparable<ByteKey> {
     private final byte[] bytes;
@@ -85,6 +90,8 @@ final class LocalIndexedHandle implements CblFileHandle {
   private ByteKey lastWrittenPrimaryKey = null;
   private boolean needsCompaction = false;
   private FileChannel channel = null;
+  private FileLock fileLock = null;
+  private Path lockedWriterKey = null;
 
   LocalIndexedHandle(CblFileSpec spec, CblOpenMode mode, Path path) {
     this.spec = spec;
@@ -458,6 +465,9 @@ final class LocalIndexedHandle implements CblFileHandle {
             ByteKey oldAk = oldAltKeys.get(k);
             ByteKey newAk = newAltKeys.get(k);
             if (!oldAk.equals(newAk)) {
+              if (rewriteSeq <= 0L) {
+                return "39";
+              }
               TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(altNamesOrdered.get(k));
               removeAltEntry(idx, oldAk, id);
               idx.computeIfAbsent(newAk, x -> new ArrayList<>()).add(new AltEntry(rewriteSeq, id));
@@ -539,20 +549,57 @@ final class LocalIndexedHandle implements CblFileHandle {
     return appendJournalFrame(buf.array());
   }
 
+  boolean acquireWriterLock() {
+    if (lockedWriterKey != null) {
+      return true;
+    }
+    Path key;
+    try {
+      key = Files.exists(path) ? path.toRealPath() : path.toAbsolutePath().normalize();
+    } catch (IOException e) {
+      key = path.toAbsolutePath().normalize();
+    }
+    if (!ACTIVE_WRITERS.add(key)) {
+      return false;
+    }
+    lockedWriterKey = key;
+    return true;
+  }
+
+  private void releaseWriterLock() {
+    Path key = lockedWriterKey;
+    lockedWriterKey = null;
+    if (key != null) {
+      ACTIVE_WRITERS.remove(key);
+    }
+  }
+
   boolean ensureWritableChannel() {
     if (channel != null) {
       return true;
     }
     FileChannel opened = null;
+    FileLock lock = null;
     try {
       // Avoid APPEND so appendJournalFrame can roll back failed writes via truncate/position.
       opened = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+      lock = opened.tryLock();
+      if (lock == null) {
+        throw new IOException("Indexed file is locked by another process");
+      }
       opened.position(opened.size());
       this.channel = opened;
+      this.fileLock = lock;
       return true;
-    } catch (IOException e) {
+    } catch (IOException | OverlappingFileLockException e) {
       // Clear pending compaction when OPEN I-O fails so closeQuietly() never rewrites the file.
       needsCompaction = false;
+      if (lock != null) {
+        try {
+          lock.release();
+        } catch (IOException ignored) {
+        }
+      }
       if (opened != null) {
         try {
           opened.close();
@@ -595,17 +642,28 @@ final class LocalIndexedHandle implements CblFileHandle {
   }
 
   private boolean closeChannel() {
+    FileLock lock = fileLock;
+    fileLock = null;
     FileChannel ch = channel;
     channel = null;
-    if (ch == null) {
-      return true;
+    boolean ok = true;
+    if (lock != null) {
+      try {
+        if (lock.isValid()) {
+          lock.release();
+        }
+      } catch (IOException e) {
+        ok = false;
+      }
     }
-    try {
-      ch.close();
-      return true;
-    } catch (IOException e) {
-      return false;
+    if (ch != null) {
+      try {
+        ch.close();
+      } catch (IOException e) {
+        ok = false;
+      }
     }
+    return ok;
   }
 
   private boolean compact() {
@@ -692,7 +750,13 @@ final class LocalIndexedHandle implements CblFileHandle {
     return hasDuplicateAhead ? "02" : "00";
   }
 
-  private boolean hasMoreAltDuplicates(String keyName, ByteKey key, long altSeq, boolean forward) {
+  private static int compareAltPos(long seqA, int idA, long seqB, int idB) {
+    int cmp = Long.compare(seqA, seqB);
+    return cmp != 0 ? cmp : Integer.compare(idA, idB);
+  }
+
+  private boolean hasMoreAltDuplicates(
+      String keyName, ByteKey key, long altSeq, int recordId, boolean forward) {
     if (keyName == null) {
       return false;
     }
@@ -701,9 +765,11 @@ final class LocalIndexedHandle implements CblFileHandle {
       return false;
     }
     if (forward) {
-      return entries.get(entries.size() - 1).seq() > altSeq;
+      AltEntry last = entries.get(entries.size() - 1);
+      return compareAltPos(last.seq(), last.recordId(), altSeq, recordId) > 0;
     }
-    return entries.get(0).seq() < altSeq;
+    AltEntry first = entries.get(0);
+    return compareAltPos(first.seq(), first.recordId(), altSeq, recordId) < 0;
   }
 
   @Override
@@ -714,12 +780,16 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (atEof) {
       return "46";
     }
+    if (buf == null) {
+      return "30";
+    }
     lastReadRecordId = -1;
 
     if (pendingCurrent) {
       pendingCurrent = false;
       if (records.containsKey(currentRecordId)) {
-        boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, true);
+        boolean dup =
+            hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, currentRecordId, true);
         return copyRecordToBuf(currentRecordId, buf, dup);
       }
     }
@@ -756,7 +826,8 @@ final class LocalIndexedHandle implements CblFileHandle {
       AltEntry firstEntry = first.getValue().get(0);
       currentRecordId = firstEntry.recordId();
       currentAltSeq = firstEntry.seq();
-      boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, true);
+      boolean dup =
+          hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, currentRecordId, true);
       return copyRecordToBuf(currentRecordId, buf, dup);
     }
 
@@ -766,10 +837,11 @@ final class LocalIndexedHandle implements CblFileHandle {
     List<AltEntry> sameKeyEntries = idx.get(currentKey);
     if (sameKeyEntries != null) {
       for (AltEntry entry : sameKeyEntries) {
-        if (entry.seq() > currentAltSeq) {
+        if (compareAltPos(entry.seq(), entry.recordId(), currentAltSeq, currentRecordId) > 0) {
           currentRecordId = entry.recordId();
           currentAltSeq = entry.seq();
-          boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, true);
+          boolean dup =
+              hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, currentRecordId, true);
           return copyRecordToBuf(currentRecordId, buf, dup);
         }
       }
@@ -783,7 +855,8 @@ final class LocalIndexedHandle implements CblFileHandle {
     AltEntry nextEntry = next.getValue().get(0);
     currentRecordId = nextEntry.recordId();
     currentAltSeq = nextEntry.seq();
-    boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, true);
+    boolean dup =
+        hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, currentRecordId, true);
     return copyRecordToBuf(currentRecordId, buf, dup);
   }
 
@@ -795,12 +868,16 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (atEof) {
       return "46";
     }
+    if (buf == null) {
+      return "30";
+    }
     lastReadRecordId = -1;
 
     if (pendingCurrent) {
       pendingCurrent = false;
       if (records.containsKey(currentRecordId)) {
-        boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, false);
+        boolean dup =
+            hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, currentRecordId, false);
         return copyRecordToBuf(currentRecordId, buf, dup);
       }
     }
@@ -835,10 +912,12 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (sameKeyEntries != null) {
       for (int i = sameKeyEntries.size() - 1; i >= 0; i--) {
         AltEntry entry = sameKeyEntries.get(i);
-        if (entry.seq() < currentAltSeq) {
+        if (compareAltPos(entry.seq(), entry.recordId(), currentAltSeq, currentRecordId) < 0) {
           currentRecordId = entry.recordId();
           currentAltSeq = entry.seq();
-          boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, false);
+          boolean dup =
+              hasMoreAltDuplicates(
+                  activeKeyName, currentKey, currentAltSeq, currentRecordId, false);
           return copyRecordToBuf(currentRecordId, buf, dup);
         }
       }
@@ -853,7 +932,8 @@ final class LocalIndexedHandle implements CblFileHandle {
     AltEntry prevEntry = prevEntries.get(prevEntries.size() - 1);
     currentRecordId = prevEntry.recordId();
     currentAltSeq = prevEntry.seq();
-    boolean dup = hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, false);
+    boolean dup =
+        hasMoreAltDuplicates(activeKeyName, currentKey, currentAltSeq, currentRecordId, false);
     return copyRecordToBuf(currentRecordId, buf, dup);
   }
 
@@ -918,7 +998,7 @@ final class LocalIndexedHandle implements CblFileHandle {
         return "48";
       }
     }
-    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
       return "44";
     }
     lastReadRecordId = -1;
@@ -1250,8 +1330,12 @@ final class LocalIndexedHandle implements CblFileHandle {
         ok = compact();
       }
     } finally {
-      if (!closeChannel()) {
-        ok = false;
+      try {
+        if (!closeChannel()) {
+          ok = false;
+        }
+      } finally {
+        releaseWriterLock();
       }
     }
     return ok ? "00" : "30";
@@ -1265,7 +1349,11 @@ final class LocalIndexedHandle implements CblFileHandle {
         compact();
       }
     } finally {
-      closeChannel();
+      try {
+        closeChannel();
+      } finally {
+        releaseWriterLock();
+      }
     }
   }
 }

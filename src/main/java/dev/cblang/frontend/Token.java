@@ -4,13 +4,23 @@ import dev.cblang.diagnostic.SourceSpan;
 import java.util.Objects;
 
 public record Token(
-    TokenType type, String lexeme, SourceSpan span, boolean freeFormat, boolean precededByComma) {
+    TokenType type,
+    String lexeme,
+    SourceSpan span,
+    boolean freeFormat,
+    boolean precededByComma,
+    boolean precededByWhitespace) {
   public Token(TokenType type, String lexeme, SourceSpan span) {
-    this(type, lexeme, span, false, false);
+    this(type, lexeme, span, false, false, true);
   }
 
   public Token(TokenType type, String lexeme, SourceSpan span, boolean freeFormat) {
-    this(type, lexeme, span, freeFormat, false);
+    this(type, lexeme, span, freeFormat, false, true);
+  }
+
+  public Token(
+      TokenType type, String lexeme, SourceSpan span, boolean freeFormat, boolean precededByComma) {
+    this(type, lexeme, span, freeFormat, precededByComma, true);
   }
 
   public Token {

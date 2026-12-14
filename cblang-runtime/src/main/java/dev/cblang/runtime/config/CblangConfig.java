@@ -39,8 +39,19 @@ public record CblangConfig(
     copybooks = copybooks != null ? copybooks : CopybooksConfig.EMPTY;
     libraries = libraries != null ? libraries : LibrariesConfig.EMPTY;
     runtime = runtime != null ? runtime : RuntimeConfig.EMPTY;
-    profiles =
-        profiles != null ? Collections.unmodifiableMap(new LinkedHashMap<>(profiles)) : Map.of();
+    if (profiles != null) {
+      for (String key : profiles.keySet()) {
+        if (key == null || key.isBlank() || !key.equals(key.trim())) {
+          throw new IllegalArgumentException(
+              "Profile name in cblang.toml must not be blank or have leading/trailing whitespace: '"
+                  + key
+                  + "'");
+        }
+      }
+      profiles = Collections.unmodifiableMap(new LinkedHashMap<>(profiles));
+    } else {
+      profiles = Map.of();
+    }
   }
 
   public record ProjectConfig(String name, String entrypoint, List<String> sources) {
@@ -485,7 +496,8 @@ public record CblangConfig(
   }
 
   private static boolean hasUriScheme(String s) {
-    int idx = s.indexOf("://");
+    int idx = s.indexOf(':');
+    // Require >= 2 chars so 1-letter Windows drive paths (e.g. C:\...) are not treated as URIs.
     if (idx < 2) {
       return false;
     }

@@ -1,6 +1,7 @@
 package dev.cblang.semantic;
 
 import dev.cblang.ast.Expr;
+import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.InvokeStmt;
 import dev.cblang.ast.ProcedureRef;
@@ -12,6 +13,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 public record AnalyzedProgram(
     Program ast,
@@ -25,7 +27,9 @@ public record AnalyzedProgram(
     Map<SearchStmt, ResolvedSearch> resolvedSearches,
     Map<String, ResolvedClass> resolvedClasses,
     Map<InvokeStmt, ResolvedInvoke> resolvedInvokes,
-    boolean usesExceptionObject) {
+    boolean usesExceptionObject,
+    String targetPackage,
+    Set<FunctionCall> longRangeIntegerCalls) {
 
   public record CorrespondingPair(
       ResolvedDataItem source, ResolvedDataItem target, IdentifierRef targetRef) {
@@ -89,6 +93,42 @@ public record AnalyzedProgram(
     resolvedClasses = Map.copyOf(resolvedClasses);
     IdentityHashMap<InvokeStmt, ResolvedInvoke> invCopy = new IdentityHashMap<>(resolvedInvokes);
     resolvedInvokes = Collections.unmodifiableMap(invCopy);
+    targetPackage = targetPackage == null ? "" : targetPackage;
+    Set<FunctionCall> longRangeCopy = Collections.newSetFromMap(new IdentityHashMap<>());
+    if (longRangeIntegerCalls != null) {
+      longRangeCopy.addAll(longRangeIntegerCalls);
+    }
+    longRangeIntegerCalls = Collections.unmodifiableSet(longRangeCopy);
+  }
+
+  public AnalyzedProgram(
+      Program ast,
+      String javaClassName,
+      SymbolTable symbols,
+      Map<IdentifierRef, ResolvedRef> resolvedRefs,
+      ProcedureTable procedures,
+      Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures,
+      FileTable files,
+      Map<Statement, List<CorrespondingPair>> correspondingPairs,
+      Map<SearchStmt, ResolvedSearch> resolvedSearches,
+      Map<String, ResolvedClass> resolvedClasses,
+      Map<InvokeStmt, ResolvedInvoke> resolvedInvokes,
+      boolean usesExceptionObject) {
+    this(
+        ast,
+        javaClassName,
+        symbols,
+        resolvedRefs,
+        procedures,
+        resolvedProcedures,
+        files,
+        correspondingPairs,
+        resolvedSearches,
+        resolvedClasses,
+        resolvedInvokes,
+        usesExceptionObject,
+        "",
+        Set.of());
   }
 
   public AnalyzedProgram(Program ast, String javaClassName, SymbolTable symbols) {

@@ -49,8 +49,23 @@ public final class CblRuntimeContext {
   public static final String MANIFEST_DEFAULT_PROFILE_ATTRIBUTE = "CBLang-Default-Profile";
 
   private static final String MANIFEST_RESOURCE = "META-INF/MANIFEST.MF";
+  private static final boolean IS_WINDOWS =
+      System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("win");
 
   private record EmbeddedConfig(CblangConfig config, String defaultProfile) {}
+
+  private sealed interface CodeSourceLookup
+      permits CodeSourceFound, CodeSourceAuthoritativeEmpty, CodeSourceUnavailable {}
+
+  private record CodeSourceFound(EmbeddedConfig embedded) implements CodeSourceLookup {}
+
+  private record CodeSourceAuthoritativeEmpty() implements CodeSourceLookup {
+    static final CodeSourceAuthoritativeEmpty INSTANCE = new CodeSourceAuthoritativeEmpty();
+  }
+
+  private record CodeSourceUnavailable() implements CodeSourceLookup {
+    static final CodeSourceUnavailable INSTANCE = new CodeSourceUnavailable();
+  }
 
   private final String fileBackend;
   private final Map<String, String> fileBindings;
@@ -94,7 +109,7 @@ public final class CblRuntimeContext {
   public static CblRuntimeContext fromMainArgs(String[] args, Class<?> ownerClass) {
     List<String> argList = args == null ? List.of() : List.of(args);
     return resolveFromEnvironment(
-        argList, System.getProperties(), System.getenv(), Path.of("."), null, ownerClass);
+        argList, System.getProperties(), null, Path.of("."), null, ownerClass);
   }
 
   static CblRuntimeContext resolveFromEnvironment(
@@ -158,8 +173,8 @@ public final class CblRuntimeContext {
 
     String propProfile = trimToNull(sysProps.getProperty("cblang.profile"));
     String profile = propProfile;
-    if (profile == null && !noConfig && env != null) {
-      profile = trimToNull(env.get("CBLANG_PROFILE"));
+    if (profile == null && !noConfig) {
+      profile = trimToNull(lookupEnv(env, "CBLANG_PROFILE"));
     }
     if (profile == null && !noConfig) {
       profile = embeddedDefaultProfile;
@@ -176,8 +191,8 @@ public final class CblRuntimeContext {
     }
 
     String backend = trimToNull(sysProps.getProperty("cblang.file.backend"));
-    if (backend == null && env != null) {
-      backend = trimToNull(env.get("CBLANG_FILE_BACKEND"));
+    if (backend == null) {
+      backend = trimToNull(lookupEnv(env, "CBLANG_FILE_BACKEND"));
     }
     if (backend == null) {
       backend = trimToNull(config.runtime().fileBackend());
@@ -189,18 +204,39 @@ public final class CblRuntimeContext {
     return new CblRuntimeContext(backend, Map.of(), config.runtime().files(), args, env, console);
   }
 
+  private static String lookupEnv(Map<String, String> env, String name) {
+    if (env == null) {
+      return System.getenv(name);
+    }
+    String exact = env.get(name);
+    if (exact != null || !IS_WINDOWS) {
+      return exact;
+    }
+    for (Map.Entry<String, String> entry : env.entrySet()) {
+      if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(name)) {
+        return entry.getValue();
+      }
+    }
+    return null;
+  }
+
   private static EmbeddedConfig loadClasspathConfig(Class<?> ownerClass) {
     if (ownerClass != null) {
-      EmbeddedConfig ownConfig = loadFromCodeSource(ownerClass);
-      if (ownConfig != null) {
-        return ownConfig;
+      CodeSourceLookup csLookup = loadFromCodeSource(ownerClass);
+      if (csLookup instanceof CodeSourceFound(EmbeddedConfig embedded)) {
+        return embedded;
+      }
+      if (csLookup instanceof CodeSourceAuthoritativeEmpty) {
+        return null;
       }
     }
 
     List<ClassLoader> loaders = new ArrayList<>(4);
-    addUniqueLoader(loaders, Thread.currentThread().getContextClassLoader());
     if (ownerClass != null) {
       addUniqueLoader(loaders, ownerClass.getClassLoader());
+      addUniqueLoader(loaders, Thread.currentThread().getContextClassLoader());
+    } else {
+      addUniqueLoader(loaders, Thread.currentThread().getContextClassLoader());
     }
     addUniqueLoader(loaders, CblRuntimeContext.class.getClassLoader());
     ClassLoader systemLoader = ClassLoader.getSystemClassLoader();
@@ -227,35 +263,61 @@ public final class CblRuntimeContext {
     }
   }
 
-  private static EmbeddedConfig loadFromCodeSource(Class<?> ownerClass) {
+  private static CodeSourceLookup loadFromCodeSource(Class<?> ownerClass) {
     ProtectionDomain pd;
     try {
       pd = ownerClass.getProtectionDomain();
     } catch (SecurityException ignored) {
-      return null;
+      return CodeSourceUnavailable.INSTANCE;
     }
     if (pd == null) {
-      return null;
+      return CodeSourceUnavailable.INSTANCE;
     }
     CodeSource cs = pd.getCodeSource();
     if (cs == null) {
-      return null;
+      return CodeSourceUnavailable.INSTANCE;
     }
     URL location = cs.getLocation();
     if (location == null || !"file".equalsIgnoreCase(location.getProtocol())) {
-      return null;
+      return CodeSourceUnavailable.INSTANCE;
+    }
+    if (!isLocalFileUrl(location)) {
+      return CodeSourceAuthoritativeEmpty.INSTANCE;
     }
     Path path = toFilePath(location);
     if (path == null) {
-      return null;
+      return CodeSourceUnavailable.INSTANCE;
     }
     if (Files.isDirectory(path)) {
-      return loadFromDirectory(path);
+      EmbeddedConfig dirConfig = loadFromDirectory(path);
+      return dirConfig != null ? new CodeSourceFound(dirConfig) : CodeSourceUnavailable.INSTANCE;
     }
     if (Files.isRegularFile(path)) {
-      return loadFromJar(path, true);
+      return loadFromJarCodeSource(path);
     }
-    return null;
+    return CodeSourceUnavailable.INSTANCE;
+  }
+
+  private static boolean isLocalFileUrl(URL url) {
+    String host = url.getHost();
+    return (host == null || host.isEmpty() || "localhost".equalsIgnoreCase(host))
+        && url.getPort() == -1
+        && url.getUserInfo() == null;
+  }
+
+  private static CodeSourceLookup loadFromJarCodeSource(Path jarPath) {
+    JarFile openedJar;
+    try {
+      openedJar = new JarFile(jarPath.toFile());
+    } catch (IOException e) {
+      return CodeSourceUnavailable.INSTANCE;
+    }
+    try (JarFile jar = openedJar) {
+      EmbeddedConfig cfg = loadFromOpenedJar(jar);
+      return cfg != null ? new CodeSourceFound(cfg) : CodeSourceAuthoritativeEmpty.INSTANCE;
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to load classpath " + CLASSPATH_CONFIG_RESOURCE, e);
+    }
   }
 
   private static EmbeddedConfig loadFromDirectory(Path rootDir) {
@@ -305,32 +367,36 @@ public final class CblRuntimeContext {
       throw new UncheckedIOException("Failed to open JAR " + jarPath, e);
     }
     try (JarFile jar = openedJar) {
-      JarEntry tomlEntry = jar.getJarEntry(CLASSPATH_CONFIG_RESOURCE);
-      if (tomlEntry == null || tomlEntry.isDirectory()) {
-        return null;
-      }
-      CblangConfig cfg;
-      try (InputStream in = jar.getInputStream(tomlEntry)) {
-        cfg = CblangConfig.load(in);
-      }
-      String defaultProfile = null;
-      JarEntry profileEntry = jar.getJarEntry(CLASSPATH_DEFAULT_PROFILE_RESOURCE);
-      if (profileEntry != null && !profileEntry.isDirectory()) {
-        try (InputStream in = jar.getInputStream(profileEntry)) {
-          defaultProfile = trimToNull(new String(in.readAllBytes(), StandardCharsets.UTF_8));
-        }
-      }
-      if (defaultProfile == null) {
-        Manifest manifest = jar.getManifest();
-        if (manifest != null) {
-          defaultProfile =
-              trimToNull(manifest.getMainAttributes().getValue(MANIFEST_DEFAULT_PROFILE_ATTRIBUTE));
-        }
-      }
-      return new EmbeddedConfig(cfg, defaultProfile);
+      return loadFromOpenedJar(jar);
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to load classpath " + CLASSPATH_CONFIG_RESOURCE, e);
     }
+  }
+
+  private static EmbeddedConfig loadFromOpenedJar(JarFile jar) throws IOException {
+    JarEntry tomlEntry = jar.getJarEntry(CLASSPATH_CONFIG_RESOURCE);
+    if (tomlEntry == null || tomlEntry.isDirectory()) {
+      return null;
+    }
+    CblangConfig cfg;
+    try (InputStream in = jar.getInputStream(tomlEntry)) {
+      cfg = CblangConfig.load(in);
+    }
+    String defaultProfile = null;
+    JarEntry profileEntry = jar.getJarEntry(CLASSPATH_DEFAULT_PROFILE_RESOURCE);
+    if (profileEntry != null && !profileEntry.isDirectory()) {
+      try (InputStream in = jar.getInputStream(profileEntry)) {
+        defaultProfile = trimToNull(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+      }
+    }
+    if (defaultProfile == null) {
+      Manifest manifest = jar.getManifest();
+      if (manifest != null) {
+        defaultProfile =
+            trimToNull(manifest.getMainAttributes().getValue(MANIFEST_DEFAULT_PROFILE_ATTRIBUTE));
+      }
+    }
+    return new EmbeddedConfig(cfg, defaultProfile);
   }
 
   private static EmbeddedConfig loadFromResourceUrl(URL tomlUrl) {
@@ -527,10 +593,7 @@ public final class CblRuntimeContext {
     if (name == null) {
       return null;
     }
-    if (envOverrides != null) {
-      return envOverrides.get(name);
-    }
-    return System.getenv(name);
+    return lookupEnv(envOverrides, name);
   }
 
   public String getEnvironmentValue() {

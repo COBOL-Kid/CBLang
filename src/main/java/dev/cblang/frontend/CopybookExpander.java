@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -179,14 +180,12 @@ public final class CopybookExpander {
       } else if (ch == ':') {
         boolean isRefModColon =
             parenDepth > 0
-                && !tokens.isEmpty()
-                && tokens.getLast().end() == i
-                && tokens.getLast().kind() == TextTokenKind.WORD
+                && hasRefModStartBeforeColon(tokens)
                 && isRefModColonInsideParens(text, i);
         int tagEnd = isRefModColon ? -1 : matchColonTagEnd(text, i);
         if (tagEnd > i) {
           int start = i;
-          i = continueWordScan(text, tagEnd, parenDepth > 0, false);
+          i = continueWordScan(text, tagEnd, parenDepth > 0, false, false);
           tokens.add(new TextToken(TextTokenKind.WORD, start, i, text.substring(start, i)));
         } else {
           tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 1, ":"));
@@ -202,22 +201,64 @@ public final class CopybookExpander {
         i++;
       } else {
         int start = i;
+        boolean inPicMask = isAfterPicKeyword(tokens);
         boolean allowDecimal;
         if (ch == '.') {
           i++;
           allowDecimal = false;
         } else {
-          allowDecimal = ch >= '0' && ch <= '9';
+          allowDecimal = inPicMask || (ch >= '0' && ch <= '9');
         }
-        i = continueWordScan(text, i, parenDepth > 0, allowDecimal);
+        i = continueWordScan(text, i, parenDepth > 0, allowDecimal, inPicMask);
         tokens.add(new TextToken(TextTokenKind.WORD, start, i, text.substring(start, i)));
       }
     }
     return tokens;
   }
 
+  private static boolean hasRefModStartBeforeColon(List<TextToken> tokens) {
+    for (int k = tokens.size() - 1; k >= 0; k--) {
+      TextToken prev = tokens.get(k);
+      if (prev.kind() == TextTokenKind.WHITESPACE) {
+        continue;
+      }
+      return prev.kind() == TextTokenKind.WORD
+          || (prev.kind() == TextTokenKind.PUNCT && prev.text().equals(")"));
+    }
+    return false;
+  }
+
+  private static boolean isAfterPicKeyword(List<TextToken> tokens) {
+    for (int k = tokens.size() - 1; k >= 0; k--) {
+      TextToken prev = tokens.get(k);
+      if (prev.isTrivia()) {
+        continue;
+      }
+      if (prev.kind() != TextTokenKind.WORD) {
+        return false;
+      }
+      String upper = prev.text().toUpperCase(Locale.ROOT);
+      if (upper.equals("PIC") || upper.equals("PICTURE")) {
+        return true;
+      }
+      if (upper.equals("IS")) {
+        for (int j = k - 1; j >= 0; j--) {
+          TextToken beforeIs = tokens.get(j);
+          if (beforeIs.isTrivia()) {
+            continue;
+          }
+          return beforeIs.kind() == TextTokenKind.WORD
+              && (beforeIs.text().equalsIgnoreCase("PIC")
+                  || beforeIs.text().equalsIgnoreCase("PICTURE"));
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+
   private static int continueWordScan(
-      String text, int i, boolean insideParens, boolean allowDecimal) {
+      String text, int i, boolean insideParens, boolean allowDecimal, boolean inPicMask) {
     int len = text.length();
     while (i < len) {
       char c = text.charAt(i);
@@ -228,14 +269,15 @@ public final class CopybookExpander {
         break;
       }
       if (c == '.') {
-        if (allowDecimal && isAsciiDigitAt(text, i + 1)) {
+        if (allowDecimal
+            && (isAsciiDigitAt(text, i + 1) || (inPicMask && isPicSymbolAt(text, i + 1)))) {
           allowDecimal = false;
           i++;
           continue;
         }
         break;
       }
-      if (allowDecimal && (c < '0' || c > '9')) {
+      if (allowDecimal && !inPicMask && (c < '0' || c > '9')) {
         allowDecimal = false;
       }
       if (isSinglePunctChar(c)) {
@@ -257,7 +299,22 @@ public final class CopybookExpander {
     return i;
   }
 
+  private static boolean isPicSymbolAt(String text, int index) {
+    if (index >= text.length()) {
+      return false;
+    }
+    char c = Character.toUpperCase(text.charAt(index));
+    return c == '9' || c == 'Z' || c == '*' || c == '$' || c == '+' || c == '-' || c == 'B'
+        || c == '0' || c == '/' || c == ',' || c == 'V';
+  }
+
   private static boolean isRefModColonInsideParens(String text, int colonIdx) {
+    if (colonIdx > 0) {
+      char prevChar = text.charAt(colonIdx - 1);
+      if (prevChar == '-' || prevChar == '_') {
+        return false;
+      }
+    }
     if ((countRemainingColonsInContiguousSegment(text, colonIdx) & 1) == 0) {
       return false;
     }
@@ -270,7 +327,18 @@ public final class CopybookExpander {
     }
     char firstBody = text.charAt(colonIdx + 1);
     char lastBody = text.charAt(tagEnd - 2);
-    return firstBody == '-' || firstBody == '_' || lastBody == '-' || lastBody == '_';
+    if (firstBody == '-' || firstBody == '_' || lastBody == '-' || lastBody == '_') {
+      return true;
+    }
+    // Odd remaining colons with a balanced :TAG: starting at tagEnd - 1 (e.g. 1:WS:TAG:) means
+    // colonIdx is the reference-modification colon and (tagEnd - 1) opens :TAG:.
+    int nextTagEnd = matchColonTagEnd(text, tagEnd - 1);
+    if (nextTagEnd > tagEnd - 1) {
+      char nextFirst = text.charAt(tagEnd);
+      char nextLast = text.charAt(nextTagEnd - 2);
+      return nextFirst != '-' && nextFirst != '_' && nextLast != '-' && nextLast != '_';
+    }
+    return false;
   }
 
   private static boolean isPeriodAt(String text, int index, List<TextToken> tokens) {
@@ -1037,6 +1105,9 @@ public final class CopybookExpander {
         boolean sawTriviaSincePrev = false;
         while (p < tokens.size() && depth > 0) {
           TextToken t = tokens.get(p);
+          if (t.kind() == TextTokenKind.PERIOD) {
+            break;
+          }
           if (t.isTrivia()) {
             sawTriviaSincePrev = true;
             p++;
@@ -1207,12 +1278,14 @@ public final class CopybookExpander {
     Deque<List<ReplaceRule>> replaceStack = new ArrayDeque<>();
     List<ExpandedPiece> out = new ArrayList<>(pieces.size());
     boolean checkGlue = false;
+    boolean spaceAfterBinarySign = false;
     int i = 0;
     while (i < pieces.size()) {
       ExpandedPiece piece = pieces.get(i);
       if (piece.kind() == TextTokenKind.WORD && piece.text().equalsIgnoreCase("REPLACE")) {
         i = parseAndApplyReplaceDirective(pieces, i, replaceStack, diagnostics);
         checkGlue = true;
+        spaceAfterBinarySign = false;
         continue;
       }
 
@@ -1225,16 +1298,23 @@ public final class CopybookExpander {
         }
         out.add(piece);
         checkGlue = false;
+        spaceAfterBinarySign = false;
         i++;
         continue;
       }
 
       if (replaceStack.isEmpty()) {
-        if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
+        if (spaceAfterBinarySign
+            && piece.kind() == TextTokenKind.WORD
+            && !piece.text().isEmpty()
+            && Character.isDigit(piece.text().charAt(0))) {
+          out.add(glueSpacePiece(piece));
+        } else if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
           out.add(glueSpacePiece(piece));
         }
         out.add(piece);
         checkGlue = false;
+        spaceAfterBinarySign = false;
         i++;
         continue;
       }
@@ -1244,19 +1324,31 @@ public final class CopybookExpander {
       if (outcome != null) {
         int beforeSize = out.size();
         emitReplacement(outcome, piece, out);
+        boolean insertedLeftSpace = false;
         if (out.size() > beforeSize
             && beforeSize > 0
             && wouldGlueTokens(out.get(beforeSize - 1), out.get(beforeSize))) {
           out.add(beforeSize, glueSpacePiece(out.get(beforeSize)));
+          insertedLeftSpace = true;
         }
         checkGlue = true;
+        spaceAfterBinarySign =
+            insertedLeftSpace
+                && out.size() > beforeSize
+                && isSignPunct(out.get(out.size() - 1).kind(), out.get(out.size() - 1).text());
         i = outcome.nextIndex();
       } else {
-        if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
+        if (spaceAfterBinarySign
+            && piece.kind() == TextTokenKind.WORD
+            && !piece.text().isEmpty()
+            && Character.isDigit(piece.text().charAt(0))) {
+          out.add(glueSpacePiece(piece));
+        } else if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
           out.add(glueSpacePiece(piece));
         }
         out.add(piece);
         checkGlue = false;
+        spaceAfterBinarySign = false;
         i++;
       }
     }
@@ -1593,6 +1685,7 @@ public final class CopybookExpander {
       List<ExpandedPiece> pieces, List<ReplaceRule> rules) {
     List<ExpandedPiece> out = new ArrayList<>(pieces.size());
     boolean checkGlue = false;
+    boolean spaceAfterBinarySign = false;
     int i = 0;
     while (i < pieces.size()) {
       ExpandedPiece piece = pieces.get(i);
@@ -1606,6 +1699,7 @@ public final class CopybookExpander {
           out.add(pieces.get(k));
         }
         checkGlue = false;
+        spaceAfterBinarySign = false;
         i = next;
         continue;
       }
@@ -1618,6 +1712,7 @@ public final class CopybookExpander {
         }
         out.add(piece);
         checkGlue = false;
+        spaceAfterBinarySign = false;
         i++;
         continue;
       }
@@ -1625,19 +1720,31 @@ public final class CopybookExpander {
       if (outcome != null) {
         int beforeSize = out.size();
         emitReplacement(outcome, piece, out);
+        boolean insertedLeftSpace = false;
         if (out.size() > beforeSize
             && beforeSize > 0
             && wouldGlueTokens(out.get(beforeSize - 1), out.get(beforeSize))) {
           out.add(beforeSize, glueSpacePiece(out.get(beforeSize)));
+          insertedLeftSpace = true;
         }
         checkGlue = true;
+        spaceAfterBinarySign =
+            insertedLeftSpace
+                && out.size() > beforeSize
+                && isSignPunct(out.get(out.size() - 1).kind(), out.get(out.size() - 1).text());
         i = outcome.nextIndex();
       } else {
-        if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
+        if (spaceAfterBinarySign
+            && piece.kind() == TextTokenKind.WORD
+            && !piece.text().isEmpty()
+            && Character.isDigit(piece.text().charAt(0))) {
+          out.add(glueSpacePiece(piece));
+        } else if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
           out.add(glueSpacePiece(piece));
         }
         out.add(piece);
         checkGlue = false;
+        spaceAfterBinarySign = false;
         i++;
       }
     }

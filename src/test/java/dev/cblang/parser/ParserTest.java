@@ -33,6 +33,7 @@ import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
 import dev.cblang.ast.FileAccessMode;
 import dev.cblang.ast.FileOrganization;
+import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
 import dev.cblang.ast.InvokeStmt;
@@ -3881,5 +3882,82 @@ class ParserTest {
     assertFalse(
         hasErrorContaining(badBag, "Expected '.' at end of sentence"),
         () -> "Should not emit redundant period error: " + badBag.errors());
+  }
+
+  @Test
+  void phase3ReviewParserRegressionsBlankWhenZeroOccursParensAbbrevAndUnclosedBlocks() {
+    // 1. BLANK WHEN ZERO after OCCURS INDEXED BY, parenthesized abbreviated conditions,
+    //    FUNCTION MAX((10) -5), quoted PROGRAM-ID, and >64-token STRING statement.
+    StringBuilder manyOps = new StringBuilder();
+    for (int i = 0; i < 40; i++) {
+      manyOps.append("WS-S ");
+    }
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. "QUOTED-PROG".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TBL.
+           05 WS-ITEM OCCURS 3 TIMES INDEXED BY IX BLANK WHEN ZERO PIC 9(4).
+        01 WS-A PIC 9 VALUE 1.
+        01 WS-B PIC X VALUE "A".
+        01 WS-S PIC X VALUE "X".
+        01 WS-OUT PIC X(80).
+        PROCEDURE DIVISION.
+            IF WS-A = 1 AND (2 OR 3)
+                DISPLAY FUNCTION MAX((10) -5)
+            END-IF.
+            IF WS-A = 1 AND (> 2 OR < 0)
+                CONTINUE
+            END-IF.
+            STRING %s DELIMITED BY SIZE INTO WS-OUT.
+            STOP RUN.
+        END PROGRAM "QUOTED-PROG".
+        """
+            .formatted(manyOps);
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program okProg = parseFree("p_review_ok.cbl", okSrc, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+    assertEquals("QUOTED-PROG", okProg.programId());
+    assertTrue(okProg.workingStorage().get(1).blankWhenZero());
+    IfStmt if1 = assertInstanceOf(IfStmt.class, okProg.statements().get(0));
+    DisplayStmt disp = assertInstanceOf(DisplayStmt.class, if1.thenBranch().get(0));
+    FunctionCall maxFn = assertInstanceOf(FunctionCall.class, disp.operands().get(0));
+    assertEquals(2, maxFn.arguments().size());
+    assertInstanceOf(StringStmt.class, okProg.statements().get(2));
+
+    // 2. Unclosed IF stops cleanly before next paragraph header without swallowing it.
+    String unclosedSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNCLOSED-P.
+        PROCEDURE DIVISION.
+        P1.
+            IF 1 = 1
+                CONTINUE
+        P2.
+            DISPLAY "B".
+            STOP RUN.
+        """;
+    DiagnosticBag unclosedBag = new DiagnosticBag();
+    Program unclosedProg = parseFree("p_unclosed.cbl", unclosedSrc, unclosedBag);
+    assertTrue(hasErrorContaining(unclosedBag, "Unterminated IF"), () -> "" + unclosedBag.errors());
+    assertEquals(2, unclosedProg.paragraphs().size());
+    assertEquals("P2", unclosedProg.paragraphs().get(1).name());
+
+    // 3. Omitted operands before INVALID KEY / ON OVERFLOW / ON EXCEPTION do not swallow clause.
+    String omittedSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OMIT-OP.
+        PROCEDURE DIVISION.
+            WRITE INVALID KEY DISPLAY "X" END-WRITE.
+            UNSTRING ON OVERFLOW DISPLAY "Y" END-UNSTRING.
+            STOP RUN.
+        """;
+    DiagnosticBag omitBag = new DiagnosticBag();
+    parseFree("p_omit.cbl", omittedSrc, omitBag);
+    assertTrue(omitBag.errors().size() >= 2, () -> "Errors: " + omitBag.errors());
   }
 }

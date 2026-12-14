@@ -316,4 +316,88 @@ public final class CblCodec {
     }
     return true;
   }
+
+  public static boolean isValidComp3(byte[] buf, int off, int digits, boolean signed) {
+    int byteLen = (digits / 2) + 1;
+    if (buf == null || off < 0 || off + byteLen > buf.length) {
+      return false;
+    }
+    if (digits % 2 == 0 && ((buf[off] >>> 4) & 0x0F) != 0) {
+      return false;
+    }
+    int totalNibbles = byteLen * 2 - 1;
+    int startNibble = totalNibbles - digits;
+    for (int n = startNibble; n < totalNibbles; n++) {
+      int b = buf[off + (n / 2)] & 0xFF;
+      int d = (n % 2 == 0) ? (b >>> 4) : (b & 0x0F);
+      if (d > 9) {
+        return false;
+      }
+    }
+    int signNibble = buf[off + byteLen - 1] & 0x0F;
+    if (signNibble < 0x0A || signNibble > 0x0F) {
+      return false;
+    }
+    return signed || (signNibble != 0x0B && signNibble != 0x0D);
+  }
+
+  public static String zonedLongToAlpha(int digits, int signMode, long v) {
+    int len = digits + (signMode == 3 || signMode == 4 ? 1 : 0);
+    byte[] tmp = new byte[len];
+    putZonedLong(tmp, 0, digits, signMode, v);
+    return getAlpha(tmp, 0, len);
+  }
+
+  public static String zonedDecToAlpha(int intD, int fracD, int signMode, BigDecimal v) {
+    int len = intD + fracD + (signMode == 3 || signMode == 4 ? 1 : 0);
+    byte[] tmp = new byte[len];
+    putZonedDec(tmp, 0, intD, fracD, signMode, v);
+    return getAlpha(tmp, 0, len);
+  }
+
+  public static String comp3LongToAlpha(int digits, boolean signed, long v) {
+    int len = (digits / 2) + 1;
+    byte[] tmp = new byte[len];
+    putComp3Long(tmp, 0, digits, signed, v);
+    return getAlpha(tmp, 0, len);
+  }
+
+  public static String comp3DecToAlpha(int intD, int fracD, boolean signed, BigDecimal v) {
+    int len = ((intD + fracD) / 2) + 1;
+    byte[] tmp = new byte[len];
+    putComp3Dec(tmp, 0, intD, fracD, signed, v);
+    return getAlpha(tmp, 0, len);
+  }
+
+  public static String binLongToAlpha(int bytes, long v) {
+    byte[] tmp = new byte[bytes];
+    putBinLong(tmp, 0, bytes, v);
+    return getAlpha(tmp, 0, bytes);
+  }
+
+  public static String binDecToAlpha(int bytes, int fracD, BigDecimal v) {
+    byte[] tmp = new byte[bytes];
+    if (bytes <= 8) {
+      putBinDec(tmp, 0, bytes, fracD, v);
+    } else {
+      byte[] raw = v.setScale(fracD, RoundingMode.DOWN).unscaledValue().toByteArray();
+      byte fill = raw.length > 0 && raw[0] < 0 ? (byte) 0xFF : (byte) 0x00;
+      java.util.Arrays.fill(tmp, fill);
+      int copyLen = Math.min(raw.length, bytes);
+      System.arraycopy(raw, raw.length - copyLen, tmp, bytes - copyLen, copyLen);
+    }
+    return getAlpha(tmp, 0, bytes);
+  }
+
+  public static String comp1ToAlpha(float v) {
+    byte[] tmp = new byte[4];
+    putComp1(tmp, 0, v);
+    return getAlpha(tmp, 0, 4);
+  }
+
+  public static String comp2ToAlpha(double v) {
+    byte[] tmp = new byte[8];
+    putComp2(tmp, 0, v);
+    return getAlpha(tmp, 0, 8);
+  }
 }

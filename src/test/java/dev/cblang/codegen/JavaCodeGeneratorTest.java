@@ -3285,4 +3285,129 @@ class JavaCodeGeneratorTest {
         compileAndRun(gen));
     assertEquals("LINE\rLINE\n", Files.readString(advPath, StandardCharsets.UTF_8));
   }
+
+  @Test
+  void phase3ReviewCodegenRegressionsComp1PrecisionComp3NumericOdoInitPlainGroupMoveAndRepeatedRun()
+      throws Exception {
+    // 1. COMP-1 0.1 arithmetic precision, COMP-3 IS NUMERIC, INITIALIZE with subordinate ODO,
+    //    PLAIN vs BUFFER numeric-to-group MOVE parity, and >18-digit clamping.
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CG-REV-1.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-F1 USAGE COMP-1 VALUE 0.1.
+        01 WS-DEC PIC 9V9(4) VALUE 0.
+        01 WS-PLAIN-P PIC S9(4) COMP-3 VALUE -123.
+        01 WS-BUF-WRAP.
+           05 WS-BUF-P PIC S9(4) COMP-3 VALUE -123.
+        01 WS-GRP1.
+           05 WS-G1-X PIC X(3).
+        01 WS-GRP2.
+           05 WS-G2-X PIC X(3).
+        01 WS-BAD-PACK.
+           05 WS-PACK-ITEM PIC S9(3) COMP-3 VALUE 123.
+        01 WS-BAD-RAW REDEFINES WS-BAD-PACK PIC X(2).
+        01 WS-ODO-REC.
+           05 WS-CNT PIC 9 VALUE 2.
+           05 WS-ELEM PIC X(2) OCCURS 1 TO 3 TIMES DEPENDING ON WS-CNT.
+        PROCEDURE DIVISION.
+            COMPUTE WS-DEC = WS-F1 + 0.2.
+            DISPLAY "C1=" WS-DEC.
+            MOVE WS-PLAIN-P TO WS-GRP1.
+            MOVE WS-BUF-P TO WS-GRP2.
+            IF WS-GRP1 = WS-GRP2
+                DISPLAY "GRP-EQ=YES"
+            ELSE
+                DISPLAY "GRP-EQ=NO"
+            END-IF.
+            IF WS-PACK-ITEM IS NUMERIC
+                DISPLAY "P1=NUM"
+            END-IF.
+            MOVE "AB" TO WS-BAD-RAW.
+            IF WS-PACK-ITEM IS NUMERIC
+                DISPLAY "P2=BAD"
+            ELSE
+                DISPLAY "P2=NONNUM"
+            END-IF.
+            MOVE 3 TO WS-CNT.
+            MOVE "AA" TO WS-ELEM(1).
+            MOVE "BB" TO WS-ELEM(2).
+            MOVE "CC" TO WS-ELEM(3).
+            MOVE 2 TO WS-CNT.
+            INITIALIZE WS-ODO-REC.
+            MOVE 3 TO WS-CNT.
+            DISPLAY "ODO=[" WS-ELEM(1) WS-ELEM(2) WS-ELEM(3) "]".
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("cg_rev1.cbl", cobol, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    assertEquals(
+        "C1=0.3000\nGRP-EQ=YES\nP1=NUM\nP2=NONNUM\nODO=[      ]\n",
+        compileAndRun(gen).replace("\r\n", "\n"));
+
+    // 2. Repeated run() calls on one instance retain both PLAIN and BUFFER WORKING-STORAGE state.
+    String stateCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STATE-RETAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-PLAIN PIC 9(2) VALUE 1.
+        01 WS-BUF-GRP.
+           05 WS-BUF PIC 9(2) VALUE 10.
+        PROCEDURE DIVISION.
+            ADD 1 TO WS-PLAIN.
+            ADD 1 TO WS-BUF.
+            DISPLAY WS-PLAIN "|" WS-BUF.
+            STOP RUN.
+        """;
+    DiagnosticBag stateBag = new DiagnosticBag();
+    AnalyzedProgram stateAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "state_retain.cbl", stateCobol, SourceFormat.FREE, stateBag),
+                    stateBag),
+                stateBag),
+            stateBag);
+    assertFalse(stateBag.hasErrors(), () -> "Errors: " + stateBag.errors());
+    GeneratedJava stateGen = JavaCodeGenerator.generate(stateAnalyzed);
+    assertTrue(stateGen.sourceCode().contains("_cblInitBuffers();"), stateGen.sourceCode());
+    Path outDir = Files.createDirectory(tempDir.resolve("state-retain-classes"));
+    CompileResult cr = JavaSourceCompiler.compile(stateGen, outDir);
+    assertTrue(cr.success(), () -> "Compile failed: " + cr.diagnostics());
+    java.io.ByteArrayOutputStream cap = new java.io.ByteArrayOutputStream();
+    try (java.net.URLClassLoader loader =
+        new java.net.URLClassLoader(
+            new java.net.URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+      Class<?> progCls = Class.forName(stateGen.fqcn(), true, loader);
+      java.io.PrintStream capPs = new java.io.PrintStream(cap, true, StandardCharsets.UTF_8);
+      Object ctx =
+          dev.cblang.runtime.config.CblRuntimeContext.builder()
+              .console(new dev.cblang.runtime.io.CblConsole(null, capPs, capPs))
+              .build();
+      Object instance =
+          progCls
+              .getConstructor(dev.cblang.runtime.config.CblRuntimeContext.class)
+              .newInstance(ctx);
+      java.lang.reflect.Method runMethod = progCls.getMethod("run");
+      runMethod.invoke(instance);
+      runMethod.invoke(instance);
+    }
+    assertEquals("02|11\n03|12\n", cap.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
+  }
 }

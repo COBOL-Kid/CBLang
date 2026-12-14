@@ -234,10 +234,12 @@ public final class LocalFileBackend implements CblFileBackend {
     int version = raf.readInt();
     int slotRecLen = raf.readInt();
     int flags = raf.readInt();
+    long slotStride = 5L + expectedSlotRecLen;
     return magic == RELATIVE_MAGIC
         && version == RELATIVE_FORMAT_VERSION
         && slotRecLen == expectedSlotRecLen
-        && flags == expectedFlags;
+        && flags == expectedFlags
+        && (raf.length() - RELATIVE_HEADER_BYTES) % slotStride == 0L;
   }
 
   private OpenResult openIndexed(CblFileSpec spec, CblOpenMode openMode, String resolvedTarget) {
@@ -271,7 +273,10 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-          if (!handle.createEmptyOnDisk()) {
+          if (!handle.acquireWriterLock()
+              || !handle.createEmptyOnDisk()
+              || !handle.ensureWritableChannel()) {
+            handle.closeQuietly();
             return OpenResult.error("30");
           }
           return OpenResult.ok("00", handle);
@@ -282,7 +287,10 @@ public final class LocalFileBackend implements CblFileBackend {
               return OpenResult.error("35");
             }
             LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-            if (!handle.createEmptyOnDisk()) {
+            if (!handle.acquireWriterLock()
+                || !handle.createEmptyOnDisk()
+                || !handle.ensureWritableChannel()) {
+              handle.closeQuietly();
               return OpenResult.error("30");
             }
             return OpenResult.ok("05", handle);
@@ -291,8 +299,13 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
+          if (!handle.acquireWriterLock()) {
+            handle.closeQuietly();
+            return OpenResult.error("30");
+          }
           if (Files.size(p) == 0L) {
-            if (!handle.createEmptyOnDisk()) {
+            if (!handle.createEmptyOnDisk() || !handle.ensureWritableChannel()) {
+              handle.closeQuietly();
               return OpenResult.error("30");
             }
             return OpenResult.ok("00", handle);

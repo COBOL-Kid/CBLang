@@ -29,7 +29,7 @@ import java.util.stream.Stream;
  *
  * <ol>
  *   <li>Explicit CLI {@code -I} / {@code --copybook-path} directories (checking {@code <dir>/<lib>}
- *       first when {@code OF}/{@code IN} is specified)
+ *       when {@code OF}/{@code IN} is specified)
  *   <li>{@code cblang.toml} {@code [copybooks.libraries].<lib>} mapping, then {@code
  *       [copybooks].paths}
  *   <li>Environment variables {@code CBLANG_COPYBOOK_PATH}, then {@code SYSLIB}
@@ -453,8 +453,12 @@ public final class CopybookResolver {
       Path real = file.toRealPath();
       String content = Files.readString(file, StandardCharsets.UTF_8);
       content = stripBom(content);
+      // Preserve lexical parent directory for Tier-4 nested COPY resolution in symlinked trees,
+      // while retaining real path URI in canonicalKey for cycle detection.
+      Path lexicalParent = file.toAbsolutePath().normalize().getParent();
+      Path parentDir = lexicalParent != null ? lexicalParent : real.getParent();
       return new Found(
-          new ResolvedCopybook(real.toUri().toString(), displayPath, content, real.getParent()));
+          new ResolvedCopybook(real.toUri().toString(), displayPath, content, parentDir));
     } catch (CharacterCodingException e) {
       return new ReadError(displayPath, "copybook is not valid UTF-8");
     } catch (IOException e) {
@@ -481,8 +485,8 @@ public final class CopybookResolver {
       if (matched != null) {
         return readJarCopybook(jarPath, jar, matched);
       }
-    } catch (IOException ignored) {
-      // Non-JAR or unreadable classpath entry: skip cleanly.
+    } catch (IOException | UnsupportedOperationException ignored) {
+      // Non-JAR, non-default filesystem, or unreadable classpath entry: skip cleanly.
       return null;
     }
     return null;

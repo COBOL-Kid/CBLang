@@ -53,7 +53,6 @@ import dev.cblang.semantic.ResolvedDataItem;
 import dev.cblang.semantic.ResolvedIndexName;
 import dev.cblang.semantic.ResolvedRef;
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -67,11 +66,7 @@ final class ControlFlowExprEmitter {
 
   boolean emitStopRun(StopRunStmt stmt, int indent) {
     if (stmt.returning() != null) {
-      em.line(
-          indent,
-          "_cblCtx.setReturnCode((int) ("
-              + em.moveArithEmitter.emitIntegerOperandAsLong(stmt.returning())
-              + "));");
+      em.line(indent, "_cblCtx.setReturnCode(" + emitReturnCodeIntExpr(stmt.returning()) + ");");
     }
     switch (em.mode) {
       case FLAT -> em.line(indent, "return;");
@@ -83,6 +78,17 @@ final class ControlFlowExprEmitter {
       case DISPATCHER -> em.line(indent, "return _STOP;");
     }
     return true;
+  }
+
+  private String emitReturnCodeIntExpr(Operand op) {
+    String exact = tryEmitExactLong(new OperandExpr(op, op.span()));
+    if (exact != null) {
+      return "(int) (" + exact + ")";
+    }
+    if (isFloatingPoint(op)) {
+      return "(int) (" + toDoubleExpr(op) + ")";
+    }
+    return toBigDecimalExpr(op) + ".intValue()";
   }
 
   boolean emitExit(ExitStmt stmt, int indent) {
@@ -508,7 +514,10 @@ final class ControlFlowExprEmitter {
       return;
     }
     ResolvedDataItem target = ((ResolvedRef.DataItemRef) targetResolved).item();
-    if (target.isFloatingPoint()) {
+    if (target.javaType() == JavaTypeKind.FLOAT && !isDouble(from)) {
+      em.moveArithEmitter.assignFromFloat(
+          targetRef, target, toFloatExpr(from), false, null, false, indent);
+    } else if (target.isFloatingPoint()) {
       em.moveArithEmitter.assignFromDouble(
           targetRef, target, toDoubleExpr(from), false, null, false, indent);
     } else {
@@ -529,7 +538,12 @@ final class ControlFlowExprEmitter {
       return;
     }
     ResolvedDataItem target = ((ResolvedRef.DataItemRef) targetResolved).item();
-    if (target.isFloatingPoint()) {
+    if (target.javaType() == JavaTypeKind.FLOAT && !isDouble(by)) {
+      String cur = toFloatExpr(targetRef);
+      String step = toFloatExpr(by);
+      em.moveArithEmitter.assignFromFloat(
+          targetRef, target, "(" + cur + " + " + step + ")", false, null, false, indent);
+    } else if (target.isFloatingPoint()) {
       String cur = toDoubleExpr(targetRef);
       String step = toDoubleExpr(by);
       em.moveArithEmitter.assignFromDouble(
@@ -992,6 +1006,15 @@ final class ControlFlowExprEmitter {
     };
   }
 
+  boolean anyDouble(List<Operand> operands) {
+    for (Operand op : operands) {
+      if (isDouble(op)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   boolean isDouble(Operand op) {
     if (!(op instanceof IdentifierRef ref)) {
       return false;
@@ -1023,6 +1046,24 @@ final class ControlFlowExprEmitter {
     StringBuilder sb = new StringBuilder(toBigDecimalExpr(operands.get(0)));
     for (int i = 1; i < operands.size(); i++) {
       sb.append(".add(").append(toBigDecimalExpr(operands.get(i))).append(')');
+    }
+    return sb.toString();
+  }
+
+  String sumFloat(List<Operand> operands, int indent) {
+    if (operands.size() > JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
+      String tmp = em.nextTemp();
+      em.line(indent, "float " + tmp + " = " + toFloatExpr(operands.get(0)) + ";");
+      for (int i = 1; i < operands.size(); i++) {
+        em.line(indent, tmp + " += " + toFloatExpr(operands.get(i)) + ";");
+      }
+      return tmp;
+    }
+    StringBuilder sb = new StringBuilder();
+    sb.append("(".repeat(operands.size() - 1));
+    sb.append(toFloatExpr(operands.get(0)));
+    for (int i = 1; i < operands.size(); i++) {
+      sb.append(" + ").append(toFloatExpr(operands.get(i))).append(')');
     }
     return sb.toString();
   }
@@ -1241,9 +1282,11 @@ final class ControlFlowExprEmitter {
         if (exprContainsFloatingPoint(arg)) {
           yield "CblFunctions.integer(" + emitDoubleExpr(arg) + ")";
         }
-        yield isLongRangeIntegerFunctionCall(fn)
-            ? "CblFunctions.integer(" + emitBigDecimalExpr(arg) + ")"
-            : "CblFunctions.integerDec(" + emitBigDecimalExpr(arg) + ").longValue()";
+        if (isLongRangeIntegerFunctionCall(fn)) {
+          yield "CblFunctions.integer(" + emitBigDecimalExpr(arg) + ")";
+        }
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        yield "CblData.clampToLong(CblFunctions.integerDec(" + emitBigDecimalExpr(arg) + "))";
       }
       case "MOD" -> {
         String aLong = tryEmitExactLong(fn.arguments().get(0));
@@ -1251,14 +1294,21 @@ final class ControlFlowExprEmitter {
         if (aLong != null && bLong != null) {
           yield "CblFunctions.mod(" + aLong + ", " + bLong + ")";
         }
-        yield "CblFunctions.mod("
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        yield "CblData.clampToLong(CblFunctions.mod("
             + emitBigDecimalExpr(fn.arguments().get(0))
             + ", "
             + emitBigDecimalExpr(fn.arguments().get(1))
-            + ").longValue()";
+            + "))";
       }
-      case "MAX", "MIN" -> emitNumericFunctionAsBigDecimal(fn) + ".longValue()";
-      case "NUMVAL", "NUMVAL-C" -> emitNumericFunctionAsBigDecimal(fn) + ".longValue()";
+      case "MAX", "MIN" -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        yield "CblData.clampToLong(" + emitNumericFunctionAsBigDecimal(fn) + ")";
+      }
+      case "NUMVAL", "NUMVAL-C" -> {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        yield "CblData.clampToLong(" + emitNumericFunctionAsBigDecimal(fn) + ")";
+      }
       default ->
           throw new IllegalArgumentException(
               "FUNCTION " + fn.name() + " is not a numeric function");
@@ -1476,6 +1526,20 @@ final class ControlFlowExprEmitter {
                   + item.storageDigits()
                   + ", "
                   + item.signMode()
+                  + ")";
+        } else if (item.isBufferBacked()
+            && (item.effectiveUsage() == dev.cblang.ast.Usage.COMP_3
+                || item.effectiveUsage() == dev.cblang.ast.Usage.PACKED_DECIMAL)) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+          testExpr =
+              "CblCodec.isValidComp3("
+                  + item.recordBuffer().javaFieldName()
+                  + ", "
+                  + em.emitOffsetExpr(item, ref.subscripts())
+                  + ", "
+                  + item.storageDigits()
+                  + ", "
+                  + item.signed()
                   + ")";
         } else {
           testExpr = "true";
@@ -1840,104 +1904,7 @@ final class ControlFlowExprEmitter {
   }
 
   private boolean isLongRangeIntegerFunctionCall(FunctionCall fn) {
-    return isLongRangeIntegerFunctionCall(fn, false);
-  }
-
-  private boolean isLongRangeIntegerFunctionCall(FunctionCall fn, boolean underUnary) {
-    if (fn.hasRefMod()) {
-      return false;
-    }
-    return switch (fn.name().toUpperCase(Locale.ROOT)) {
-      case "LENGTH" -> true;
-      case "INTEGER" ->
-          fn.arguments().size() == 1
-              && isLongRangeNumericExpr(fn.arguments().getFirst(), underUnary);
-      case "MOD", "MAX", "MIN" ->
-          !fn.arguments().isEmpty()
-              && fn.arguments().stream().allMatch(arg -> isLongRangeIntegerExpr(arg, underUnary));
-      default -> false;
-    };
-  }
-
-  private boolean isLongRangeNumericExpr(Expr expr, boolean underUnary) {
-    return switch (expr) {
-      case OperandExpr(Operand op, var ignored) ->
-          switch (op) {
-            case NumericLiteral lit -> isLongRangeFloorLiteral(lit);
-            case FigurativeLiteral fig -> fig.kind() == FigurativeKind.ZERO;
-            case StringLiteral ignoredStr -> false;
-            case IdentifierRef ref -> {
-              ResolvedRef resolved = em.resolveRef(ref);
-              yield switch (resolved) {
-                case ResolvedRef.IndexNameRef ignoredIdx -> true;
-                case ResolvedRef.DataItemRef(ResolvedDataItem item) ->
-                    !ref.hasRefMod()
-                        && (item.isUsageIndex()
-                            || (item.isNumeric()
-                                && !item.isFloatingPoint()
-                                && item.integerDigits() <= 18
-                                && !(underUnary
-                                    && item.isComp5()
-                                    && item.signed()
-                                    && item.comp5ByteWidth() == 8)));
-                default -> false;
-              };
-            }
-            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner, underUnary);
-          };
-      case UnaryExpr unary -> isLongRangeNumericExpr(unary.operand(), true);
-      case BinaryExpr ignored -> false;
-    };
-  }
-
-  private static boolean isLongRangeFloorLiteral(NumericLiteral lit) {
-    try {
-      long posFloor = lit.value().setScale(0, RoundingMode.FLOOR).longValueExact();
-      long negFloor = lit.value().negate().setScale(0, RoundingMode.FLOOR).longValueExact();
-      return posFloor > Long.MIN_VALUE && negFloor > Long.MIN_VALUE;
-    } catch (ArithmeticException e) {
-      return false;
-    }
-  }
-
-  private boolean isLongRangeIntegerExpr(Expr expr, boolean underUnary) {
-    return switch (expr) {
-      case OperandExpr(Operand op, var ignored) ->
-          switch (op) {
-            case NumericLiteral lit -> isLongRangeNumericLiteral(lit);
-            case FigurativeLiteral fig -> fig.kind() == FigurativeKind.ZERO;
-            case StringLiteral ignoredStr -> false;
-            case IdentifierRef ref -> {
-              ResolvedRef resolved = em.resolveRef(ref);
-              yield switch (resolved) {
-                case ResolvedRef.IndexNameRef ignoredIdx -> true;
-                case ResolvedRef.DataItemRef(ResolvedDataItem item) ->
-                    item.isUsageIndex()
-                        || (!ref.hasRefMod()
-                            && item.isNumeric()
-                            && !item.isFloatingPoint()
-                            && item.fractionalDigits() == 0
-                            && item.javaType() != JavaTypeKind.BIG_DECIMAL
-                            && !(underUnary
-                                && item.isComp5()
-                                && item.signed()
-                                && item.comp5ByteWidth() == 8));
-                default -> false;
-              };
-            }
-            case FunctionCall inner -> isLongRangeIntegerFunctionCall(inner, underUnary);
-          };
-      case UnaryExpr unary -> isLongRangeIntegerExpr(unary.operand(), true);
-      case BinaryExpr ignored -> false;
-    };
-  }
-
-  private static boolean isLongRangeNumericLiteral(NumericLiteral lit) {
-    try {
-      return lit.value().longValueExact() > Long.MIN_VALUE;
-    } catch (ArithmeticException e) {
-      return false;
-    }
+    return em.program.longRangeIntegerCalls().contains(fn);
   }
 
   String emitAlphaCompareOperand(Operand op, Operand other) {

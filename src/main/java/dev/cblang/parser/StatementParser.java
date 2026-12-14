@@ -878,7 +878,9 @@ final class StatementParser {
         && !p.isAtProcedureEnd()) {
       Token groupStart = p.peek();
       List<Operand> groupOps = new ArrayList<>();
-      while (p.exprParser.isOperandStart(true, false) && !p.isIdentAt(0, "DELIMITED")) {
+      while (p.exprParser.isOperandStart(true, false)
+          && !p.isIdentAt(0, "DELIMITED")
+          && !p.isOverflowStart()) {
         Operand op = p.exprParser.parseOperand();
         if (op != null) {
           groupOps.add(op);
@@ -899,7 +901,7 @@ final class StatementParser {
       Operand delim = null;
       if (p.isIdentAt(0, "SIZE")) {
         p.advance();
-      } else if (p.exprParser.isOperandStart(true, false)) {
+      } else if (p.exprParser.isOperandStart(true, false) && !p.isOverflowStart()) {
         delim = p.exprParser.parseOperand();
         if (delim == null) {
           valid = false;
@@ -975,7 +977,9 @@ final class StatementParser {
     Token startTok = p.consumeAreaB();
     boolean valid = true;
     IdentifierRef source = null;
-    if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (p.at(TokenType.IDENT)
+        && !p.isDeferredKeywordAtCurrentPos(true, false)
+        && !p.isOverflowStart()) {
       source = p.exprParser.parseIdentifierRef();
     } else {
       p.diagnostics.error(p.peek().span(), "Expected source identifier after UNSTRING");
@@ -990,7 +994,7 @@ final class StatementParser {
       while (true) {
         Token specStart = p.peek();
         boolean isAll = p.match(TokenType.ALL);
-        if (!p.exprParser.isOperandStart(true, false)) {
+        if (!p.exprParser.isOperandStart(true, false) || p.isOverflowStart()) {
           p.diagnostics.error(p.peek().span(), "Expected delimiter operand in UNSTRING statement");
           valid = false;
           break;
@@ -1403,7 +1407,9 @@ final class StatementParser {
     Token startTok = p.consumeAreaB();
     boolean isAll = p.match(TokenType.ALL);
     boolean valid = true;
-    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (!p.at(TokenType.IDENT)
+        || p.isDeferredKeywordAtCurrentPos(true, false)
+        || p.isAtEndStart()) {
       p.diagnostics.error(p.peek().span(), "Expected table identifier after SEARCH");
       p.synchronizeToStatementOrPeriod();
       return null;
@@ -1412,7 +1418,9 @@ final class StatementParser {
 
     IdentifierRef varying = null;
     if (p.matchAreaBClause(TokenType.VARYING)) {
-      if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+      if (p.at(TokenType.IDENT)
+          && !p.isDeferredKeywordAtCurrentPos(true, false)
+          && !p.isAtEndStart()) {
         varying = p.exprParser.parseIdentifierRef();
       } else {
         p.diagnostics.error(p.peek().span(), "Expected identifier after SEARCH ... VARYING");
@@ -1433,16 +1441,21 @@ final class StatementParser {
             && !p.at(TokenType.END_SEARCH)
             && !p.at(TokenType.PERIOD)
             && !p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.isEnclosingScopeBoundary(TokenType.END_SEARCH)) {
+          int before = p.pos;
           Statement s = parseStatement();
           if (s != null) {
             atEnd.add(s);
+          }
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
+            p.advance();
           }
         }
       }
 
       List<SearchStmt.WhenClause> whenClauses = new ArrayList<>();
-      while (p.at(TokenType.WHEN)) {
+      while (p.at(TokenType.WHEN) && !p.atOffset(1, TokenType.OTHER)) {
         Token whenTok = p.consumeAreaB();
         Condition cond = p.exprParser.parseOrCondition();
         if (cond == null) {
@@ -1454,10 +1467,15 @@ final class StatementParser {
             && !p.at(TokenType.END_SEARCH)
             && !p.at(TokenType.PERIOD)
             && !p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.isEnclosingScopeBoundary(TokenType.END_SEARCH)) {
+          int before = p.pos;
           Statement s = parseStatement();
           if (s != null) {
             body.add(s);
+          }
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
+            p.advance();
           }
         }
         if (cond != null) {
@@ -1476,7 +1494,9 @@ final class StatementParser {
             startTok.span(),
             "Unterminated SEARCH statement: expected 'END-SEARCH' or '.' before "
                 + Parser.describeFound(p.peek()));
-        p.unterminatedBlockAtProcedureEnd = true;
+        if (p.isAtProcedureEnd() || p.isProcedureHeaderStart()) {
+          p.unterminatedBlockAtProcedureEnd = true;
+        }
       }
       return valid
           ? new SearchStmt(
@@ -1514,6 +1534,7 @@ final class StatementParser {
         p.openOverflowAwaitingNot++;
         holdingNotSlot = true;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(endToken)
             && !p.isNotOnOverflowStart()
@@ -1531,7 +1552,7 @@ final class StatementParser {
             onOverflow.add(s);
           }
           onAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -1549,6 +1570,7 @@ final class StatementParser {
         Token clauseStart = p.consumeOverflowHeader();
         boolean notOnAttempted = false;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(endToken)
             && !p.isEnclosingScopeBoundary(endToken)
@@ -1576,7 +1598,7 @@ final class StatementParser {
             notOnOverflow.add(s);
           }
           notOnAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -1802,6 +1824,7 @@ final class StatementParser {
         p.openSizeErrorAwaitingNot++;
         holdingNotSlot = true;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(endToken)
             && !p.isNotOnSizeErrorStart()
@@ -1819,7 +1842,7 @@ final class StatementParser {
             onSizeError.add(stmt);
           }
           onAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -1837,6 +1860,7 @@ final class StatementParser {
         Token clauseStart = p.consumeSizeErrorHeader();
         boolean notOnAttempted = false;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(endToken)
             && !p.isEnclosingScopeBoundary(endToken)
@@ -1864,7 +1888,7 @@ final class StatementParser {
             notOnSizeError.add(stmt);
           }
           notOnAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }

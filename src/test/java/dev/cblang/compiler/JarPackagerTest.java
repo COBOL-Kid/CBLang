@@ -203,6 +203,20 @@ class JarPackagerTest {
     }
   }
 
+  @Test
+  void excludesOutputJarWhenNestedInsideClassesDir() throws Exception {
+    Path classesDir = Files.createDirectory(tempDir.resolve("self-jar-classes"));
+    Files.writeString(classesDir.resolve("App.class"), "bytecode", StandardCharsets.UTF_8);
+    Path nestedJar = classesDir.resolve("nested.jar");
+    Files.writeString(nestedJar, "stale-previous-jar", StandardCharsets.UTF_8);
+
+    JarPackager.packageJar(classesDir, nestedJar, "App");
+    try (JarFile jf = new JarFile(nestedJar.toFile())) {
+      assertNotNull(jf.getJarEntry("App.class"));
+      assertNull(jf.getJarEntry("nested.jar"));
+    }
+  }
+
   private static String readEntry(JarFile jf, String name) throws IOException {
     JarEntry entry = jf.getJarEntry(name);
     assertNotNull(entry, () -> "Missing JAR entry: " + name);

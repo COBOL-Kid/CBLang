@@ -1245,4 +1245,28 @@ class LexerTest {
             TokenType.EOF),
         types(endTokens));
   }
+
+  @Test
+  void tracksTokenPrecededByWhitespaceAndIgnoresAttachedFreeIdCommentHeaders() {
+    DiagnosticBag bag = new DiagnosticBag();
+    String src =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. WS-TRACK.",
+            "AUTHOR. Prefix X_PROGRAM-ID. 2026_PROGRAM-ID. $DATA DIVISION.",
+            "PROCEDURE DIVISION.",
+            "    DISPLAY FUNCTION MAX((10) -5).",
+            "    STOP RUN.");
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("ws_track.cbl", src, SourceFormat.FREE, bag);
+    List<Token> toks = Lexer.tokenize(pre, bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.all());
+    Token minusTok =
+        toks.stream().filter(t -> t.type() == TokenType.MINUS).findFirst().orElseThrow();
+    int minusIdx = toks.indexOf(minusTok);
+    Token numFive = toks.get(minusIdx + 1);
+    assertTrue(minusTok.precededByWhitespace());
+    assertFalse(numFive.precededByWhitespace());
+  }
 }

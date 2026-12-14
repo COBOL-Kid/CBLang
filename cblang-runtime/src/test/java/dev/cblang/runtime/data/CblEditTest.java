@@ -191,5 +191,11 @@ class CblEditTest {
         CblEdit.isNumericEditedInRange("$.25", "$.$$", false, BigDecimal.ZERO, BigDecimal.ONE));
     assertTrue(
         CblEdit.isNumericEditedInRange(".0$25", ".0$$$", false, BigDecimal.ZERO, BigDecimal.ONE));
+
+    // Leading simple insertion suppression before floating $, +, - and post-decimal floating.
+    assertEquals("    $5", CblEdit.formatNumericEdited(new BigDecimal("5"), "0$,$$$", false));
+    assertEquals("  +5", CblEdit.formatNumericEdited(new BigDecimal("5"), "0+++", false));
+    assertEquals(". $050", CblEdit.formatNumericEdited(new BigDecimal("0.05"), ".$,$$$", false));
+    assertEquals("      ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".$,$$$", false));
   }
 }

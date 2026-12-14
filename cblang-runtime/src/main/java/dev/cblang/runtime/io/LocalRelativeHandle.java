@@ -56,9 +56,15 @@ final class LocalRelativeHandle implements CblFileHandle {
   }
 
   private String loadSlot(long slot, byte[] buf) throws IOException {
+    if (buf == null) {
+      return "30";
+    }
     raf.seek(slotOffset(slot) + 1L);
     int actualLen = raf.readInt();
-    int toRead = Math.min(Math.max(actualLen, 0), Math.min(slotRecLen, buf.length));
+    if (actualLen < 0 || actualLen > slotRecLen) {
+      return "39";
+    }
+    int toRead = Math.min(actualLen, buf.length);
     int total = 0;
     while (total < toRead) {
       int r = raf.read(buf, total, toRead - total);
@@ -182,7 +188,7 @@ final class LocalRelativeHandle implements CblFileHandle {
     if (mode != CblOpenMode.OUTPUT) {
       return "48";
     }
-    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
       return "44";
     }
     lastReadSlot = -1L;
@@ -209,7 +215,7 @@ final class LocalRelativeHandle implements CblFileHandle {
     } catch (ArithmeticException e) {
       return "24";
     }
-    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
       return "44";
     }
     lastReadSlot = -1L;
@@ -241,7 +247,7 @@ final class LocalRelativeHandle implements CblFileHandle {
     if (lastReadSlot <= 0L) {
       return "43";
     }
-    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
       return "44";
     }
     try {
@@ -258,7 +264,7 @@ final class LocalRelativeHandle implements CblFileHandle {
     if (mode != CblOpenMode.IO) {
       return "49";
     }
-    if (!LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
       return "44";
     }
     lastReadSlot = -1L;

@@ -57,6 +57,7 @@ import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.UnaryOp;
 import dev.cblang.ast.UnstringStmt;
+import dev.cblang.ast.Usage;
 import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.SourceSpan;
 import java.math.RoundingMode;
@@ -795,10 +796,23 @@ final class ProcedureStatementAnalyzer {
     if (source instanceof IdentifierRef && sourceItem == null) {
       return;
     }
-    if (dstRefMod
-        || target.isGroup()
-        || (sourceItem != null && sourceItem.isGroup())
-        || srcRefMod) {
+    boolean isGroupMove =
+        (!dstRefMod && target.isGroup())
+            || (!srcRefMod && sourceItem != null && sourceItem.isGroup());
+    if (isGroupMove) {
+      if (source instanceof NumericLiteral num
+          && (num.raw().indexOf('.') >= 0 || num.raw().toUpperCase().indexOf('E') >= 0)) {
+        sem.diagnostics.error(
+            targetSpan,
+            "Cannot MOVE fractional numeric literal "
+                + num.raw()
+                + " to alphanumeric target '"
+                + target.cobolName()
+                + "'");
+      }
+      return;
+    }
+    if (dstRefMod || srcRefMod) {
       if ((target.isNumeric() || target.isNumericEdited()) && !dstRefMod) {
         if (srcRefMod) {
           sem.diagnostics.error(
@@ -962,10 +976,21 @@ final class ProcedureStatementAnalyzer {
 
   private void analyzeAdd(AddStmt stmt) {
     if (stmt.corresponding()) {
-      if (stmt.addends().size() == 1
-          && stmt.toOperands().size() == 1
-          && stmt.addends().getFirst() instanceof IdentifierRef srcRef
-          && stmt.toOperands().getFirst() instanceof IdentifierRef dstRef) {
+      if (!stmt.givingTargets().isEmpty()) {
+        sem.diagnostics.error(stmt.span(), "ADD CORRESPONDING cannot have a GIVING clause");
+      }
+      if (stmt.addends().size() != 1 || stmt.toOperands().size() != 1) {
+        sem.diagnostics.error(
+            stmt.span(),
+            "ADD CORRESPONDING requires exactly one source group and one target group");
+      } else if (!(stmt.addends().getFirst() instanceof IdentifierRef srcRef)) {
+        sem.diagnostics.error(
+            stmt.addends().getFirst().span(), "ADD CORRESPONDING source must be a group data item");
+      } else if (!(stmt.toOperands().getFirst() instanceof IdentifierRef dstRef)) {
+        sem.diagnostics.error(
+            stmt.toOperands().getFirst().span(),
+            "ADD CORRESPONDING target must be a group data item");
+      } else {
         ResolvedDataItem src = sem.resolveDataItemRead(srcRef, "ADD CORRESPONDING");
         ResolvedDataItem dst = sem.resolveDataItemWrite(dstRef, "ADD CORRESPONDING");
         if (srcRef.refMod() != null || dstRef.refMod() != null) {
@@ -1034,10 +1059,22 @@ final class ProcedureStatementAnalyzer {
 
   private void analyzeSubtract(SubtractStmt stmt) {
     if (stmt.corresponding()) {
-      if (stmt.subtrahends().size() == 1
-          && stmt.fromOperands().size() == 1
-          && stmt.subtrahends().getFirst() instanceof IdentifierRef srcRef
-          && stmt.fromOperands().getFirst() instanceof IdentifierRef dstRef) {
+      if (!stmt.givingTargets().isEmpty()) {
+        sem.diagnostics.error(stmt.span(), "SUBTRACT CORRESPONDING cannot have a GIVING clause");
+      }
+      if (stmt.subtrahends().size() != 1 || stmt.fromOperands().size() != 1) {
+        sem.diagnostics.error(
+            stmt.span(),
+            "SUBTRACT CORRESPONDING requires exactly one source group and one target group");
+      } else if (!(stmt.subtrahends().getFirst() instanceof IdentifierRef srcRef)) {
+        sem.diagnostics.error(
+            stmt.subtrahends().getFirst().span(),
+            "SUBTRACT CORRESPONDING source must be a group data item");
+      } else if (!(stmt.fromOperands().getFirst() instanceof IdentifierRef dstRef)) {
+        sem.diagnostics.error(
+            stmt.fromOperands().getFirst().span(),
+            "SUBTRACT CORRESPONDING target must be a group data item");
+      } else {
         ResolvedDataItem src = sem.resolveDataItemRead(srcRef, "SUBTRACT CORRESPONDING");
         ResolvedDataItem dst = sem.resolveDataItemWrite(dstRef, "SUBTRACT CORRESPONDING");
         if (srcRef.refMod() != null || dstRef.refMod() != null) {
@@ -1481,6 +1518,12 @@ final class ProcedureStatementAnalyzer {
         sem.diagnostics.error(
             target.span(),
             "OBJECT REFERENCE item '" + targetItem.cobolName() + "' cannot be used in INITIALIZE");
+      } else if (targetItem != null && targetItem.isUsageIndex()) {
+        sem.diagnostics.error(
+            target.span(),
+            "USAGE INDEX item '"
+                + targetItem.cobolName()
+                + "' cannot be used in INITIALIZE; use SET");
       }
     }
     EnumSet<DataCategory> seenCategories = EnumSet.noneOf(DataCategory.class);
@@ -1727,6 +1770,14 @@ final class ProcedureStatementAnalyzer {
         sem.diagnostics.error(
             t.target().span(),
             "USAGE INDEX item '" + intoItem.cobolName() + "' cannot be used in UNSTRING INTO");
+      } else if (intoItem != null
+          && !t.target().hasRefMod()
+          && (intoItem.isFloatingPoint() || intoItem.scalingPositions() != 0)) {
+        sem.diagnostics.error(
+            t.target().span(),
+            "UNSTRING INTO target '"
+                + intoItem.cobolName()
+                + "' cannot be floating-point or P-scaled numeric");
       }
       if (t.delimiterIn() != null) {
         if (stmt.delimiters().isEmpty()) {
@@ -1736,7 +1787,8 @@ final class ProcedureStatementAnalyzer {
         ResolvedDataItem dItem = sem.resolveDataItemWrite(t.delimiterIn(), "UNSTRING DELIMITER IN");
         if (dItem != null
             && (!SemanticAnalyzer.isAlphanumericLikeRef(t.delimiterIn(), dItem)
-                || (!t.delimiterIn().hasRefMod() && dItem.isNumericEdited()))) {
+                || (!t.delimiterIn().hasRefMod()
+                    && (dItem.isNumericEdited() || dItem.isAlphabetic())))) {
           sem.diagnostics.error(
               t.delimiterIn().span(),
               "UNSTRING DELIMITER IN '" + dItem.cobolName() + "' must be alphanumeric");
@@ -1777,7 +1829,10 @@ final class ProcedureStatementAnalyzer {
         mutating
             ? sem.resolveDataItemWrite(stmt.target(), "INSPECT")
             : sem.resolveDataItemRead(stmt.target(), "INSPECT");
-    if (target != null && !SemanticAnalyzer.isAlphanumericLikeRef(stmt.target(), target)) {
+    if (target != null
+        && (!SemanticAnalyzer.isAlphanumericLikeRef(stmt.target(), target)
+            || (!stmt.target().hasRefMod()
+                && (target.isNumericEdited() || target.isBlankWhenZero())))) {
       sem.diagnostics.error(
           stmt.target().span(),
           "INSPECT target '" + target.cobolName() + "' must be alphanumeric, alphabetic, or group");
@@ -1811,7 +1866,10 @@ final class ProcedureStatementAnalyzer {
       } else {
         Integer patLen = staticOperandLength(rule.pattern());
         Integer replLen = staticOperandLength(rule.replacement());
-        if (patLen != null
+        if (patLen != null && patLen == 0) {
+          sem.diagnostics.error(
+              rule.pattern().span(), "INSPECT REPLACING pattern must not be empty");
+        } else if (patLen != null
             && replLen != null
             && !(rule.replacement() instanceof FigurativeLiteral)
             && !patLen.equals(replLen)) {
@@ -2504,6 +2562,9 @@ final class ProcedureStatementAnalyzer {
           fn.refMod().span(),
           "Reference modification is not allowed on numeric FUNCTION " + fn.name());
     }
+    if (resultKind == SemanticAnalyzer.ExprKind.NUMERIC && isLongRangeIntegerFunctionCall(fn)) {
+      sem.longRangeIntegerCalls.add(fn);
+    }
     return resultKind;
   }
 
@@ -2573,10 +2634,7 @@ final class ProcedureStatementAnalyzer {
                             || (item.isNumeric()
                                 && !item.isFloatingPoint()
                                 && item.integerDigits() <= 18
-                                && !(underUnary
-                                    && item.isComp5()
-                                    && item.signed()
-                                    && item.comp5ByteWidth() == 8)));
+                                && isLongRangeSafeItem(item, underUnary)));
                 case null, default -> false;
               };
             }
@@ -2613,10 +2671,7 @@ final class ProcedureStatementAnalyzer {
                     item.isUsageIndex()
                         || (SemanticAnalyzer.isIntegerNumericRef(ref, item)
                             && item.javaType() != JavaTypeKind.BIG_DECIMAL
-                            && !(underUnary
-                                && item.isComp5()
-                                && item.signed()
-                                && item.comp5ByteWidth() == 8));
+                            && isLongRangeSafeItem(item, underUnary));
                 case null, default -> false;
               };
             }
@@ -2626,6 +2681,20 @@ final class ProcedureStatementAnalyzer {
           isLongRangeIntegerExpr(inner, true);
       case BinaryExpr ignored -> false;
     };
+  }
+
+  private static boolean isLongRangeSafeItem(ResolvedDataItem item, boolean underUnary) {
+    if (item.isComp5() && item.comp5ByteWidth() == 8 && (!item.signed() || underUnary)) {
+      return false;
+    }
+    if (item.storageKind() == StorageKind.BUFFER
+        && item.byteLength() == 8
+        && (item.effectiveUsage() == Usage.COMP
+            || item.effectiveUsage() == Usage.COMP_4
+            || item.effectiveUsage() == Usage.BINARY)) {
+      return false;
+    }
+    return true;
   }
 
   private static boolean isLongRangeNumericLiteral(NumericLiteral lit) {

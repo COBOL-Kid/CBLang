@@ -25,6 +25,7 @@ import dev.cblang.ast.SetStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.SubtractStmt;
+import dev.cblang.runtime.data.CblData;
 import dev.cblang.semantic.AnalyzedProgram;
 import dev.cblang.semantic.JavaTypeKind;
 import dev.cblang.semantic.OccursDimension;
@@ -265,7 +266,7 @@ final class MoveArithmeticEmitter {
           } else if (srcRawAlphaExpr != null) {
             srcStr = srcRawAlphaExpr;
           } else {
-            srcStr = emitNumericItemAsAlpha(src, srcNativeExpr);
+            srcStr = emitPlainNumericRawAlpha(src, srcNativeExpr);
           }
           emitMoveGroupAlphaToTarget(srcStr, dstRef, dst, indent);
         } else {
@@ -296,6 +297,97 @@ final class MoveArithmeticEmitter {
         }
       }
     }
+  }
+
+  private String emitPlainNumericRawAlpha(ResolvedDataItem src, String srcNativeExpr) {
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+    int pScale = src.scalingPositions();
+    return switch (src.effectiveUsage()) {
+      case DISPLAY -> {
+        if (src.javaType() == JavaTypeKind.LONG) {
+          String val =
+              pScale > 0
+                  ? "((" + srcNativeExpr + ") / " + CodegenHelpers.pow10Long(pScale) + "L)"
+                  : srcNativeExpr;
+          yield "CblCodec.zonedLongToAlpha("
+              + src.storageDigits()
+              + ", "
+              + src.signMode()
+              + ", "
+              + val
+              + ")";
+        }
+        String val =
+            pScale > 0
+                ? "(" + srcNativeExpr + ").movePointLeft(" + pScale + ")"
+                : (pScale < 0
+                    ? "(" + srcNativeExpr + ").movePointRight(" + (-pScale) + ")"
+                    : srcNativeExpr);
+        int intD = pScale != 0 ? src.storageDigits() : src.integerDigits();
+        int fracD = pScale != 0 ? 0 : src.fractionalDigits();
+        yield "CblCodec.zonedDecToAlpha("
+            + intD
+            + ", "
+            + fracD
+            + ", "
+            + src.signMode()
+            + ", "
+            + val
+            + ")";
+      }
+      case COMP_3, PACKED_DECIMAL -> {
+        if (src.javaType() == JavaTypeKind.LONG) {
+          String val =
+              pScale > 0
+                  ? "((" + srcNativeExpr + ") / " + CodegenHelpers.pow10Long(pScale) + "L)"
+                  : srcNativeExpr;
+          yield "CblCodec.comp3LongToAlpha("
+              + src.storageDigits()
+              + ", "
+              + src.signed()
+              + ", "
+              + val
+              + ")";
+        }
+        String val =
+            pScale > 0
+                ? "(" + srcNativeExpr + ").movePointLeft(" + pScale + ")"
+                : (pScale < 0
+                    ? "(" + srcNativeExpr + ").movePointRight(" + (-pScale) + ")"
+                    : srcNativeExpr);
+        int intD = pScale != 0 ? src.storageDigits() : src.integerDigits();
+        int fracD = pScale != 0 ? 0 : src.fractionalDigits();
+        yield "CblCodec.comp3DecToAlpha("
+            + intD
+            + ", "
+            + fracD
+            + ", "
+            + src.signed()
+            + ", "
+            + val
+            + ")";
+      }
+      case COMP, COMP_4, COMP_5, BINARY -> {
+        if (src.javaType() == JavaTypeKind.LONG) {
+          String val =
+              pScale > 0
+                  ? "((" + srcNativeExpr + ") / " + CodegenHelpers.pow10Long(pScale) + "L)"
+                  : srcNativeExpr;
+          yield "CblCodec.binLongToAlpha(" + src.storageByteLength() + ", " + val + ")";
+        }
+        String val =
+            pScale > 0
+                ? "(" + srcNativeExpr + ").movePointLeft(" + pScale + ")"
+                : (pScale < 0
+                    ? "(" + srcNativeExpr + ").movePointRight(" + (-pScale) + ")"
+                    : srcNativeExpr);
+        int fracD = pScale != 0 ? 0 : src.fractionalDigits();
+        yield "CblCodec.binDecToAlpha(" + src.storageByteLength() + ", " + fracD + ", " + val + ")";
+      }
+      case COMP_1 -> "CblCodec.comp1ToAlpha(" + srcNativeExpr + ")";
+      case COMP_2 -> "CblCodec.comp2ToAlpha(" + srcNativeExpr + ")";
+      default -> emitNumericItemAsAlpha(src, srcNativeExpr);
+    };
   }
 
   String emitNumericItemAsAlpha(ResolvedDataItem src, String srcNativeExpr) {
@@ -1116,41 +1208,81 @@ final class MoveArithmeticEmitter {
       }
       List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
           em.resolveOperandTargets(stmt.toOperands(), stmt.toRounded());
-      boolean srcDouble = em.controlFlowExprEmitter.anyFloatingPoint(stmt.addends());
-      if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+      boolean srcFloat = em.controlFlowExprEmitter.anyFloatingPoint(stmt.addends());
+      boolean srcHasDouble = em.controlFlowExprEmitter.anyDouble(stmt.addends());
+      if (targets.size() == 1 && (srcFloat || targets.get(0).item().isFloatingPoint())) {
         JavaCodeGenerator.Emitter.ResolvedTarget target = targets.get(0);
-        String sumExpr = em.controlFlowExprEmitter.sumDouble(stmt.addends(), indent);
-        assignFromDouble(
-            target.ref(),
-            target.item(),
-            "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " + " + sumExpr + ")",
-            target.rounded(),
-            seVar,
-            false,
-            indent);
+        boolean useDouble = srcHasDouble || target.item().javaType() == JavaTypeKind.DOUBLE;
+        if (!useDouble) {
+          String sumExpr = em.controlFlowExprEmitter.sumFloat(stmt.addends(), indent);
+          assignFromFloat(
+              target.ref(),
+              target.item(),
+              "(" + em.controlFlowExprEmitter.toFloatRef(target.ref()) + " + " + sumExpr + ")",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
+        } else {
+          String sumExpr = em.controlFlowExprEmitter.sumDouble(stmt.addends(), indent);
+          assignFromDouble(
+              target.ref(),
+              target.item(),
+              "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " + " + sumExpr + ")",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
+        }
         return;
       }
+      boolean srcUseSingleFloat = srcFloat && !srcHasDouble;
       String sumExpr =
-          srcDouble
-              ? em.controlFlowExprEmitter.sumDouble(stmt.addends(), indent)
-              : em.controlFlowExprEmitter.sumBigDecimal(stmt.addends(), indent);
+          srcUseSingleFloat
+              ? em.controlFlowExprEmitter.sumFloat(stmt.addends(), indent)
+              : (srcFloat
+                  ? em.controlFlowExprEmitter.sumDouble(stmt.addends(), indent)
+                  : em.controlFlowExprEmitter.sumBigDecimal(stmt.addends(), indent));
       if (targets.size() > 1
           && stmt.addends().size() <= JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
-        if (!srcDouble) {
+        if (!srcFloat) {
           em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
         }
         String tmp = em.nextTemp();
-        em.line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + sumExpr + ";");
+        String tmpType = srcUseSingleFloat ? "float " : (srcFloat ? "double " : "BigDecimal ");
+        em.line(indent, tmpType + tmp + " = " + sumExpr + ";");
         sumExpr = tmp;
       }
       boolean wrapEach = checkOverflow && targets.size() > 1;
       for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
         ResolvedDataItem item = target.item();
-        if (srcDouble) {
+        if (srcUseSingleFloat && item.javaType() != JavaTypeKind.DOUBLE) {
+          assignFromFloat(
+              target.ref(),
+              item,
+              "(" + em.controlFlowExprEmitter.toFloatRef(target.ref()) + " + " + sumExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (srcFloat) {
           assignFromDouble(
               target.ref(),
               item,
               "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " + " + sumExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (item.javaType() == JavaTypeKind.FLOAT) {
+          assignFromFloat(
+              target.ref(),
+              item,
+              "("
+                  + em.controlFlowExprEmitter.toFloatRef(target.ref())
+                  + " + "
+                  + sumExpr
+                  + ".floatValue())",
               target.rounded(),
               seVar,
               wrapEach,
@@ -1189,8 +1321,20 @@ final class MoveArithmeticEmitter {
     allSources.addAll(stmt.toOperands());
     List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
         em.resolveArithmeticTargets(stmt.givingTargets());
-    boolean useDouble = em.controlFlowExprEmitter.anyFloatingPoint(allSources);
-    if (useDouble) {
+    boolean useFloat = em.controlFlowExprEmitter.anyFloatingPoint(allSources);
+    boolean useDouble = useFloat && em.controlFlowExprEmitter.anyDouble(allSources);
+    if (useFloat && !useDouble) {
+      String sumExpr = em.controlFlowExprEmitter.sumFloat(allSources, indent);
+      if (allSources.size() > JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
+        boolean wrapEach = checkOverflow && targets.size() > 1;
+        for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+          assignFromFloat(
+              target.ref(), target.item(), sumExpr, target.rounded(), seVar, wrapEach, indent);
+        }
+      } else {
+        assignFloatToTargets(sumExpr, targets, seVar, indent);
+      }
+    } else if (useDouble) {
       String sumExpr = em.controlFlowExprEmitter.sumDouble(allSources, indent);
       if (allSources.size() > JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
         boolean wrapEach = checkOverflow && targets.size() > 1;
@@ -1252,41 +1396,81 @@ final class MoveArithmeticEmitter {
     if (stmt.givingTargets().isEmpty()) {
       List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
           em.resolveOperandTargets(stmt.fromOperands(), stmt.fromRounded());
-      boolean srcDouble = em.controlFlowExprEmitter.anyFloatingPoint(stmt.subtrahends());
-      if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+      boolean srcFloat = em.controlFlowExprEmitter.anyFloatingPoint(stmt.subtrahends());
+      boolean srcHasDouble = em.controlFlowExprEmitter.anyDouble(stmt.subtrahends());
+      if (targets.size() == 1 && (srcFloat || targets.get(0).item().isFloatingPoint())) {
         JavaCodeGenerator.Emitter.ResolvedTarget target = targets.get(0);
-        String subExpr = em.controlFlowExprEmitter.sumDouble(stmt.subtrahends(), indent);
-        assignFromDouble(
-            target.ref(),
-            target.item(),
-            "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " - " + subExpr + ")",
-            target.rounded(),
-            seVar,
-            false,
-            indent);
+        boolean useDouble = srcHasDouble || target.item().javaType() == JavaTypeKind.DOUBLE;
+        if (!useDouble) {
+          String subExpr = em.controlFlowExprEmitter.sumFloat(stmt.subtrahends(), indent);
+          assignFromFloat(
+              target.ref(),
+              target.item(),
+              "(" + em.controlFlowExprEmitter.toFloatRef(target.ref()) + " - " + subExpr + ")",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
+        } else {
+          String subExpr = em.controlFlowExprEmitter.sumDouble(stmt.subtrahends(), indent);
+          assignFromDouble(
+              target.ref(),
+              target.item(),
+              "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " - " + subExpr + ")",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
+        }
         return;
       }
+      boolean srcUseSingleFloat = srcFloat && !srcHasDouble;
       String subExpr =
-          srcDouble
-              ? em.controlFlowExprEmitter.sumDouble(stmt.subtrahends(), indent)
-              : em.controlFlowExprEmitter.sumBigDecimal(stmt.subtrahends(), indent);
+          srcUseSingleFloat
+              ? em.controlFlowExprEmitter.sumFloat(stmt.subtrahends(), indent)
+              : (srcFloat
+                  ? em.controlFlowExprEmitter.sumDouble(stmt.subtrahends(), indent)
+                  : em.controlFlowExprEmitter.sumBigDecimal(stmt.subtrahends(), indent));
       if (targets.size() > 1
           && stmt.subtrahends().size() <= JavaCodeGenerator.SUM_ACCUMULATOR_THRESHOLD) {
-        if (!srcDouble) {
+        if (!srcFloat) {
           em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
         }
         String tmp = em.nextTemp();
-        em.line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + subExpr + ";");
+        String tmpType = srcUseSingleFloat ? "float " : (srcFloat ? "double " : "BigDecimal ");
+        em.line(indent, tmpType + tmp + " = " + subExpr + ";");
         subExpr = tmp;
       }
       boolean wrapEach = checkOverflow && targets.size() > 1;
       for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
         ResolvedDataItem item = target.item();
-        if (srcDouble) {
+        if (srcUseSingleFloat && item.javaType() != JavaTypeKind.DOUBLE) {
+          assignFromFloat(
+              target.ref(),
+              item,
+              "(" + em.controlFlowExprEmitter.toFloatRef(target.ref()) + " - " + subExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (srcFloat) {
           assignFromDouble(
               target.ref(),
               item,
               "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " - " + subExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (item.javaType() == JavaTypeKind.FLOAT) {
+          assignFromFloat(
+              target.ref(),
+              item,
+              "("
+                  + em.controlFlowExprEmitter.toFloatRef(target.ref())
+                  + " - "
+                  + subExpr
+                  + ".floatValue())",
               target.rounded(),
               seVar,
               wrapEach,
@@ -1326,10 +1510,21 @@ final class MoveArithmeticEmitter {
     Operand minuend = stmt.fromOperands().get(0);
     List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
         em.resolveArithmeticTargets(stmt.givingTargets());
-    boolean useDouble =
+    boolean useFloat =
         em.controlFlowExprEmitter.anyFloatingPoint(stmt.subtrahends())
             || em.controlFlowExprEmitter.isFloatingPoint(minuend);
-    if (useDouble) {
+    boolean useDouble =
+        useFloat
+            && (em.controlFlowExprEmitter.anyDouble(stmt.subtrahends())
+                || em.controlFlowExprEmitter.isDouble(minuend));
+    if (useFloat && !useDouble) {
+      String subExpr = em.controlFlowExprEmitter.sumFloat(stmt.subtrahends(), indent);
+      assignFloatToTargets(
+          "(" + em.controlFlowExprEmitter.toFloatExpr(minuend) + " - " + subExpr + ")",
+          targets,
+          seVar,
+          indent);
+    } else if (useDouble) {
       String subExpr = em.controlFlowExprEmitter.sumDouble(stmt.subtrahends(), indent);
       assignDoubleToTargets(
           "(" + em.controlFlowExprEmitter.toDoubleExpr(minuend) + " - " + subExpr + ")",
@@ -1363,43 +1558,86 @@ final class MoveArithmeticEmitter {
     if (stmt.givingTargets().isEmpty()) {
       List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
           em.resolveOperandTargets(stmt.byOperands(), stmt.byRounded());
-      boolean srcDouble = em.controlFlowExprEmitter.isFloatingPoint(stmt.factor());
-      if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+      boolean srcFloat = em.controlFlowExprEmitter.isFloatingPoint(stmt.factor());
+      boolean srcHasDouble = em.controlFlowExprEmitter.isDouble(stmt.factor());
+      if (targets.size() == 1 && (srcFloat || targets.get(0).item().isFloatingPoint())) {
         JavaCodeGenerator.Emitter.ResolvedTarget target = targets.get(0);
-        assignFromDouble(
-            target.ref(),
-            target.item(),
-            "("
-                + em.controlFlowExprEmitter.toDoubleRef(target.ref())
-                + " * "
-                + em.controlFlowExprEmitter.toDoubleExpr(stmt.factor())
-                + ")",
-            target.rounded(),
-            seVar,
-            false,
-            indent);
+        boolean useDouble = srcHasDouble || target.item().javaType() == JavaTypeKind.DOUBLE;
+        if (!useDouble) {
+          assignFromFloat(
+              target.ref(),
+              target.item(),
+              "("
+                  + em.controlFlowExprEmitter.toFloatRef(target.ref())
+                  + " * "
+                  + em.controlFlowExprEmitter.toFloatExpr(stmt.factor())
+                  + ")",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
+        } else {
+          assignFromDouble(
+              target.ref(),
+              target.item(),
+              "("
+                  + em.controlFlowExprEmitter.toDoubleRef(target.ref())
+                  + " * "
+                  + em.controlFlowExprEmitter.toDoubleExpr(stmt.factor())
+                  + ")",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
+        }
         return;
       }
+      boolean srcUseSingleFloat = srcFloat && !srcHasDouble;
       String factorExpr =
-          srcDouble
-              ? em.controlFlowExprEmitter.toDoubleExpr(stmt.factor())
-              : em.controlFlowExprEmitter.toBigDecimalExpr(stmt.factor());
+          srcUseSingleFloat
+              ? em.controlFlowExprEmitter.toFloatExpr(stmt.factor())
+              : (srcFloat
+                  ? em.controlFlowExprEmitter.toDoubleExpr(stmt.factor())
+                  : em.controlFlowExprEmitter.toBigDecimalExpr(stmt.factor()));
       if (targets.size() > 1) {
-        if (!srcDouble) {
+        if (!srcFloat) {
           em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
         }
         String tmp = em.nextTemp();
-        em.line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + factorExpr + ";");
+        String tmpType = srcUseSingleFloat ? "float " : (srcFloat ? "double " : "BigDecimal ");
+        em.line(indent, tmpType + tmp + " = " + factorExpr + ";");
         factorExpr = tmp;
       }
       boolean wrapEach = checkOverflow && targets.size() > 1;
       for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
         ResolvedDataItem item = target.item();
-        if (srcDouble) {
+        if (srcUseSingleFloat && item.javaType() != JavaTypeKind.DOUBLE) {
+          assignFromFloat(
+              target.ref(),
+              item,
+              "(" + em.controlFlowExprEmitter.toFloatRef(target.ref()) + " * " + factorExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (srcFloat) {
           assignFromDouble(
               target.ref(),
               item,
               "(" + em.controlFlowExprEmitter.toDoubleRef(target.ref()) + " * " + factorExpr + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (item.javaType() == JavaTypeKind.FLOAT) {
+          assignFromFloat(
+              target.ref(),
+              item,
+              "("
+                  + em.controlFlowExprEmitter.toFloatRef(target.ref())
+                  + " * "
+                  + factorExpr
+                  + ".floatValue())",
               target.rounded(),
               seVar,
               wrapEach,
@@ -1439,10 +1677,24 @@ final class MoveArithmeticEmitter {
     Operand right = stmt.byOperands().get(0);
     List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
         em.resolveArithmeticTargets(stmt.givingTargets());
-    boolean useDouble =
+    boolean useFloat =
         em.controlFlowExprEmitter.isFloatingPoint(stmt.factor())
             || em.controlFlowExprEmitter.isFloatingPoint(right);
-    if (useDouble) {
+    boolean useDouble =
+        useFloat
+            && (em.controlFlowExprEmitter.isDouble(stmt.factor())
+                || em.controlFlowExprEmitter.isDouble(right));
+    if (useFloat && !useDouble) {
+      assignFloatToTargets(
+          "("
+              + em.controlFlowExprEmitter.toFloatExpr(stmt.factor())
+              + " * "
+              + em.controlFlowExprEmitter.toFloatExpr(right)
+              + ")",
+          targets,
+          seVar,
+          indent);
+    } else if (useDouble) {
       assignDoubleToTargets(
           "("
               + em.controlFlowExprEmitter.toDoubleExpr(stmt.factor())
@@ -1485,40 +1737,75 @@ final class MoveArithmeticEmitter {
       }
       List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
           em.resolveOperandTargets(stmt.secondOperands(), stmt.secondRounded());
-      boolean srcDouble = em.controlFlowExprEmitter.isFloatingPoint(stmt.first());
-      if (targets.size() == 1 && (srcDouble || targets.get(0).item().isFloatingPoint())) {
+      boolean srcFloat = em.controlFlowExprEmitter.isFloatingPoint(stmt.first());
+      boolean srcHasDouble = em.controlFlowExprEmitter.isDouble(stmt.first());
+      if (targets.size() == 1 && (srcFloat || targets.get(0).item().isFloatingPoint())) {
         JavaCodeGenerator.Emitter.ResolvedTarget target = targets.get(0);
+        boolean useDouble = srcHasDouble || target.item().javaType() == JavaTypeKind.DOUBLE;
         em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-        assignFromDouble(
-            target.ref(),
-            target.item(),
-            "CblData.divDouble("
-                + em.controlFlowExprEmitter.toDoubleRef(target.ref())
-                + ", "
-                + em.controlFlowExprEmitter.toDoubleExpr(stmt.first())
-                + ")",
-            target.rounded(),
-            seVar,
-            false,
-            indent);
+        if (!useDouble) {
+          assignFromFloat(
+              target.ref(),
+              target.item(),
+              "((float) CblData.divDouble("
+                  + em.controlFlowExprEmitter.toFloatRef(target.ref())
+                  + ", "
+                  + em.controlFlowExprEmitter.toFloatExpr(stmt.first())
+                  + "))",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
+        } else {
+          assignFromDouble(
+              target.ref(),
+              target.item(),
+              "CblData.divDouble("
+                  + em.controlFlowExprEmitter.toDoubleRef(target.ref())
+                  + ", "
+                  + em.controlFlowExprEmitter.toDoubleExpr(stmt.first())
+                  + ")",
+              target.rounded(),
+              seVar,
+              false,
+              indent);
+        }
         return;
       }
+      boolean srcUseSingleFloat = srcFloat && !srcHasDouble;
       String divExpr =
-          srcDouble
-              ? em.controlFlowExprEmitter.toDoubleExpr(stmt.first())
-              : em.controlFlowExprEmitter.toBigDecimalExpr(stmt.first());
+          srcUseSingleFloat
+              ? em.controlFlowExprEmitter.toFloatExpr(stmt.first())
+              : (srcFloat
+                  ? em.controlFlowExprEmitter.toDoubleExpr(stmt.first())
+                  : em.controlFlowExprEmitter.toBigDecimalExpr(stmt.first()));
       if (targets.size() > 1) {
-        if (!srcDouble) {
+        if (!srcFloat) {
           em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
         }
         String tmp = em.nextTemp();
-        em.line(indent, (srcDouble ? "double " : "BigDecimal ") + tmp + " = " + divExpr + ";");
+        String tmpType = srcUseSingleFloat ? "float " : (srcFloat ? "double " : "BigDecimal ");
+        em.line(indent, tmpType + tmp + " = " + divExpr + ";");
         divExpr = tmp;
       }
       boolean wrapEach = checkOverflow && targets.size() > 1;
       for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
         ResolvedDataItem item = target.item();
-        if (srcDouble) {
+        if (srcUseSingleFloat && item.javaType() != JavaTypeKind.DOUBLE) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          assignFromFloat(
+              target.ref(),
+              item,
+              "((float) CblData.divDouble("
+                  + em.controlFlowExprEmitter.toFloatRef(target.ref())
+                  + ", "
+                  + divExpr
+                  + "))",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (srcFloat) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
           assignFromDouble(
               target.ref(),
@@ -1528,6 +1815,20 @@ final class MoveArithmeticEmitter {
                   + ", "
                   + divExpr
                   + ")",
+              target.rounded(),
+              seVar,
+              wrapEach,
+              indent);
+        } else if (item.javaType() == JavaTypeKind.FLOAT) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          assignFromFloat(
+              target.ref(),
+              item,
+              "((float) CblData.divDouble("
+                  + em.controlFlowExprEmitter.toFloatRef(target.ref())
+                  + ", "
+                  + divExpr
+                  + ".floatValue()))",
               target.rounded(),
               seVar,
               wrapEach,
@@ -1603,6 +1904,23 @@ final class MoveArithmeticEmitter {
 
     List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
         em.resolveArithmeticTargets(stmt.givingTargets());
+    boolean srcHasDouble =
+        useDouble
+            && (em.controlFlowExprEmitter.isDouble(dividend)
+                || em.controlFlowExprEmitter.isDouble(divisor));
+    if (useDouble && !srcHasDouble) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      assignFloatToTargets(
+          "((float) CblData.divDouble("
+              + em.controlFlowExprEmitter.toFloatExpr(dividend)
+              + ", "
+              + em.controlFlowExprEmitter.toFloatExpr(divisor)
+              + "))",
+          targets,
+          seVar,
+          indent);
+      return;
+    }
     if (useDouble) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
       assignDoubleToTargets(
@@ -1982,14 +2300,21 @@ final class MoveArithmeticEmitter {
         (seVar, bodyIndent) -> {
           List<JavaCodeGenerator.Emitter.ResolvedTarget> targets =
               em.resolveArithmeticTargets(stmt.targets());
-          boolean useDouble =
-              em.controlFlowExprEmitter.exprContainsFloatingPoint(stmt.expression());
-          if (useDouble) {
-            assignDoubleToTargets(
-                em.controlFlowExprEmitter.emitDoubleExpr(stmt.expression()),
-                targets,
-                seVar,
-                bodyIndent);
+          boolean useFloat = em.controlFlowExprEmitter.exprContainsFloatingPoint(stmt.expression());
+          if (useFloat) {
+            if (!em.controlFlowExprEmitter.exprContainsDouble(stmt.expression())) {
+              assignFloatToTargets(
+                  em.controlFlowExprEmitter.emitFloatExpr(stmt.expression()),
+                  targets,
+                  seVar,
+                  bodyIndent);
+            } else {
+              assignDoubleToTargets(
+                  em.controlFlowExprEmitter.emitDoubleExpr(stmt.expression()),
+                  targets,
+                  seVar,
+                  bodyIndent);
+            }
           } else {
             assignBigDecimalToTargets(
                 em.controlFlowExprEmitter.emitBigDecimalExpr(stmt.expression()),
@@ -2016,6 +2341,23 @@ final class MoveArithmeticEmitter {
     for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
       assignFromBigDecimal(
           target.ref(), target.item(), expr, target.rounded(), seVar, wrapEach, indent);
+    }
+  }
+
+  private void assignFloatToTargets(
+      String fltExpr,
+      List<JavaCodeGenerator.Emitter.ResolvedTarget> targets,
+      String seVar,
+      int indent) {
+    String expr = fltExpr;
+    if (targets.size() > 1) {
+      String tmp = em.nextTemp();
+      em.line(indent, "float " + tmp + " = " + fltExpr + ";");
+      expr = tmp;
+    }
+    boolean wrapEach = seVar != null && targets.size() > 1;
+    for (JavaCodeGenerator.Emitter.ResolvedTarget target : targets) {
+      assignFromFloat(target.ref(), target.item(), expr, target.rounded(), seVar, wrapEach, indent);
     }
   }
 
@@ -2052,17 +2394,32 @@ final class MoveArithmeticEmitter {
     String srcRead = em.emitReadAtOffset(src, srcOff);
     String dstRead = em.emitReadAtOffset(dst, dstOff);
     if (src.isFloatingPoint() || dst.isFloatingPoint()) {
-      String srcD =
-          src.javaType() == JavaTypeKind.BIG_DECIMAL
-              ? srcRead + ".doubleValue()"
-              : "((double) " + srcRead + ")";
-      String dstD =
-          dst.javaType() == JavaTypeKind.BIG_DECIMAL
-              ? dstRead + ".doubleValue()"
-              : "((double) " + dstRead + ")";
+      boolean useDouble =
+          src.javaType() == JavaTypeKind.DOUBLE || dst.javaType() == JavaTypeKind.DOUBLE;
       String op = isAdd ? " + " : " - ";
-      String fit = fitFromDouble(dst, "(" + dstD + op + srcD + ")", rounded, seVar != null);
-      emitTargetAssignment(em.emitWriteStmtAtOffset(dst, dstOff, fit), seVar, wrapEach, indent);
+      if (!useDouble) {
+        String srcF =
+            src.javaType() == JavaTypeKind.BIG_DECIMAL
+                ? srcRead + ".floatValue()"
+                : (src.javaType() == JavaTypeKind.FLOAT ? srcRead : "((float) " + srcRead + ")");
+        String dstF =
+            dst.javaType() == JavaTypeKind.BIG_DECIMAL
+                ? dstRead + ".floatValue()"
+                : (dst.javaType() == JavaTypeKind.FLOAT ? dstRead : "((float) " + dstRead + ")");
+        String fit = fitFromFloat(dst, "(" + dstF + op + srcF + ")", rounded, seVar != null);
+        emitTargetAssignment(em.emitWriteStmtAtOffset(dst, dstOff, fit), seVar, wrapEach, indent);
+      } else {
+        String srcD =
+            src.javaType() == JavaTypeKind.BIG_DECIMAL
+                ? srcRead + ".doubleValue()"
+                : "((double) " + srcRead + ")";
+        String dstD =
+            dst.javaType() == JavaTypeKind.BIG_DECIMAL
+                ? dstRead + ".doubleValue()"
+                : "((double) " + dstRead + ")";
+        String fit = fitFromDouble(dst, "(" + dstD + op + srcD + ")", rounded, seVar != null);
+        emitTargetAssignment(em.emitWriteStmtAtOffset(dst, dstOff, fit), seVar, wrapEach, indent);
+      }
     } else {
       em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
       String srcBd =
@@ -2304,6 +2661,38 @@ final class MoveArithmeticEmitter {
           throw new IllegalArgumentException(
               "Cannot assign numeric result to target: " + target.cobolName());
     };
+  }
+
+  void assignFromFloat(
+      IdentifierRef targetRef,
+      ResolvedDataItem target,
+      String fltExpr,
+      boolean rounded,
+      String seVar,
+      boolean wrapEach,
+      int indent) {
+    String fitted = fitFromFloat(target, fltExpr, rounded, seVar != null);
+    emitTargetAssignment(em.emitWriteStmt(targetRef, fitted), seVar, wrapEach, indent);
+  }
+
+  private String fitFromFloat(
+      ResolvedDataItem target, String fltExpr, boolean rounded, boolean checkOverflow) {
+    if (target.javaType() == JavaTypeKind.FLOAT) {
+      if (checkOverflow) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        return "CblData.checkFloat(" + fltExpr + ")";
+      }
+      return "(" + fltExpr + ") + 0.0f";
+    }
+    if (target.javaType() == JavaTypeKind.DOUBLE) {
+      if (checkOverflow) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        return "CblData.checkDouble((double) (" + fltExpr + "))";
+      }
+      return "((double) (" + fltExpr + ")) + 0.0d";
+    }
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+    return fitFromBigDecimal(target, "CblData.floatToDec(" + fltExpr + ")", rounded, checkOverflow);
   }
 
   private String fitFromDouble(
@@ -2817,7 +3206,7 @@ final class MoveArithmeticEmitter {
         }
         yield em.emitReadAsLong(item, em.emitOffsetExpr(item, ref.subscripts()));
       }
-      case NumericLiteral num -> num.value().longValue() + "L";
+      case NumericLiteral num -> CblData.clampToLong(num.value()) + "L";
       case FigurativeLiteral ignored -> "0L";
       case StringLiteral ignored ->
           throw new IllegalArgumentException("Expected integer operand in SET");
@@ -2881,11 +3270,23 @@ final class MoveArithmeticEmitter {
     for (IdentifierRef targetRef : stmt.targets()) {
       ResolvedDataItem target = em.resolve(targetRef);
       String baseOff = em.emitOffsetExpr(target, targetRef.subscripts());
-      emitInitializeNode(target, baseOff, replacing, indent, 0);
+      emitInitializeNode(target, target, baseOff, replacing, indent, 0);
     }
   }
 
+  private static boolean isAncestorOrSelf(ResolvedDataItem ancestor, ResolvedDataItem node) {
+    ResolvedDataItem curr = node;
+    while (curr != null) {
+      if (curr == ancestor) {
+        return true;
+      }
+      curr = curr.parent();
+    }
+    return false;
+  }
+
   private void emitInitializeNode(
+      ResolvedDataItem rootTarget,
       ResolvedDataItem item,
       String offExpr,
       Map<DataCategory, ReplacingSnapshot> replacing,
@@ -2933,7 +3334,10 @@ final class MoveArithmeticEmitter {
       if (child.ast().occurs() != null) {
         OccursDimension dim = child.dimensions().getLast();
         String idxVar = "_i" + loopDepth;
-        String limitExpr = em.emitOccursLimitExpr(dim);
+        String limitExpr =
+            (dim.dependingOnItem() != null && isAncestorOrSelf(rootTarget, dim.dependingOnItem()))
+                ? String.valueOf(dim.maxTimes())
+                : em.emitOccursLimitExpr(dim);
         em.line(
             indent,
             "for (int " + idxVar + " = 0; " + idxVar + " < " + limitExpr + "; " + idxVar + "++) {");
@@ -2943,10 +3347,10 @@ final class MoveArithmeticEmitter {
                 dim.elementStride() == 1
                     ? idxVar
                     : "(" + idxVar + " * " + dim.elementStride() + ")");
-        emitInitializeNode(child, elemOff, replacing, indent + 1, loopDepth + 1);
+        emitInitializeNode(rootTarget, child, elemOff, replacing, indent + 1, loopDepth + 1);
         em.line(indent, "}");
       } else {
-        emitInitializeNode(child, childBaseOff, replacing, indent, loopDepth);
+        emitInitializeNode(rootTarget, child, childBaseOff, replacing, indent, loopDepth);
       }
     }
   }

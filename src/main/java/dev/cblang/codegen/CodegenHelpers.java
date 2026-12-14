@@ -94,7 +94,7 @@ final class CodegenHelpers {
         switch (bytes) {
           case 2 -> signed ? (short) v : (v & 0xFFFFL);
           case 4 -> signed ? (int) v : (v & 0xFFFFFFFFL);
-          default -> v;
+          default -> signed ? v : (v & 0x7FFFFFFFFFFFFFFFL);
         };
     return fitted + "L";
   }

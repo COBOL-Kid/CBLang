@@ -1221,4 +1221,30 @@ class CopybookExpanderTest {
         f5BadDiag.errors().stream()
             .allMatch(d -> d.message().contains("single text-word inside pseudo-text")));
   }
+
+  @Test
+  void handlesRefModAfterParenAndOddColonTagsEditedPicAndBinarySignSpacing() {
+    String src =
+        """
+        REPLACE ==:TAG:== BY ==LEN==
+                ==+== BY ==-==
+                ==PIC ZZ.99== BY ==PIC ZZZ.99==.
+        01 WS-ED PIC ZZ.99.
+        01 WS-X  PIC X(10).
+        PROCEDURE DIVISION.
+            DISPLAY WS-X(1:WS:TAG:).
+            DISPLAY WS-X((1) :4).
+            COMPUTE A = B+1.
+        REPLACE OFF.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand("review_exp.cbl", src, SourceFormat.FREE, null, null, diag);
+    assertFalse(diag.hasErrors(), () -> "Errors: " + diag.all());
+    String text = expanded.text();
+    assertTrue(text.contains("01 WS-ED PIC ZZZ.99."), text);
+    assertTrue(text.contains("DISPLAY WS-X(1:WSLEN)."), text);
+    assertTrue(text.contains("DISPLAY WS-X((1) :4)."), text);
+    assertTrue(text.contains("COMPUTE A = B - 1."), text);
+  }
 }

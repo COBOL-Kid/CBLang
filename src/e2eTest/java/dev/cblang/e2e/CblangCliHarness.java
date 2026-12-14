@@ -299,14 +299,29 @@ public final class CblangCliHarness {
     List<String> command = new ArrayList<>(args.length + 1);
     command.add(resolveCblangBin().toString());
     command.addAll(List.of(args));
-    return exec(command, workingDir, extraEnv, false, DEFAULT_TIMEOUT);
+    return exec(command, workingDir, withDefaultJavaHome(extraEnv), false, DEFAULT_TIMEOUT);
   }
 
   public static ProcessResult runRawCliWithStdin(Path workingDir, String stdin, String... args) {
     List<String> command = new ArrayList<>(args.length + 1);
     command.add(resolveCblangBin().toString());
     command.addAll(List.of(args));
-    return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT, stdin);
+    return exec(command, workingDir, withDefaultJavaHome(Map.of()), false, DEFAULT_TIMEOUT, stdin);
+  }
+
+  private static Map<String, String> withDefaultJavaHome(Map<String, String> extraEnv) {
+    if (extraEnv != null && extraEnv.containsKey("JAVA_HOME")) {
+      return extraEnv;
+    }
+    Map<String, String> env = new HashMap<>();
+    String javaHome = System.getProperty("java.home");
+    if (javaHome != null && !javaHome.isBlank()) {
+      env.put("JAVA_HOME", javaHome);
+    }
+    if (extraEnv != null) {
+      env.putAll(extraEnv);
+    }
+    return env;
   }
 
   public static ProcessResult buildInCwd(Path cobolFile, Path workingDir) {

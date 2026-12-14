@@ -214,7 +214,7 @@ final class ControlFlowFileIoParser {
       InvalidKeyResult ik = parseInvalidKeyClauses("READ", TokenType.END_READ, startTok);
       invalidKey = ik.invalidKey();
       notInvalidKey = ik.notInvalidKey();
-    } else if (p.isAtEndStart()) {
+    } else if (keyRef == null && p.isAtEndStart()) {
       AtEndResult atEndResult = parseAtEndClauses(startTok);
       atEnd = atEndResult.atEnd();
       notAtEnd = atEndResult.notAtEnd();
@@ -264,6 +264,7 @@ final class ControlFlowFileIoParser {
         p.openInvalidKeyAwaitingNot++;
         holdingNotSlot = true;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(endToken)
             && !p.isNotInvalidKeyStart()
@@ -281,7 +282,7 @@ final class ControlFlowFileIoParser {
             invalidKey.add(stmt);
           }
           onAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -299,6 +300,7 @@ final class ControlFlowFileIoParser {
         Token clauseStart = p.consumeInvalidKeyHeader();
         boolean notAttempted = false;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(endToken)
             && !p.isEnclosingScopeBoundary(endToken, false, true)
@@ -326,7 +328,7 @@ final class ControlFlowFileIoParser {
             notInvalidKey.add(stmt);
           }
           notAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -393,6 +395,7 @@ final class ControlFlowFileIoParser {
         p.openAtEndAwaitingNot++;
         holdingNotSlot = true;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(TokenType.END_READ)
             && !p.isNotAtEndStart()
@@ -409,7 +412,7 @@ final class ControlFlowFileIoParser {
             atEnd.add(stmt);
           }
           onAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -427,6 +430,7 @@ final class ControlFlowFileIoParser {
         Token clauseStart = p.consumeAtEndHeader();
         boolean notAttempted = false;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(TokenType.END_READ)
             && !p.isEnclosingScopeBoundary(TokenType.END_READ, true, false)
@@ -453,7 +457,7 @@ final class ControlFlowFileIoParser {
             notAtEnd.add(stmt);
           }
           notAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -494,7 +498,9 @@ final class ControlFlowFileIoParser {
 
   Statement parseWriteStmt() {
     Token startTok = p.consumeAreaB();
-    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (!p.at(TokenType.IDENT)
+        || p.isDeferredKeywordAtCurrentPos(true, false)
+        || p.isInvalidKeyStart()) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected record name after 'WRITE', found " + Parser.describeFound(p.peek()));
@@ -505,6 +511,14 @@ final class ControlFlowFileIoParser {
 
     Operand fromSource = null;
     if (p.match(TokenType.FROM)) {
+      if (p.isInvalidKeyStart()) {
+        p.diagnostics.error(
+            p.peek().span(),
+            "Expected source operand after 'FROM' in WRITE statement, found "
+                + Parser.describeFound(p.peek()));
+        p.synchronizeToStatementOrPeriod();
+        return null;
+      }
       fromSource = p.exprParser.parseOperand();
       if (fromSource == null) {
         p.synchronizeToStatementOrPeriod();
@@ -552,7 +566,9 @@ final class ControlFlowFileIoParser {
 
   Statement parseRewriteStmt() {
     Token startTok = p.consumeAreaB();
-    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (!p.at(TokenType.IDENT)
+        || p.isDeferredKeywordAtCurrentPos(true, false)
+        || p.isInvalidKeyStart()) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected record name after 'REWRITE', found " + Parser.describeFound(p.peek()));
@@ -563,6 +579,14 @@ final class ControlFlowFileIoParser {
 
     Operand fromSource = null;
     if (p.match(TokenType.FROM)) {
+      if (p.isInvalidKeyStart()) {
+        p.diagnostics.error(
+            p.peek().span(),
+            "Expected source operand after 'FROM' in REWRITE statement, found "
+                + Parser.describeFound(p.peek()));
+        p.synchronizeToStatementOrPeriod();
+        return null;
+      }
       fromSource = p.exprParser.parseOperand();
       if (fromSource == null) {
         p.synchronizeToStatementOrPeriod();
@@ -581,7 +605,9 @@ final class ControlFlowFileIoParser {
 
   Statement parseStartStmt() {
     Token startTok = p.consumeAreaB();
-    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (!p.at(TokenType.IDENT)
+        || p.isDeferredKeywordAtCurrentPos(true, false)
+        || p.isInvalidKeyStart()) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected file name after 'START', found " + Parser.describeFound(p.peek()));
@@ -638,7 +664,9 @@ final class ControlFlowFileIoParser {
         p.synchronizeToStatementOrPeriod();
         return null;
       }
-      if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+      if (!p.at(TokenType.IDENT)
+          || p.isDeferredKeywordAtCurrentPos(true, false)
+          || p.isInvalidKeyStart()) {
         p.diagnostics.error(
             p.peek().span(),
             "Expected key identifier in START KEY clause, found " + Parser.describeFound(p.peek()));
@@ -664,7 +692,9 @@ final class ControlFlowFileIoParser {
 
   Statement parseDeleteStmt() {
     Token startTok = p.consumeAreaB();
-    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (!p.at(TokenType.IDENT)
+        || p.isDeferredKeywordAtCurrentPos(true, false)
+        || p.isInvalidKeyStart()) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected file name after 'DELETE', found " + Parser.describeFound(p.peek()));
@@ -881,6 +911,7 @@ final class ControlFlowFileIoParser {
       try {
         List<Statement> body = new ArrayList<>();
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(TokenType.END_PERFORM)
             && !p.isEnclosingScopeBoundary(TokenType.END_PERFORM)) {
@@ -889,7 +920,7 @@ final class ControlFlowFileIoParser {
           if (stmt != null) {
             body.add(stmt);
           }
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -900,7 +931,7 @@ final class ControlFlowFileIoParser {
               startTok.span(),
               "Unterminated inline PERFORM statement: expected 'END-PERFORM' before "
                   + Parser.describeFound(p.peek()));
-          if (p.isAtProcedureEnd()) {
+          if (p.isAtProcedureEnd() || p.isProcedureHeaderStart()) {
             p.unterminatedBlockAtProcedureEnd = true;
           }
         }
@@ -1026,6 +1057,7 @@ final class ControlFlowFileIoParser {
           seenWhenOther = true;
           List<Statement> otherBody = new ArrayList<>();
           while (!p.isAtProcedureEnd()
+              && !p.isProcedureHeaderStart()
               && !p.at(TokenType.PERIOD)
               && !p.at(TokenType.WHEN)
               && !p.at(TokenType.END_EVALUATE)
@@ -1035,7 +1067,7 @@ final class ControlFlowFileIoParser {
             if (stmt != null) {
               otherBody.add(stmt);
             }
-            if (p.pos == before && !p.isAtProcedureEnd()) {
+            if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
               p.advance();
             }
           }
@@ -1064,6 +1096,7 @@ final class ControlFlowFileIoParser {
           }
           List<Statement> branchBody = new ArrayList<>();
           while (!p.isAtProcedureEnd()
+              && !p.isProcedureHeaderStart()
               && !p.at(TokenType.PERIOD)
               && !p.at(TokenType.WHEN)
               && !p.at(TokenType.END_EVALUATE)
@@ -1073,7 +1106,7 @@ final class ControlFlowFileIoParser {
             if (stmt != null) {
               branchBody.add(stmt);
             }
-            if (p.pos == before && !p.isAtProcedureEnd()) {
+            if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
               p.advance();
             }
           }
@@ -1093,7 +1126,9 @@ final class ControlFlowFileIoParser {
             startTok.span(),
             "Unterminated EVALUATE statement: expected 'END-EVALUATE' or '.' before "
                 + Parser.describeFound(p.peek()));
-        p.unterminatedBlockAtProcedureEnd = true;
+        if (p.isAtProcedureEnd() || p.isProcedureHeaderStart()) {
+          p.unterminatedBlockAtProcedureEnd = true;
+        }
       }
 
       return subjects.isEmpty()
@@ -1293,6 +1328,7 @@ final class ControlFlowFileIoParser {
       p.openIfsWithoutElse++;
       try {
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(TokenType.ELSE)
             && !p.at(TokenType.END_IF)
@@ -1303,7 +1339,7 @@ final class ControlFlowFileIoParser {
             thenBranch.add(stmt);
           }
           thenAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -1319,6 +1355,7 @@ final class ControlFlowFileIoParser {
           boolean elseAttempted = false;
           // Stop before an ELSE that belongs to an enclosing IF still lacking an ELSE.
           while (!p.isAtProcedureEnd()
+              && !p.isProcedureHeaderStart()
               && !p.at(TokenType.PERIOD)
               && !p.at(TokenType.END_IF)
               && !p.isEnclosingScopeBoundary(TokenType.END_IF)
@@ -1335,7 +1372,7 @@ final class ControlFlowFileIoParser {
               elseBranch.add(stmt);
             }
             elseAttempted = true;
-            if (p.pos == before && !p.isAtProcedureEnd()) {
+            if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
               p.advance();
             }
           }
@@ -1421,7 +1458,9 @@ final class ControlFlowFileIoParser {
 
   Statement parseInvokeStmt() {
     Token startTok = p.consumeAreaB();
-    if (!p.at(TokenType.IDENT) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (!p.at(TokenType.IDENT)
+        || p.isDeferredKeywordAtCurrentPos(true, false)
+        || p.isExceptionStart()) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected class name or object reference after INVOKE, found "
@@ -1550,6 +1589,7 @@ final class ControlFlowFileIoParser {
         p.openExceptionAwaitingNot++;
         holdingNotSlot = true;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(TokenType.END_INVOKE)
             && !p.isNotOnExceptionStart()
@@ -1566,7 +1606,7 @@ final class ControlFlowFileIoParser {
             onException.add(s);
           }
           onAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
@@ -1584,6 +1624,7 @@ final class ControlFlowFileIoParser {
         Token clauseStart = p.consumeExceptionHeader();
         boolean notOnAttempted = false;
         while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
             && !p.at(TokenType.PERIOD)
             && !p.at(TokenType.END_INVOKE)
             && !p.isEnclosingScopeBoundary(TokenType.END_INVOKE)
@@ -1611,7 +1652,7 @@ final class ControlFlowFileIoParser {
             notOnException.add(s);
           }
           notOnAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd()) {
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
             p.advance();
           }
         }
