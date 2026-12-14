@@ -887,7 +887,7 @@ class Phase3Milestone5E2eTest {
       if (origPerms != null) {
         Files.setPosixFilePermissions(roIdx, origPerms);
       } else {
-        roIdx.toFile().setWritable(true, false);
+        assertTrue(roIdx.toFile().setWritable(true, false));
       }
     }
   }
