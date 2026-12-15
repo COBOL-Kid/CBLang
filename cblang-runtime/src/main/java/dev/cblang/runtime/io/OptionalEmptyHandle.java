@@ -39,6 +39,10 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   @Override
   public String readPrevious(byte[] buf) {
+    if (spec.organization() == CblFileSpec.Organization.SEQUENTIAL
+        || spec.organization() == CblFileSpec.Organization.LINE_SEQUENTIAL) {
+      return "30";
+    }
     return read(buf);
   }
 

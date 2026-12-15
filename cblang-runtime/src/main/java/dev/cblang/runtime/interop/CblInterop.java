@@ -64,6 +64,20 @@ public final class CblInterop {
     return n == null ? 0.0f : n.floatValue();
   }
 
+  public static float requireFiniteFloat(float v) {
+    if (!Float.isFinite(v)) {
+      throw new ArithmeticException("Non-finite float return value from Java INVOKE: " + v);
+    }
+    return v + 0.0f;
+  }
+
+  public static double requireFiniteDouble(double v) {
+    if (!Double.isFinite(v)) {
+      throw new ArithmeticException("Non-finite double return value from Java INVOKE: " + v);
+    }
+    return v + 0.0d;
+  }
+
   public static BigDecimal nonNullDec(BigDecimal v) {
     return v == null ? BigDecimal.ZERO : v;
   }

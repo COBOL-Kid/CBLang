@@ -3410,4 +3410,109 @@ class JavaCodeGeneratorTest {
     }
     assertEquals("02|11\n03|12\n", cap.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
   }
+
+  @Test
+  void plainAndBufferStorageEquivalenceMatrixAcrossUsagesAndPicPScaling(@TempDir Path tempDir)
+      throws Exception {
+    // Cross-product of PIC shapes (int, signed int, V-decimal, trailing-P, leading-P) x USAGEs
+    // (DISPLAY, SIGN LEADING SEPARATE, COMP-3, COMP, COMP-5) plus COMP-1/COMP-2 verifying
+    // identical DISPLAY, MOVE-to-group raw bytes, and arithmetic across 01 PLAIN vs 05 BUFFER.
+    record CaseSpec(String id, String clause, String val) {}
+    List<CaseSpec> cases =
+        List.of(
+            new CaseSpec("U4-DSP", "PIC 9(4)", "42"),
+            new CaseSpec("S4-DSP", "PIC S9(4)", "-42"),
+            new CaseSpec("S4-SEP", "PIC S9(4) SIGN IS LEADING SEPARATE", "-42"),
+            new CaseSpec("DEC-DSP", "PIC S9(3)V99", "-12.34"),
+            new CaseSpec("TP-DSP", "PIC 99PPP", "42000"),
+            new CaseSpec("STP-DSP", "PIC S99PPP", "-42000"),
+            new CaseSpec("LP-DSP", "PIC VPPP99", "0.00075"),
+            new CaseSpec("SLP-DSP", "PIC SVPPP99", "-0.00075"),
+            new CaseSpec("DEC-C3", "PIC S9(3)V99 COMP-3", "-12.34"),
+            new CaseSpec("TP-C3", "PIC 99PPP COMP-3", "42000"),
+            new CaseSpec("LP-C3", "PIC SVPPP99 COMP-3", "-0.00075"),
+            new CaseSpec("S4-CMP", "PIC S9(4) COMP", "-42"),
+            new CaseSpec("DEC-CMP", "PIC S9(3)V99 COMP", "-12.34"),
+            new CaseSpec("TP-CMP", "PIC S99PPP COMP", "-42000"),
+            new CaseSpec("LP-CMP", "PIC SVPPP99 COMP", "-0.00075"),
+            new CaseSpec("S4-C5", "PIC S9(4) COMP-5", "-42"),
+            new CaseSpec("DEC-C5", "PIC S9(3)V99 COMP-5", "-12.34"),
+            new CaseSpec("F1-C1", "USAGE COMP-1", "1.5"),
+            new CaseSpec("F2-C2", "USAGE COMP-2", "-2.25"));
+
+    StringBuilder ws = new StringBuilder();
+    StringBuilder proc = new StringBuilder();
+    ws.append("01 WS-PG.\n   05 WS-PX PIC X(10) VALUE SPACES.\n");
+    ws.append("01 WS-BG.\n   05 WS-BX PIC X(10) VALUE SPACES.\n");
+    ws.append("01 WS-BUF-HOST.\n");
+    for (CaseSpec cs : cases) {
+      ws.append("   05 B-")
+          .append(cs.id())
+          .append(' ')
+          .append(cs.clause())
+          .append(" VALUE ")
+          .append(cs.val())
+          .append(".\n");
+    }
+    for (CaseSpec cs : cases) {
+      ws.append("01 P-")
+          .append(cs.id())
+          .append(' ')
+          .append(cs.clause())
+          .append(" VALUE ")
+          .append(cs.val())
+          .append(".\n");
+    }
+    for (CaseSpec cs : cases) {
+      proc.append("    MOVE SPACES TO WS-PG WS-BG.\n");
+      proc.append("    MOVE P-").append(cs.id()).append(" TO WS-PG.\n");
+      proc.append("    MOVE B-").append(cs.id()).append(" TO WS-BG.\n");
+      proc.append("    IF WS-PG NOT = WS-BG\n");
+      proc.append("        DISPLAY \"MISMATCH-RAW:").append(cs.id()).append("\"\n");
+      proc.append("    END-IF.\n");
+      proc.append("    IF P-").append(cs.id()).append(" NOT = B-").append(cs.id()).append("\n");
+      proc.append("        DISPLAY \"MISMATCH-VAL:").append(cs.id()).append("\"\n");
+      proc.append("    END-IF.\n");
+    }
+    proc.append(
+        "    DISPLAY \"MATRIX-OK|\" P-LP-DSP \"|\" B-LP-DSP \"|\" P-TP-C3 \"|\" B-TP-C3.\n");
+    proc.append("    STOP RUN.\n");
+
+    String cobol =
+        "IDENTIFICATION DIVISION.\n"
+            + "PROGRAM-ID. PLAIN-BUF-MATRIX.\n"
+            + "DATA DIVISION.\n"
+            + "WORKING-STORAGE SECTION.\n"
+            + ws
+            + "PROCEDURE DIVISION.\n"
+            + proc;
+
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("pb_matrix.cbl", cobol, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag,
+            List.of(),
+            "com.acme.matrix");
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+
+    // 1-arg JavaCodeGenerator.generate(analyzed) preserves analyzed.targetPackage().
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertEquals("com.acme.matrix", gen.packageName());
+    assertTrue(gen.sourceCode().startsWith("package com.acme.matrix;\n"));
+    Path clsDir = Files.createDirectories(tempDir.resolve("matrix-cls"));
+    CompileResult cr = JavaSourceCompiler.compile(gen, clsDir);
+    assertTrue(cr.success(), () -> "Compile failed: " + cr.diagnostics());
+    RunResult rr = ProgramRunner.runCapturing(clsDir, gen.fqcn());
+    assertEquals(0, rr.exitCode(), rr.stderr());
+    assertEquals("MATRIX-OK|.00075|.00075|42000|42000\n", rr.stdout().replace("\r\n", "\n"));
+
+    // Invalid package name in 2-arg generate(program, packageName) throws IllegalArgumentException.
+    assertThrows(
+        IllegalArgumentException.class, () -> JavaCodeGenerator.generate(analyzed, "123.bad"));
+  }
 }

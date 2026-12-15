@@ -120,7 +120,7 @@ final class ExpressionConditionParser {
     List<IdentifierRef> targets = new ArrayList<>();
     boolean sawAttempt = false;
     while (true) {
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError)) {
+      if (!isOperandStart(stopOnGoTo, stopOnSizeError, targets.isEmpty())) {
         break;
       }
       sawAttempt = true;
@@ -214,6 +214,8 @@ final class ExpressionConditionParser {
     if (!p.enterNesting(lparen)) {
       return null;
     }
+    boolean savedInFnArg = p.inFunctionArgList;
+    p.inFunctionArgList = false;
     try {
       Expr start = parseExpr();
       if (start == null) {
@@ -237,6 +239,7 @@ final class ExpressionConditionParser {
               start, length, Parser.span(lparen.span(), p.lastConsumed().span()))
           : null;
     } finally {
+      p.inFunctionArgList = savedInFnArg;
       p.nestingDepth--;
     }
   }
@@ -276,6 +279,8 @@ final class ExpressionConditionParser {
           if (!p.enterNesting(lparen)) {
             break;
           }
+          boolean savedInFnArg = p.inFunctionArgList;
+          p.inFunctionArgList = false;
           try {
             while (!p.at(TokenType.RPAREN)
                 && !p.at(TokenType.EOF)
@@ -287,6 +292,7 @@ final class ExpressionConditionParser {
             }
             p.match(TokenType.RPAREN);
           } finally {
+            p.inFunctionArgList = savedInFnArg;
             p.nestingDepth--;
           }
         } else {
@@ -301,6 +307,8 @@ final class ExpressionConditionParser {
           if (!p.enterNesting(lparen)) {
             break;
           }
+          boolean savedInFnArg = p.inFunctionArgList;
+          p.inFunctionArgList = false;
           try {
             boolean parsedAny = false;
             while (!p.at(TokenType.RPAREN)
@@ -324,6 +332,7 @@ final class ExpressionConditionParser {
               p.diagnostics.error(p.peek().span(), "Expected ')' to close subscript list");
             }
           } finally {
+            p.inFunctionArgList = savedInFnArg;
             p.nestingDepth--;
           }
         }
@@ -466,6 +475,11 @@ final class ExpressionConditionParser {
   }
 
   boolean isOperandStart(boolean stopOnGoTo, boolean stopOnSizeError) {
+    return isOperandStart(stopOnGoTo, stopOnSizeError, false);
+  }
+
+  boolean isOperandStart(
+      boolean stopOnGoTo, boolean stopOnSizeError, boolean allowBareHandlerIdent) {
     return switch (p.peek().type()) {
       case NUMBER,
           STRING,
@@ -487,7 +501,9 @@ final class ExpressionConditionParser {
           MINUS ->
           true;
       case IDENT ->
-          isFunctionCallStart() || !p.isDeferredKeywordAtCurrentPos(stopOnGoTo, stopOnSizeError);
+          isFunctionCallStart()
+              || !p.isDeferredKeywordAtCurrentPos(
+                  stopOnGoTo, stopOnSizeError, allowBareHandlerIdent);
       default -> false;
     };
   }

@@ -15,7 +15,8 @@ public interface CblFileHandle {
       case BEFORE_PAGE -> write(buf, writeLen, 0, -1);
       case AFTER_PAGE -> write(buf, writeLen, -1, 1);
       case BEFORE_LINES -> write(buf, writeLen, 0, Math.max(0, lines));
-      case AFTER_LINES -> write(buf, writeLen, Math.max(0, lines - 1), 1);
+      case AFTER_LINES ->
+          lines <= 0 ? write(buf, writeLen, -2, 1) : write(buf, writeLen, lines - 1, 1);
     };
   }
 

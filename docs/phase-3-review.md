@@ -1,7 +1,7 @@
 # CBLang — Phase 3 Implementation Review
 
 > **Scope Reviewed:** Branch `phase-3` (`8f35ba4..c4279b6`, [Phase 3 Design Spec](phase-3-design.md) and Milestones 3.1–3.5) and companion showcase repository metadata (`COBOL-Kid/CBLang-site`).
-> **Status:** All existing build, formatting, unit, and E2E suites pass; this document catalogs confirmed bugs, architectural/Phase 4 readiness gaps, and documentation/build/test hygiene items for follow-up.
+> **Status (Historical Snapshot — Resolved):** All confirmed bugs, architectural/Phase 4 readiness items (including monolith decomposition of `LocalFileBackend`, `Parser`, `SemanticAnalyzer`, and `JavaCodeGenerator`), and documentation/build/test hygiene items cataloged below were resolved on `phase-3-review-fixes`. Line-range links below point to the pre-decomposition `phase-3` baseline.
 
 ---
 

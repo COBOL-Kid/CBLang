@@ -159,6 +159,11 @@ class CblDataTest {
     assertTrue(CblData.cmpFigurativeToFigurative("", " A") < 0);
     assertEquals(0, CblData.cmpFigurativeToFigurative("", null));
     assertTrue(CblData.cmpFigurativeToFigurative("\u0000", "\u00ff\u00ff") < 0);
+    // Large periodic patterns (L * R > Integer.MAX_VALUE) must compare in O(L + R) without
+    // overflow.
+    assertEquals(0, CblData.cmpFigurativeToFigurative("A".repeat(46341), "A".repeat(46342)));
+    assertTrue(
+        CblData.cmpFigurativeToFigurative("A".repeat(46340) + "B", "A".repeat(46341) + "C") > 0);
   }
 
   @Test

@@ -254,7 +254,7 @@ final class FileIoInteropEmitter {
             }
             yield "CblInterop.toBoolean(" + emitOperandAsBigDecimal(op) + ")";
           }
-          case FLOAT -> "((float) (" + emitOperandAsDouble(op) + "))";
+          case FLOAT -> em.controlFlowExprEmitter.toFloatExpr(op);
           case DOUBLE -> emitOperandAsDouble(op);
           case BIG_DECIMAL -> emitOperandAsBigDecimal(op);
         };
@@ -397,9 +397,16 @@ final class FileIoInteropEmitter {
           floatVal = retVar;
         }
         if (target.javaType() == JavaTypeKind.FLOAT) {
-          em.line(indent, em.emitWriteStmt(targetRef, floatVal));
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+          em.line(
+              indent,
+              em.emitWriteStmt(targetRef, "CblInterop.requireFiniteFloat(" + floatVal + ")"));
         } else if (target.javaType() == JavaTypeKind.DOUBLE) {
-          em.line(indent, em.emitWriteStmt(targetRef, "((double) (" + floatVal + "))"));
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  targetRef, "CblInterop.requireFiniteDouble((double) (" + floatVal + "))"));
         } else {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
           em.moveArithEmitter.assignFromBigDecimal(
@@ -421,9 +428,19 @@ final class FileIoInteropEmitter {
           dblVal = retVar;
         }
         if (target.javaType() == JavaTypeKind.FLOAT) {
-          em.line(indent, em.emitWriteStmt(targetRef, "((float) (" + dblVal + "))"));
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+          em.line(
+              indent,
+              em.emitWriteStmt(
+                  targetRef,
+                  "CblInterop.requireFiniteFloat((float) CblInterop.requireFiniteDouble("
+                      + dblVal
+                      + "))"));
         } else if (target.javaType() == JavaTypeKind.DOUBLE) {
-          em.line(indent, em.emitWriteStmt(targetRef, dblVal));
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+          em.line(
+              indent,
+              em.emitWriteStmt(targetRef, "CblInterop.requireFiniteDouble(" + dblVal + ")"));
         } else {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
           em.moveArithEmitter.assignFromBigDecimal(

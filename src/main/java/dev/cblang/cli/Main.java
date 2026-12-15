@@ -195,8 +195,12 @@ public final class Main {
     }
 
     // Resolve extra classpath (CLI -cp + cblang.toml [libraries].classpath + sorted *.jar in
-    // lib-dirs).
-    List<Path> extraClasspath = resolveExtraClasspath(config, options.classpathEntries(), err);
+    // lib-dirs), excluding the output --jar path itself so rebuilds never read or self-reference
+    // it.
+    Path excludedOutputJar =
+        options.jarFile() != null ? options.jarFile().toAbsolutePath().normalize() : null;
+    List<Path> extraClasspath =
+        resolveExtraClasspath(config, options.classpathEntries(), excludedOutputJar, err);
     if (extraClasspath == null) {
       return EXIT_ERROR;
     }
@@ -402,7 +406,7 @@ public final class Main {
   }
 
   private static List<Path> resolveExtraClasspath(
-      CblangConfig config, List<Path> cliClasspath, PrintStream err) {
+      CblangConfig config, List<Path> cliClasspath, Path excludedOutputJar, PrintStream err) {
     Set<Path> entries = new LinkedHashSet<>();
     for (Path p : cliClasspath) {
       entries.add(p.toAbsolutePath().normalize());
@@ -434,7 +438,11 @@ public final class Main {
                 .sorted(Comparator.comparing(p -> p.getFileName().toString()))
                 .toList();
         for (Path jar : jars) {
-          entries.add(jar.toAbsolutePath().normalize());
+          Path normalizedJar = jar.toAbsolutePath().normalize();
+          if (normalizedJar.equals(excludedOutputJar)) {
+            continue;
+          }
+          entries.add(normalizedJar);
         }
       } catch (IOException e) {
         err.println(
@@ -603,6 +611,9 @@ public final class Main {
       jarClassPathEntries.add(runtimeCpEntry);
       for (Path cpEntry : extraClasspath) {
         Path absEntry = cpEntry.toAbsolutePath().normalize();
+        if (absEntry.equals(normalizedJar)) {
+          continue;
+        }
         String formatted;
         if (jarParent != null) {
           try {

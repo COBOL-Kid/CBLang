@@ -981,4 +981,51 @@ class CliTest {
       return entries.toList();
     }
   }
+
+  @Test
+  void rebuildingJarIntoLibDirExcludesOutputJarFromClasspathAndManifest(@TempDir Path tempDir)
+      throws Exception {
+    Path libsDir = Files.createDirectory(tempDir.resolve("libs"));
+    Path src = tempDir.resolve("hello.cbl");
+    Files.writeString(
+        src,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REBUILD-APP.
+        PROCEDURE DIVISION.
+            DISPLAY "OK".
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        tempDir.resolve("cblang.toml"),
+        """
+        [project]
+        name = "rebuild-test"
+        sources = ["hello.cbl"]
+        entrypoint = "hello.cbl"
+
+        [compiler]
+        format = "free"
+
+        [libraries]
+        lib-dirs = ["libs"]
+        """,
+        StandardCharsets.UTF_8);
+
+    Path outJar = libsDir.resolve("app.jar");
+    for (int build = 1; build <= 2; build++) {
+      CliResult res =
+          spawnMainJvm(tempDir, null, "build", "--jar", outJar.toString(), "--copy-runtime");
+      final int buildNum = build;
+      assertEquals(0, res.exitCode(), () -> "Build " + buildNum + " failed: " + res.stderr());
+      try (java.util.jar.JarFile jf = new java.util.jar.JarFile(outJar.toFile())) {
+        String cp = jf.getManifest().getMainAttributes().getValue("Class-Path");
+        assertNotNull(cp);
+        assertFalse(
+            java.util.Arrays.asList(cp.split(" ")).contains("app.jar"),
+            () -> "Build " + buildNum + " Class-Path must not self-reference app.jar: " + cp);
+      }
+    }
+  }
 }

@@ -82,8 +82,8 @@ public final class CblRuntimeContext {
       List<String> commandLineArgs,
       Map<String, String> envOverrides,
       CblConsole console) {
-    this.fileBackend =
-        (fileBackend == null || fileBackend.isBlank()) ? DEFAULT_FILE_BACKEND : fileBackend;
+    String trimmedBackend = trimToNull(fileBackend);
+    this.fileBackend = trimmedBackend == null ? DEFAULT_FILE_BACKEND : trimmedBackend;
     this.fileBindings = Collections.unmodifiableMap(new LinkedHashMap<>(fileBindings));
     this.configFiles = Collections.unmodifiableMap(new LinkedHashMap<>(configFiles));
     this.commandLineArgs = List.copyOf(commandLineArgs);

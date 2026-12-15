@@ -551,6 +551,7 @@ final class DataLayoutCalculator {
     if (!node.ast.filler() && node.ast.name() != null) {
       invalidSymbols.add(NamingUtil.canonicalCobolKey(node.ast.name()));
     }
+    DataDivisionValidator.recordInvalidIndexedBy(node.ast, invalidSymbols);
     for (DataItem cond : node.conditionItems) {
       if (cond.name() != null) {
         invalidSymbols.add(NamingUtil.canonicalCobolKey(cond.name()));

@@ -268,12 +268,15 @@ class PicParserTest {
   @Test
   void rejectsInvalidMixedNineAndSuppressOrFloatingAfterNineWhilePreservingDotFloatNine() {
     for (String invalid :
-        List.of("+99.99+", "-99.99-", "$99.99$", "ZZ.99ZZ", "++.99++", "99.ZZ", "ZZ.Z9")) {
+        List.of(
+            "+99.99+", "-99.99-", "$99.99$", "ZZ.99ZZ", "++.99++", "99.ZZ", "ZZ.Z9", "+++$9",
+            "---$9", "+$+9")) {
       DiagnosticBag bag = new DiagnosticBag();
       assertNull(PicParser.parse(invalid, SPAN, bag), "Expected invalid PIC: " + invalid);
       assertTrue(bag.hasErrors(), "Expected diagnostic for invalid PIC: " + invalid);
     }
-    for (String valid : List.of(".$$$", ".$$9", "99.99+", "+99.99", "ZZ.ZZ", "ZZ.99")) {
+    for (String valid :
+        List.of(".$$$", ".$$9", "99.99+", "+99.99", "+$99.99", "-$99.99", "ZZ.ZZ", "ZZ.99")) {
       DiagnosticBag bag = new DiagnosticBag();
       assertNotNull(PicParser.parse(valid, SPAN, bag), "Expected valid PIC: " + valid);
       assertFalse(bag.hasErrors(), () -> "Unexpected errors for " + valid + ": " + bag.errors());

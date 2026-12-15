@@ -101,11 +101,19 @@ public final class CblData {
   }
 
   public static int cmpFigurativeToFigurative(String leftPattern, String rightPattern) {
-    int leftLen = Math.max(1, leftPattern == null ? 0 : leftPattern.length());
-    int rightLen = Math.max(1, rightPattern == null ? 0 : rightPattern.length());
-    // Product width guarantees mismatch detection for any two distinct periodic patterns.
-    int width = Math.multiplyExact(leftLen, rightLen);
-    return cmpAlpha(repeatToLength(leftPattern, width), repeatToLength(rightPattern, width));
+    String lp = (leftPattern == null || leftPattern.isEmpty()) ? " " : leftPattern;
+    String rp = (rightPattern == null || rightPattern.isEmpty()) ? " " : rightPattern;
+    int leftLen = lp.length();
+    int rightLen = rp.length();
+    long limit = (long) leftLen + rightLen;
+    for (long i = 0L; i < limit; i++) {
+      char ca = lp.charAt((int) (i % leftLen));
+      char cb = rp.charAt((int) (i % rightLen));
+      if (ca != cb) {
+        return ca - cb;
+      }
+    }
+    return 0;
   }
 
   public static int cmpDouble(double a, double b) {

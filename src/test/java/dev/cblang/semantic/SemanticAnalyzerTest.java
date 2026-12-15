@@ -3227,4 +3227,168 @@ class SemanticAnalyzerTest {
     assertNotNull(f1);
     assertNotEquals(f1.primaryKey().canonicalName(), f1.alternateKeys().getFirst().canonicalName());
   }
+
+  @Test
+  void validatesLevel88JustifiedAndAllThruInspectEmptyEvaluateThruSealedAndInvalidCascade(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
+    // 1. JUSTIFIED RIGHT and multi-char ALL Level-88 THRU ranges + EVALUATE SPACE THRU ZERO.
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. L88-EVAL-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-JR PIC X(4) JUSTIFIED RIGHT.
+           88 JR-VALID VALUE "B" THRU "AA".
+        01 WS-CH PIC X(1) VALUE "(".
+           88 ALL-VALID VALUE "AB" THRU ALL "AZ".
+        PROCEDURE DIVISION.
+            EVALUATE WS-CH
+                WHEN SPACE THRU ZERO
+                    CONTINUE
+            END-EVALUATE.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("l88_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag);
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+
+    // 2. Inverted JUSTIFIED RIGHT THRU range ("  AA" > "   B") and dynamic-pattern INSPECT empty
+    // "".
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. L88-INSP-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-JR  PIC X(4) JUSTIFIED RIGHT.
+           88 JR-INV VALUE "AA" THRU "B".
+        01 WS-STR PIC X(6) VALUE "ABCDEF".
+        01 WS-PAT PIC X(2) VALUE "AB".
+        01 WS-CNT PIC 9(4) VALUE 0.
+        PROCEDURE DIVISION.
+            INSPECT WS-STR REPLACING ALL WS-PAT(1:1) BY "".
+            INSPECT WS-STR CONVERTING WS-PAT(1:2) TO "".
+            INSPECT WS-STR TALLYING WS-CNT FOR ALL "" BEFORE INITIAL "".
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("l88_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    assertTrue(
+        hasErrorContaining(badBag, "low value must not exceed high value"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "INSPECT REPLACING replacement must not be empty"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "INSPECT CONVERTING FROM and TO must not be empty"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "INSPECT TALLYING pattern must not be empty"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "INSPECT BEFORE/AFTER INITIAL delimiter must not be empty"),
+        () -> "Errors: " + badBag.errors());
+
+    // 3. Invalid FD 01 REDEFINES children and invalid-table INDEXED BY do not cascade Undefined.
+    String cascadeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CASCADE-SUPP.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 REC-1 PIC X(10).
+        01 REC-2 REDEFINES REC-1.
+           05 SUB-FIELD PIC X(10).
+        WORKING-STORAGE SECTION.
+        01 BAD-TBL OCCURS 5 TIMES INDEXED BY BAD-IDX PIC X.
+        PROCEDURE DIVISION.
+            SET BAD-IDX TO 1.
+            DISPLAY SUB-FIELD.
+            STOP RUN.
+        """;
+    DiagnosticBag cascBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("casc.cbl", cascadeSrc, SourceFormat.FREE, cascBag),
+                cascBag),
+            cascBag),
+        cascBag);
+    assertTrue(cascBag.hasErrors());
+    assertFalse(
+        hasErrorContaining(cascBag, "Undefined"),
+        () -> "Unexpected cascading Undefined error: " + cascBag.errors());
+
+    // 4. Sealed interface OBJECT REFERENCE comparability per JLS §15.21.3.
+    java.nio.file.Path cpDir = java.nio.file.Files.createDirectories(tempDir.resolve("sealed-cp"));
+    String sealedSrc =
+        """
+        package com.acme.sealedt;
+        public final class SealedTypes {
+          public sealed interface Closed permits OnlyA {}
+          public static final class OnlyA implements Closed {}
+          public sealed interface Open permits NonFinalB {}
+          public static non-sealed class NonFinalB implements Open {}
+          public interface Unrelated {}
+        }
+        """;
+    dev.cblang.compiler.CompileResult cr =
+        dev.cblang.compiler.JavaSourceCompiler.compile(
+            new dev.cblang.codegen.GeneratedJava("com.acme.sealedt", "SealedTypes", sealedSrc),
+            cpDir);
+    assertTrue(cr.success(), () -> "Sealed helper compile failed: " + cr.diagnostics());
+    String sealedCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEALED-CMP.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS CLOSED IS "com.acme.sealedt.SealedTypes.Closed"
+            CLASS OPEN-I IS "com.acme.sealedt.SealedTypes.Open"
+            CLASS UNREL  IS "com.acme.sealedt.SealedTypes.Unrelated".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 O-CLOSED USAGE OBJECT REFERENCE CLOSED.
+        01 O-OPEN   USAGE OBJECT REFERENCE OPEN-I.
+        01 O-UNREL  USAGE OBJECT REFERENCE UNREL.
+        PROCEDURE DIVISION.
+            IF O-OPEN = O-UNREL CONTINUE END-IF.
+            IF O-CLOSED = O-UNREL CONTINUE END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag sealedBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "sealed_cmp.cbl", sealedCobol, SourceFormat.FREE, sealedBag),
+                sealedBag),
+            sealedBag),
+        sealedBag,
+        List.of(cpDir),
+        "");
+    assertEquals(
+        1,
+        sealedBag.errors().size(),
+        () -> "Expected only Closed=Unrel error: " + sealedBag.errors());
+  }
 }

@@ -93,7 +93,8 @@ public final class JavaCodeGenerator {
   private JavaCodeGenerator() {}
 
   public static GeneratedJava generate(AnalyzedProgram program) {
-    return generate(program, "");
+    Objects.requireNonNull(program, "program");
+    return generate(program, program.targetPackage());
   }
 
   public static GeneratedJava generate(AnalyzedProgram program, String packageName) {
@@ -104,6 +105,10 @@ public final class JavaCodeGenerator {
   }
 
   private static void validateOverriddenPackage(AnalyzedProgram program, String packageName) {
+    if (!packageName.isEmpty()
+        && !dev.cblang.compiler.JavaSourceCompiler.isValidPackageName(packageName)) {
+      throw new IllegalArgumentException("Invalid Java package name: '" + packageName + "'");
+    }
     if (packageName.equals(program.targetPackage())) {
       return;
     }
@@ -712,9 +717,7 @@ public final class JavaCodeGenerator {
                     + ", 0, "
                     + item.signMode()
                     + ")";
-            yield pScale > 0
-                ? raw + ".movePointRight(" + pScale + ")"
-                : raw + ".movePointLeft(" + (storageDigits - pScale) + ")";
+            yield fromUnscaledStorageDecExpr(item, raw);
           }
           yield "CblCodec.getZonedDec("
               + buf
@@ -754,9 +757,7 @@ public final class JavaCodeGenerator {
                     + ", 0, "
                     + item.signed()
                     + ")";
-            yield pScale > 0
-                ? raw + ".movePointRight(" + pScale + ")"
-                : raw + ".movePointLeft(" + (storageDigits - pScale) + ")";
+            yield fromUnscaledStorageDecExpr(item, raw);
           }
           yield "CblCodec.getComp3Dec("
               + buf
@@ -789,13 +790,7 @@ public final class JavaCodeGenerator {
           }
           useImport(IMPORT_BIG_DECIMAL);
           if (pScale != 0) {
-            yield pScale > 0
-                ? "BigDecimal.valueOf(" + binCall + ").movePointRight(" + pScale + ")"
-                : "BigDecimal.valueOf("
-                    + binCall
-                    + ").movePointLeft("
-                    + (storageDigits - pScale)
-                    + ")";
+            yield fromUnscaledStorageDecExpr(item, "BigDecimal.valueOf(" + binCall + ")");
           }
           yield "BigDecimal.valueOf(" + binCall + ", " + item.fractionalDigits() + ")";
         }
@@ -814,6 +809,30 @@ public final class JavaCodeGenerator {
         case OBJECT_REFERENCE ->
             throw new IllegalStateException("OBJECT REFERENCE item cannot be buffer-backed");
       };
+    }
+
+    // Canonical PIC P scaling helpers shared by buffer codecs and PLAIN raw-alpha byte emission.
+    String toUnscaledStorageDecExpr(ResolvedDataItem item, String valDecExpr) {
+      int pScale = item.scalingPositions();
+      if (pScale > 0) {
+        return "(" + valDecExpr + ").movePointLeft(" + pScale + ")";
+      }
+      if (pScale < 0) {
+        return "(" + valDecExpr + ").movePointRight(" + (item.storageDigits() - pScale) + ")";
+      }
+      return valDecExpr;
+    }
+
+    String fromUnscaledStorageDecExpr(ResolvedDataItem item, String rawDecExpr) {
+      int pScale = item.scalingPositions();
+      if (pScale > 0) {
+        useImport(IMPORT_ROUNDING_MODE);
+        return rawDecExpr + ".movePointRight(" + pScale + ").setScale(0, RoundingMode.UNNECESSARY)";
+      }
+      if (pScale < 0) {
+        return rawDecExpr + ".movePointLeft(" + (item.storageDigits() - pScale) + ")";
+      }
+      return rawDecExpr;
     }
 
     String emitWriteStmt(IdentifierRef ref, String valExpr) {
@@ -898,10 +917,7 @@ public final class JavaCodeGenerator {
                 + ");";
           }
           if (pScale != 0) {
-            String unscaled =
-                pScale > 0
-                    ? "(" + valExpr + ").movePointLeft(" + pScale + ")"
-                    : "(" + valExpr + ").movePointRight(" + (storageDigits - pScale) + ")";
+            String unscaled = toUnscaledStorageDecExpr(item, valExpr);
             yield "CblCodec.putZonedDec("
                 + buf
                 + ", "
@@ -948,10 +964,7 @@ public final class JavaCodeGenerator {
                 + ");";
           }
           if (pScale != 0) {
-            String unscaled =
-                pScale > 0
-                    ? "(" + valExpr + ").movePointLeft(" + pScale + ")"
-                    : "(" + valExpr + ").movePointRight(" + (storageDigits - pScale) + ")";
+            String unscaled = toUnscaledStorageDecExpr(item, valExpr);
             yield "CblCodec.putComp3Dec("
                 + buf
                 + ", "
@@ -996,10 +1009,7 @@ public final class JavaCodeGenerator {
                 + ");";
           }
           if (pScale != 0) {
-            String unscaled =
-                pScale > 0
-                    ? "(" + valExpr + ").movePointLeft(" + pScale + ")"
-                    : "(" + valExpr + ").movePointRight(" + (storageDigits - pScale) + ")";
+            String unscaled = toUnscaledStorageDecExpr(item, valExpr);
             yield "CblCodec.putBinDec("
                 + buf
                 + ", "

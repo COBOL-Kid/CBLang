@@ -169,9 +169,9 @@ public final class Lexer {
   private final int length;
   private final List<Token> tokens = new ArrayList<>();
   private int pos;
+  private int lastTokenEnd = 0;
   private PicState picState = PicState.NONE;
   private boolean pendingComma = false;
-  private boolean pendingWhitespace = true;
   private IdDivState idDivState = IdDivState.NONE;
 
   private Lexer(PreprocessedSource source, DiagnosticBag diagnostics) {
@@ -219,7 +219,6 @@ public final class Lexer {
     char ch = peek();
     if (isValidSeparatorAt(pos)) {
       pendingComma = true;
-      pendingWhitespace = true;
       pos++;
       return;
     }
@@ -375,7 +374,6 @@ public final class Lexer {
 
   private void scanString() {
     int firstStart = pos;
-    boolean isFree = source.isFreeFormatAt(firstStart);
     StringBuilder value = new StringBuilder();
     if (!scanQuotedSegment(value)) {
       return;
@@ -406,14 +404,7 @@ public final class Lexer {
     if (idDivState == IdDivState.SAW_PROGRAM_ID) {
       idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
     }
-    tokens.add(
-        new Token(
-            TokenType.STRING,
-            value.toString(),
-            source.span(firstStart, lastEnd),
-            isFree,
-            pendingComma));
-    pendingComma = false;
+    emit(TokenType.STRING, value.toString(), firstStart, lastEnd);
   }
 
   private boolean scanQuotedSegment(StringBuilder value) {
@@ -550,6 +541,9 @@ public final class Lexer {
   }
 
   private void emit(TokenType type, String lexeme, int start, int end) {
+    // Derive whitespace provenance directly from source offsets so skipped comments, separators,
+    // and string-concatenation lookahead cannot desynchronize token spacing metadata.
+    boolean precededByWhitespace = tokens.isEmpty() || start > lastTokenEnd;
     tokens.add(
         new Token(
             type,
@@ -557,9 +551,9 @@ public final class Lexer {
             source.span(start, end),
             source.isFreeFormatAt(start),
             pendingComma,
-            pendingWhitespace));
+            precededByWhitespace));
+    lastTokenEnd = end;
     pendingComma = false;
-    pendingWhitespace = false;
   }
 
   private void emitSingle(TokenType type, String lexeme) {
@@ -570,7 +564,6 @@ public final class Lexer {
 
   private void skipWhitespace() {
     while (!eof() && isWhitespace(peek())) {
-      pendingWhitespace = true;
       pos++;
     }
   }
@@ -578,7 +571,6 @@ public final class Lexer {
   private void skipWhitespaceAndValidSeparators() {
     while (!eof()) {
       if (isWhitespace(peek()) || isValidSeparatorAt(pos)) {
-        pendingWhitespace = true;
         pos++;
       } else {
         break;
@@ -777,7 +769,6 @@ public final class Lexer {
           || (upper.equals("END") && isFreeEndProgramHeaderAfter(pos))
           || (atLineStart && isIdMetadataParagraphName(upper) && hasFreePeriodAfter(pos))) {
         pos = wordStart;
-        pendingWhitespace = true;
         return;
       }
       atLineStart = false;

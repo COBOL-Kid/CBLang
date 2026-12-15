@@ -505,35 +505,89 @@ public final class ClasspathResolver implements AutoCloseable {
     for (int i = 0; i < args.size(); i++) {
       finalEmittedArgTypes[i] = emittedJavaArgType(args.get(i), finalWinner.effectiveParamTypes[i]);
     }
+    int fixed = finalWinner.fixedParamCount;
+    Class<?>[] winnerParams = finalWinner.executable.getParameterTypes();
+    Class<?>[] emittedCallTypes = new Class<?>[fixed + 1];
+    boolean winnerStrict = true;
+    for (int i = 0; i < fixed; i++) {
+      emittedCallTypes[i] = finalEmittedArgTypes[i];
+      if (args.get(i).kind() != CobolArgKind.NULL_LITERAL
+          && !isSubtype(emittedCallTypes[i], winnerParams[i])) {
+        winnerStrict = false;
+      }
+    }
+    emittedCallTypes[fixed] = winnerParams[fixed];
+
     for (CandidateExecutable cand : candidates) {
       if (cand.varArgs()) {
         continue;
       }
       Executable exec = cand.executable();
       Class<?>[] params = exec.getParameterTypes();
-      if (params.length != args.size()) {
-        continue;
-      }
-      boolean shadowed = true;
-      for (int i = 0; i < args.size(); i++) {
-        boolean argApplicable =
-            args.get(i).kind() == CobolArgKind.NULL_LITERAL
-                ? !params[i].isPrimitive() && params[i].isAssignableFrom(finalEmittedArgTypes[i])
-                : isJavaVarArgsArgApplicable(finalEmittedArgTypes[i], params[i]);
-        if (!argApplicable) {
-          shadowed = false;
-          break;
+      if (params.length == args.size()) {
+        boolean shadowedByArity = true;
+        for (int i = 0; i < args.size(); i++) {
+          boolean argApplicable =
+              args.get(i).kind() == CobolArgKind.NULL_LITERAL
+                  ? !params[i].isPrimitive() && params[i].isAssignableFrom(finalEmittedArgTypes[i])
+                  : isJavaVarArgsArgApplicable(finalEmittedArgTypes[i], params[i]);
+          if (!argApplicable) {
+            shadowedByArity = false;
+            break;
+          }
+        }
+        if (shadowedByArity) {
+          return new ResolveResult.NotFound(
+              "Varargs overload of "
+                  + memberLabel
+                  + " on '"
+                  + ownerName
+                  + "' is shadowed in Java by fixed-arity overload '"
+                  + formatSignature(exec)
+                  + "'");
         }
       }
-      if (shadowed) {
-        return new ResolveResult.NotFound(
-            "Varargs overload of "
-                + memberLabel
-                + " on '"
-                + ownerName
-                + "' is shadowed in Java by fixed-arity overload '"
-                + formatSignature(exec)
-                + "'");
+      // Codegen lowers every varargs call to fixed-arity (fixed + 1): m(fixedArgs..., new T[]{}).
+      // Reject whenever a non-varargs (fixed + 1) overload wins or collides with finalWinner in
+      // javac Phase 1 (strict) or Phase 2 (loose).
+      if (params.length == fixed + 1) {
+        boolean strictOk = true;
+        boolean looseOk = true;
+        for (int i = 0; i <= fixed; i++) {
+          boolean isNull = i < fixed && args.get(i).kind() == CobolArgKind.NULL_LITERAL;
+          boolean sOk =
+              isNull
+                  ? !params[i].isPrimitive() && params[i].isAssignableFrom(emittedCallTypes[i])
+                  : isSubtype(emittedCallTypes[i], params[i]);
+          if (!sOk) {
+            strictOk = false;
+          }
+          boolean lOk =
+              isNull
+                  ? !params[i].isPrimitive() && params[i].isAssignableFrom(emittedCallTypes[i])
+                  : isJavaVarArgsArgApplicable(emittedCallTypes[i], params[i]);
+          if (!lOk) {
+            looseOk = false;
+            break;
+          }
+        }
+        boolean shadowedByEmittedCall;
+        if (winnerStrict) {
+          shadowedByEmittedCall = strictOk && !isStrictlyMoreSpecific(winnerParams, params);
+        } else {
+          shadowedByEmittedCall =
+              strictOk || (looseOk && !isStrictlyMoreSpecific(winnerParams, params));
+        }
+        if (shadowedByEmittedCall) {
+          return new ResolveResult.NotFound(
+              "Varargs overload of "
+                  + memberLabel
+                  + " on '"
+                  + ownerName
+                  + "' is shadowed in Java by fixed-arity overload '"
+                  + formatSignature(exec)
+                  + "'");
+        }
       }
     }
     Class<?> varArgComponent =

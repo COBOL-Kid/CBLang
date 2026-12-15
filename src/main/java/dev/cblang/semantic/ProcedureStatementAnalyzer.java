@@ -521,7 +521,8 @@ final class ProcedureStatementAnalyzer {
             sem.diagnostics.error(
                 high.span(), "OBJECT REFERENCE or NULL cannot be used in EVALUATE WHEN THRU");
           } else if (!SemanticAnalyzer.areComparable(expectedKind, highKind)
-              || !SemanticAnalyzer.areComparable(lowKind, highKind)) {
+              || (expectedKind == SemanticAnalyzer.ExprKind.ZERO_FIGURATIVE
+                  && !SemanticAnalyzer.areComparable(lowKind, highKind))) {
             sem.diagnostics.error(span, "Incompatible types in EVALUATE WHEN THRU range");
           }
         }
@@ -1845,6 +1846,11 @@ final class ProcedureStatementAnalyzer {
       for (InspectStmt.TallyRule rule : clause.rules()) {
         if (rule.pattern() != null) {
           validateStringOperand(rule.pattern(), "INSPECT", false);
+          Integer patLen = staticOperandLength(rule.pattern());
+          if (patLen != null && patLen == 0) {
+            sem.diagnostics.error(
+                rule.pattern().span(), "INSPECT TALLYING pattern must not be empty");
+          }
         }
         validateInspectBounds(rule.bounds());
       }
@@ -1867,6 +1873,9 @@ final class ProcedureStatementAnalyzer {
         if (patLen != null && patLen == 0) {
           sem.diagnostics.error(
               rule.pattern().span(), "INSPECT REPLACING pattern must not be empty");
+        } else if (replLen != null && replLen == 0) {
+          sem.diagnostics.error(
+              rule.replacement().span(), "INSPECT REPLACING replacement must not be empty");
         } else if (patLen != null
             && replLen != null
             && !(rule.replacement() instanceof FigurativeLiteral)
@@ -1888,7 +1897,9 @@ final class ProcedureStatementAnalyzer {
       validateStringOperand(conv.to(), "INSPECT", false);
       Integer fromLen = staticOperandLength(conv.from());
       Integer toLen = staticOperandLength(conv.to());
-      if (fromLen != null
+      if ((fromLen != null && fromLen == 0) || (toLen != null && toLen == 0)) {
+        sem.diagnostics.error(conv.span(), "INSPECT CONVERTING FROM and TO must not be empty");
+      } else if (fromLen != null
           && toLen != null
           && !(conv.to() instanceof FigurativeLiteral)
           && !fromLen.equals(toLen)) {
@@ -1909,6 +1920,11 @@ final class ProcedureStatementAnalyzer {
     boolean seenAfter = false;
     for (InspectStmt.BoundClause b : bounds) {
       validateStringOperand(b.delimiter(), "INSPECT", false);
+      Integer delimLen = staticOperandLength(b.delimiter());
+      if (delimLen != null && delimLen == 0) {
+        sem.diagnostics.error(
+            b.delimiter().span(), "INSPECT BEFORE/AFTER INITIAL delimiter must not be empty");
+      }
       if (b.kind() == InspectStmt.BoundKind.BEFORE) {
         if (seenBefore) {
           sem.diagnostics.error(b.span(), "Duplicate BEFORE clause in INSPECT");

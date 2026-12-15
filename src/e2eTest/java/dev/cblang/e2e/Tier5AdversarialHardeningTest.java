@@ -1577,6 +1577,7 @@ class Tier5AdversarialHardeningTest {
   }
 
   @Test
+  @Tag("phase3")
   void t5_13_helpFlagsExitZeroWithUsageOnStdout() throws Exception {
     for (List<String> args :
         List.of(

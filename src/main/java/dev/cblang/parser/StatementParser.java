@@ -172,7 +172,7 @@ final class StatementParser {
     Token startTok = p.consumeAreaB();
     List<Operand> operands = new ArrayList<>();
     boolean sawAttempt = false;
-    while (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0)
+    while (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0, operands.isEmpty())
         && !p.isIdentAt(0, "UPON")) {
       sawAttempt = true;
       Operand op = p.exprParser.parseOperand();
@@ -837,6 +837,9 @@ final class StatementParser {
         source = AcceptSource.ENVIRONMENT;
         if (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0)) {
           envName = p.exprParser.parseOperand();
+          if (envName == null) {
+            valid = false;
+          }
         } else {
           p.diagnostics.error(
               p.peek().span(),
@@ -1756,7 +1759,8 @@ final class StatementParser {
       if (!parsedAny) {
         p.diagnostics.error(
             p.peek().span(),
-            "Expected category (ALPHABETIC, ALPHANUMERIC, or NUMERIC) after REPLACING, found "
+            "Expected category (ALPHABETIC, ALPHANUMERIC, ALPHANUMERIC-EDITED, NUMERIC, or"
+                + " NUMERIC-EDITED) after REPLACING, found "
                 + Parser.describeFound(p.peek()));
         valid = false;
       }

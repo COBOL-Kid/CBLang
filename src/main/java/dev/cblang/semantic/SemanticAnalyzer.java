@@ -338,10 +338,7 @@ public final class SemanticAnalyzer {
                     + fdRoot.ast.displayName()
                     + "' in FILE SECTION; multiple 01 records under the same FD implicitly share the"
                     + " record buffer");
-            fdRoot.valid = false;
-            if (!fdRoot.ast.filler() && fdRoot.ast.name() != null) {
-              invalidSymbols.add(NamingUtil.canonicalCobolKey(fdRoot.ast.name()));
-            }
+            DataDivisionValidator.markNodeInvalid(fdRoot, invalidSymbols);
           }
         }
         DataDivisionValidator.validateTreeNodes(

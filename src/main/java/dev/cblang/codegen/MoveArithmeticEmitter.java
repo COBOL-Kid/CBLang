@@ -317,12 +317,7 @@ final class MoveArithmeticEmitter {
               + val
               + ")";
         }
-        String val =
-            pScale > 0
-                ? "(" + srcNativeExpr + ").movePointLeft(" + pScale + ")"
-                : (pScale < 0
-                    ? "(" + srcNativeExpr + ").movePointRight(" + (-pScale) + ")"
-                    : srcNativeExpr);
+        String val = em.toUnscaledStorageDecExpr(src, srcNativeExpr);
         int intD = pScale != 0 ? src.storageDigits() : src.integerDigits();
         int fracD = pScale != 0 ? 0 : src.fractionalDigits();
         yield "CblCodec.zonedDecToAlpha("
@@ -349,12 +344,7 @@ final class MoveArithmeticEmitter {
               + val
               + ")";
         }
-        String val =
-            pScale > 0
-                ? "(" + srcNativeExpr + ").movePointLeft(" + pScale + ")"
-                : (pScale < 0
-                    ? "(" + srcNativeExpr + ").movePointRight(" + (-pScale) + ")"
-                    : srcNativeExpr);
+        String val = em.toUnscaledStorageDecExpr(src, srcNativeExpr);
         int intD = pScale != 0 ? src.storageDigits() : src.integerDigits();
         int fracD = pScale != 0 ? 0 : src.fractionalDigits();
         yield "CblCodec.comp3DecToAlpha("
@@ -375,12 +365,7 @@ final class MoveArithmeticEmitter {
                   : srcNativeExpr;
           yield "CblCodec.binLongToAlpha(" + src.storageByteLength() + ", " + val + ")";
         }
-        String val =
-            pScale > 0
-                ? "(" + srcNativeExpr + ").movePointLeft(" + pScale + ")"
-                : (pScale < 0
-                    ? "(" + srcNativeExpr + ").movePointRight(" + (-pScale) + ")"
-                    : srcNativeExpr);
+        String val = em.toUnscaledStorageDecExpr(src, srcNativeExpr);
         int fracD = pScale != 0 ? 0 : src.fractionalDigits();
         yield "CblCodec.binDecToAlpha(" + src.storageByteLength() + ", " + fracD + ", " + val + ")";
       }
@@ -932,9 +917,9 @@ final class MoveArithmeticEmitter {
 
   private void emitMoveFromLiteral(Literal lit, ResolvedDataItem dst, String dstOff, int indent) {
     if (dst.isNumericEdited()) {
-      em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
       String maskLit = CodegenHelpers.escapeJavaString(dst.effectiveEditMask());
       if (JavaCodeGenerator.Emitter.isZeroFigurative(lit)) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
         em.line(
             indent,
             em.emitWriteStmtAtOffset(
@@ -944,6 +929,7 @@ final class MoveArithmeticEmitter {
         return;
       }
       if (lit instanceof NumericLiteral num) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
         em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
         em.line(
             indent,

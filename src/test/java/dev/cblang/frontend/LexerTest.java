@@ -1268,5 +1268,34 @@ class LexerTest {
     Token numFive = toks.get(minusIdx + 1);
     assertTrue(minusTok.precededByWhitespace());
     assertFalse(numFive.precededByWhitespace());
+
+    // String tokens and tokens after string literals / '&' lookahead / AUTHOR. comment entries
+    // derive precededByWhitespace purely from offsets.
+    DiagnosticBag strBag = new DiagnosticBag();
+    String strSrc =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. STR-WS.",
+            "AUTHOR. Skip comment.",
+            "PROCEDURE DIVISION.",
+            "    DISPLAY (\"A\") FUNCTION MAX(ALL \"9\"-5, 1).",
+            "    STOP RUN.");
+    PreprocessedSource strPre =
+        SourcePreprocessor.preprocess("str_ws.cbl", strSrc, SourceFormat.FREE, strBag);
+    List<Token> strToks = Lexer.tokenize(strPre, strBag);
+    assertFalse(strBag.hasErrors(), () -> "Errors: " + strBag.all());
+    Token procDiv =
+        strToks.stream().filter(t -> t.type() == TokenType.PROCEDURE).findFirst().orElseThrow();
+    assertTrue(procDiv.precededByWhitespace());
+    Token strA =
+        strToks.stream()
+            .filter(t -> t.type() == TokenType.STRING && t.lexeme().equals("A"))
+            .findFirst()
+            .orElseThrow();
+    assertFalse(strA.precededByWhitespace());
+    Token strMinus =
+        strToks.stream().filter(t -> t.type() == TokenType.MINUS).findFirst().orElseThrow();
+    assertFalse(strMinus.precededByWhitespace());
   }
 }

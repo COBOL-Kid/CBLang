@@ -7,13 +7,18 @@ import java.util.Arrays;
 
 /** Package-private {@link CblFileHandle} for {@code LINE SEQUENTIAL} local text files. */
 final class LocalLineSequentialHandle implements CblFileHandle {
+  enum CarriageState {
+    START_OF_FILE,
+    AFTER_RECORD,
+    AT_NEW_LINE,
+    AFTER_CR
+  }
+
   private final CblFileSpec spec;
   private final int recLen;
   private final CblOpenMode mode;
   private boolean atEof;
-  private boolean atFreshLine;
-  private boolean afterCarriageReturn;
-  private boolean needCloseNewline;
+  private CarriageState carriage;
   private int lastReadLength = -1;
   private int peekedChar = -2;
   private BufferedReader reader;
@@ -24,13 +29,13 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       CblOpenMode mode,
       BufferedReader reader,
       BufferedWriter writer,
-      boolean atFreshLine) {
+      CarriageState initialCarriage) {
     this.spec = spec;
     this.recLen = spec.recordLength();
     this.mode = mode;
     this.reader = reader;
     this.writer = writer;
-    this.atFreshLine = atFreshLine;
+    this.carriage = initialCarriage;
   }
 
   private int nextChar() throws IOException {
@@ -133,70 +138,58 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       CblAdvancing adv = advancing == null ? CblAdvancing.NONE : advancing;
       switch (adv) {
         case NONE -> {
-          if (!atFreshLine && !afterCarriageReturn) {
+          if (carriage == CarriageState.AFTER_RECORD) {
             writer.write('\n');
           }
           writeLineBytes(buf, end);
-          atFreshLine = false;
-          afterCarriageReturn = false;
-          needCloseNewline = true;
+          carriage = CarriageState.AFTER_RECORD;
         }
         case BEFORE_PAGE -> {
-          if (!atFreshLine && !afterCarriageReturn) {
+          if (carriage == CarriageState.AFTER_RECORD) {
             writer.write('\n');
           }
           writeLineBytes(buf, end);
           writer.write('\f');
-          atFreshLine = true;
-          afterCarriageReturn = false;
-          needCloseNewline = false;
+          carriage = CarriageState.AT_NEW_LINE;
         }
         case BEFORE_LINES -> {
-          if (!atFreshLine && !afterCarriageReturn) {
+          if (carriage == CarriageState.AFTER_RECORD) {
             writer.write('\n');
           }
           writeLineBytes(buf, end);
           int n = Math.max(0, lines);
           if (n == 0) {
             writer.write('\r');
-            atFreshLine = false;
-            afterCarriageReturn = true;
-            needCloseNewline = true;
+            carriage = CarriageState.AFTER_CR;
           } else {
             for (int i = 0; i < n; i++) {
               writer.write('\n');
             }
-            atFreshLine = true;
-            afterCarriageReturn = false;
-            needCloseNewline = false;
+            carriage = CarriageState.AT_NEW_LINE;
           }
         }
         case AFTER_PAGE -> {
-          if (!atFreshLine && !afterCarriageReturn) {
+          if (carriage == CarriageState.AFTER_RECORD) {
             writer.write('\n');
           }
           writer.write('\f');
           writeLineBytes(buf, end);
-          atFreshLine = false;
-          afterCarriageReturn = false;
-          needCloseNewline = true;
+          carriage = CarriageState.AFTER_RECORD;
         }
         case AFTER_LINES -> {
           int n = Math.max(0, lines);
           if (n == 0) {
-            if (!atFreshLine && !afterCarriageReturn) {
+            if (carriage == CarriageState.AFTER_RECORD) {
               writer.write('\r');
             }
           } else {
-            int nl = atFreshLine ? (n - 1) : n;
+            int nl = (carriage == CarriageState.START_OF_FILE) ? (n - 1) : n;
             for (int i = 0; i < nl; i++) {
               writer.write('\n');
             }
           }
           writeLineBytes(buf, end);
-          atFreshLine = false;
-          afterCarriageReturn = false;
-          needCloseNewline = true;
+          carriage = CarriageState.AFTER_RECORD;
         }
       }
       return "00";
@@ -207,6 +200,9 @@ final class LocalLineSequentialHandle implements CblFileHandle {
 
   @Override
   public String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv) {
+    if (beforeAdv == -2) {
+      return write(buf, writeLen, CblAdvancing.AFTER_LINES, 0);
+    }
     if (beforeAdv < 0) {
       return write(buf, writeLen, CblAdvancing.AFTER_PAGE, 1);
     }
@@ -229,7 +225,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       return "44";
     }
     try {
-      if (!atFreshLine) {
+      if (carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.AFTER_CR) {
         writer.write('\n');
       }
       for (int i = 0; i < beforeAdv; i++) {
@@ -244,9 +240,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       for (int i = 0; i < afterAdv; i++) {
         writer.write('\n');
       }
-      atFreshLine = afterAdv > 0;
-      afterCarriageReturn = false;
-      needCloseNewline = !atFreshLine;
+      carriage = afterAdv > 0 ? CarriageState.AT_NEW_LINE : CarriageState.AFTER_RECORD;
       return "00";
     } catch (IOException e) {
       return "30";
@@ -283,8 +277,8 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       if (writer != null) {
         BufferedWriter w = writer;
         writer = null;
-        if (needCloseNewline) {
-          needCloseNewline = false;
+        if (carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.AFTER_CR) {
+          carriage = CarriageState.AT_NEW_LINE;
           w.write('\n');
         }
         w.close();
@@ -302,8 +296,9 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     BufferedWriter w = writer;
     reader = null;
     writer = null;
-    if (w != null && needCloseNewline) {
-      needCloseNewline = false;
+    if (w != null
+        && (carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.AFTER_CR)) {
+      carriage = CarriageState.AT_NEW_LINE;
       try {
         w.write('\n');
       } catch (IOException ignored) {

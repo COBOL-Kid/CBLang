@@ -198,12 +198,23 @@ final class FileInteropAnalyzer {
             Class<?>[] paramTypes = exec.getParameterTypes();
             List<ResolvedInvoke.ResolvedInvokeArg> resolvedArgs =
                 new ArrayList<>(stmt.arguments().size());
-            boolean usesRawTypes = ownerClass.getTypeParameters().length > 0;
+            boolean usesRawTypes = usesRawGenericType(ownerClass);
             String varArgComponentJavaTypeName = null;
             if (usedVarArgs) {
               Class<?> varArgComp = paramTypes[fixedParamCount].getComponentType();
               varArgComponentJavaTypeName = ClasspathResolver.javaSourceTypeName(varArgComp);
-              if (varArgComp.getTypeParameters().length > 0) {
+              String varArgShadowReason = sem.describeProgramIdShadowing(varArgComp);
+              if (varArgShadowReason != null) {
+                sem.diagnostics.error(
+                    stmt.span(),
+                    "Varargs element type '"
+                        + varArgComponentJavaTypeName
+                        + "' of '"
+                        + stmt.methodName()
+                        + "' "
+                        + varArgShadowReason);
+              }
+              if (usesRawGenericType(varArgComp)) {
                 usesRawTypes = true;
               }
             }
@@ -215,7 +226,8 @@ final class FileInteropAnalyzer {
                   usedVarArgs && i >= fixedParamCount
                       ? paramTypes[fixedParamCount].getComponentType()
                       : paramTypes[i];
-              if (cArg.kind() == ClasspathResolver.CobolArgKind.NULL_LITERAL) {
+              if (cArg.kind() == ClasspathResolver.CobolArgKind.NULL_LITERAL
+                  && !(usedVarArgs && i >= fixedParamCount)) {
                 String argShadowReason = sem.describeProgramIdShadowing(paramType);
                 if (argShadowReason != null) {
                   sem.diagnostics.error(
@@ -228,7 +240,7 @@ final class FileInteropAnalyzer {
                           + argShadowReason);
                 }
               }
-              if (paramType.getTypeParameters().length > 0) {
+              if (usesRawGenericType(paramType)) {
                 usesRawTypes = true;
               }
               ResolvedInvoke.MarshalKind mk = marshalKindForArg(cArg, paramType);
@@ -244,7 +256,7 @@ final class FileInteropAnalyzer {
 
             Class<?> returnType =
                 isConstructor ? ownerClass : ((java.lang.reflect.Method) exec).getReturnType();
-            if (returnType.getTypeParameters().length > 0) {
+            if (usesRawGenericType(returnType)) {
               usesRawTypes = true;
             }
             ResolvedInvoke.MarshalKind retMarshal = ResolvedInvoke.MarshalKind.VOID;
@@ -333,6 +345,21 @@ final class FileInteropAnalyzer {
 
     sem.stmtAnalyzer.analyzeStatements(stmt.onException());
     sem.stmtAnalyzer.analyzeStatements(stmt.notOnException());
+  }
+
+  private static boolean usesRawGenericType(Class<?> type) {
+    Class<?> c = type;
+    while (c != null && c.isArray()) {
+      c = c.getComponentType();
+    }
+    for (Class<?> cur = c; cur != null; ) {
+      if (cur.getTypeParameters().length > 0) {
+        return true;
+      }
+      cur =
+          java.lang.reflect.Modifier.isStatic(cur.getModifiers()) ? null : cur.getEnclosingClass();
+    }
+    return false;
   }
 
   private ClasspathResolver.CobolArg classifyOperandArg(Operand op) {

@@ -37,7 +37,10 @@ final class StringTableEmitter {
         if (ref.hasRefMod() || item.isString() || item.isGroup()) {
           yield em.emitRead(ref);
         }
-        yield em.moveArithEmitter.emitDisplayOperand(op);
+        if (item.ast().sign() != null && item.ast().sign().separate()) {
+          yield em.moveArithEmitter.emitDisplayOperand(op);
+        }
+        yield em.moveArithEmitter.emitNumericItemAsAlpha(item, em.emitRead(ref));
       }
       case StringLiteral str -> CodegenHelpers.escapeJavaString(str.value());
       case FigurativeLiteral fig -> em.emitFigurativeSingleChar(fig);
@@ -327,10 +330,10 @@ final class StringTableEmitter {
             indent);
       }
       case FLOAT ->
-          em.moveArithEmitter.assignFromDouble(
+          em.moveArithEmitter.assignFromFloat(
               ref,
               item,
-              "((double) " + em.emitRead(ref) + " + (double) (" + deltaLongExpr + "))",
+              "(" + em.emitRead(ref) + " + (float) (" + deltaLongExpr + "))",
               false,
               null,
               false,
@@ -422,14 +425,16 @@ final class StringTableEmitter {
         InspectStmt.ReplaceRule rule = stmt.replacements().getFirst();
         String modeConst = replaceModeConst(rule.mode());
         String patExpr = rule.pattern() == null ? "null" : emitStringOperand(rule.pattern());
-        String replExpr = emitInspectReplacement(rule, patExpr, indent);
         String effectivePat = patExpr;
+        String replExpr;
         if (rule.mode() != InspectStmt.ReplaceMode.CHARACTERS
             && rule.replacement() instanceof FigurativeLiteral) {
           String patVar = em.nextTemp();
           em.line(indent, "String " + patVar + " = " + patExpr + ";");
           effectivePat = patVar;
           replExpr = emitInspectReplacement(rule, patVar, indent);
+        } else {
+          replExpr = emitInspectReplacement(rule, patExpr, indent);
         }
         String beforeExpr = emitInspectBound(rule.bounds(), InspectStmt.BoundKind.BEFORE);
         String afterExpr = emitInspectBound(rule.bounds(), InspectStmt.BoundKind.AFTER);
@@ -620,6 +625,25 @@ final class StringTableEmitter {
       em.line(indent, "}");
     } else {
       // Binary SEARCH ALL
+      List<Expr> outerSubs = stmt.table().subscripts();
+      List<String> snapOuterIdxVars = new ArrayList<>(outerSubs.size());
+      if (!outerSubs.isEmpty()) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        List<OccursDimension> tableDims = rs.tableItem().dimensions();
+        for (int i = 0; i < outerSubs.size(); i++) {
+          String subVar = em.nextTemp();
+          em.line(
+              indent,
+              "int "
+                  + subVar
+                  + " = CblData.idxCheck("
+                  + em.emitSubscriptLongExpr(outerSubs.get(i))
+                  + ", "
+                  + em.emitOccursLimitExpr(tableDims.get(i))
+                  + ");");
+          snapOuterIdxVars.add(subVar);
+        }
+      }
       String loVar = em.nextTemp();
       String hiVar = em.nextTemp();
       em.line(indent, "int " + loVar + " = 1;");
@@ -628,11 +652,10 @@ final class StringTableEmitter {
       em.line(indent + 1, idxField + " = " + loVar + " + ((" + hiVar + " - " + loVar + ") >>> 1);");
       String cmpVar = em.nextTemp();
       em.line(indent + 1, "int " + cmpVar + " = 0;");
-      List<Expr> outerSubs = stmt.table().subscripts();
       for (AnalyzedProgram.SearchKeyMatch match : rs.keyMatches()) {
         ResolvedDataItem keyItem = match.key().keyItem();
-        // Compute offset of keyItem at [outerSubs..., primaryIndex]
-        String keyOff = emitSearchKeyOffsetExpr(keyItem, outerSubs, idxField);
+        // Compute offset of keyItem at [snapOuterIdxVars..., primaryIndex]
+        String keyOff = emitSearchKeyOffsetExpr(keyItem, snapOuterIdxVars, idxField);
         String keyRead = em.emitReadAtOffset(keyItem, keyOff);
         String cmpExpr;
         if (keyItem.isNumeric()) {
@@ -700,25 +723,15 @@ final class StringTableEmitter {
   }
 
   private String emitSearchKeyOffsetExpr(
-      ResolvedDataItem keyItem, List<Expr> outerSubs, String idxField) {
+      ResolvedDataItem keyItem, List<String> snapOuterIdxVars, String idxField) {
     List<OccursDimension> dims = keyItem.dimensions();
     int base = keyItem.byteOffset();
     StringBuilder sb = new StringBuilder();
     sb.append(base);
     for (int i = 0; i < dims.size(); i++) {
       OccursDimension dim = dims.get(i);
-      String zeroBased;
-      if (i < outerSubs.size()) {
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-        zeroBased =
-            "CblData.idxCheck("
-                + em.emitSubscriptLongExpr(outerSubs.get(i))
-                + ", "
-                + em.emitOccursLimitExpr(dim)
-                + ")";
-      } else {
-        zeroBased = "(" + idxField + " - 1)";
-      }
+      String zeroBased =
+          i < snapOuterIdxVars.size() ? snapOuterIdxVars.get(i) : "(" + idxField + " - 1)";
       if (dim.elementStride() == 1) {
         sb.append(" + ").append(zeroBased);
       } else {

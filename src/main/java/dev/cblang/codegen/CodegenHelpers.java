@@ -44,6 +44,9 @@ final class CodegenHelpers {
     }
     int fullRepeats = width / pattern.length();
     int rem = width % pattern.length();
+    if (fullRepeats == 0) {
+      return escapeJavaString(pattern.substring(0, rem));
+    }
     String base =
         fullRepeats == 1
             ? escapeJavaString(pattern)

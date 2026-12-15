@@ -2402,6 +2402,11 @@ public final class Parser {
   // -------------------------------------------------------------------------
 
   boolean isDeferredKeywordAtCurrentPos(boolean stopOnGoTo, boolean stopOnSizeError) {
+    return isDeferredKeywordAtCurrentPos(stopOnGoTo, stopOnSizeError, false);
+  }
+
+  boolean isDeferredKeywordAtCurrentPos(
+      boolean stopOnGoTo, boolean stopOnSizeError, boolean allowBareHandlerIdent) {
     if (!at(TokenType.IDENT)) {
       return false;
     }
@@ -2424,16 +2429,25 @@ public final class Parser {
     if (stopOnSizeError && isIdentSizeErrorAtCurrentPos(upper)) {
       return true;
     }
-    if (activeOverflowDepth > 0 && isOnOverflowStart()) {
+    if (activeOverflowDepth > 0
+        && (allowBareHandlerIdent
+            ? (isIdentAt(0, "ON") && isIdentAt(1, "OVERFLOW"))
+            : isOnOverflowStart())) {
       return true;
     }
-    if (activeExceptionDepth > 0 && isOnExceptionStart()) {
+    if (activeExceptionDepth > 0
+        && (allowBareHandlerIdent
+            ? (isIdentAt(0, "ON") && isIdentAt(1, "EXCEPTION"))
+            : isOnExceptionStart())) {
       return true;
     }
     if (activeInvalidKeyDepth > 0 && isOnInvalidKeyStart()) {
       return true;
     }
-    if (activeAtEndDepth > 0 && isOnAtEndStart()) {
+    if (activeAtEndDepth > 0
+        && (allowBareHandlerIdent
+            ? (isIdentAt(0, "AT") && isIdentAt(1, "END"))
+            : isOnAtEndStart())) {
       return true;
     }
     return upper.equals("NEXT") && isIdentAt(1, "SENTENCE");
@@ -2449,19 +2463,25 @@ public final class Parser {
   }
 
   boolean isStartStatementStart() {
-    if (!atOffset(1, TokenType.IDENT) || isIdDivisionStartAt(1) || isEndProgramStartAt(1)) {
+    return isStartStatementStartAt(0);
+  }
+
+  private boolean isStartStatementStartAt(int offset) {
+    if (!atOffset(offset + 1, TokenType.IDENT)
+        || isIdDivisionStartAt(offset + 1)
+        || isEndProgramStartAt(offset + 1)) {
       return false;
     }
-    String targetUpper = tokens.get(pos + 1).lexeme().toUpperCase(Locale.ROOT);
+    String targetUpper = peekAt(offset + 1).lexeme().toUpperCase(Locale.ROOT);
     if (declaredFileNames.contains(targetUpper)
-        || isInvalidKeyStartAt(2)
-        || atOffset(2, TokenType.END_START)) {
+        || isInvalidKeyStartAt(offset + 2)
+        || atOffset(offset + 2, TokenType.END_START)) {
       return true;
     }
-    if (!isIdentAt(2, "KEY")) {
+    if (!isIdentAt(offset + 2, "KEY")) {
       return false;
     }
-    int opOff = 3;
+    int opOff = offset + 3;
     if (atOffset(opOff, TokenType.IS)) {
       opOff++;
     }
@@ -2479,14 +2499,20 @@ public final class Parser {
   }
 
   boolean isDeleteStatementStart() {
-    if (!atOffset(1, TokenType.IDENT) || isIdDivisionStartAt(1) || isEndProgramStartAt(1)) {
+    return isDeleteStatementStartAt(0);
+  }
+
+  private boolean isDeleteStatementStartAt(int offset) {
+    if (!atOffset(offset + 1, TokenType.IDENT)
+        || isIdDivisionStartAt(offset + 1)
+        || isEndProgramStartAt(offset + 1)) {
       return false;
     }
-    String targetUpper = tokens.get(pos + 1).lexeme().toUpperCase(Locale.ROOT);
+    String targetUpper = peekAt(offset + 1).lexeme().toUpperCase(Locale.ROOT);
     return declaredFileNames.contains(targetUpper)
-        || isIdentAt(2, "RECORD")
-        || isInvalidKeyStartAt(2)
-        || atOffset(2, TokenType.END_DELETE);
+        || isIdentAt(offset + 2, "RECORD")
+        || isInvalidKeyStartAt(offset + 2)
+        || atOffset(offset + 2, TokenType.END_DELETE);
   }
 
   boolean isOnInvalidKeyStart() {
@@ -2579,8 +2605,34 @@ public final class Parser {
     return startTok;
   }
 
+  // Bare unprefixed handler keywords (OVERFLOW, EXCEPTION, END) are contextual IDENTs: treat them
+  // as handler headers only when followed by a valid handler body or paired NOT clause, never at
+  // paragraph/section headers (OVERFLOW., EXCEPTION SECTION.) or operand/target boundaries.
+  private boolean isUnprefixedHandlerBodyStartAt(int offset) {
+    if (isStatementStartAt(offset)) {
+      return true;
+    }
+    if (isIdentAt(offset, "NEXT") && isIdentAt(offset + 1, "SENTENCE")) {
+      return true;
+    }
+    if (atOffset(offset, TokenType.NOT)) {
+      return (isIdentAt(offset + 1, "ON")
+              && (isIdentAt(offset + 2, "OVERFLOW")
+                  || isIdentAt(offset + 2, "EXCEPTION")
+                  || (isIdentAt(offset + 2, "SIZE") && isIdentAt(offset + 3, "ERROR"))))
+          || isIdentAt(offset + 1, "OVERFLOW")
+          || isIdentAt(offset + 1, "EXCEPTION")
+          || (isIdentAt(offset + 1, "AT") && isIdentAt(offset + 2, "END"))
+          || (isIdentAt(offset + 1, "END") && !isEndProgramStartAt(offset + 1))
+          || (isIdentAt(offset + 1, "INVALID") && isIdentAt(offset + 2, "KEY"))
+          || (isIdentAt(offset + 1, "SIZE") && isIdentAt(offset + 2, "ERROR"));
+    }
+    return false;
+  }
+
   boolean isOnOverflowStart() {
-    return (isIdentAt(0, "ON") && isIdentAt(1, "OVERFLOW")) || isIdentAt(0, "OVERFLOW");
+    return (isIdentAt(0, "ON") && isIdentAt(1, "OVERFLOW"))
+        || (isIdentAt(0, "OVERFLOW") && isUnprefixedHandlerBodyStartAt(1));
   }
 
   boolean isNotOnOverflowStart() {
@@ -2608,7 +2660,8 @@ public final class Parser {
   }
 
   boolean isOnExceptionStart() {
-    return (isIdentAt(0, "ON") && isIdentAt(1, "EXCEPTION")) || isIdentAt(0, "EXCEPTION");
+    return (isIdentAt(0, "ON") && isIdentAt(1, "EXCEPTION"))
+        || (isIdentAt(0, "EXCEPTION") && isUnprefixedHandlerBodyStartAt(1));
   }
 
   boolean isNotOnExceptionStart() {
@@ -2645,7 +2698,7 @@ public final class Parser {
 
   boolean isOnAtEndStart() {
     return (isIdentAt(0, "AT") && isIdentAt(1, "END"))
-        || (isIdentAt(0, "END") && !isEndProgramStart());
+        || (isIdentAt(0, "END") && !isEndProgramStart() && isUnprefixedHandlerBodyStartAt(1));
   }
 
   boolean isNotAtEndStart() {
@@ -2734,7 +2787,11 @@ public final class Parser {
   }
 
   boolean isStatementStart() {
-    return switch (peek().type()) {
+    return isStatementStartAt(0);
+  }
+
+  private boolean isStatementStartAt(int offset) {
+    return switch (peekAt(offset).type()) {
       case DISPLAY,
           MOVE,
           ADD,
@@ -2763,19 +2820,23 @@ public final class Parser {
           INVOKE ->
           true;
       default ->
-          (isIdentAt(0, "GO") && atOffset(1, TokenType.TO))
-              || (isIdentAt(0, "STRING") && isStringStatementStart())
-              || (isIdentAt(0, "START") && isStartStatementStart())
-              || (isIdentAt(0, "DELETE") && isDeleteStatementStart());
+          (isIdentAt(offset, "GO") && atOffset(offset + 1, TokenType.TO))
+              || (isIdentAt(offset, "STRING") && isStringStatementStartAt(offset))
+              || (isIdentAt(offset, "START") && isStartStatementStartAt(offset))
+              || (isIdentAt(offset, "DELETE") && isDeleteStatementStartAt(offset));
     };
   }
 
   boolean isStringStatementStart() {
+    return isStringStatementStartAt(0);
+  }
+
+  private boolean isStringStatementStartAt(int offset) {
     // Look ahead on the same sentence for DELIMITED (bounded scan) so a variable named STRING
     // is never misclassified as a STRING statement. Stop at another STRING token or any
     // statement-starting verb / scope terminator so e.g. DISPLAY STRING followed by STRING ...
     // does not misclassify the operand STRING.
-    for (int i = pos + 1; i < tokens.size(); i++) {
+    for (int i = pos + offset + 1; i < tokens.size(); i++) {
       Token t = tokens.get(i);
       TokenType tt = t.type();
       if (tt == TokenType.PERIOD || tt == TokenType.EOF) {

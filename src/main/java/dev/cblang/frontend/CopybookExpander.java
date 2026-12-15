@@ -49,10 +49,13 @@ public final class CopybookExpander {
     Objects.requireNonNull(diagnostics, "diagnostics");
 
     CopybookResolver effectiveResolver = resolver != null ? resolver : CopybookResolver.empty();
-    List<TextToken> rootTokens = scan(rootPreprocessed);
+    // Zero-allocation fast path when neither COPY nor REPLACE appears anywhere in the source text.
+    if (!mayContainCopyOrReplace(rootPreprocessed.text())) {
+      return rootPreprocessed;
+    }
 
-    // Fast path: no COPY or REPLACE directive in root source -> zero extra allocations.
-    if (!containsCopyOrReplace(rootTokens)) {
+    List<ExpandedPiece> rootPieces = scanSource(rootPreprocessed, null);
+    if (!containsCopyOrReplace(rootPieces)) {
       return rootPreprocessed;
     }
 
@@ -73,14 +76,15 @@ public final class CopybookExpander {
     List<ExpandedPiece> afterCopies =
         expandCopies(
             rootPreprocessed,
-            rootTokens,
+            rootPieces,
             rootContext,
             null,
             activeStack,
             effectiveResolver,
             diagnostics);
 
-    List<ExpandedPiece> afterReplace = applyStandaloneReplace(afterCopies, diagnostics);
+    List<ExpandedPiece> afterReplace =
+        applyStandaloneReplace(afterCopies, rootPreprocessed.eofPosition(), diagnostics);
 
     return buildExpandedSource(rootPreprocessed, afterReplace);
   }
@@ -93,10 +97,24 @@ public final class CopybookExpander {
     }
   }
 
-  private static boolean containsCopyOrReplace(List<TextToken> tokens) {
-    for (TextToken tok : tokens) {
-      if (tok.kind() == TextTokenKind.WORD
-          && (tok.text().equalsIgnoreCase("COPY") || tok.text().equalsIgnoreCase("REPLACE"))) {
+  private static boolean mayContainCopyOrReplace(String text) {
+    int len = text.length();
+    for (int i = 0; i < len; i++) {
+      char c = text.charAt(i);
+      if ((c == 'C' || c == 'c') && i + 4 <= len && text.regionMatches(true, i, "COPY", 0, 4)) {
+        return true;
+      }
+      if ((c == 'R' || c == 'r') && i + 7 <= len && text.regionMatches(true, i, "REPLACE", 0, 7)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean containsCopyOrReplace(List<ExpandedPiece> pieces) {
+    for (ExpandedPiece piece : pieces) {
+      if (piece.kind() == TextTokenKind.WORD
+          && (piece.text().equalsIgnoreCase("COPY") || piece.text().equalsIgnoreCase("REPLACE"))) {
         return true;
       }
     }
@@ -122,8 +140,14 @@ public final class CopybookExpander {
     }
   }
 
-  private static List<TextToken> scan(PreprocessedSource src) {
-    return scanString(src.text());
+  private static List<ExpandedPiece> scanSource(
+      PreprocessedSource src, SourcePosition includedFrom) {
+    List<TextToken> raw = scanString(src.text());
+    List<ExpandedPiece> pieces = new ArrayList<>(raw.size());
+    for (TextToken tok : raw) {
+      pieces.add(new SlicePiece(src, tok.start(), tok.end(), includedFrom, tok.kind(), tok.text()));
+    }
+    return pieces;
   }
 
   private static List<TextToken> scanString(String text) {
@@ -161,6 +185,34 @@ public final class CopybookExpander {
       } else if ((ch == ',' || ch == ';') && isSeparatorEnd(text, i + 1)) {
         tokens.add(new TextToken(TextTokenKind.SEPARATOR, i, i + 1, text.substring(i, i + 1)));
         i++;
+      } else if (isAfterPicKeyword(tokens) && !(ch == '=' && countEquals(text, i) >= 2)) {
+        // ISO COBOL-85 §12.4: a PICTURE character-string after PIC/PICTURE [IS] is a single
+        // text-word (e.g. X(10), Z(3).ZZ, .ZZ, ---.--, X(:LEN:)), stripping a trailing sentence
+        // '.'.
+        int start = i;
+        while (i < len) {
+          char c = text.charAt(i);
+          if (isWhitespaceChar(c)) {
+            break;
+          }
+          if ((c == ',' || c == ';') && isSeparatorEnd(text, i + 1)) {
+            break;
+          }
+          if (c == '=' && countEquals(text, i) >= 2) {
+            break;
+          }
+          i++;
+        }
+        if (i > start && text.charAt(i - 1) == '.') {
+          i--;
+        }
+        if (i > start) {
+          tokens.add(new TextToken(TextTokenKind.WORD, start, i, text.substring(start, i)));
+        } else {
+          parenDepth = 0;
+          tokens.add(new TextToken(TextTokenKind.PERIOD, start, start + 1, "."));
+          i = start + 1;
+        }
       } else if (ch == '.' && isPeriodAt(text, i, tokens)) {
         parenDepth = 0;
         tokens.add(new TextToken(TextTokenKind.PERIOD, i, i + 1, "."));
@@ -185,7 +237,7 @@ public final class CopybookExpander {
         int tagEnd = isRefModColon ? -1 : matchColonTagEnd(text, i);
         if (tagEnd > i) {
           int start = i;
-          i = continueWordScan(text, tagEnd, parenDepth > 0, false, false);
+          i = continueWordScan(text, tagEnd, parenDepth > 0, false);
           tokens.add(new TextToken(TextTokenKind.WORD, start, i, text.substring(start, i)));
         } else {
           tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 1, ":"));
@@ -201,15 +253,14 @@ public final class CopybookExpander {
         i++;
       } else {
         int start = i;
-        boolean inPicMask = isAfterPicKeyword(tokens);
         boolean allowDecimal;
         if (ch == '.') {
           i++;
           allowDecimal = false;
         } else {
-          allowDecimal = inPicMask || (ch >= '0' && ch <= '9');
+          allowDecimal = (ch >= '0' && ch <= '9');
         }
-        i = continueWordScan(text, i, parenDepth > 0, allowDecimal, inPicMask);
+        i = continueWordScan(text, i, parenDepth > 0, allowDecimal);
         tokens.add(new TextToken(TextTokenKind.WORD, start, i, text.substring(start, i)));
       }
     }
@@ -258,7 +309,7 @@ public final class CopybookExpander {
   }
 
   private static int continueWordScan(
-      String text, int i, boolean insideParens, boolean allowDecimal, boolean inPicMask) {
+      String text, int i, boolean insideParens, boolean allowDecimal) {
     int len = text.length();
     while (i < len) {
       char c = text.charAt(i);
@@ -269,15 +320,14 @@ public final class CopybookExpander {
         break;
       }
       if (c == '.') {
-        if (allowDecimal
-            && (isAsciiDigitAt(text, i + 1) || (inPicMask && isPicSymbolAt(text, i + 1)))) {
+        if (allowDecimal && isAsciiDigitAt(text, i + 1)) {
           allowDecimal = false;
           i++;
           continue;
         }
         break;
       }
-      if (allowDecimal && !inPicMask && (c < '0' || c > '9')) {
+      if (allowDecimal && (c < '0' || c > '9')) {
         allowDecimal = false;
       }
       if (isSinglePunctChar(c)) {
@@ -297,15 +347,6 @@ public final class CopybookExpander {
       i++;
     }
     return i;
-  }
-
-  private static boolean isPicSymbolAt(String text, int index) {
-    if (index >= text.length()) {
-      return false;
-    }
-    char c = Character.toUpperCase(text.charAt(index));
-    return c == '9' || c == 'Z' || c == '*' || c == '$' || c == '+' || c == '-' || c == 'B'
-        || c == '0' || c == '/' || c == ',' || c == 'V';
   }
 
   private static boolean isRefModColonInsideParens(String text, int colonIdx) {
@@ -531,46 +572,37 @@ public final class CopybookExpander {
       String partialWord) {}
 
   // -------------------------------------------------------------------------
-  // Pass 1: Recursive COPY expansion
+  // Pass 1: Recursive COPY expansion (over ExpandedPiece list)
   // -------------------------------------------------------------------------
 
   private static List<ExpandedPiece> expandCopies(
       PreprocessedSource currentSource,
-      List<TextToken> tokens,
+      List<ExpandedPiece> pieces,
       CopybookResolver.IncludeContext currentContext,
       SourcePosition currentIncludedFrom,
       Deque<StackFrame> activeStack,
       CopybookResolver resolver,
       DiagnosticBag diagnostics) {
-    List<ExpandedPiece> out = new ArrayList<>(tokens.size());
+    SourcePosition eofPos = currentSource.eofPosition().withIncludedFrom(currentIncludedFrom);
+    List<ExpandedPiece> out = new ArrayList<>(pieces.size());
     int i = 0;
-    while (i < tokens.size()) {
-      TextToken tok = tokens.get(i);
+    while (i < pieces.size()) {
+      ExpandedPiece piece = pieces.get(i);
       // Skip REPLACE ... . directives untouched so COPY inside pseudo-text is never expanded.
-      if (tok.kind() == TextTokenKind.WORD && tok.text().equalsIgnoreCase("REPLACE")) {
-        int next = skipReplaceDirectiveTokens(tokens, i);
+      if (piece.kind() == TextTokenKind.WORD && piece.text().equalsIgnoreCase("REPLACE")) {
+        int next = skipReplaceDirectivePieces(pieces, i);
         for (int k = i; k < next; k++) {
-          TextToken repTok = tokens.get(k);
-          out.add(
-              new SlicePiece(
-                  currentSource,
-                  repTok.start(),
-                  repTok.end(),
-                  currentIncludedFrom,
-                  repTok.kind(),
-                  repTok.text()));
+          out.add(pieces.get(k));
         }
         i = next;
         continue;
       }
-      if (tok.kind() == TextTokenKind.WORD && tok.text().equalsIgnoreCase("COPY")) {
-        SourcePosition copySitePos =
-            currentSource.positionAt(tok.start()).withIncludedFrom(currentIncludedFrom);
+      if (piece.kind() == TextTokenKind.WORD && piece.text().equalsIgnoreCase("COPY")) {
+        SourcePosition copySitePos = piece.startPosition();
         SourceFormat activeFormat =
-            currentSource.isFreeFormatAt(tok.start()) ? SourceFormat.FREE : SourceFormat.FIXED;
+            piece.startFreeFormat() ? SourceFormat.FREE : SourceFormat.FIXED;
 
-        CopyParseResult parsed =
-            parseCopyStatement(tokens, i, currentSource, currentIncludedFrom, diagnostics);
+        CopyParseResult parsed = parseCopyStatement(pieces, i, eofPos, diagnostics);
         i = parsed.nextIndex();
         if (!parsed.valid()) {
           continue;
@@ -621,14 +653,14 @@ public final class CopybookExpander {
                   d.severity(), d.position().withIncludedFrom(copySitePos), d.message()));
         }
 
-        List<TextToken> copyTokens = scan(copyPreprocessed);
+        List<ExpandedPiece> copyPieces = scanSource(copyPreprocessed, copySitePos);
         List<ExpandedPiece> childPieces;
         activeStack.addLast(new StackFrame(resolved.canonicalKey(), resolved.sourceName()));
         try {
           childPieces =
               expandCopies(
                   copyPreprocessed,
-                  copyTokens,
+                  copyPieces,
                   resolvedWithCtx.childContext(),
                   copySitePos,
                   activeStack,
@@ -644,78 +676,38 @@ public final class CopybookExpander {
 
         // Prevent gluing adjacent non-whitespace tokens across the COPY splice boundary.
         if (!childPieces.isEmpty()) {
-          if (needsSpaceBefore(out, childPieces.get(0))) {
+          if (needsSpaceBetween(out, childPieces.get(0))) {
             out.add(
                 new SynthPiece(
                     " ", copySitePos, activeFormat == SourceFormat.FREE, TextTokenKind.WHITESPACE));
           }
           out.addAll(childPieces);
         }
-        if (i < tokens.size() && needsSpaceAfter(out, tokens.get(i))) {
+        if (i < pieces.size() && needsSpaceBetween(out, pieces.get(i))) {
           out.add(
               new SynthPiece(
                   " ", copySitePos, activeFormat == SourceFormat.FREE, TextTokenKind.WHITESPACE));
         }
       } else {
-        out.add(
-            new SlicePiece(
-                currentSource,
-                tok.start(),
-                tok.end(),
-                currentIncludedFrom,
-                tok.kind(),
-                tok.text()));
+        out.add(piece);
         i++;
       }
     }
     return out;
   }
 
-  private static int skipReplaceDirectiveTokens(List<TextToken> tokens, int replaceIdx) {
-    int k = replaceIdx + 1;
-    while (k < tokens.size()) {
-      if (tokens.get(k).kind() == TextTokenKind.PERIOD) {
-        return k + 1;
-      }
-      if (isPseudoDelimStartTokens(tokens, k)) {
-        int close = findClosingPseudoTokens(tokens, k + 2);
-        if (close < 0) {
-          return tokens.size();
-        }
-        k = close + 2;
-        continue;
-      }
-      k++;
-    }
-    return tokens.size();
-  }
-
-  private static boolean needsSpaceBefore(List<ExpandedPiece> out, ExpandedPiece firstChild) {
+  private static boolean needsSpaceBetween(List<ExpandedPiece> out, ExpandedPiece next) {
     if (out.isEmpty()) {
       return false;
     }
     ExpandedPiece prev = out.get(out.size() - 1);
     if (prev.kind() == TextTokenKind.SEPARATOR) {
-      return firstChild.kind() != TextTokenKind.WHITESPACE;
+      return next.kind() != TextTokenKind.WHITESPACE;
     }
-    if (firstChild.isTrivia() || firstChild.kind() == TextTokenKind.PERIOD) {
+    if (next.isTrivia() || next.kind() == TextTokenKind.PERIOD) {
       return false;
     }
     return !prev.isTrivia();
-  }
-
-  private static boolean needsSpaceAfter(List<ExpandedPiece> out, TextToken nextParentToken) {
-    if (out.isEmpty()) {
-      return false;
-    }
-    ExpandedPiece last = out.get(out.size() - 1);
-    if (last.kind() == TextTokenKind.SEPARATOR) {
-      return nextParentToken.kind() != TextTokenKind.WHITESPACE;
-    }
-    if (nextParentToken.isTrivia() || nextParentToken.kind() == TextTokenKind.PERIOD) {
-      return false;
-    }
-    return !last.isTrivia();
   }
 
   private static boolean isInActiveStack(Deque<StackFrame> stack, String canonicalKey) {
@@ -743,7 +735,7 @@ public final class CopybookExpander {
   }
 
   // -------------------------------------------------------------------------
-  // COPY statement parser (over TextToken list)
+  // COPY statement parser (over ExpandedPiece list)
   // -------------------------------------------------------------------------
 
   private record CopyParseResult(
@@ -754,284 +746,109 @@ public final class CopybookExpander {
       int nextIndex) {}
 
   private static CopyParseResult parseCopyStatement(
-      List<TextToken> tokens,
-      int copyIndex,
-      PreprocessedSource src,
-      SourcePosition includedFrom,
-      DiagnosticBag diagnostics) {
-    SourcePosition copyPos =
-        src.positionAt(tokens.get(copyIndex).start()).withIncludedFrom(includedFrom);
-    int idx = skipTriviaTokens(tokens, copyIndex + 1);
-    if (idx >= tokens.size() || tokens.get(idx).kind() == TextTokenKind.PERIOD) {
+      List<ExpandedPiece> pieces, int copyIndex, SourcePosition eofPos, DiagnosticBag diagnostics) {
+    SourcePosition copyPos = pieces.get(copyIndex).startPosition();
+    int idx = skipTriviaPieces(pieces, copyIndex + 1);
+    if (idx >= pieces.size() || pieces.get(idx).kind() == TextTokenKind.PERIOD) {
       diagnostics.error(copyPos, "Expected copybook name after COPY");
       return new CopyParseResult(
-          false, null, null, List.of(), recoverAfterPeriodTokens(tokens, idx));
+          false, null, null, List.of(), recoverAfterPeriodPieces(pieces, idx));
     }
 
-    TextToken nameTok = tokens.get(idx);
-    String copybookName = extractNameOrLiteral(nameTok);
+    ExpandedPiece namePiece = pieces.get(idx);
+    String copybookName = extractNameOrLiteral(namePiece);
     if (copybookName == null || copybookName.isBlank()) {
-      SourcePosition pos = src.positionAt(nameTok.start()).withIncludedFrom(includedFrom);
-      diagnostics.error(pos, "Expected copybook name or string literal after COPY");
+      diagnostics.error(
+          namePiece.startPosition(), "Expected copybook name or string literal after COPY");
       return new CopyParseResult(
-          false, null, null, List.of(), recoverAfterPeriodTokens(tokens, idx));
+          false, null, null, List.of(), recoverAfterPeriodPieces(pieces, idx));
     }
-    idx = skipTriviaTokens(tokens, idx + 1);
+    idx = skipTriviaPieces(pieces, idx + 1);
 
     String libraryName = null;
-    if (idx < tokens.size()
-        && tokens.get(idx).kind() == TextTokenKind.WORD
-        && (tokens.get(idx).text().equalsIgnoreCase("OF")
-            || tokens.get(idx).text().equalsIgnoreCase("IN"))) {
-      TextToken ofTok = tokens.get(idx);
-      idx = skipTriviaTokens(tokens, idx + 1);
-      if (idx >= tokens.size() || tokens.get(idx).kind() == TextTokenKind.PERIOD) {
-        SourcePosition pos = src.positionAt(ofTok.start()).withIncludedFrom(includedFrom);
-        diagnostics.error(pos, "Expected library name after " + ofTok.text());
+    if (idx < pieces.size()
+        && pieces.get(idx).kind() == TextTokenKind.WORD
+        && (pieces.get(idx).text().equalsIgnoreCase("OF")
+            || pieces.get(idx).text().equalsIgnoreCase("IN"))) {
+      ExpandedPiece ofPiece = pieces.get(idx);
+      idx = skipTriviaPieces(pieces, idx + 1);
+      if (idx >= pieces.size() || pieces.get(idx).kind() == TextTokenKind.PERIOD) {
+        diagnostics.error(ofPiece.startPosition(), "Expected library name after " + ofPiece.text());
         return new CopyParseResult(
-            false, null, null, List.of(), recoverAfterPeriodTokens(tokens, idx));
+            false, null, null, List.of(), recoverAfterPeriodPieces(pieces, idx));
       }
-      TextToken libTok = tokens.get(idx);
-      libraryName = extractNameOrLiteral(libTok);
+      ExpandedPiece libPiece = pieces.get(idx);
+      libraryName = extractNameOrLiteral(libPiece);
       if (libraryName == null || libraryName.isBlank()) {
-        SourcePosition pos = src.positionAt(libTok.start()).withIncludedFrom(includedFrom);
-        diagnostics.error(pos, "Expected library name or string literal after " + ofTok.text());
+        diagnostics.error(
+            libPiece.startPosition(),
+            "Expected library name or string literal after " + ofPiece.text());
         return new CopyParseResult(
-            false, null, null, List.of(), recoverAfterPeriodTokens(tokens, idx));
+            false, null, null, List.of(), recoverAfterPeriodPieces(pieces, idx));
       }
-      idx = skipTriviaTokens(tokens, idx + 1);
+      idx = skipTriviaPieces(pieces, idx + 1);
     }
 
-    if (idx < tokens.size()
-        && tokens.get(idx).kind() == TextTokenKind.WORD
-        && tokens.get(idx).text().equalsIgnoreCase("SUPPRESS")) {
-      idx = skipTriviaTokens(tokens, idx + 1);
+    if (idx < pieces.size()
+        && pieces.get(idx).kind() == TextTokenKind.WORD
+        && pieces.get(idx).text().equalsIgnoreCase("SUPPRESS")) {
+      idx = skipTriviaPieces(pieces, idx + 1);
     }
 
     List<ReplaceRule> rules = new ArrayList<>();
-    if (idx < tokens.size()
-        && tokens.get(idx).kind() == TextTokenKind.WORD
-        && tokens.get(idx).text().equalsIgnoreCase("REPLACING")) {
-      TextToken repTok = tokens.get(idx);
-      idx = skipTriviaTokens(tokens, idx + 1);
-      if (idx >= tokens.size() || tokens.get(idx).kind() == TextTokenKind.PERIOD) {
-        SourcePosition pos = src.positionAt(repTok.start()).withIncludedFrom(includedFrom);
-        diagnostics.error(pos, "Expected replacement clause after REPLACING");
+    if (idx < pieces.size()
+        && pieces.get(idx).kind() == TextTokenKind.WORD
+        && pieces.get(idx).text().equalsIgnoreCase("REPLACING")) {
+      ExpandedPiece repPiece = pieces.get(idx);
+      idx = skipTriviaPieces(pieces, idx + 1);
+      if (idx >= pieces.size() || pieces.get(idx).kind() == TextTokenKind.PERIOD) {
+        diagnostics.error(repPiece.startPosition(), "Expected replacement clause after REPLACING");
         return new CopyParseResult(
-            false, null, null, List.of(), recoverAfterPeriodTokens(tokens, idx));
+            false, null, null, List.of(), recoverAfterPeriodPieces(pieces, idx));
       }
-      while (idx < tokens.size() && tokens.get(idx).kind() != TextTokenKind.PERIOD) {
-        RuleParseResult<TextToken> rr =
-            parseReplaceRuleFromTokens(tokens, idx, src, includedFrom, diagnostics);
+      while (idx < pieces.size() && pieces.get(idx).kind() != TextTokenKind.PERIOD) {
+        RuleParseResult rr = parseReplaceRule(pieces, idx, true, eofPos, diagnostics);
         if (!rr.valid()) {
           return new CopyParseResult(
-              false, null, null, List.of(), recoverAfterPeriodTokens(tokens, rr.nextIndex()));
+              false, null, null, List.of(), recoverAfterPeriodPieces(pieces, rr.nextIndex()));
         }
         rules.add(rr.rule());
-        idx = skipTriviaTokens(tokens, rr.nextIndex());
+        idx = skipTriviaPieces(pieces, rr.nextIndex());
       }
     }
 
-    if (idx >= tokens.size() || tokens.get(idx).kind() != TextTokenKind.PERIOD) {
-      SourcePosition pos =
-          idx < tokens.size()
-              ? src.positionAt(tokens.get(idx).start()).withIncludedFrom(includedFrom)
-              : copyPos;
+    if (idx >= pieces.size() || pieces.get(idx).kind() != TextTokenKind.PERIOD) {
+      SourcePosition pos = idx < pieces.size() ? pieces.get(idx).startPosition() : copyPos;
       diagnostics.error(pos, "Expected '.' to terminate COPY statement");
       return new CopyParseResult(
-          false, null, null, List.of(), recoverAfterPeriodTokens(tokens, idx));
+          false, null, null, List.of(), recoverAfterPeriodPieces(pieces, idx));
     }
 
     return new CopyParseResult(true, copybookName, libraryName, rules, idx + 1);
   }
 
-  private record RuleParseResult<T>(boolean valid, ReplaceRule rule, int nextIndex) {}
+  private record RuleParseResult(boolean valid, ReplaceRule rule, int nextIndex) {}
 
-  private static RuleParseResult<TextToken> parseReplaceRuleFromTokens(
-      List<TextToken> tokens,
-      int startIdx,
-      PreprocessedSource src,
-      SourcePosition includedFrom,
-      DiagnosticBag diagnostics) {
-    int idx = skipTriviaTokens(tokens, startIdx);
-    MatchMode mode = MatchMode.EXACT;
-    if (idx < tokens.size() && tokens.get(idx).kind() == TextTokenKind.WORD) {
-      if (tokens.get(idx).text().equalsIgnoreCase("LEADING")) {
-        mode = MatchMode.LEADING;
-        idx = skipTriviaTokens(tokens, idx + 1);
-      } else if (tokens.get(idx).text().equalsIgnoreCase("TRAILING")) {
-        mode = MatchMode.TRAILING;
-        idx = skipTriviaTokens(tokens, idx + 1);
-      }
+  private static boolean isDirectlyAdjacent(ExpandedPiece left, ExpandedPiece right) {
+    if (left instanceof SlicePiece ls && right instanceof SlicePiece rs) {
+      return ls.source() == rs.source()
+          && Objects.equals(ls.includedFrom(), rs.includedFrom())
+          && rs.startOffset() == ls.endOffset();
     }
-
-    if (idx >= tokens.size() || tokens.get(idx).kind() == TextTokenKind.PERIOD) {
-      SourcePosition pos =
-          startIdx < tokens.size()
-              ? src.positionAt(tokens.get(startIdx).start()).withIncludedFrom(includedFrom)
-              : src.eofPosition().withIncludedFrom(includedFrom);
-      diagnostics.error(pos, "Expected replacement pattern");
-      return new RuleParseResult<>(false, null, idx);
-    }
-
-    boolean pseudoText = false;
-    String partialWord = null;
-    List<MatchToken> oldTokens;
-    TextToken firstOld = tokens.get(idx);
-    if (isPseudoDelimStartTokens(tokens, idx)) {
-      pseudoText = true;
-      int closeIdx = findClosingPseudoTokens(tokens, idx + 2);
-      if (closeIdx < 0) {
-        diagnostics.error(
-            src.positionAt(firstOld.start()).withIncludedFrom(includedFrom),
-            "Unterminated pseudo-text delimiter '=='");
-        return new RuleParseResult<>(false, null, tokens.size());
-      }
-      oldTokens = extractMatchTokensFromTokens(tokens, idx + 2, closeIdx);
-      if (oldTokens.isEmpty()) {
-        diagnostics.error(
-            src.positionAt(firstOld.start()).withIncludedFrom(includedFrom),
-            "Replacement source pseudo-text must not be empty");
-        return new RuleParseResult<>(false, null, closeIdx + 2);
-      }
-      partialWord =
-          extractContiguousPseudoWord(
-              oldTokens, containsInternalTriviaTokens(tokens, idx + 2, closeIdx));
-      if (mode != MatchMode.EXACT) {
-        if (partialWord == null) {
-          diagnostics.error(
-              src.positionAt(firstOld.start()).withIncludedFrom(includedFrom),
-              mode + " requires a single text-word inside pseudo-text");
-          return new RuleParseResult<>(false, null, closeIdx + 2);
-        }
-        oldTokens = List.of(new MatchToken(TextTokenKind.WORD, partialWord));
-      }
-      idx = skipTriviaTokens(tokens, closeIdx + 2);
-    } else if (mode != MatchMode.EXACT) {
-      diagnostics.error(
-          src.positionAt(firstOld.start()).withIncludedFrom(includedFrom),
-          mode + " requires a '==pseudo-text==' operand");
-      return new RuleParseResult<>(false, null, idx);
-    } else if (firstOld.kind() == TextTokenKind.STRING_LITERAL) {
-      oldTokens = List.of(new MatchToken(TextTokenKind.STRING_LITERAL, firstOld.text()));
-      idx = skipTriviaTokens(tokens, idx + 1);
-    } else if (firstOld.kind() == TextTokenKind.WORD) {
-      OperandScanResult<MatchToken> op = scanNonPseudoIdentifierTokens(tokens, idx);
-      oldTokens = op.items();
-      idx = skipTriviaTokens(tokens, op.nextIndex());
-    } else if (isAdjacentSignedNumber(tokens, idx)) {
-      oldTokens =
-          List.of(
-              new MatchToken(TextTokenKind.PUNCT, firstOld.text(), false),
-              new MatchToken(TextTokenKind.WORD, tokens.get(idx + 1).text(), true));
-      idx = skipTriviaTokens(tokens, idx + 2);
-    } else {
-      diagnostics.error(
-          src.positionAt(firstOld.start()).withIncludedFrom(includedFrom),
-          "Unexpected token '" + firstOld.text() + "' in REPLACING operand");
-      return new RuleParseResult<>(false, null, idx);
-    }
-
-    if (idx >= tokens.size()
-        || tokens.get(idx).kind() != TextTokenKind.WORD
-        || !tokens.get(idx).text().equalsIgnoreCase("BY")) {
-      SourcePosition pos =
-          idx < tokens.size()
-              ? src.positionAt(tokens.get(idx).start()).withIncludedFrom(includedFrom)
-              : src.positionAt(firstOld.start()).withIncludedFrom(includedFrom);
-      diagnostics.error(pos, "Expected 'BY' in replacement clause");
-      return new RuleParseResult<>(false, null, idx);
-    }
-    TextToken byTok = tokens.get(idx);
-    idx = skipTriviaTokens(tokens, idx + 1);
-
-    if (idx >= tokens.size() || tokens.get(idx).kind() == TextTokenKind.PERIOD) {
-      diagnostics.error(
-          src.positionAt(byTok.start()).withIncludedFrom(includedFrom),
-          "Expected replacement value after 'BY'");
-      return new RuleParseResult<>(false, null, idx);
-    }
-
-    String newRawText;
-    TextToken firstNew = tokens.get(idx);
-    if (isPseudoDelimStartTokens(tokens, idx)) {
-      int closeIdx = findClosingPseudoTokens(tokens, idx + 2);
-      if (closeIdx < 0) {
-        diagnostics.error(
-            src.positionAt(firstNew.start()).withIncludedFrom(includedFrom),
-            "Unterminated pseudo-text delimiter '=='");
-        return new RuleParseResult<>(false, null, tokens.size());
-      }
-      List<MatchToken> newMatchTokens = extractMatchTokensFromTokens(tokens, idx + 2, closeIdx);
-      String newSingleWord =
-          extractContiguousPseudoWord(
-              newMatchTokens, containsInternalTriviaTokens(tokens, idx + 2, closeIdx));
-      if (mode != MatchMode.EXACT && !newMatchTokens.isEmpty() && newSingleWord == null) {
-        diagnostics.error(
-            src.positionAt(firstNew.start()).withIncludedFrom(includedFrom),
-            mode + " replacement must be empty or a single text-word inside pseudo-text");
-        return new RuleParseResult<>(false, null, closeIdx + 2);
-      }
-      newRawText =
-          mode == MatchMode.EXACT
-              ? joinPseudoTokens(tokens, idx + 2, closeIdx)
-              : (newSingleWord != null ? newSingleWord : "");
-      idx = closeIdx + 2;
-    } else if (mode != MatchMode.EXACT) {
-      diagnostics.error(
-          src.positionAt(firstNew.start()).withIncludedFrom(includedFrom),
-          mode + " replacement requires a '==pseudo-text==' operand");
-      return new RuleParseResult<>(false, null, idx);
-    } else if (firstNew.kind() == TextTokenKind.STRING_LITERAL) {
-      newRawText = firstNew.text();
-      idx = idx + 1;
-    } else if (firstNew.kind() == TextTokenKind.WORD) {
-      OperandScanResult<MatchToken> op = scanNonPseudoIdentifierTokens(tokens, idx);
-      newRawText = joinRawTokens(tokens, idx, op.nextIndex());
-      idx = op.nextIndex();
-    } else if (isAdjacentSignedNumber(tokens, idx)) {
-      newRawText = firstNew.text() + tokens.get(idx + 1).text();
-      idx = idx + 2;
-    } else {
-      diagnostics.error(
-          src.positionAt(firstNew.start()).withIncludedFrom(includedFrom),
-          "Unexpected token '" + firstNew.text() + "' after 'BY'");
-      return new RuleParseResult<>(false, null, idx);
-    }
-
-    return new RuleParseResult<>(
-        true, new ReplaceRule(mode, pseudoText, oldTokens, newRawText, partialWord), idx);
+    return !left.isTrivia() && !right.isTrivia();
   }
 
-  private static boolean containsInternalTriviaTokens(
-      List<TextToken> tokens, int start, int endExclusive) {
-    int first = skipTriviaTokens(tokens, start);
-    if (first >= endExclusive) {
+  private static boolean isAdjacentSignedNumber(List<ExpandedPiece> pieces, int idx) {
+    if (idx + 1 >= pieces.size()) {
       return false;
     }
-    int last = endExclusive - 1;
-    while (last > first && tokens.get(last).isTrivia()) {
-      last--;
-    }
-    for (int i = first + 1; i < last; i++) {
-      if (tokens.get(i).isTrivia()) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static boolean isAdjacentSignedNumber(List<TextToken> tokens, int idx) {
-    if (idx + 1 >= tokens.size()) {
-      return false;
-    }
-    TextToken signTok = tokens.get(idx);
-    TextToken nextTok = tokens.get(idx + 1);
-    return signTok.kind() == TextTokenKind.PUNCT
-        && (signTok.text().equals("-") || signTok.text().equals("+"))
-        && nextTok.kind() == TextTokenKind.WORD
-        && nextTok.start() == signTok.end()
-        && isUnsignedNumericWord(nextTok.text());
+    ExpandedPiece signPiece = pieces.get(idx);
+    ExpandedPiece nextPiece = pieces.get(idx + 1);
+    return signPiece.kind() == TextTokenKind.PUNCT
+        && (signPiece.text().equals("-") || signPiece.text().equals("+"))
+        && nextPiece.kind() == TextTokenKind.WORD
+        && isDirectlyAdjacent(signPiece, nextPiece)
+        && isUnsignedNumericWord(nextPiece.text());
   }
 
   private static boolean isUnsignedNumericWord(String text) {
@@ -1074,37 +891,37 @@ public final class CopybookExpander {
 
   private record OperandScanResult<T>(List<T> items, int nextIndex) {}
 
-  private static OperandScanResult<MatchToken> scanNonPseudoIdentifierTokens(
-      List<TextToken> tokens, int startIdx) {
+  private static OperandScanResult<MatchToken> scanNonPseudoIdentifierPieces(
+      List<ExpandedPiece> pieces, int startIdx) {
     List<MatchToken> result = new ArrayList<>();
-    TextToken base = tokens.get(startIdx);
+    ExpandedPiece base = pieces.get(startIdx);
     result.add(new MatchToken(base.kind(), base.text()));
     int idx = startIdx + 1;
     while (true) {
-      int next = skipTriviaTokens(tokens, idx);
-      if (next < tokens.size()
-          && tokens.get(next).kind() == TextTokenKind.WORD
-          && (tokens.get(next).text().equalsIgnoreCase("OF")
-              || tokens.get(next).text().equalsIgnoreCase("IN"))) {
-        int qualIdx = skipTriviaTokens(tokens, next + 1);
-        if (qualIdx < tokens.size() && tokens.get(qualIdx).kind() == TextTokenKind.WORD) {
-          result.add(new MatchToken(TextTokenKind.WORD, tokens.get(next).text()));
-          result.add(new MatchToken(TextTokenKind.WORD, tokens.get(qualIdx).text()));
+      int next = skipTriviaPieces(pieces, idx);
+      if (next < pieces.size()
+          && pieces.get(next).kind() == TextTokenKind.WORD
+          && (pieces.get(next).text().equalsIgnoreCase("OF")
+              || pieces.get(next).text().equalsIgnoreCase("IN"))) {
+        int qualIdx = skipTriviaPieces(pieces, next + 1);
+        if (qualIdx < pieces.size() && pieces.get(qualIdx).kind() == TextTokenKind.WORD) {
+          result.add(new MatchToken(TextTokenKind.WORD, pieces.get(next).text()));
+          result.add(new MatchToken(TextTokenKind.WORD, pieces.get(qualIdx).text()));
           idx = qualIdx + 1;
           continue;
         }
       }
-      if (next < tokens.size()
-          && tokens.get(next).kind() == TextTokenKind.PUNCT
-          && tokens.get(next).text().equals("(")) {
+      if (next < pieces.size()
+          && pieces.get(next).kind() == TextTokenKind.PUNCT
+          && pieces.get(next).text().equals("(")) {
         int depth = 1;
         result.add(new MatchToken(TextTokenKind.PUNCT, "("));
         int p = next + 1;
         boolean prevCanLeadSign = false;
         boolean prevWasValueEnding = false;
         boolean sawTriviaSincePrev = false;
-        while (p < tokens.size() && depth > 0) {
-          TextToken t = tokens.get(p);
+        while (p < pieces.size() && depth > 0) {
+          ExpandedPiece t = pieces.get(p);
           if (t.kind() == TextTokenKind.PERIOD) {
             break;
           }
@@ -1140,118 +957,12 @@ public final class CopybookExpander {
     return kind == TextTokenKind.PUNCT && text.equals("=");
   }
 
-  private static boolean isPseudoDelimStartTokens(List<TextToken> tokens, int idx) {
-    return idx + 1 < tokens.size()
-        && isSingleEq(tokens.get(idx).kind(), tokens.get(idx).text())
-        && isSingleEq(tokens.get(idx + 1).kind(), tokens.get(idx + 1).text());
-  }
-
-  private static int countAdjacentEqualsTokens(List<TextToken> tokens, int idx) {
-    int count = 0;
-    while (idx + count < tokens.size()
-        && isSingleEq(tokens.get(idx + count).kind(), tokens.get(idx + count).text())) {
-      count++;
+  private static String extractNameOrLiteral(ExpandedPiece piece) {
+    if (piece.kind() == TextTokenKind.WORD) {
+      return piece.text();
     }
-    return count;
-  }
-
-  private static int findClosingPseudoTokens(List<TextToken> tokens, int contentStart) {
-    int k = contentStart;
-    while (k < tokens.size()) {
-      TextToken tok = tokens.get(k);
-      if (tok.kind() == TextTokenKind.PUNCT && (tok.text().equals("<") || tok.text().equals(">"))) {
-        int eqCount = countAdjacentEqualsTokens(tokens, k + 1);
-        if (eqCount >= 2) {
-          return (eqCount % 2 == 0) ? (k + 1) : (k + 2);
-        }
-        k++;
-        continue;
-      }
-      if (isSingleEq(tok.kind(), tok.text())) {
-        int eqCount = countAdjacentEqualsTokens(tokens, k);
-        if (eqCount >= 2) {
-          return (eqCount % 2 == 0) ? k : (k + 1);
-        }
-        k++;
-        continue;
-      }
-      k++;
-    }
-    return -1;
-  }
-
-  private static List<MatchToken> extractMatchTokensFromTokens(
-      List<TextToken> tokens, int start, int endExclusive) {
-    List<MatchToken> result = new ArrayList<>();
-    boolean prevCanLeadSign = false;
-    boolean prevWasValueEnding = false;
-    boolean sawTriviaSincePrev = true;
-    for (int i = start; i < endExclusive; i++) {
-      TextToken t = tokens.get(i);
-      if (t.isTrivia()) {
-        sawTriviaSincePrev = true;
-        continue;
-      }
-      TextTokenKind kind = t.kind();
-      String text = t.text();
-      // Merge adjacent '<'/'=' or '>'/'=' kept split during scan for multi-'=' pseudo-text parsing.
-      if (kind == TextTokenKind.PUNCT
-          && (text.equals("<") || text.equals(">"))
-          && i + 1 < endExclusive
-          && isSingleEq(tokens.get(i + 1).kind(), tokens.get(i + 1).text())) {
-        text = text + "=";
-        i++;
-      }
-      boolean requireAdjacent =
-          !sawTriviaSincePrev && prevCanLeadSign && kind == TextTokenKind.WORD;
-      result.add(new MatchToken(kind, text, requireAdjacent));
-      boolean canLeadSign = isSignPunct(kind, text) && (sawTriviaSincePrev || !prevWasValueEnding);
-      prevCanLeadSign = canLeadSign;
-      prevWasValueEnding = isValueEndingToken(kind, text);
-      sawTriviaSincePrev = false;
-    }
-    return result;
-  }
-
-  private static String joinPseudoTokens(List<TextToken> tokens, int start, int endExclusive) {
-    StringBuilder sb = new StringBuilder();
-    for (int i = start; i < endExclusive; i++) {
-      sb.append(tokens.get(i).text());
-    }
-    return sb.toString().trim();
-  }
-
-  private static String joinRawTokens(List<TextToken> tokens, int start, int endExclusive) {
-    StringBuilder sb = new StringBuilder();
-    for (int i = start; i < endExclusive; i++) {
-      sb.append(tokens.get(i).text());
-    }
-    return sb.toString().trim();
-  }
-
-  private static int skipTriviaTokens(List<TextToken> tokens, int idx) {
-    while (idx < tokens.size() && tokens.get(idx).isTrivia()) {
-      idx++;
-    }
-    return idx;
-  }
-
-  private static int recoverAfterPeriodTokens(List<TextToken> tokens, int idx) {
-    while (idx < tokens.size()) {
-      if (tokens.get(idx).kind() == TextTokenKind.PERIOD) {
-        return idx + 1;
-      }
-      idx++;
-    }
-    return idx;
-  }
-
-  private static String extractNameOrLiteral(TextToken tok) {
-    if (tok.kind() == TextTokenKind.WORD) {
-      return tok.text();
-    }
-    if (tok.kind() == TextTokenKind.STRING_LITERAL) {
-      return unquoteLiteral(tok.text());
+    if (piece.kind() == TextTokenKind.STRING_LITERAL) {
+      return unquoteLiteral(piece.text());
     }
     return null;
   }
@@ -1274,85 +985,31 @@ public final class CopybookExpander {
   // -------------------------------------------------------------------------
 
   private static List<ExpandedPiece> applyStandaloneReplace(
-      List<ExpandedPiece> pieces, DiagnosticBag diagnostics) {
+      List<ExpandedPiece> pieces, SourcePosition eofPos, DiagnosticBag diagnostics) {
     Deque<List<ReplaceRule>> replaceStack = new ArrayDeque<>();
-    List<ExpandedPiece> out = new ArrayList<>(pieces.size());
-    boolean checkGlue = false;
-    boolean spaceAfterBinarySign = false;
+    ReplacementStreamState state = new ReplacementStreamState(pieces.size());
     int i = 0;
     while (i < pieces.size()) {
       ExpandedPiece piece = pieces.get(i);
       if (piece.kind() == TextTokenKind.WORD && piece.text().equalsIgnoreCase("REPLACE")) {
-        i = parseAndApplyReplaceDirective(pieces, i, replaceStack, diagnostics);
-        checkGlue = true;
-        spaceAfterBinarySign = false;
+        i = parseAndApplyReplaceDirective(pieces, i, replaceStack, eofPos, diagnostics);
+        state.markDirectiveStripped();
         continue;
       }
-
       if (piece.isTrivia()) {
-        if (checkGlue
-            && piece.kind() == TextTokenKind.SEPARATOR
-            && !out.isEmpty()
-            && out.get(out.size() - 1).kind() == TextTokenKind.SEPARATOR) {
-          out.add(glueSpacePiece(piece));
-        }
-        out.add(piece);
-        checkGlue = false;
-        spaceAfterBinarySign = false;
+        state.appendTrivia(piece);
         i++;
         continue;
       }
-
       if (replaceStack.isEmpty()) {
-        if (spaceAfterBinarySign
-            && piece.kind() == TextTokenKind.WORD
-            && !piece.text().isEmpty()
-            && Character.isDigit(piece.text().charAt(0))) {
-          out.add(glueSpacePiece(piece));
-        } else if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
-          out.add(glueSpacePiece(piece));
-        }
-        out.add(piece);
-        checkGlue = false;
-        spaceAfterBinarySign = false;
+        state.appendPassthrough(piece);
         i++;
         continue;
       }
-
       List<ReplaceRule> activeRules = flattenReplaceStack(replaceStack);
-      MatchOutcome outcome = tryMatchRules(pieces, i, activeRules);
-      if (outcome != null) {
-        int beforeSize = out.size();
-        emitReplacement(outcome, piece, out);
-        boolean insertedLeftSpace = false;
-        if (out.size() > beforeSize
-            && beforeSize > 0
-            && wouldGlueTokens(out.get(beforeSize - 1), out.get(beforeSize))) {
-          out.add(beforeSize, glueSpacePiece(out.get(beforeSize)));
-          insertedLeftSpace = true;
-        }
-        checkGlue = true;
-        spaceAfterBinarySign =
-            insertedLeftSpace
-                && out.size() > beforeSize
-                && isSignPunct(out.get(out.size() - 1).kind(), out.get(out.size() - 1).text());
-        i = outcome.nextIndex();
-      } else {
-        if (spaceAfterBinarySign
-            && piece.kind() == TextTokenKind.WORD
-            && !piece.text().isEmpty()
-            && Character.isDigit(piece.text().charAt(0))) {
-          out.add(glueSpacePiece(piece));
-        } else if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
-          out.add(glueSpacePiece(piece));
-        }
-        out.add(piece);
-        checkGlue = false;
-        spaceAfterBinarySign = false;
-        i++;
-      }
+      i = state.applyNext(pieces, i, activeRules);
     }
-    return out;
+    return state.out;
   }
 
   private static List<ReplaceRule> flattenReplaceStack(Deque<List<ReplaceRule>> stack) {
@@ -1370,6 +1027,7 @@ public final class CopybookExpander {
       List<ExpandedPiece> pieces,
       int replaceIdx,
       Deque<List<ReplaceRule>> replaceStack,
+      SourcePosition eofPos,
       DiagnosticBag diagnostics) {
     SourcePosition repPos = pieces.get(replaceIdx).startPosition();
     int idx = skipTriviaPieces(pieces, replaceIdx + 1);
@@ -1427,7 +1085,7 @@ public final class CopybookExpander {
 
     List<ReplaceRule> rules = new ArrayList<>();
     while (idx < pieces.size() && pieces.get(idx).kind() != TextTokenKind.PERIOD) {
-      RuleParseResult<ExpandedPiece> rr = parseReplaceRuleFromPieces(pieces, idx, diagnostics);
+      RuleParseResult rr = parseReplaceRule(pieces, idx, false, eofPos, diagnostics);
       if (!rr.valid()) {
         return recoverAfterPeriodPieces(pieces, rr.nextIndex());
       }
@@ -1448,8 +1106,12 @@ public final class CopybookExpander {
     return idx + 1;
   }
 
-  private static RuleParseResult<ExpandedPiece> parseReplaceRuleFromPieces(
-      List<ExpandedPiece> pieces, int startIdx, DiagnosticBag diagnostics) {
+  private static RuleParseResult parseReplaceRule(
+      List<ExpandedPiece> pieces,
+      int startIdx,
+      boolean allowNonPseudo,
+      SourcePosition eofPos,
+      DiagnosticBag diagnostics) {
     int idx = skipTriviaPieces(pieces, startIdx);
     MatchMode mode = MatchMode.EXACT;
     if (idx < pieces.size() && pieces.get(idx).kind() == TextTokenKind.WORD) {
@@ -1466,81 +1128,148 @@ public final class CopybookExpander {
       SourcePosition pos =
           startIdx < pieces.size()
               ? pieces.get(startIdx).startPosition()
-              : pieces.get(pieces.size() - 1).startPosition();
-      diagnostics.error(pos, "Expected replacement pattern in REPLACE statement");
-      return new RuleParseResult<>(false, null, idx);
+              : (!pieces.isEmpty() ? pieces.get(pieces.size() - 1).startPosition() : eofPos);
+      diagnostics.error(
+          pos,
+          allowNonPseudo
+              ? "Expected replacement pattern"
+              : "Expected replacement pattern in REPLACE statement");
+      return new RuleParseResult(false, null, idx);
     }
 
+    boolean pseudoText = false;
+    String partialWord = null;
+    List<MatchToken> oldTokens;
     ExpandedPiece firstOld = pieces.get(idx);
-    if (!isPseudoDelimStartPieces(pieces, idx)) {
+    if (isPseudoDelimStartPieces(pieces, idx)) {
+      pseudoText = true;
+      int closeOld = findClosingPseudoPieces(pieces, idx + 2);
+      if (closeOld < 0) {
+        diagnostics.error(firstOld.startPosition(), "Unterminated pseudo-text delimiter '=='");
+        return new RuleParseResult(false, null, pieces.size());
+      }
+      oldTokens = extractMatchTokensFromPieces(pieces, idx + 2, closeOld);
+      if (oldTokens.isEmpty()) {
+        diagnostics.error(
+            firstOld.startPosition(),
+            allowNonPseudo
+                ? "Replacement source pseudo-text must not be empty"
+                : "REPLACE source pseudo-text must not be empty");
+        return new RuleParseResult(false, null, closeOld + 2);
+      }
+      partialWord =
+          extractContiguousPseudoWord(
+              oldTokens, containsInternalTriviaPieces(pieces, idx + 2, closeOld));
+      if (mode != MatchMode.EXACT) {
+        if (partialWord == null) {
+          diagnostics.error(
+              firstOld.startPosition(), mode + " requires a single text-word inside pseudo-text");
+          return new RuleParseResult(false, null, closeOld + 2);
+        }
+        oldTokens = List.of(new MatchToken(TextTokenKind.WORD, partialWord));
+      }
+      idx = skipTriviaPieces(pieces, closeOld + 2);
+    } else if (!allowNonPseudo) {
       diagnostics.error(
           firstOld.startPosition(), "REPLACE statement requires '==pseudo-text==' operands");
-      return new RuleParseResult<>(false, null, idx);
+      return new RuleParseResult(false, null, idx);
+    } else if (mode != MatchMode.EXACT) {
+      diagnostics.error(firstOld.startPosition(), mode + " requires a '==pseudo-text==' operand");
+      return new RuleParseResult(false, null, idx);
+    } else if (firstOld.kind() == TextTokenKind.STRING_LITERAL) {
+      oldTokens = List.of(new MatchToken(TextTokenKind.STRING_LITERAL, firstOld.text()));
+      idx = skipTriviaPieces(pieces, idx + 1);
+    } else if (firstOld.kind() == TextTokenKind.WORD) {
+      OperandScanResult<MatchToken> op = scanNonPseudoIdentifierPieces(pieces, idx);
+      oldTokens = op.items();
+      idx = skipTriviaPieces(pieces, op.nextIndex());
+    } else if (isAdjacentSignedNumber(pieces, idx)) {
+      oldTokens =
+          List.of(
+              new MatchToken(TextTokenKind.PUNCT, firstOld.text(), false),
+              new MatchToken(TextTokenKind.WORD, pieces.get(idx + 1).text(), true));
+      idx = skipTriviaPieces(pieces, idx + 2);
+    } else {
+      diagnostics.error(
+          firstOld.startPosition(),
+          "Unexpected token '" + firstOld.text() + "' in REPLACING operand");
+      return new RuleParseResult(false, null, idx);
     }
 
-    int closeOld = findClosingPseudoPieces(pieces, idx + 2);
-    if (closeOld < 0) {
-      diagnostics.error(firstOld.startPosition(), "Unterminated pseudo-text delimiter '=='");
-      return new RuleParseResult<>(false, null, pieces.size());
-    }
-    List<MatchToken> oldTokens = extractMatchTokensFromPieces(pieces, idx + 2, closeOld);
-    if (oldTokens.isEmpty()) {
-      diagnostics.error(firstOld.startPosition(), "REPLACE source pseudo-text must not be empty");
-      return new RuleParseResult<>(false, null, closeOld + 2);
-    }
-    String oldSingleWord =
-        extractContiguousPseudoWord(
-            oldTokens, containsInternalTriviaPieces(pieces, idx + 2, closeOld));
-    if (mode != MatchMode.EXACT) {
-      if (oldSingleWord == null) {
-        diagnostics.error(
-            firstOld.startPosition(), mode + " requires a single text-word inside pseudo-text");
-        return new RuleParseResult<>(false, null, closeOld + 2);
-      }
-      oldTokens = List.of(new MatchToken(TextTokenKind.WORD, oldSingleWord));
-    }
-
-    idx = skipTriviaPieces(pieces, closeOld + 2);
     if (idx >= pieces.size()
         || pieces.get(idx).kind() != TextTokenKind.WORD
         || !pieces.get(idx).text().equalsIgnoreCase("BY")) {
       SourcePosition pos =
           idx < pieces.size() ? pieces.get(idx).startPosition() : firstOld.startPosition();
-      diagnostics.error(pos, "Expected 'BY' in REPLACE statement");
-      return new RuleParseResult<>(false, null, idx);
+      diagnostics.error(
+          pos,
+          allowNonPseudo
+              ? "Expected 'BY' in replacement clause"
+              : "Expected 'BY' in REPLACE statement");
+      return new RuleParseResult(false, null, idx);
     }
     ExpandedPiece byPiece = pieces.get(idx);
     idx = skipTriviaPieces(pieces, idx + 1);
 
-    if (idx >= pieces.size() || !isPseudoDelimStartPieces(pieces, idx)) {
-      SourcePosition pos =
-          idx < pieces.size() ? pieces.get(idx).startPosition() : byPiece.startPosition();
-      diagnostics.error(pos, "Expected '==pseudo-text==' after 'BY' in REPLACE statement");
-      return new RuleParseResult<>(false, null, idx);
+    if (idx >= pieces.size()
+        || (allowNonPseudo && pieces.get(idx).kind() == TextTokenKind.PERIOD)) {
+      diagnostics.error(
+          byPiece.startPosition(),
+          allowNonPseudo
+              ? "Expected replacement value after 'BY'"
+              : "Expected '==pseudo-text==' after 'BY' in REPLACE statement");
+      return new RuleParseResult(false, null, idx);
     }
 
+    String newRawText;
     ExpandedPiece firstNew = pieces.get(idx);
-    int closeNew = findClosingPseudoPieces(pieces, idx + 2);
-    if (closeNew < 0) {
-      diagnostics.error(firstNew.startPosition(), "Unterminated pseudo-text delimiter '=='");
-      return new RuleParseResult<>(false, null, pieces.size());
-    }
-    List<MatchToken> newTokens = extractMatchTokensFromPieces(pieces, idx + 2, closeNew);
-    String newSingleWord =
-        extractContiguousPseudoWord(
-            newTokens, containsInternalTriviaPieces(pieces, idx + 2, closeNew));
-    if (mode != MatchMode.EXACT && !newTokens.isEmpty() && newSingleWord == null) {
+    if (isPseudoDelimStartPieces(pieces, idx)) {
+      int closeNew = findClosingPseudoPieces(pieces, idx + 2);
+      if (closeNew < 0) {
+        diagnostics.error(firstNew.startPosition(), "Unterminated pseudo-text delimiter '=='");
+        return new RuleParseResult(false, null, pieces.size());
+      }
+      List<MatchToken> newTokens = extractMatchTokensFromPieces(pieces, idx + 2, closeNew);
+      String newSingleWord =
+          extractContiguousPseudoWord(
+              newTokens, containsInternalTriviaPieces(pieces, idx + 2, closeNew));
+      if (mode != MatchMode.EXACT && !newTokens.isEmpty() && newSingleWord == null) {
+        diagnostics.error(
+            firstNew.startPosition(),
+            mode + " replacement must be empty or a single text-word inside pseudo-text");
+        return new RuleParseResult(false, null, closeNew + 2);
+      }
+      newRawText =
+          mode == MatchMode.EXACT
+              ? joinPseudoPieces(pieces, idx + 2, closeNew)
+              : (newSingleWord != null ? newSingleWord : "");
+      idx = closeNew + 2;
+    } else if (!allowNonPseudo) {
       diagnostics.error(
-          firstNew.startPosition(),
-          mode + " replacement must be empty or a single text-word inside pseudo-text");
-      return new RuleParseResult<>(false, null, closeNew + 2);
+          firstNew.startPosition(), "Expected '==pseudo-text==' after 'BY' in REPLACE statement");
+      return new RuleParseResult(false, null, idx);
+    } else if (mode != MatchMode.EXACT) {
+      diagnostics.error(
+          firstNew.startPosition(), mode + " replacement requires a '==pseudo-text==' operand");
+      return new RuleParseResult(false, null, idx);
+    } else if (firstNew.kind() == TextTokenKind.STRING_LITERAL) {
+      newRawText = firstNew.text();
+      idx = idx + 1;
+    } else if (firstNew.kind() == TextTokenKind.WORD) {
+      OperandScanResult<MatchToken> op = scanNonPseudoIdentifierPieces(pieces, idx);
+      newRawText = joinPseudoPieces(pieces, idx, op.nextIndex());
+      idx = op.nextIndex();
+    } else if (isAdjacentSignedNumber(pieces, idx)) {
+      newRawText = firstNew.text() + pieces.get(idx + 1).text();
+      idx = idx + 2;
+    } else {
+      diagnostics.error(
+          firstNew.startPosition(), "Unexpected token '" + firstNew.text() + "' after 'BY'");
+      return new RuleParseResult(false, null, idx);
     }
-    String newRawText =
-        mode == MatchMode.EXACT
-            ? joinPseudoPieces(pieces, idx + 2, closeNew)
-            : (newSingleWord != null ? newSingleWord : "");
-    return new RuleParseResult<>(
-        true, new ReplaceRule(mode, true, oldTokens, newRawText, oldSingleWord), closeNew + 2);
+
+    return new RuleParseResult(
+        true, new ReplaceRule(mode, pseudoText, oldTokens, newRawText, partialWord), idx);
   }
 
   private static String extractContiguousPseudoWord(List<MatchToken> tokens, boolean hasTrivia) {
@@ -1681,74 +1410,108 @@ public final class CopybookExpander {
 
   private record MatchOutcome(String replacementText, int nextIndex) {}
 
-  private static List<ExpandedPiece> applyRules(
-      List<ExpandedPiece> pieces, List<ReplaceRule> rules) {
-    List<ExpandedPiece> out = new ArrayList<>(pieces.size());
+  private static final class ReplacementStreamState {
+    final List<ExpandedPiece> out;
     boolean checkGlue = false;
     boolean spaceAfterBinarySign = false;
+
+    ReplacementStreamState(int initialCapacity) {
+      this.out = new ArrayList<>(initialCapacity);
+    }
+
+    void markDirectiveStripped() {
+      checkGlue = true;
+      spaceAfterBinarySign = false;
+    }
+
+    void appendPreservedDirective(List<ExpandedPiece> pieces, int start, int endExclusive) {
+      if (start < endExclusive
+          && checkGlue
+          && !out.isEmpty()
+          && wouldGlueTokens(out.get(out.size() - 1), pieces.get(start))) {
+        out.add(glueSpacePiece(pieces.get(start)));
+      }
+      for (int k = start; k < endExclusive; k++) {
+        out.add(pieces.get(k));
+      }
+      checkGlue = false;
+      spaceAfterBinarySign = false;
+    }
+
+    void appendTrivia(ExpandedPiece piece) {
+      if (checkGlue
+          && piece.kind() == TextTokenKind.SEPARATOR
+          && !out.isEmpty()
+          && out.get(out.size() - 1).kind() == TextTokenKind.SEPARATOR) {
+        out.add(glueSpacePiece(piece));
+      }
+      out.add(piece);
+      checkGlue = false;
+      spaceAfterBinarySign = false;
+    }
+
+    void appendPassthrough(ExpandedPiece piece) {
+      if ((spaceAfterBinarySign && isNumericWordPiece(piece))
+          || (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece))) {
+        out.add(glueSpacePiece(piece));
+      }
+      out.add(piece);
+      checkGlue = false;
+      spaceAfterBinarySign = false;
+    }
+
+    int applyNext(List<ExpandedPiece> pieces, int index, List<ReplaceRule> rules) {
+      ExpandedPiece piece = pieces.get(index);
+      MatchOutcome outcome = tryMatchRules(pieces, index, rules);
+      if (outcome == null) {
+        appendPassthrough(piece);
+        return index + 1;
+      }
+      int beforeSize = out.size();
+      emitReplacement(outcome, piece, out);
+      boolean insertedLeftSpace = false;
+      if (out.size() > beforeSize && beforeSize > 0) {
+        ExpandedPiece firstNew = out.get(beforeSize);
+        if ((spaceAfterBinarySign && isNumericWordPiece(firstNew))
+            || wouldGlueTokens(out.get(beforeSize - 1), firstNew)) {
+          out.add(beforeSize, glueSpacePiece(firstNew));
+          insertedLeftSpace = true;
+        }
+      }
+      checkGlue = true;
+      if (out.size() > beforeSize) {
+        ExpandedPiece lastNew = out.get(out.size() - 1);
+        spaceAfterBinarySign = insertedLeftSpace && isSignPunct(lastNew.kind(), lastNew.text());
+      }
+      return outcome.nextIndex();
+    }
+
+    private static boolean isNumericWordPiece(ExpandedPiece piece) {
+      return piece.kind() == TextTokenKind.WORD && isUnsignedNumericWord(piece.text());
+    }
+  }
+
+  private static List<ExpandedPiece> applyRules(
+      List<ExpandedPiece> pieces, List<ReplaceRule> rules) {
+    ReplacementStreamState state = new ReplacementStreamState(pieces.size());
     int i = 0;
     while (i < pieces.size()) {
       ExpandedPiece piece = pieces.get(i);
       // Preserve child REPLACE directive headers untouched under outer COPY ... REPLACING.
       if (piece.kind() == TextTokenKind.WORD && piece.text().equalsIgnoreCase("REPLACE")) {
-        if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
-          out.add(glueSpacePiece(piece));
-        }
         int next = skipReplaceDirectivePieces(pieces, i);
-        for (int k = i; k < next; k++) {
-          out.add(pieces.get(k));
-        }
-        checkGlue = false;
-        spaceAfterBinarySign = false;
+        state.appendPreservedDirective(pieces, i, next);
         i = next;
         continue;
       }
       if (piece.isTrivia()) {
-        if (checkGlue
-            && piece.kind() == TextTokenKind.SEPARATOR
-            && !out.isEmpty()
-            && out.get(out.size() - 1).kind() == TextTokenKind.SEPARATOR) {
-          out.add(glueSpacePiece(piece));
-        }
-        out.add(piece);
-        checkGlue = false;
-        spaceAfterBinarySign = false;
+        state.appendTrivia(piece);
         i++;
         continue;
       }
-      MatchOutcome outcome = tryMatchRules(pieces, i, rules);
-      if (outcome != null) {
-        int beforeSize = out.size();
-        emitReplacement(outcome, piece, out);
-        boolean insertedLeftSpace = false;
-        if (out.size() > beforeSize
-            && beforeSize > 0
-            && wouldGlueTokens(out.get(beforeSize - 1), out.get(beforeSize))) {
-          out.add(beforeSize, glueSpacePiece(out.get(beforeSize)));
-          insertedLeftSpace = true;
-        }
-        checkGlue = true;
-        spaceAfterBinarySign =
-            insertedLeftSpace
-                && out.size() > beforeSize
-                && isSignPunct(out.get(out.size() - 1).kind(), out.get(out.size() - 1).text());
-        i = outcome.nextIndex();
-      } else {
-        if (spaceAfterBinarySign
-            && piece.kind() == TextTokenKind.WORD
-            && !piece.text().isEmpty()
-            && Character.isDigit(piece.text().charAt(0))) {
-          out.add(glueSpacePiece(piece));
-        } else if (checkGlue && !out.isEmpty() && wouldGlueTokens(out.get(out.size() - 1), piece)) {
-          out.add(glueSpacePiece(piece));
-        }
-        out.add(piece);
-        checkGlue = false;
-        spaceAfterBinarySign = false;
-        i++;
-      }
+      i = state.applyNext(pieces, i, rules);
     }
-    return out;
+    return state.out;
   }
 
   private static int skipReplaceDirectivePieces(List<ExpandedPiece> pieces, int replaceIdx) {

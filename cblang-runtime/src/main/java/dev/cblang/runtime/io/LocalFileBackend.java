@@ -52,7 +52,8 @@ public final class LocalFileBackend implements CblFileBackend {
     BufferedReader reader = null;
     BufferedWriter writer = null;
     RandomAccessFile raf = null;
-    boolean startsAtFreshLine = true;
+    LocalLineSequentialHandle.CarriageState initialCarriage =
+        LocalLineSequentialHandle.CarriageState.START_OF_FILE;
     try {
       Path p = Path.of(resolvedTarget);
       boolean existed = Files.exists(p);
@@ -106,7 +107,13 @@ public final class LocalFileBackend implements CblFileBackend {
               try (RandomAccessFile tail = new RandomAccessFile(p.toFile(), "r")) {
                 tail.seek(tail.length() - 1L);
                 int last = tail.read();
-                startsAtFreshLine = (last == '\n' || last == '\f');
+                if (last == '\n' || last == '\f') {
+                  initialCarriage = LocalLineSequentialHandle.CarriageState.AT_NEW_LINE;
+                } else if (last == '\r') {
+                  initialCarriage = LocalLineSequentialHandle.CarriageState.AFTER_CR;
+                } else {
+                  initialCarriage = LocalLineSequentialHandle.CarriageState.AFTER_RECORD;
+                }
               }
             }
             writer =
@@ -136,7 +143,7 @@ public final class LocalFileBackend implements CblFileBackend {
       }
       CblFileHandle handle =
           lineSeq
-              ? new LocalLineSequentialHandle(spec, openMode, reader, writer, startsAtFreshLine)
+              ? new LocalLineSequentialHandle(spec, openMode, reader, writer, initialCarriage)
               : new LocalSequentialHandle(spec, openMode, raf);
       return OpenResult.ok(okStatus, handle);
     } catch (IOException | IllegalArgumentException e) {
@@ -273,9 +280,7 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-          if (!handle.acquireWriterLock()
-              || !handle.createEmptyOnDisk()
-              || !handle.ensureWritableChannel()) {
+          if (!handle.acquireWriterLock() || !handle.initEmptyOnLockedChannel()) {
             handle.closeQuietly();
             return OpenResult.error("30");
           }
@@ -287,9 +292,7 @@ public final class LocalFileBackend implements CblFileBackend {
               return OpenResult.error("35");
             }
             LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-            if (!handle.acquireWriterLock()
-                || !handle.createEmptyOnDisk()
-                || !handle.ensureWritableChannel()) {
+            if (!handle.acquireWriterLock() || !handle.initEmptyOnLockedChannel()) {
               handle.closeQuietly();
               return OpenResult.error("30");
             }
@@ -304,7 +307,7 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           if (Files.size(p) == 0L) {
-            if (!handle.createEmptyOnDisk() || !handle.ensureWritableChannel()) {
+            if (!handle.initEmptyOnLockedChannel()) {
               handle.closeQuietly();
               return OpenResult.error("30");
             }
@@ -315,7 +318,8 @@ public final class LocalFileBackend implements CblFileBackend {
             handle.closeQuietly();
             return OpenResult.error(loadStatus);
           }
-          if (!handle.ensureWritableChannel()) {
+          if (!handle.ensureWritableChannel()
+              || (handle.hasPendingV1Upgrade() && !handle.flushPendingV1UpgradeOnLockedChannel())) {
             handle.closeQuietly();
             return OpenResult.error("30");
           }

@@ -3959,5 +3959,79 @@ class ParserTest {
     DiagnosticBag omitBag = new DiagnosticBag();
     parseFree("p_omit.cbl", omittedSrc, omitBag);
     assertTrue(omitBag.errors().size() >= 2, () -> "Errors: " + omitBag.errors());
+
+    // 4. Contextual OVERFLOW / EXCEPTION / END paragraphs, variables inside handlers, and ref-mod
+    //    subtraction inside FUNCTION arguments.
+    String ctxSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CTX-HANDLERS.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 F1-REC PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 A        PIC X(5) VALUE "HELLO".
+        01 B        PIC X(3) VALUE SPACES.
+        01 OVERFLOW PIC X    VALUE "N".
+        01 WS-STR   PIC X(10) VALUE "HELLO     ".
+        01 WS-LEN   PIC 9(2) VALUE 6.
+        PROCEDURE DIVISION.
+        MAIN-P.
+            STRING A DELIMITED BY SIZE INTO B
+                ON OVERFLOW
+                    MOVE "Y" TO OVERFLOW
+                    DISPLAY OVERFLOW
+                    IF OVERFLOW = "Y"
+                        PERFORM OVERFLOW
+                    END-IF
+            END-STRING.
+            READ F1
+                AT END
+                    PERFORM END
+                    GO TO EXCEPTION
+            END-READ.
+            DISPLAY FUNCTION TRIM(WS-STR(1:WS-LEN -1)).
+            DISPLAY FUNCTION MAX(ALL "9"-5, 1).
+            STOP RUN.
+        OVERFLOW.
+            CONTINUE.
+        EXCEPTION.
+            CONTINUE.
+        END.
+            CONTINUE.
+        """;
+    DiagnosticBag ctxBag = new DiagnosticBag();
+    Program ctxProg = parseFree("p_ctx_handlers.cbl", ctxSrc, ctxBag);
+    assertFalse(ctxBag.hasErrors(), () -> "Errors: " + ctxBag.errors());
+    assertEquals(4, ctxProg.paragraphs().size());
+    assertEquals("OVERFLOW", ctxProg.paragraphs().get(1).name());
+    assertEquals("EXCEPTION", ctxProg.paragraphs().get(2).name());
+    assertEquals("END", ctxProg.paragraphs().get(3).name());
+    DisplayStmt maxDisp =
+        assertInstanceOf(DisplayStmt.class, ctxProg.paragraphs().get(0).statements().get(3));
+    FunctionCall maxCall = assertInstanceOf(FunctionCall.class, maxDisp.operands().get(0));
+    assertEquals(2, maxCall.arguments().size(), "ALL \"9\"-5 must parse as single binary arg");
+
+    // 5. Failed ACCEPT ... FROM ENVIRONMENT operand returns null statement (no partial AST).
+    String badAccSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-ACC.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-VAL PIC X(10).
+        PROCEDURE DIVISION.
+            ACCEPT WS-VAL FROM ENVIRONMENT +.
+            STOP RUN.
+        """;
+    DiagnosticBag badAccBag = new DiagnosticBag();
+    Program badAccProg = parseFree("p_bad_acc.cbl", badAccSrc, badAccBag);
+    assertTrue(badAccBag.hasErrors());
+    assertTrue(badAccProg.statements().stream().noneMatch(s -> s instanceof AcceptStmt));
   }
 }

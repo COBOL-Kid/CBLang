@@ -89,6 +89,7 @@ final class LocalIndexedHandle implements CblFileHandle {
   private int lastReadLength = -1;
   private ByteKey lastWrittenPrimaryKey = null;
   private boolean needsCompaction = false;
+  private boolean pendingV1Upgrade = false;
   private FileChannel channel = null;
   private FileLock fileLock = null;
   private Path lockedWriterKey = null;
@@ -169,19 +170,70 @@ final class LocalIndexedHandle implements CblFileHandle {
     return true;
   }
 
-  boolean createEmptyOnDisk() {
+  boolean initEmptyOnLockedChannel() {
+    if (!ensureWritableChannel()) {
+      return false;
+    }
     try {
-      closeChannel();
-      try (DataOutputStream out =
-          new DataOutputStream(
-              new BufferedOutputStream(
-                  Files.newOutputStream(
-                      path,
-                      StandardOpenOption.CREATE,
-                      StandardOpenOption.TRUNCATE_EXISTING,
-                      StandardOpenOption.WRITE)))) {
+      ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+      try (DataOutputStream out = new DataOutputStream(baos)) {
         writeHeader(out);
       }
+      byte[] headerBytes = baos.toByteArray();
+      channel.truncate(0L);
+      channel.position(0L);
+      ByteBuffer buf = ByteBuffer.wrap(headerBytes);
+      while (buf.hasRemaining()) {
+        if (channel.write(buf) <= 0) {
+          throw new IOException("Failed to write indexed header");
+        }
+      }
+      needsCompaction = false;
+      pendingV1Upgrade = false;
+      return true;
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  boolean hasPendingV1Upgrade() {
+    return pendingV1Upgrade;
+  }
+
+  boolean flushPendingV1UpgradeOnLockedChannel() {
+    if (!pendingV1Upgrade) {
+      return true;
+    }
+    if (!ensureWritableChannel()) {
+      return false;
+    }
+    try {
+      ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      try (DataOutputStream out = new DataOutputStream(baos)) {
+        writeHeader(out);
+        for (Integer id : primaryIndex.values()) {
+          byte[] rec = records.get(id);
+          long[] seqs = altSeqsByRecord.get(id);
+          out.writeByte(OP_SNAPSHOT);
+          out.writeInt(id);
+          for (int k = 0; k < altSpecsOrdered.size(); k++) {
+            out.writeLong(seqs != null ? seqs[k] : 0L);
+          }
+          out.writeInt(rec.length);
+          out.write(rec);
+        }
+      }
+      byte[] snapshotBytes = baos.toByteArray();
+      channel.truncate(0L);
+      channel.position(0L);
+      ByteBuffer buf = ByteBuffer.wrap(snapshotBytes);
+      while (buf.hasRemaining()) {
+        if (channel.write(buf) <= 0) {
+          throw new IOException("Failed to write upgraded indexed snapshot");
+        }
+      }
+      channel.force(false);
+      pendingV1Upgrade = false;
       needsCompaction = false;
       return true;
     } catch (IOException e) {
@@ -190,7 +242,7 @@ final class LocalIndexedHandle implements CblFileHandle {
   }
 
   String loadFromDisk() {
-    boolean upgradeFromV1 = false;
+    pendingV1Upgrade = false;
     try (DataInputStream in =
         new DataInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
       int magic = in.readInt();
@@ -203,7 +255,7 @@ final class LocalIndexedHandle implements CblFileHandle {
         if (!"00".equals(v1Status)) {
           return v1Status;
         }
-        upgradeFromV1 = (mode == CblOpenMode.IO);
+        pendingV1Upgrade = (mode == CblOpenMode.IO);
       } else if (version == LocalFileBackend.INDEXED_FORMAT_VERSION) {
         String v2Status = loadV2FromDisk(in);
         if (!"00".equals(v2Status)) {
@@ -223,16 +275,6 @@ final class LocalIndexedHandle implements CblFileHandle {
       return "39";
     } catch (IOException e) {
       return "30";
-    }
-    if (upgradeFromV1) {
-      try {
-        FileChannel.open(path, StandardOpenOption.WRITE).close();
-      } catch (IOException e) {
-        return "30";
-      }
-      if (!compact()) {
-        return "30";
-      }
     }
     return "00";
   }
@@ -549,16 +591,26 @@ final class LocalIndexedHandle implements CblFileHandle {
     return appendJournalFrame(buf.array());
   }
 
+  private static Path canonicalWriterKey(Path target) {
+    Path normalized = target.toAbsolutePath().normalize();
+    try {
+      if (Files.exists(normalized)) {
+        return normalized.toRealPath();
+      }
+      Path parent = normalized.getParent();
+      if (parent != null && Files.exists(parent)) {
+        return parent.toRealPath().resolve(normalized.getFileName());
+      }
+    } catch (IOException ignored) {
+    }
+    return normalized;
+  }
+
   boolean acquireWriterLock() {
     if (lockedWriterKey != null) {
       return true;
     }
-    Path key;
-    try {
-      key = Files.exists(path) ? path.toRealPath() : path.toAbsolutePath().normalize();
-    } catch (IOException e) {
-      key = path.toAbsolutePath().normalize();
-    }
+    Path key = canonicalWriterKey(path);
     if (!ACTIVE_WRITERS.add(key)) {
       return false;
     }
@@ -942,6 +994,9 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
       return "47";
     }
+    if (buf == null) {
+      return "30";
+    }
     pendingCurrent = false;
     positionedBeforeStart = false;
     lastReadRecordId = -1;
@@ -1211,6 +1266,9 @@ final class LocalIndexedHandle implements CblFileHandle {
       }
       targetId = lastReadRecordId;
     } else {
+      if (buf == null) {
+        return "30";
+      }
       ByteKey pk = extractKey(buf, primarySpec);
       targetId = primaryIndex.get(pk);
       if (targetId == null) {
@@ -1244,6 +1302,9 @@ final class LocalIndexedHandle implements CblFileHandle {
       return "47";
     }
     if (spec.accessMode() == CblFileSpec.AccessMode.RANDOM) {
+      return "30";
+    }
+    if (buf == null) {
       return "30";
     }
     lastReadRecordId = -1;

@@ -307,6 +307,7 @@ class Milestone34Test {
         PROCEDURE DIVISION.
         INVOKE JLONG "parseLong" USING "1234567890123" RETURNING WS-L.
         INVOKE JLONG "parseLong" USING "1234567890123" RETURNING WS-L5.
+        INVOKE JLONG "parseLong" USING "42" RETURNING WS-D.
         INVOKE JLONG "parseLong" USING "42" RETURNING WS-F1.
         INVOKE JLONG "parseLong" USING "42" RETURNING WS-F2.
         INVOKE JLONG "parseLong" USING "7" RETURNING WS-IX.
@@ -1239,5 +1240,169 @@ class Milestone34Test {
     DiagnosticBag negDiag = new DiagnosticBag();
     analyzeFree(shadowedCobol, extraCp, negDiag);
     assertTrue(negDiag.hasErrors(), "Expected fixed-arity varargs shadowing diagnostic");
+  }
+
+  @Test
+  void invokeOracleCoversEmittedVarargsShadowingGenericArraysProgramIdVarArgAndNonFiniteFloats(
+      @TempDir Path tempDir) throws Exception {
+    Path cpDir = Files.createDirectories(tempDir.resolve("oracle-cp"));
+    String helperSrc =
+        """
+        package com.acme.oracle;
+        import java.math.BigDecimal;
+        import java.util.List;
+        public class OracleApi {
+          public static int hijacked(CharSequence tag, int... xs) { return xs.length; }
+          public static String hijacked(String tag, int[] xs) { return "hijacked"; }
+
+          public static String log(Object x) { return "obj"; }
+          public static String log(String... xs) { return "var:" + xs.length; }
+
+          @SuppressWarnings("unchecked")
+          public static List<?>[] makeGenericArray() { return (List<?>[]) new List<?>[0]; }
+          public static int takeGenericVarargs(List<?>... lists) { return lists.length; }
+
+          public static double negZeroDouble() { return -0.0d; }
+          public static float negZeroFloat() { return -0.0f; }
+          public static double nanDouble() { return Double.NaN; }
+          public static float infFloat() { return Float.POSITIVE_INFINITY; }
+          public static String decToStr(BigDecimal d) { return d.toString(); }
+        }
+        """;
+    String capTagSrc =
+        """
+        package Acme.lib;
+        public class Tag {}
+        """;
+    String capRunnerSrc =
+        """
+        package com.safe;
+        public class TagRunner {
+          public static int exec(Acme.lib.Tag... tags) { return tags.length; }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava("com.acme.oracle", "OracleApi", helperSrc),
+                new GeneratedJava("Acme.lib", "Tag", capTagSrc),
+                new GeneratedJava("com.safe", "TagRunner", capRunnerSrc)),
+            cpDir,
+            List.of());
+    assertTrue(cr.success(), () -> "Oracle helper compile failed: " + cr.diagnostics());
+    List<Path> extraCp = List.of(cpDir);
+
+    // 1. Positive oracle compiled under -Xlint:all -Werror and executed:
+    //    - unshadowed log(String...) vs log(Object) for 0 and 2 args
+    //    - generic array List<?>[] return and List<?>... varargs (requires @SuppressWarnings)
+    //    - COMP-1 / COMP-2 -0.0 normalization and NaN/Infinity ON EXCEPTION handling
+    //    - buffer-backed trailing-P BigDecimal normalized to non-scientific scale 0
+    String okCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ORACLE-OK.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS API IS "com.acme.oracle.OracleApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-S1  PIC X(10) VALUE SPACES.
+        01 WS-S2  PIC X(10) VALUE SPACES.
+        01 WS-OBJ USAGE OBJECT REFERENCE.
+        01 WS-N   PIC S9(9) VALUE 0.
+        01 WS-F1  USAGE COMP-1 VALUE 1.0.
+        01 WS-F2  USAGE COMP-2 VALUE 1.0.
+        01 WS-C1  PIC X(4) VALUE "MISS".
+        01 WS-C2  PIC X(4) VALUE "MISS".
+        01 WS-GRP.
+           05 WS-TP PIC 99PPP COMP-3 VALUE 42000.
+        01 WS-DS  PIC X(10) VALUE SPACES.
+        PROCEDURE DIVISION.
+            INVOKE API "log" RETURNING WS-S1.
+            INVOKE API "log" USING "A" "B" RETURNING WS-S2.
+            INVOKE API "makeGenericArray" RETURNING WS-OBJ.
+            INVOKE API "takeGenericVarargs" RETURNING WS-N.
+            INVOKE API "negZeroFloat" RETURNING WS-F1.
+            INVOKE API "negZeroDouble" RETURNING WS-F2.
+            INVOKE API "nanDouble" RETURNING WS-F2
+                ON EXCEPTION MOVE "CAUT" TO WS-C1
+            END-INVOKE.
+            INVOKE API "infFloat" RETURNING WS-F1
+                ON EXCEPTION MOVE "CAUT" TO WS-C2
+            END-INVOKE.
+            INVOKE API "decToStr" USING WS-TP RETURNING WS-DS.
+            DISPLAY FUNCTION TRIM(WS-S1) "|" FUNCTION TRIM(WS-S2) "|" WS-N "|"
+                    WS-F1 "|" WS-F2 "|" WS-C1 "|" WS-C2 "|" FUNCTION TRIM(WS-DS).
+            STOP RUN.
+        """;
+    DiagnosticBag okDiag = new DiagnosticBag();
+    AnalyzedProgram okAnalyzed = analyzeFree(okCobol, extraCp, okDiag);
+    assertFalse(okDiag.hasErrors(), () -> "Unexpected errors: " + okDiag.all());
+    GeneratedJava okGen = JavaCodeGenerator.generate(okAnalyzed);
+    assertTrue(
+        okGen.sourceCode().contains("@SuppressWarnings({\"rawtypes\", \"unchecked\"})"),
+        () -> "Expected @SuppressWarnings for generic array List<?>[] in:\n" + okGen.sourceCode());
+    Path clsDir = Files.createDirectories(tempDir.resolve("oracle-cls"));
+    compileStrictXlint(okGen, clsDir, extraCp);
+    RunResult rr =
+        ProgramRunner.runCapturing(
+            clsDir,
+            okGen.fqcn(),
+            new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()));
+    assertEquals(0, rr.exitCode(), rr.stderr());
+    assertEquals(
+        "var:0|var:2|000000000|0.0|0.0|CAUT|CAUT|42000\n", rr.stdout().replace("\r\n", "\n"));
+
+    // 2. Negative: fixed-arity (fixed + 1) String, int[] shadows CharSequence, int... on 0 and 2
+    //    varargs arguments (preventing javac Phase 1 hijack of new int[]{} / new int[]{10, 20}).
+    for (String callLine :
+        List.of(
+            "INVOKE API \"hijacked\" USING BY VALUE \"hi\" RETURNING WS-RC.",
+            "INVOKE API \"hijacked\" USING BY VALUE \"hi\" 10 20 RETURNING WS-RC.")) {
+      String badVarargs =
+          """
+          IDENTIFICATION DIVISION.
+          PROGRAM-ID. HIJACK-TEST.
+          ENVIRONMENT DIVISION.
+          CONFIGURATION SECTION.
+          REPOSITORY.
+              CLASS API IS "com.acme.oracle.OracleApi".
+          DATA DIVISION.
+          WORKING-STORAGE SECTION.
+          01 WS-RC PIC S9(9) VALUE 0.
+          PROCEDURE DIVISION.
+              %s
+              STOP RUN.
+          """
+              .formatted(callLine);
+      DiagnosticBag badDiag = new DiagnosticBag();
+      analyzeFree(badVarargs, extraCp, badDiag);
+      assertTrue(
+          badDiag.errors().stream().anyMatch(d -> d.message().contains("shadowed in Java")),
+          () -> "Expected varargs shadowing error for: " + callLine + " got: " + badDiag.all());
+    }
+
+    // 3. Negative: PROGRAM-ID ACME shadowing varArgComp Acme.lib.Tag on 0-vararg call.
+    String varArgShadow =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ACME.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS RUNNER IS "com.safe.TagRunner".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC S9(9) VALUE 0.
+        PROCEDURE DIVISION.
+            INVOKE RUNNER "exec" RETURNING WS-N.
+            STOP RUN.
+        """;
+    DiagnosticBag shadowDiag = new DiagnosticBag();
+    analyzeFree(varArgShadow, extraCp, shadowDiag);
+    assertTrue(
+        shadowDiag.errors().stream().anyMatch(d -> d.message().contains("Varargs element type")),
+        () -> "Expected varArgComp shadowing diagnostic, got: " + shadowDiag.all());
   }
 }

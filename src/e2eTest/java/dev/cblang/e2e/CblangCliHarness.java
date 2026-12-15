@@ -369,12 +369,16 @@ public final class CblangCliHarness {
     if (extraEnv != null) {
       env.putAll(extraEnv);
     }
-    env.put("JAVA_OPTS", appendJvmOption(System.getenv("JAVA_OPTS"), tmpArg));
-    env.put("CBLANG_OPTS", appendJvmOption(System.getenv("CBLANG_OPTS"), tmpArg));
+    String baseJavaOpts =
+        env.containsKey("JAVA_OPTS") ? env.get("JAVA_OPTS") : System.getenv("JAVA_OPTS");
+    String baseCblangOpts =
+        env.containsKey("CBLANG_OPTS") ? env.get("CBLANG_OPTS") : System.getenv("CBLANG_OPTS");
+    env.put("JAVA_OPTS", appendJvmOption(baseJavaOpts, tmpArg));
+    env.put("CBLANG_OPTS", appendJvmOption(baseCblangOpts, tmpArg));
     env.put("CBLANG_TMPDIR", tmpPath);
 
     List<String> command = List.of(resolveCblangBin().toString(), "run", cobolFile.toString());
-    return exec(command, workingDir, env, false, DEFAULT_TIMEOUT, stdin);
+    return exec(command, workingDir, withDefaultJavaHome(env), false, DEFAULT_TIMEOUT, stdin);
   }
 
   private static String appendJvmOption(String existing, String option) {

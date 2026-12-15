@@ -1959,4 +1959,340 @@ class LocalFileBackendTest {
           writeRewriteFrame(out, 1, 0L, "0001BB  ".getBytes(StandardCharsets.ISO_8859_1));
         });
   }
+
+  @Test
+  void lineSequentialAdvancingTransitionMatrixAndOptionalEmptyReadPrevious() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    record AdvOp(String name, CblAdvancing adv, int lines) {}
+    List<AdvOp> ops =
+        List.of(
+            new AdvOp("NONE", CblAdvancing.NONE, 1),
+            new AdvOp("BEFORE_0", CblAdvancing.BEFORE_LINES, 0),
+            new AdvOp("BEFORE_1", CblAdvancing.BEFORE_LINES, 1),
+            new AdvOp("BEFORE_2", CblAdvancing.BEFORE_LINES, 2),
+            new AdvOp("BEFORE_PAGE", CblAdvancing.BEFORE_PAGE, 1),
+            new AdvOp("AFTER_0", CblAdvancing.AFTER_LINES, 0),
+            new AdvOp("AFTER_1", CblAdvancing.AFTER_LINES, 1),
+            new AdvOp("AFTER_2", CblAdvancing.AFTER_LINES, 2),
+            new AdvOp("AFTER_PAGE", CblAdvancing.AFTER_PAGE, 1));
+
+    // Exhaustive 9x9 matrix of (op1 -> op2) LINE SEQUENTIAL advancing transitions.
+    int caseIdx = 0;
+    for (AdvOp op1 : ops) {
+      for (AdvOp op2 : ops) {
+        Path outPath = tempDir.resolve("adv-matrix-" + (caseIdx++) + ".txt");
+        byte[] buf = new byte[10];
+        CblFile f = new CblFile(ctx, CblFileSpec.lineSequential(10), buf);
+        assertEquals("00", f.open(CblOpenMode.OUTPUT, outPath.toString(), false));
+        CblCodec.putAlpha(buf, 0, 10, "R1");
+        assertEquals("00", f.write(10, op1.adv(), op1.lines()));
+        CblCodec.putAlpha(buf, 0, 10, "R2");
+        assertEquals("00", f.write(10, op2.adv(), op2.lines()));
+        assertEquals("00", f.close());
+
+        String actual = Files.readString(outPath, StandardCharsets.ISO_8859_1);
+        String expected =
+            simulateLineSeqModel(List.of(op1.adv(), op2.adv()), List.of(op1.lines(), op2.lines()));
+        assertEquals(
+            expected, actual, () -> "Mismatch for transition " + op1.name() + " -> " + op2.name());
+      }
+    }
+
+    // Legacy 4-arg CblFileHandle bridge preserves AFTER_LINES(0) via beforeAdv == -2.
+    Path bridgePath = tempDir.resolve("adv-bridge-after0.txt");
+    byte[] bBuf = new byte[8];
+    LocalFileBackend backend = new LocalFileBackend();
+    CblFileBackend.OpenResult openRes =
+        backend.open(CblFileSpec.lineSequential(8), CblOpenMode.OUTPUT, bridgePath.toString(), ctx);
+    assertEquals("00", openRes.status());
+    CblFileHandle h = openRes.handle();
+    CblCodec.putAlpha(bBuf, 0, 8, "LINE1");
+    assertEquals("00", h.write(bBuf, 8, 0, 1));
+    CblCodec.putAlpha(bBuf, 0, 8, "OVER");
+    assertEquals("00", h.write(bBuf, 8, -2, 1));
+    assertEquals("00", h.close());
+    assertEquals("LINE1\rOVER\n", Files.readString(bridgePath, StandardCharsets.ISO_8859_1));
+
+    // CblFileHandle default adapter passes (-2, 1) for AFTER_LINES(0) vs (0, 1) for AFTER_LINES(1).
+    List<String> seenCalls = new java.util.ArrayList<>();
+    CblFileHandle spyHandle =
+        new CblFileHandle() {
+          @Override
+          public String read(byte[] buf) {
+            return "10";
+          }
+
+          @Override
+          public String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv) {
+            seenCalls.add(beforeAdv + "," + afterAdv);
+            return "00";
+          }
+
+          @Override
+          public String rewrite(byte[] buf) {
+            return "00";
+          }
+
+          @Override
+          public String close() {
+            return "00";
+          }
+
+          @Override
+          public void closeQuietly() {}
+        };
+    spyHandle.write(bBuf, 8, CblAdvancing.AFTER_LINES, 0);
+    spyHandle.write(bBuf, 8, CblAdvancing.AFTER_LINES, 1);
+    spyHandle.write(bBuf, 8, CblAdvancing.AFTER_LINES, 2);
+    assertEquals(List.of("-2,1", "0,1", "1,1"), seenCalls);
+
+    // OptionalEmptyHandle.readPrevious returns "30" on SEQUENTIAL/LINE_SEQUENTIAL and "10"/"46" on
+    // RELATIVE/INDEXED.
+    Path missingSeq = tempDir.resolve("missing-opt-seq.dat");
+    CblFile optSeq =
+        new CblFile(
+            ctx,
+            new CblFileSpec(
+                CblFileSpec.Organization.SEQUENTIAL,
+                CblFileSpec.AccessMode.SEQUENTIAL,
+                true,
+                8,
+                0,
+                0,
+                null,
+                List.of()),
+            new byte[8]);
+    assertEquals("05", optSeq.open(CblOpenMode.INPUT, missingSeq.toString(), false));
+    assertEquals("30", optSeq.readPrevious());
+    assertEquals("00", optSeq.close());
+
+    Path missingLs = tempDir.resolve("missing-opt-ls.txt");
+    CblFile optLs =
+        new CblFile(
+            ctx,
+            new CblFileSpec(
+                CblFileSpec.Organization.LINE_SEQUENTIAL,
+                CblFileSpec.AccessMode.SEQUENTIAL,
+                true,
+                8,
+                0,
+                0,
+                null,
+                List.of()),
+            new byte[8]);
+    assertEquals("05", optLs.open(CblOpenMode.INPUT, missingLs.toString(), false));
+    assertEquals("30", optLs.readPrevious());
+    assertEquals("00", optLs.close());
+
+    Path missingRel = tempDir.resolve("missing-opt-rel.dat");
+    CblFileSpec optRelSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.DYNAMIC,
+            true,
+            8,
+            0,
+            0,
+            null,
+            List.of());
+    CblFile optRel = new CblFile(ctx, optRelSpec, new byte[8]);
+    assertEquals("05", optRel.open(CblOpenMode.INPUT, missingRel.toString(), false));
+    assertEquals("10", optRel.readPrevious());
+    assertEquals("46", optRel.readPrevious());
+    assertEquals("00", optRel.close());
+  }
+
+  private static String simulateLineSeqModel(List<CblAdvancing> advs, List<Integer> counts) {
+    StringBuilder sb = new StringBuilder();
+    // 0=START_OF_FILE, 1=AFTER_RECORD, 2=AT_NEW_LINE, 3=AFTER_CR
+    int state = 0;
+    for (int i = 0; i < advs.size(); i++) {
+      String rec = "R" + (i + 1);
+      CblAdvancing adv = advs.get(i);
+      int n = Math.max(0, counts.get(i));
+      switch (adv) {
+        case NONE -> {
+          if (state == 1) {
+            sb.append('\n');
+          }
+          sb.append(rec);
+          state = 1;
+        }
+        case BEFORE_PAGE -> {
+          if (state == 1) {
+            sb.append('\n');
+          }
+          sb.append(rec).append('\f');
+          state = 2;
+        }
+        case BEFORE_LINES -> {
+          if (state == 1) {
+            sb.append('\n');
+          }
+          sb.append(rec);
+          if (n == 0) {
+            sb.append('\r');
+            state = 3;
+          } else {
+            sb.append("\n".repeat(n));
+            state = 2;
+          }
+        }
+        case AFTER_PAGE -> {
+          if (state == 1) {
+            sb.append('\n');
+          }
+          sb.append('\f').append(rec);
+          state = 1;
+        }
+        case AFTER_LINES -> {
+          if (n == 0) {
+            if (state == 1) {
+              sb.append('\r');
+            }
+          } else {
+            sb.append("\n".repeat(state == 0 ? n - 1 : n));
+          }
+          sb.append(rec);
+          state = 1;
+        }
+      }
+    }
+    if (state == 1 || state == 3) {
+      sb.append('\n');
+    }
+    return sb.toString();
+  }
+
+  @Test
+  void indexedWriterLockPreventsTruncationAcrossSymlinksAndDirectNullGuardsWork() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec idxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            10,
+            0,
+            0,
+            pk,
+            List.of());
+
+    Path realDir = Files.createDirectory(tempDir.resolve("real-idx"));
+    Path targetPath = realDir.resolve("ksds.idx");
+    Path accessPath = targetPath;
+    try {
+      Path symDir = Files.createSymbolicLink(tempDir.resolve("sym-idx"), realDir);
+      accessPath = symDir.resolve("ksds.idx");
+    } catch (UnsupportedOperationException | IOException ignored) {
+      // Fall back to direct path on platforms disallowing symlinks.
+    }
+
+    byte[] buf1 = new byte[10];
+    CblFile w1 = new CblFile(ctx, idxSpec, buf1);
+    assertEquals("00", w1.open(CblOpenMode.OUTPUT, accessPath.toString(), false));
+    CblCodec.putAlpha(buf1, 0, 10, "0001ALPHA");
+    assertEquals("00", w1.write(10));
+
+    // Concurrent OPEN OUTPUT and OPEN I-O via both symlink and real path must fail "30" without
+    // truncating w1's live file on disk.
+    CblFile w2Sym = new CblFile(ctx, idxSpec, new byte[10]);
+    assertEquals("30", w2Sym.open(CblOpenMode.OUTPUT, accessPath.toString(), false));
+    CblFile w2Real = new CblFile(ctx, idxSpec, new byte[10]);
+    assertEquals("30", w2Real.open(CblOpenMode.OUTPUT, targetPath.toString(), false));
+    CblFile w2Io = new CblFile(ctx, idxSpec, new byte[10]);
+    assertEquals("30", w2Io.open(CblOpenMode.IO, accessPath.toString(), false));
+
+    // Verify w1's persisted journaled record is still intact on disk while w1 remains open.
+    byte[] readBuf = new byte[10];
+    CblFile reader = new CblFile(ctx, idxSpec, readBuf);
+    assertEquals("00", reader.open(CblOpenMode.INPUT, targetPath.toString(), false));
+    assertEquals("00", reader.read());
+    assertEquals("0001ALPHA ", CblCodec.getAlpha(readBuf, 0, 10));
+    assertEquals("00", reader.close());
+    assertEquals("00", w1.close());
+
+    // Direct CblFileHandle null-buffer guards return "30" instead of throwing NPE.
+    LocalFileBackend backend = new LocalFileBackend();
+    CblFileBackend.OpenResult directIo =
+        backend.open(idxSpec, CblOpenMode.IO, targetPath.toString(), ctx);
+    assertEquals("00", directIo.status());
+    CblFileHandle directHandle = directIo.handle();
+    try {
+      assertEquals("30", directHandle.readByKey(null, null));
+      assertEquals("30", directHandle.delete(null));
+      assertEquals("30", directHandle.startIndexed(null, null, CblStartOp.EQUAL));
+    } finally {
+      assertEquals("00", directHandle.close());
+    }
+  }
+
+  @Test
+  void customTcclFileBackendClassLoaderIsNotRetainedByBackendCache() throws Exception {
+    Path spiDir = Files.createDirectory(tempDir.resolve("tccl-spi"));
+    Path srcFile = spiDir.resolve("EphemeralTestBackend.java");
+    Files.writeString(
+        srcFile,
+        """
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import dev.cblang.runtime.io.CblFileBackend;
+        import dev.cblang.runtime.io.CblFileSpec;
+        import dev.cblang.runtime.io.CblOpenMode;
+        public final class EphemeralTestBackend implements CblFileBackend {
+          @Override
+          public String name() {
+            return "ephemeral-gc";
+          }
+          @Override
+          public OpenResult open(
+              CblFileSpec spec, CblOpenMode openMode, String resolvedTarget, CblRuntimeContext ctx) {
+            return OpenResult.error("30");
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    var compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+    org.junit.jupiter.api.Assertions.assertNotNull(compiler);
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "-cp",
+            System.getProperty("java.class.path"),
+            "-d",
+            spiDir.toString(),
+            srcFile.toString());
+    assertEquals(0, rc);
+    Path svcFile = spiDir.resolve("META-INF/services/dev.cblang.runtime.io.CblFileBackend");
+    Files.createDirectories(svcFile.getParent());
+    Files.writeString(svcFile, "EphemeralTestBackend\n", StandardCharsets.UTF_8);
+
+    java.lang.ref.WeakReference<ClassLoader> loaderRef = loadAndResolveEphemeralBackend(spiDir);
+    for (int i = 0; i < 20 && loaderRef.get() != null; i++) {
+      System.gc();
+      Thread.sleep(25L);
+    }
+    org.junit.jupiter.api.Assertions.assertNull(
+        loaderRef.get(), "CblFile backend cache must not strongly retain custom TCCL");
+  }
+
+  private static java.lang.ref.WeakReference<ClassLoader> loadAndResolveEphemeralBackend(
+      Path spiDir) throws Exception {
+    ClassLoader prev = Thread.currentThread().getContextClassLoader();
+    java.net.URLClassLoader child =
+        new java.net.URLClassLoader(
+            new java.net.URL[] {spiDir.toUri().toURL()}, CblFile.class.getClassLoader());
+    try {
+      Thread.currentThread().setContextClassLoader(child);
+      assertEquals("ephemeral-gc", CblFile.resolveBackend("ephemeral-gc").name());
+      // Second lookup exercises cached Class<?> path without creating strong loader retention.
+      assertEquals("ephemeral-gc", CblFile.resolveBackend("ephemeral-gc").name());
+    } finally {
+      Thread.currentThread().setContextClassLoader(prev);
+      child.close();
+    }
+    return new java.lang.ref.WeakReference<>(child);
+  }
 }

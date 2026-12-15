@@ -1247,4 +1247,85 @@ class CopybookExpanderTest {
     assertTrue(text.contains("DISPLAY WS-X((1) :4)."), text);
     assertTrue(text.contains("COMPUTE A = B - 1."), text);
   }
+
+  @Test
+  void preservesAtomicPicMasksAndBinarySignSpacingForReplacedRhsAndLeadingDotDecimals(
+      @TempDir Path tempDir) throws Exception {
+    Path incDir = Files.createDirectory(tempDir.resolve("inc"));
+    writeFile(
+        incDir.resolve("NUM1.cpy"),
+        """
+        01 WS-NUM1 PIC S9(1) VALUE -1.
+        01 WS-LENX PIC X(:LEN:) VALUE "OK".
+        """);
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PIC-SIGN-MATRIX.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        COPY NUM1 REPLACING 1 BY 2 ==:LEN:== BY ==12==.
+        REPLACE ==X== BY ==CUSTOMER-NAME==
+                ==ZZ== BY ==WORK-CNT==
+                ==PIC X(5)== BY ==PIC X(8)==.
+        01 X PIC X(10).
+        01 ZZ PIC 9.
+        01 WS-ED1 PIC Z(3).ZZ.
+        01 WS-ED2 PIC .ZZ.
+        01 WS-ED3 PIC ---.--.
+        01 WS-ED4 PIC ***.**.
+        01 WS-REPL PIC X(5).
+        REPLACE OFF.
+        01 B PIC S9(4)V9 VALUE 10.0.
+        01 A1 PIC S9(4)V9 VALUE 0.
+        01 A2 PIC S9(4)V9 VALUE 0.
+        PROCEDURE DIVISION.
+        REPLACE ==+== BY ==-==
+                ==:N:== BY ==1==.
+            COMPUTE A1 = FUNCTION MAX(B+:N: 0).
+            COMPUTE A2 = FUNCTION MAX(B+.5 0).
+        REPLACE OFF.
+            DISPLAY A1 "|" A2.
+            STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand("pic_sign.cbl", src, SourceFormat.FREE, null, resolver, diag);
+    assertFalse(diag.hasErrors(), () -> "Expand errors: " + diag.all());
+    String text = expanded.text();
+    assertTrue(text.contains("01 WS-NUM1 PIC S9(1) VALUE -1."), text);
+    assertTrue(text.contains("01 WS-LENX PIC X(12) VALUE \"OK\"."), text);
+    assertTrue(text.contains("01 CUSTOMER-NAME PIC X(10)."), text);
+    assertTrue(text.contains("01 WORK-CNT PIC 9."), text);
+    assertTrue(text.contains("01 WS-ED1 PIC Z(3).ZZ."), text);
+    assertTrue(text.contains("01 WS-ED2 PIC .ZZ."), text);
+    assertTrue(text.contains("01 WS-ED3 PIC ---.--."), text);
+    assertTrue(text.contains("01 WS-ED4 PIC ***.**."), text);
+    assertTrue(text.contains("01 WS-REPL PIC X(8)."), text);
+    assertTrue(text.contains("FUNCTION MAX(B - 1 0)"), text);
+    assertTrue(text.contains("FUNCTION MAX(B - .5 0)"), text);
+
+    var tokens = Lexer.tokenize(expanded, diag);
+    var ast = Parser.parse(tokens, diag);
+    var analyzed = SemanticAnalyzer.analyze(ast, diag);
+    assertFalse(diag.hasErrors(), () -> "Parse/semantic errors: " + diag.all());
+    var max1 =
+        org.junit.jupiter.api.Assertions.assertInstanceOf(
+            dev.cblang.ast.FunctionCall.class,
+            ((dev.cblang.ast.OperandExpr)
+                    ((dev.cblang.ast.ComputeStmt) ast.statements().get(0)).expression())
+                .operand());
+    assertEquals(2, max1.arguments().size(), "Expected 2 args for MAX(B - 1, 0)");
+    var max2 =
+        org.junit.jupiter.api.Assertions.assertInstanceOf(
+            dev.cblang.ast.FunctionCall.class,
+            ((dev.cblang.ast.OperandExpr)
+                    ((dev.cblang.ast.ComputeStmt) ast.statements().get(1)).expression())
+                .operand());
+    assertEquals(2, max2.arguments().size(), "Expected 2 args for MAX(B - .5, 0)");
+    assertNotNull(analyzed);
+  }
 }

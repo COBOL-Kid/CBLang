@@ -150,11 +150,20 @@ final class DataDivisionValidator {
     }
   }
 
+  static void recordInvalidIndexedBy(DataItem item, Set<String> invalidSymbols) {
+    if (item.occurs() != null) {
+      for (String idxName : item.occurs().indexedBy()) {
+        invalidSymbols.add(NamingUtil.canonicalCobolKey(idxName));
+      }
+    }
+  }
+
   static void recordItemNamesAsInvalid(List<DataItem> items, Set<String> invalidSymbols) {
     for (DataItem item : items) {
       if (!item.filler() && item.name() != null) {
         invalidSymbols.add(NamingUtil.canonicalCobolKey(item.name()));
       }
+      recordInvalidIndexedBy(item, invalidSymbols);
     }
   }
 
@@ -719,11 +728,12 @@ final class DataDivisionValidator {
     }
   }
 
-  private static void markNodeInvalid(BuildNode node, Set<String> invalidSymbols) {
+  static void markNodeInvalid(BuildNode node, Set<String> invalidSymbols) {
     node.valid = false;
     if (!node.ast.filler() && node.ast.name() != null) {
       invalidSymbols.add(NamingUtil.canonicalCobolKey(node.ast.name()));
     }
+    recordInvalidIndexedBy(node.ast, invalidSymbols);
     for (DataItem cond : node.conditionItems) {
       if (cond.name() != null) {
         invalidSymbols.add(NamingUtil.canonicalCobolKey(cond.name()));
@@ -1368,9 +1378,21 @@ final class DataDivisionValidator {
       BigDecimal highNum = numericLiteralValue(high);
       return lowNum != null && highNum != null && lowNum.compareTo(highNum) > 0;
     }
-    int width = Math.max(1, parent.isGroup() ? parent.byteLength() : parent.length());
-    String lowStr = stringLiteralValue(low, width);
-    String highStr = stringLiteralValue(high, width);
+    int baseWidth = Math.max(1, parent.isGroup() ? parent.byteLength() : parent.length());
+    int cmpWidth = baseWidth;
+    if (low instanceof FigurativeLiteral fl
+        && fl.kind() == FigurativeKind.ALL
+        && fl.allLiteral() != null) {
+      cmpWidth = Math.max(cmpWidth, fl.allLiteral().length());
+    }
+    if (high instanceof FigurativeLiteral fh
+        && fh.kind() == FigurativeKind.ALL
+        && fh.allLiteral() != null) {
+      cmpWidth = Math.max(cmpWidth, fh.allLiteral().length());
+    }
+    boolean justifiedRight = !parent.isGroup() && parent.isJustifiedRight();
+    String lowStr = stringLiteralValue(low, baseWidth, cmpWidth, justifiedRight);
+    String highStr = stringLiteralValue(high, baseWidth, cmpWidth, justifiedRight);
     if (lowStr == null || highStr == null) {
       return false;
     }
@@ -1395,27 +1417,35 @@ final class DataDivisionValidator {
     return null;
   }
 
-  private static String stringLiteralValue(Literal lit, int width) {
+  private static String stringLiteralValue(
+      Literal lit, int baseWidth, int cmpWidth, boolean justifiedRight) {
     if (lit instanceof StringLiteral str) {
-      return str.value();
+      String val = str.value();
+      if (justifiedRight) {
+        if (val.length() > baseWidth) {
+          return val.substring(val.length() - baseWidth);
+        }
+        return " ".repeat(baseWidth - val.length()) + val;
+      }
+      return val;
     }
     if (lit instanceof FigurativeLiteral fig) {
       return switch (fig.kind()) {
-        case SPACE -> " ".repeat(width);
-        case ZERO -> "0".repeat(width);
-        case HIGH_VALUE -> "\u00FF".repeat(width);
-        case LOW_VALUE -> "\u0000".repeat(width);
-        case QUOTE -> "\"".repeat(width);
+        case SPACE -> " ".repeat(cmpWidth);
+        case ZERO -> "0".repeat(cmpWidth);
+        case HIGH_VALUE -> "\u00FF".repeat(cmpWidth);
+        case LOW_VALUE -> "\u0000".repeat(cmpWidth);
+        case QUOTE -> "\"".repeat(cmpWidth);
         case ALL -> {
           String pattern = fig.allLiteral();
           if (pattern == null || pattern.isEmpty()) {
             yield "";
           }
-          StringBuilder sb = new StringBuilder(width);
-          while (sb.length() < width) {
+          StringBuilder sb = new StringBuilder(cmpWidth);
+          while (sb.length() < cmpWidth) {
             sb.append(pattern);
           }
-          yield sb.substring(0, width);
+          yield sb.substring(0, cmpWidth);
         }
         case NULL -> null;
       };

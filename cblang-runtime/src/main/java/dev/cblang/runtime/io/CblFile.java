@@ -1,6 +1,7 @@
 package dev.cblang.runtime.io;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
+import java.lang.ref.WeakReference;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -13,8 +14,12 @@ import java.util.WeakHashMap;
  * CblRuntimeContext} and dispatches I/O through the active {@link CblFileBackend} SPI provider.
  */
 public final class CblFile {
-  private static final Map<ClassLoader, Map<String, CblFileBackend>> BACKEND_CACHE =
-      new WeakHashMap<>();
+  private static final Object CACHE_LOCK = new Object();
+  private static Map<String, CblFileBackend> ownLoaderBackends;
+  // Store WeakReference<Class<...>> so values never hold a strong reference back to the ClassLoader
+  // key (preventing WeakHashMap ClassLoader leaks for custom TCCLs).
+  private static final Map<ClassLoader, Map<String, WeakReference<Class<? extends CblFileBackend>>>>
+      TCCL_BACKEND_CLASSES = new WeakHashMap<>();
 
   private final CblRuntimeContext context;
   private final CblFileSpec spec;
@@ -38,13 +43,13 @@ public final class CblFile {
             : backendName.trim();
     String key = name.toLowerCase(Locale.ROOT);
     ClassLoader ownLoader = CblFile.class.getClassLoader();
-    CblFileBackend ownBackend = lookupCachedBackend(ownLoader, key, false);
+    CblFileBackend ownBackend = lookupOwnLoaderBackend(ownLoader, key);
     if (ownBackend != null) {
       return ownBackend;
     }
     ClassLoader tccl = Thread.currentThread().getContextClassLoader();
     if (tccl != null && tccl != ownLoader) {
-      CblFileBackend tcclBackend = lookupCachedBackend(tccl, key, true);
+      CblFileBackend tcclBackend = lookupTcclBackend(tccl, key);
       if (tcclBackend != null) {
         return tcclBackend;
       }
@@ -52,28 +57,66 @@ public final class CblFile {
     throw new IllegalStateException("No CblFileBackend registered for name: '" + name + "'");
   }
 
-  private static CblFileBackend lookupCachedBackend(
-      ClassLoader loader, String lowerName, boolean ignoreConfigError) {
-    synchronized (BACKEND_CACHE) {
-      Map<String, CblFileBackend> map = BACKEND_CACHE.get(loader);
-      if (map == null) {
-        map = new LinkedHashMap<>();
-        try {
-          for (CblFileBackend candidate : ServiceLoader.load(CblFileBackend.class, loader)) {
-            String cname = candidate.name();
-            if (cname != null) {
-              map.putIfAbsent(cname.toLowerCase(Locale.ROOT), candidate);
-            }
-          }
-        } catch (java.util.ServiceConfigurationError e) {
-          if (!ignoreConfigError) {
-            throw e;
+  private static CblFileBackend lookupOwnLoaderBackend(ClassLoader ownLoader, String lowerName) {
+    synchronized (CACHE_LOCK) {
+      if (ownLoaderBackends == null) {
+        Map<String, CblFileBackend> map = new LinkedHashMap<>();
+        for (CblFileBackend candidate : ServiceLoader.load(CblFileBackend.class, ownLoader)) {
+          String cname = candidate.name();
+          if (cname != null) {
+            map.putIfAbsent(cname.toLowerCase(Locale.ROOT), candidate);
           }
         }
-        BACKEND_CACHE.put(loader, map);
+        ownLoaderBackends = map;
       }
-      return map.get(lowerName);
+      return ownLoaderBackends.get(lowerName);
     }
+  }
+
+  private static CblFileBackend lookupTcclBackend(ClassLoader loader, String lowerName) {
+    Class<? extends CblFileBackend> cachedClass = null;
+    synchronized (CACHE_LOCK) {
+      Map<String, WeakReference<Class<? extends CblFileBackend>>> map =
+          TCCL_BACKEND_CLASSES.get(loader);
+      if (map != null) {
+        WeakReference<Class<? extends CblFileBackend>> ref = map.get(lowerName);
+        if (ref == null) {
+          return null;
+        }
+        cachedClass = ref.get();
+      }
+    }
+    if (cachedClass != null) {
+      try {
+        return cachedClass.getDeclaredConstructor().newInstance();
+      } catch (ReflectiveOperationException ignored) {
+        // Fall through to ServiceLoader (e.g. provider() factory method).
+      }
+    }
+
+    Map<String, WeakReference<Class<? extends CblFileBackend>>> discovered = new LinkedHashMap<>();
+    CblFileBackend matched = null;
+    boolean complete = true;
+    try {
+      for (CblFileBackend candidate : ServiceLoader.load(CblFileBackend.class, loader)) {
+        String cname = candidate.name();
+        if (cname != null) {
+          String norm = cname.toLowerCase(Locale.ROOT);
+          discovered.putIfAbsent(norm, new WeakReference<>(candidate.getClass()));
+          if (matched == null && norm.equals(lowerName)) {
+            matched = candidate;
+          }
+        }
+      }
+    } catch (java.util.ServiceConfigurationError ignored) {
+      complete = false;
+    }
+    if (complete) {
+      synchronized (CACHE_LOCK) {
+        TCCL_BACKEND_CLASSES.put(loader, discovered);
+      }
+    }
+    return matched;
   }
 
   public String open(CblOpenMode openMode, String target, boolean ddName) {

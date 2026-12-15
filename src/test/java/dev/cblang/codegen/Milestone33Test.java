@@ -1287,4 +1287,77 @@ class Milestone33Test {
         res.stdout());
     assertEquals(5, res.returnCode());
   }
+
+  @Test
+  void nestedSearchAllOuterSubscriptAliasSignedStringSetEditedAndComp1IntegerLong()
+      throws Exception {
+    // 1. SET <cond-name> TO TRUE with SPACES on NUMERIC_EDITED must emit zero unused imports.
+    String setEdCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SET-ED-IMP.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-ED PIC ZZZ9.
+           88 ED-BLANK VALUE SPACES.
+        PROCEDURE DIVISION.
+            SET ED-BLANK TO TRUE.
+            DISPLAY "[" WS-ED "]".
+            STOP RUN.
+        """;
+    DiagnosticBag edBag = new DiagnosticBag();
+    AnalyzedProgram edAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    dev.cblang.frontend.SourcePreprocessor.preprocess(
+                        "set_ed.cbl", setEdCobol, dev.cblang.frontend.SourceFormat.FREE, edBag),
+                    edBag),
+                edBag),
+            edBag);
+    assertFalse(edBag.hasErrors(), () -> "Errors: " + edBag.all());
+    GeneratedJava edGen = JavaCodeGenerator.generate(edAnalyzed);
+    assertFalse(
+        edGen.sourceCode().contains("import dev.cblang.runtime.data.CblEdit;"),
+        () -> "Unexpected unused CblEdit import:\n" + edGen.sourceCode());
+
+    // 2. Nested SEARCH ALL with outer subscript aliasing IN-IDX, STRING with negative PIC S9(4),
+    //    and SET IDX TO FUNCTION INTEGER(COMP-1 * 10).
+    String cobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-EDGE-FIXES.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TBL.
+           05 WS-OUTER OCCURS 2 TIMES.
+              10 WS-INNER OCCURS 6 TIMES ASCENDING KEY IS WS-K INDEXED BY IN-IDX.
+                 15 WS-K PIC 99.
+                 15 WS-V PIC X(2).
+        01 WS-S4  PIC S9(4) VALUE -42.
+        01 WS-OUT PIC X(6) VALUE SPACES.
+        01 WS-F1  USAGE COMP-1 VALUE 0.7.
+        01 WS-IX  USAGE INDEX.
+        PROCEDURE DIVISION.
+            MOVE 10 TO WS-K(1, 1). MOVE "A1" TO WS-V(1, 1).
+            MOVE 20 TO WS-K(1, 2). MOVE "A2" TO WS-V(1, 2).
+            MOVE 30 TO WS-K(1, 3). MOVE "A3" TO WS-V(1, 3).
+            MOVE 40 TO WS-K(1, 4). MOVE "A4" TO WS-V(1, 4).
+            MOVE 50 TO WS-K(1, 5). MOVE "A5" TO WS-V(1, 5).
+            MOVE 60 TO WS-K(1, 6). MOVE "A6" TO WS-V(1, 6).
+            SET IN-IDX TO 1.
+            SEARCH ALL WS-INNER(IN-IDX)
+                AT END DISPLAY "SA-MISS"
+                WHEN WS-K(IN-IDX, IN-IDX) = 40
+                    DISPLAY "SA-HIT=" WS-V(1, IN-IDX)
+            END-SEARCH.
+            STRING WS-S4 DELIMITED BY SIZE INTO WS-OUT END-STRING.
+            SET WS-IX TO FUNCTION INTEGER(WS-F1 * 10).
+            DISPLAY "STR=[" WS-OUT "]|IX=" WS-IX.
+            STOP RUN.
+        """;
+    RunResult res = compileAndRun(cobol);
+    assertEquals("SA-HIT=A4\nSTR=[0042  ]|IX=7\n", res.stdout());
+  }
 }

@@ -1280,7 +1280,11 @@ final class ControlFlowExprEmitter {
           yield "CblFunctions.integer(" + exactLong + ")";
         }
         if (exprContainsFloatingPoint(arg)) {
-          yield "CblFunctions.integer(" + emitDoubleExpr(arg) + ")";
+          String fpArg =
+              exprContainsDouble(arg)
+                  ? emitDoubleExpr(arg)
+                  : "((double) (" + emitFloatExpr(arg) + "))";
+          yield "CblFunctions.integer(" + fpArg + ")";
         }
         if (isLongRangeIntegerFunctionCall(fn)) {
           yield "CblFunctions.integer(" + emitBigDecimalExpr(arg) + ")";

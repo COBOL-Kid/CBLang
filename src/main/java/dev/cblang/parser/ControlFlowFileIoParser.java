@@ -719,7 +719,7 @@ final class ControlFlowFileIoParser {
   // -------------------------------------------------------------------------
 
   private ProcedureRef parseProcedureRef() {
-    if (!p.isProcedureNameToken(p.peek()) || p.isDeferredKeywordAtCurrentPos(true, false)) {
+    if (!p.isProcedureNameToken(p.peek()) || p.isDeferredKeywordAtCurrentPos(true, false, true)) {
       p.diagnostics.error(
           p.peek().span(), "Expected procedure name, found " + Parser.describeFound(p.peek()));
       return null;
@@ -728,7 +728,7 @@ final class ControlFlowFileIoParser {
     String sectionQualifier = null;
     if (p.at(TokenType.OF) || p.at(TokenType.IN)) {
       p.advance();
-      if (p.isProcedureNameToken(p.peek()) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+      if (p.isProcedureNameToken(p.peek()) && !p.isDeferredKeywordAtCurrentPos(true, false, true)) {
         sectionQualifier = p.advance().lexeme();
       } else {
         p.diagnostics.error(

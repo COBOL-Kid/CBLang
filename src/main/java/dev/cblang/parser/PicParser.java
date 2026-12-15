@@ -578,6 +578,8 @@ public final class PicParser {
         boolean validFixedDollar =
             isFirst
                 || (idx == 1
+                    && !floatingPlus
+                    && !floatingMinus
                     && (tokens.get(0).kind == Kind.PLUS || tokens.get(0).kind == Kind.MINUS));
         if (!validFixedDollar) {
           diagnostics.error(
