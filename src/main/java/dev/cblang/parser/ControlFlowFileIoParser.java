@@ -540,6 +540,14 @@ final class ControlFlowFileIoParser {
             new WriteStmt.AdvancingClause(
                 advPos, null, true, Parser.span(posTok.span(), pageTok.span()));
       } else {
+        if (p.isInvalidKeyStart()) {
+          p.diagnostics.error(
+              p.peek().span(),
+              "Expected line count or 'PAGE' after ADVANCING in WRITE statement, found "
+                  + Parser.describeFound(p.peek()));
+          p.synchronizeToStatementOrPeriod();
+          return null;
+        }
         Operand lines = p.exprParser.parseOperand();
         if (lines == null) {
           p.synchronizeToStatementOrPeriod();
@@ -752,7 +760,9 @@ final class ControlFlowFileIoParser {
     if (first.type() == TokenType.PLUS || first.type() == TokenType.MINUS) {
       offset++;
       first = p.peekAt(offset);
-      return first.type() == TokenType.NUMBER && p.peekAt(offset + 1).type() == TokenType.TIMES;
+      return first.type() == TokenType.NUMBER
+          && !first.precededByWhitespace()
+          && p.peekAt(offset + 1).type() == TokenType.TIMES;
     }
     if (first.type() == TokenType.NUMBER) {
       return p.peekAt(offset + 1).type() == TokenType.TIMES;
@@ -971,7 +981,7 @@ final class ControlFlowFileIoParser {
     List<ProcedureRef> targets = new ArrayList<>();
     while (p.isProcedureNameToken(p.peek())
         && !p.isIdentAt(0, "DEPENDING")
-        && !p.isDeferredKeywordAtCurrentPos(true, p.activeSizeErrorDepth > 0)) {
+        && !p.isDeferredKeywordAtCurrentPos(true, p.activeSizeErrorDepth > 0, targets.isEmpty())) {
       ProcedureRef ref = parseProcedureRef();
       if (ref == null) {
         break;
@@ -984,7 +994,7 @@ final class ControlFlowFileIoParser {
       if (p.isIdentAt(0, "ON")) {
         p.advance(); // optional ON
       }
-      if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+      if (p.exprParser.isRequiredIdentifierStart(true, false)) {
         dependingOn = p.exprParser.parseIdentifierRef();
       } else {
         p.diagnostics.error(
@@ -1441,7 +1451,7 @@ final class ControlFlowFileIoParser {
     }
     p.checkAreaB(p.peek());
     p.advance(); // RETURNING
-    if (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0)) {
+    if (p.exprParser.isRequiredOperandStart(true, p.activeSizeErrorDepth > 0)) {
       return p.exprParser.parseOperand();
     }
     p.diagnostics.error(p.peek().span(), "Expected operand after RETURNING");
@@ -1459,7 +1469,7 @@ final class ControlFlowFileIoParser {
   Statement parseInvokeStmt() {
     Token startTok = p.consumeAreaB();
     if (!p.at(TokenType.IDENT)
-        || p.isDeferredKeywordAtCurrentPos(true, false)
+        || p.isDeferredKeywordAtCurrentPos(true, false, true)
         || p.isExceptionStart()) {
       p.diagnostics.error(
           p.peek().span(),
@@ -1517,8 +1527,14 @@ final class ControlFlowFileIoParser {
           }
         } else if (p.match(TokenType.VALUE)) {
           currentMode = InvokeStmt.PassingMode.BY_VALUE;
+        } else if (p.isIdentAt(0, "REFERENCE") && isBareInvokeModeModifier()) {
+          p.advance();
+          currentMode = InvokeStmt.PassingMode.BY_REFERENCE;
+        } else if (p.isIdentAt(0, "CONTENT") && isBareInvokeModeModifier()) {
+          p.advance();
+          currentMode = InvokeStmt.PassingMode.BY_CONTENT;
         }
-        if (!p.exprParser.isOperandStart(true, false) || p.isExceptionStart()) {
+        if (!p.exprParser.isRequiredOperandStart(true, false) || p.isExceptionStart()) {
           p.diagnostics.error(
               p.peek().span(),
               "Expected argument operand in INVOKE USING, found " + Parser.describeFound(p.peek()));
@@ -1542,12 +1558,19 @@ final class ControlFlowFileIoParser {
       p.checkAreaB(p.peek());
       p.advance();
       if (!p.at(TokenType.IDENT)
-          || p.isDeferredKeywordAtCurrentPos(true, false)
+          || p.isDeferredKeywordAtCurrentPos(true, false, true)
           || p.isExceptionStart()) {
         p.diagnostics.error(
             p.peek().span(),
             "Expected target identifier after RETURNING in INVOKE statement, found "
                 + Parser.describeFound(p.peek()));
+        if (!p.at(TokenType.PERIOD)
+            && !p.at(TokenType.EOF)
+            && !p.at(TokenType.END_INVOKE)
+            && !p.isExceptionStart()
+            && !p.isStatementStart()) {
+          p.advance();
+        }
       } else {
         returningTarget = p.exprParser.parseIdentifierRef();
       }
@@ -1563,6 +1586,37 @@ final class ControlFlowFileIoParser {
         ex.onException(),
         ex.notOnException(),
         Parser.span(startTok.span(), p.lastConsumed().span()));
+  }
+
+  private boolean isBareInvokeModeModifier() {
+    Token next = p.peekAt(1);
+    return switch (next.type()) {
+      case OF, IN, LPAREN, PERIOD, EOF, END_INVOKE -> false;
+      case NUMBER,
+          STRING,
+          SPACE,
+          SPACES,
+          ZERO,
+          ZEROS,
+          ZEROES,
+          HIGH_VALUE,
+          HIGH_VALUES,
+          LOW_VALUE,
+          LOW_VALUES,
+          QUOTE,
+          QUOTES,
+          NULL,
+          NULLS,
+          ALL,
+          PLUS,
+          MINUS ->
+          true;
+      case IDENT ->
+          !p.isIdentAt(1, "RETURNING")
+              && !(p.isIdentAt(1, "ON") && p.isIdentAt(2, "EXCEPTION"))
+              && !p.isStatementStartAt(1);
+      default -> false;
+    };
   }
 
   private ExceptionResult parseExceptionClauses(Token startTok) {

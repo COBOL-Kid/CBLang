@@ -197,5 +197,9 @@ class CblEditTest {
     assertEquals("  +5", CblEdit.formatNumericEdited(new BigDecimal("5"), "0+++", false));
     assertEquals(". $050", CblEdit.formatNumericEdited(new BigDecimal("0.05"), ".$,$$$", false));
     assertEquals("      ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".$,$$$", false));
+    assertEquals(
+        "   0.00", CblEdit.formatNumericEdited(new BigDecimal("1E+999999999"), "ZZZ9.99", false));
+    assertEquals(
+        "   0.00", CblEdit.formatNumericEdited(new BigDecimal("1E-999999999"), "ZZZ9.99", false));
   }
 }

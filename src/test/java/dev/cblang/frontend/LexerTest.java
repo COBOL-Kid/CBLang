@@ -1298,4 +1298,39 @@ class LexerTest {
         strToks.stream().filter(t -> t.type() == TokenType.MINUS).findFirst().orElseThrow();
     assertFalse(strMinus.precededByWhitespace());
   }
+
+  @Test
+  void recognizesIdCommentParagraphWhenProgramIdPeriodIsOmitted() {
+    String src =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. MY-PROG",
+            "AUTHOR. Alice's $100 program.",
+            "PROCEDURE DIVISION.",
+            "    STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("no_pid_dot.cbl", src, SourceFormat.FREE, bag);
+    List<Token> toks = Lexer.tokenize(pre, bag);
+    assertFalse(bag.hasErrors(), () -> "Lexer errors: " + bag.all());
+    assertEquals(
+        List.of(
+            TokenType.IDENTIFICATION,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.PROGRAM_ID,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.PROCEDURE,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.STOP,
+            TokenType.RUN,
+            TokenType.PERIOD,
+            TokenType.EOF),
+        types(toks));
+  }
 }

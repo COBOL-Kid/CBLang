@@ -537,5 +537,22 @@ class CblangConfigTest {
                 CblangConfig.LibrariesConfig.EMPTY,
                 CblangConfig.RuntimeConfig.EMPTY,
                 badProfiles));
+
+    // Bare \r comment/newline handling in TomlParser and cross-OS absolute paths in
+    // resolveRelativePaths.
+    CblangConfig crCfg =
+        CblangConfig.parse(
+            "[runtime]\r# comment with bare CR\rfile-backend = \"local\"\r[profile.win.runtime.files]\rWIN = \"C:\\\\prod\\\\in.dat\"\rPOSIX = \"/var/app/in.dat\"\rREL = \"data/in.dat\"\r");
+    CblangConfig rebasedCrossOs = crCfg.resolveRelativePaths(Path.of("sub"));
+    assertEquals(
+        "C:\\prod\\in.dat", rebasedCrossOs.withProfile("win").runtime().files().get("WIN"));
+    assertEquals(
+        "/var/app/in.dat", rebasedCrossOs.withProfile("win").runtime().files().get("POSIX"));
+    assertEquals("sub/data/in.dat", rebasedCrossOs.withProfile("win").runtime().files().get("REL"));
+
+    Map<String, String> nullKeyMap = new LinkedHashMap<>();
+    nullKeyMap.put(null, "v");
+    assertThrows(
+        NullPointerException.class, () -> new CblangConfig.RuntimeConfig("local", nullKeyMap));
   }
 }

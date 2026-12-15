@@ -2278,6 +2278,114 @@ class LocalFileBackendTest {
         loaderRef.get(), "CblFile backend cache must not strongly retain custom TCCL");
   }
 
+  @Test
+  void auditRegressionsKeyBoundsAtomicV1UpgradeLineSeqPageAndNullGuards() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+
+    // 1. KeySpec overflow guard and INDEXED key-within-record bounds ("44" on short write, "30" on
+    // short buf).
+    org.junit.jupiter.api.Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () -> new CblFileSpec.KeySpec("K", Integer.MAX_VALUE, 4, false));
+
+    Path idxPath = tempDir.resolve("key-bounds.idx");
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("ID", 0, 4, false);
+    CblFileSpec.KeySpec alt = new CblFileSpec.KeySpec("ALT", 6, 4, false);
+    CblFileSpec varIdxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            16,
+            4,
+            16,
+            pk,
+            List.of(alt));
+    byte[] buf = new byte[16];
+    CblFile idx = new CblFile(ctx, varIdxSpec, buf);
+    assertEquals("00", idx.open(CblOpenMode.OUTPUT, idxPath.toString(), false));
+    CblCodec.putAlpha(buf, 0, 16, "0001AB");
+    assertEquals("44", idx.write(6));
+    CblCodec.putAlpha(buf, 0, 16, "AB  XX1234      ");
+    assertEquals("00", idx.write(12));
+    assertEquals("00", idx.close());
+
+    LocalFileBackend backend = new LocalFileBackend();
+    CblFileBackend.OpenResult ioOpen =
+        backend.open(varIdxSpec, CblOpenMode.IO, idxPath.toString(), ctx);
+    assertEquals("00", ioOpen.status());
+    CblFileHandle direct = ioOpen.handle();
+    assertEquals("30", direct.delete(new byte[] {'A', 'B'}));
+    assertEquals("30", direct.readByKey(new byte[] {'A', 'B'}, null));
+    assertEquals("30", direct.startIndexed(new byte[] {'A', 'B'}, null, CblStartOp.EQUAL));
+    assertEquals("30", direct.startIndexed(buf, null, null));
+    CblCodec.putAlpha(buf, 0, 16, "AB  ");
+    assertEquals("00", direct.readByKey(buf, null));
+    assertEquals("00", direct.close());
+
+    // 2. LINE SEQUENTIAL: empty AFTER ADVANCING PAGE record does not duplicate on READ; overlong
+    // var-len -> "04".
+    Path pageBlank = tempDir.resolve("blank-after-page.txt");
+    byte[] lsBuf = new byte[10];
+    CblFile lsOut = new CblFile(ctx, CblFileSpec.lineSequential(10), lsBuf);
+    assertEquals("00", lsOut.open(CblOpenMode.OUTPUT, pageBlank.toString(), false));
+    CblCodec.putAlpha(lsBuf, 0, 10, "REC1");
+    assertEquals("00", lsOut.write(10, CblAdvancing.NONE, 1));
+    CblCodec.putAlpha(lsBuf, 0, 10, "          ");
+    assertEquals("00", lsOut.write(10, CblAdvancing.AFTER_PAGE, 1));
+    CblCodec.putAlpha(lsBuf, 0, 10, "REC3");
+    assertEquals("00", lsOut.write(10, CblAdvancing.NONE, 1));
+    assertEquals("00", lsOut.close());
+
+    CblFile lsIn = new CblFile(ctx, CblFileSpec.lineSequential(10), lsBuf);
+    assertEquals("00", lsIn.open(CblOpenMode.INPUT, pageBlank.toString(), false));
+    assertEquals("00", lsIn.read());
+    assertEquals("REC1      ", CblCodec.getAlpha(lsBuf, 0, 10));
+    assertEquals("00", lsIn.read());
+    assertEquals("          ", CblCodec.getAlpha(lsBuf, 0, 10));
+    assertEquals("00", lsIn.read());
+    assertEquals("REC3      ", CblCodec.getAlpha(lsBuf, 0, 10));
+    assertEquals("10", lsIn.read());
+    assertEquals("00", lsIn.close());
+
+    Path overlongLs = tempDir.resolve("overlong-ls.txt");
+    Files.writeString(overlongLs, "0123456789ABCDEF_EXTRA\n", StandardCharsets.ISO_8859_1);
+    CblFileSpec varLsSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.LINE_SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            16,
+            4,
+            16,
+            null,
+            List.of());
+    CblFile lsVarIn = new CblFile(ctx, varLsSpec, new byte[16]);
+    assertEquals("00", lsVarIn.open(CblOpenMode.INPUT, overlongLs.toString(), false));
+    assertEquals("04", lsVarIn.read());
+    assertEquals("00", lsVarIn.close());
+
+    // 3. OptionalEmptyHandle & LocalRelativeHandle null guards without premature atEof mutation.
+    CblFileSpec optRelSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.DYNAMIC,
+            true,
+            8,
+            0,
+            0,
+            null,
+            List.of());
+    CblFileBackend.OpenResult optOpen =
+        backend.open(optRelSpec, CblOpenMode.INPUT, tempDir.resolve("no-such.rel").toString(), ctx);
+    assertEquals("05", optOpen.status());
+    assertEquals("30", optOpen.handle().read(null));
+    assertEquals("30", optOpen.handle().readRelative(null, 1L));
+    assertEquals("30", optOpen.handle().startRelative(1L, null));
+    assertEquals("10", optOpen.handle().read(new byte[8]));
+    assertEquals("00", optOpen.handle().close());
+  }
+
   private static java.lang.ref.WeakReference<ClassLoader> loadAndResolveEphemeralBackend(
       Path spiDir) throws Exception {
     ClassLoader prev = Thread.currentThread().getContextClassLoader();

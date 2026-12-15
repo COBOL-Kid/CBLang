@@ -192,4 +192,35 @@ class CblDataTest {
     assertFalse(CblCodec.isValidComp3(new byte[] {0x12, 0x34, 0x5C}, 0, 4, true));
     assertFalse(CblCodec.isValidComp3(new byte[] {0x0A, 0x34, 0x5C}, 0, 4, true));
   }
+
+  @Test
+  void handlesExtremeExponentsWithoutOomInComp5AndPScaledHelpers() {
+    BigDecimal huge = new BigDecimal("1E+999999999");
+    BigDecimal tiny = new BigDecimal("1E-999999999");
+
+    assertEquals(0L, CblData.decToComp5Long(huge, 4, true, false));
+    assertEquals(0L, CblData.decToComp5Long(huge, 8, false, true));
+    assertEquals(0L, CblData.decToComp5Long(tiny, 4, true, false));
+    assertEquals(0L, CblData.decToComp5Long(tiny, 4, true, true));
+    assertThrows(
+        ArithmeticException.class, () -> CblData.checkDecToComp5Long(huge, 8, true, false));
+    assertEquals(0L, CblData.checkDecToComp5Long(tiny, 8, true, true));
+
+    assertEquals(BigDecimal.ZERO, CblData.fixScaledDec(huge, 2, 2, false, false));
+    assertEquals(BigDecimal.ZERO, CblData.fixScaledDec(tiny, 2, 2, false, true));
+    assertEquals(new BigDecimal("0.0000"), CblData.fixScaledDec(huge, 2, -2, false, false));
+    assertEquals(new BigDecimal("0.0000"), CblData.fixScaledDec(tiny, 2, -2, false, true));
+    assertThrows(
+        ArithmeticException.class, () -> CblData.checkFixScaledDec(huge, 2, 2, false, false));
+    assertThrows(
+        ArithmeticException.class, () -> CblData.checkFixScaledDec(huge, 2, -2, false, false));
+    assertEquals(BigDecimal.ZERO, CblData.checkFixScaledDec(tiny, 2, 2, false, true));
+    assertEquals(new BigDecimal("0.0000"), CblData.checkFixScaledDec(tiny, 2, -2, false, true));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblData.checkFixScaledDec(new BigDecimal("0.01"), 2, -2, false, false));
+    assertEquals(
+        new BigDecimal("0.0099"),
+        CblData.checkFixScaledDec(new BigDecimal("0.00999"), 2, -2, false, false));
+  }
 }

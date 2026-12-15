@@ -412,6 +412,11 @@ final class ProcedureStatementAnalyzer {
                     span, "OBJECT REFERENCE or NULL cannot be used as an EVALUATE subject");
                 subjectKinds.add(
                     new EvalSubjectKind.ValueSubject(SemanticAnalyzer.ExprKind.UNKNOWN));
+              } else if (kind == SemanticAnalyzer.ExprKind.INDEX_DATA) {
+                sem.diagnostics.error(
+                    span, "USAGE INDEX item cannot be used as an EVALUATE subject");
+                subjectKinds.add(
+                    new EvalSubjectKind.ValueSubject(SemanticAnalyzer.ExprKind.UNKNOWN));
               } else {
                 subjectKinds.add(new EvalSubjectKind.ValueSubject(kind));
               }
@@ -422,6 +427,9 @@ final class ProcedureStatementAnalyzer {
                 || kind == SemanticAnalyzer.ExprKind.NULL_FIGURATIVE) {
               sem.diagnostics.error(
                   span, "OBJECT REFERENCE or NULL cannot be used as an EVALUATE subject");
+              subjectKinds.add(new EvalSubjectKind.ValueSubject(SemanticAnalyzer.ExprKind.UNKNOWN));
+            } else if (kind == SemanticAnalyzer.ExprKind.INDEX_DATA) {
+              sem.diagnostics.error(span, "USAGE INDEX item cannot be used as an EVALUATE subject");
               subjectKinds.add(new EvalSubjectKind.ValueSubject(SemanticAnalyzer.ExprKind.UNKNOWN));
             } else {
               subjectKinds.add(new EvalSubjectKind.ValueSubject(kind));
@@ -511,6 +519,8 @@ final class ProcedureStatementAnalyzer {
             || lowKind == SemanticAnalyzer.ExprKind.NULL_FIGURATIVE) {
           sem.diagnostics.error(
               low.span(), "OBJECT REFERENCE or NULL cannot be used in EVALUATE WHEN");
+        } else if (lowKind == SemanticAnalyzer.ExprKind.INDEX_DATA) {
+          sem.diagnostics.error(low.span(), "USAGE INDEX item cannot be used in EVALUATE WHEN");
         } else if (!SemanticAnalyzer.areComparable(expectedKind, lowKind)) {
           sem.diagnostics.error(span, "Incompatible types in EVALUATE WHEN comparison");
         }
@@ -520,6 +530,9 @@ final class ProcedureStatementAnalyzer {
               || highKind == SemanticAnalyzer.ExprKind.NULL_FIGURATIVE) {
             sem.diagnostics.error(
                 high.span(), "OBJECT REFERENCE or NULL cannot be used in EVALUATE WHEN THRU");
+          } else if (highKind == SemanticAnalyzer.ExprKind.INDEX_DATA) {
+            sem.diagnostics.error(
+                high.span(), "USAGE INDEX item cannot be used in EVALUATE WHEN THRU");
           } else if (!SemanticAnalyzer.areComparable(expectedKind, highKind)
               || (expectedKind == SemanticAnalyzer.ExprKind.ZERO_FIGURATIVE
                   && !SemanticAnalyzer.areComparable(lowKind, highKind))) {
@@ -543,6 +556,9 @@ final class ProcedureStatementAnalyzer {
     if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
       if (item.isObjectRef()) {
         return SemanticAnalyzer.ExprKind.OBJECT_REF;
+      }
+      if (item.isUsageIndex()) {
+        return SemanticAnalyzer.ExprKind.INDEX_DATA;
       }
       if (item.isGroup()) {
         return SemanticAnalyzer.ExprKind.ALPHANUMERIC;
@@ -2433,12 +2449,15 @@ final class ProcedureStatementAnalyzer {
     for (Expr arg : fn.arguments()) {
       SemanticAnalyzer.ExprKind kind = analyzeExpr(arg);
       if (kind == SemanticAnalyzer.ExprKind.NULL_FIGURATIVE
-          || kind == SemanticAnalyzer.ExprKind.OBJECT_REF) {
+          || kind == SemanticAnalyzer.ExprKind.OBJECT_REF
+          || (kind == SemanticAnalyzer.ExprKind.INDEX_DATA && !"LENGTH".equals(name))) {
         sem.diagnostics.error(
             arg.span(),
             (kind == SemanticAnalyzer.ExprKind.NULL_FIGURATIVE
                     ? "Figurative constant NULL"
-                    : "OBJECT REFERENCE")
+                    : (kind == SemanticAnalyzer.ExprKind.OBJECT_REF
+                        ? "OBJECT REFERENCE"
+                        : "USAGE INDEX"))
                 + " cannot be passed as an argument to FUNCTION "
                 + name);
         argKinds.add(SemanticAnalyzer.ExprKind.UNKNOWN);
@@ -3002,6 +3021,9 @@ final class ProcedureStatementAnalyzer {
           case ResolvedRef.DataItemRef(ResolvedDataItem item) -> {
             if (item.isObjectRef()) {
               yield SemanticAnalyzer.ExprKind.OBJECT_REF;
+            }
+            if (item.isUsageIndex()) {
+              yield SemanticAnalyzer.ExprKind.INDEX_DATA;
             }
             if (item.isAlphabetic()) {
               yield SemanticAnalyzer.ExprKind.ALPHABETIC;

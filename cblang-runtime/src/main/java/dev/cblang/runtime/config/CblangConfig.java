@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /** Immutable typed model for {@code cblang.toml} with named profile overlay resolution. */
@@ -40,13 +41,16 @@ public record CblangConfig(
     libraries = libraries != null ? libraries : LibrariesConfig.EMPTY;
     runtime = runtime != null ? runtime : RuntimeConfig.EMPTY;
     if (profiles != null) {
-      for (String key : profiles.keySet()) {
+      for (Map.Entry<String, ProfileConfig> entry : profiles.entrySet()) {
+        String key = entry.getKey();
         if (key == null || key.isBlank() || !key.equals(key.trim())) {
           throw new IllegalArgumentException(
               "Profile name in cblang.toml must not be blank or have leading/trailing whitespace: '"
                   + key
                   + "'");
         }
+        Objects.requireNonNull(
+            entry.getValue(), "Profile value for '" + key + "' must not be null");
       }
       profiles = Collections.unmodifiableMap(new LinkedHashMap<>(profiles));
     } else {
@@ -71,10 +75,7 @@ public record CblangConfig(
 
     public CopybooksConfig {
       paths = paths != null ? List.copyOf(paths) : List.of();
-      libraries =
-          libraries != null
-              ? Collections.unmodifiableMap(new LinkedHashMap<>(libraries))
-              : Map.of();
+      libraries = copyNonNullStringMap(libraries);
     }
   }
 
@@ -91,7 +92,7 @@ public record CblangConfig(
     public static final RuntimeConfig EMPTY = new RuntimeConfig(null, Map.of());
 
     public RuntimeConfig {
-      files = files != null ? Collections.unmodifiableMap(new LinkedHashMap<>(files)) : Map.of();
+      files = copyNonNullStringMap(files);
     }
   }
 
@@ -128,10 +129,7 @@ public record CblangConfig(
     public ProfileConfig {
       projectSources = projectSources != null ? List.copyOf(projectSources) : null;
       copybookPaths = copybookPaths != null ? List.copyOf(copybookPaths) : null;
-      copybookLibraries =
-          copybookLibraries != null
-              ? Collections.unmodifiableMap(new LinkedHashMap<>(copybookLibraries))
-              : Map.of();
+      copybookLibraries = copyNonNullStringMap(copybookLibraries);
       librariesClasspath = librariesClasspath != null ? List.copyOf(librariesClasspath) : null;
       librariesLibDirs = librariesLibDirs != null ? List.copyOf(librariesLibDirs) : null;
     }
@@ -476,8 +474,22 @@ public record CblangConfig(
     return resolveFsPath(baseDir, raw);
   }
 
+  private static Map<String, String> copyNonNullStringMap(Map<String, String> source) {
+    if (source == null || source.isEmpty()) {
+      return Map.of();
+    }
+    Map<String, String> copy = new LinkedHashMap<>(source.size());
+    for (Map.Entry<String, String> entry : source.entrySet()) {
+      String k = Objects.requireNonNull(entry.getKey(), "Map key must not be null");
+      String v =
+          Objects.requireNonNull(entry.getValue(), "Map value for '" + k + "' must not be null");
+      copy.put(k, v);
+    }
+    return Collections.unmodifiableMap(copy);
+  }
+
   private static String resolveFsPath(Path baseDir, String raw) {
-    if (raw == null || raw.isBlank()) {
+    if (raw == null || raw.isBlank() || isCrossPlatformAbsolutePath(raw)) {
       return raw;
     }
     try {
@@ -493,6 +505,23 @@ public record CblangConfig(
     } catch (InvalidPathException e) {
       return raw;
     }
+  }
+
+  private static boolean isCrossPlatformAbsolutePath(String raw) {
+    String s = raw.trim();
+    if (s.isEmpty()) {
+      return false;
+    }
+    if (s.charAt(0) == '/' || s.charAt(0) == '\\') {
+      return true;
+    }
+    if (s.length() >= 3 && s.charAt(1) == ':') {
+      char drive = s.charAt(0);
+      char sep = s.charAt(2);
+      return ((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z'))
+          && (sep == '\\' || sep == '/');
+    }
+    return false;
   }
 
   private static boolean hasUriScheme(String s) {

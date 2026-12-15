@@ -167,5 +167,9 @@ class CblStringOpsTest {
     assertEquals(1L, CblStringOps.inspectTally("BAAAB", CblStringOps.MODE_FIRST, "A", null, null));
     assertEquals(
         "BZAA", CblStringOps.inspectReplace("BAAA", CblStringOps.MODE_FIRST, "A", "Z", null, null));
+    assertEquals("****", CblStringOps.inspectConvert("ABCD", "ABCD", "*", true, null, null));
+    org.junit.jupiter.api.Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectConvert("ABCD", "ABCD", "*", false, null, null));
   }
 }

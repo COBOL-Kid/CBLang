@@ -268,6 +268,9 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
+          if (!handle.hasValidKeyBounds()) {
+            return OpenResult.error("30");
+          }
           String loadStatus = handle.loadFromDisk();
           if (!"00".equals(loadStatus)) {
             handle.closeQuietly();
@@ -280,7 +283,9 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-          if (!handle.acquireWriterLock() || !handle.initEmptyOnLockedChannel()) {
+          if (!handle.hasValidKeyBounds()
+              || !handle.acquireWriterLock()
+              || !handle.initEmptyOnLockedChannel()) {
             handle.closeQuietly();
             return OpenResult.error("30");
           }
@@ -292,7 +297,9 @@ public final class LocalFileBackend implements CblFileBackend {
               return OpenResult.error("35");
             }
             LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-            if (!handle.acquireWriterLock() || !handle.initEmptyOnLockedChannel()) {
+            if (!handle.hasValidKeyBounds()
+                || !handle.acquireWriterLock()
+                || !handle.initEmptyOnLockedChannel()) {
               handle.closeQuietly();
               return OpenResult.error("30");
             }
@@ -302,7 +309,7 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-          if (!handle.acquireWriterLock()) {
+          if (!handle.hasValidKeyBounds() || !handle.acquireWriterLock()) {
             handle.closeQuietly();
             return OpenResult.error("30");
           }

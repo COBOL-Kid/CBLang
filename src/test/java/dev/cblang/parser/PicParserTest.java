@@ -270,7 +270,7 @@ class PicParserTest {
     for (String invalid :
         List.of(
             "+99.99+", "-99.99-", "$99.99$", "ZZ.99ZZ", "++.99++", "99.ZZ", "ZZ.Z9", "+++$9",
-            "---$9", "+$+9")) {
+            "---$9", "+$+9", "P99V99", "PV99", "$$.$9", "++.+9", "--.-9")) {
       DiagnosticBag bag = new DiagnosticBag();
       assertNull(PicParser.parse(invalid, SPAN, bag), "Expected invalid PIC: " + invalid);
       assertTrue(bag.hasErrors(), "Expected diagnostic for invalid PIC: " + invalid);

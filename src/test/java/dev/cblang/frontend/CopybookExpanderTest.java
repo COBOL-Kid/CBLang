@@ -1328,4 +1328,70 @@ class CopybookExpanderTest {
     assertEquals(2, max2.arguments().size(), "Expected 2 args for MAX(B - .5, 0)");
     assertNotNull(analyzed);
   }
+
+  @Test
+  void handlesCopiedPicUnderReplaceMultiLineFixedReplaceConcatStringsAndIdApostrophe(
+      @TempDir Path tempDir) throws Exception {
+    Path incDir = Files.createDirectory(tempDir.resolve("review-exp-inc"));
+    writeFile(incDir.resolve("MYPIC.cpy"), "X(10)");
+    writeFile(incDir.resolve("MY-BOOK.cpy"), "01 WS-CONCAT PIC X(8) VALUE \"FOO\" & \"BAR\".\n");
+    writeFile(incDir.resolve("IDAUTH.cpy"), "REPLACE ==ID-TAG== BY ==\"OK\"==.\n");
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+
+    // 1. Copied PIC under REPLACE, free-format concatenated COPY/REPLACING strings, and ID
+    // apostrophe.
+    String freeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXP-FIXES.
+        AUTHOR. Alice's team COPY IDAUTH.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-ID PIC X(2) VALUE ID-TAG.
+        REPLACE ==X== BY ==CUSTOMER-NAME==.
+        01 X PIC COPY MYPIC..
+        REPLACE OFF.
+        COPY "MY-" & "BOOK" REPLACING "FOOBAR" BY "REPLACED".
+        PROCEDURE DIVISION.
+            DISPLAY WS-CONCAT CUSTOMER-NAME WS-ID.
+            STOP RUN.
+        """;
+    DiagnosticBag freeDiag = new DiagnosticBag();
+    PreprocessedSource freeExpanded =
+        CopybookExpander.expand(
+            "exp_fixes.cbl", freeSrc, SourceFormat.FREE, null, resolver, freeDiag);
+    assertFalse(freeDiag.hasErrors(), () -> "Errors: " + freeDiag.all());
+    String freeText = freeExpanded.text();
+    assertTrue(freeText.contains("01 WS-ID PIC X(2) VALUE \"OK\"."), freeText);
+    assertTrue(freeText.contains("01 CUSTOMER-NAME PIC X(10)."), freeText);
+    assertTrue(freeText.contains("01 WS-CONCAT PIC X(8) VALUE \"REPLACED\"."), freeText);
+    var freeTokens = Lexer.tokenize(freeExpanded, freeDiag);
+    var freeAst = Parser.parse(freeTokens, freeDiag);
+    SemanticAnalyzer.analyze(freeAst, freeDiag);
+    assertFalse(freeDiag.hasErrors(), () -> "Parse/semantic errors: " + freeDiag.all());
+
+    // 2. Multi-line fixed-format REPLACE preserves Area A/B relative column alignment.
+    String fixedSrc =
+        String.join(
+            "\n",
+            "000100 IDENTIFICATION DIVISION.",
+            "000200 PROGRAM-ID. MULTILINE-COL.",
+            "000300 PROCEDURE DIVISION.",
+            "000400     REPLACE ==EXPAND-ME== BY ==",
+            "000500     DISPLAY \"L1\"",
+            "000600     DISPLAY \"L2\"==.",
+            "000700     EXPAND-ME.",
+            "000800     REPLACE OFF.",
+            "000900     STOP RUN.");
+    DiagnosticBag fixedDiag = new DiagnosticBag();
+    PreprocessedSource fixedExpanded =
+        CopybookExpander.expand(
+            "multiline_col.cbl", fixedSrc, SourceFormat.FIXED, null, null, fixedDiag);
+    var fixedTokens = Lexer.tokenize(fixedExpanded, fixedDiag);
+    var fixedAst = Parser.parse(fixedTokens, fixedDiag);
+    SemanticAnalyzer.analyze(fixedAst, fixedDiag);
+    assertFalse(fixedDiag.hasErrors(), () -> "Errors: " + fixedDiag.all());
+    assertFalse(fixedDiag.hasWarnings(), () -> "Unexpected Area warnings: " + fixedDiag.warnings());
+  }
 }

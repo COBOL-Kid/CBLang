@@ -165,6 +165,9 @@ final class LocalRelativeHandle implements CblFileHandle {
     if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
       return "47";
     }
+    if (buf == null) {
+      return "30";
+    }
     pendingStartSlot = -1L;
     lastReadSlot = -1L;
     try {
@@ -326,7 +329,7 @@ final class LocalRelativeHandle implements CblFileHandle {
     if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
       return "47";
     }
-    if (spec.accessMode() == CblFileSpec.AccessMode.RANDOM) {
+    if (spec.accessMode() == CblFileSpec.AccessMode.RANDOM || op == null) {
       return "30";
     }
     lastReadSlot = -1L;

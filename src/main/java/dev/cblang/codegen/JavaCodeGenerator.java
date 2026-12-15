@@ -116,21 +116,21 @@ public final class JavaCodeGenerator {
         packageName.isEmpty()
             ? program.javaClassName()
             : packageName + "." + program.javaClassName();
-    for (ResolvedClass rc : program.resolvedClasses().values()) {
-      if (!packageName.isEmpty() && !rc.binaryName().contains(".")) {
+    for (AnalyzedProgram.ReferencedInteropType rt : program.referencedInteropTypes()) {
+      if (!packageName.isEmpty() && !rt.binaryName().contains(".")) {
         throw new IllegalArgumentException(
-            "Cannot reference unnamed-package REPOSITORY class '"
-                + rc.javaSourceTypeName()
+            "Cannot reference unnamed-package interop class '"
+                + rt.javaSourceTypeName()
                 + "' when generating into package '"
                 + packageName
                 + "'");
       }
       String shadowReason =
           SemanticAnalyzer.describeProgramIdShadowing(
-              rc.javaSourceTypeName(), rc.binaryName(), program.javaClassName(), fqcn);
+              rt.javaSourceTypeName(), rt.binaryName(), program.javaClassName(), fqcn);
       if (shadowReason != null) {
         throw new IllegalArgumentException(
-            "REPOSITORY class '" + rc.javaSourceTypeName() + "' " + shadowReason);
+            "Referenced Java class '" + rt.javaSourceTypeName() + "' " + shadowReason);
       }
     }
   }
@@ -683,10 +683,13 @@ public final class JavaCodeGenerator {
       if (!item.isBufferBacked()) {
         return item.javaFieldName();
       }
-      String buf = item.recordBuffer().javaFieldName();
+      return emitBufferReadExpr(item, item.recordBuffer().javaFieldName(), offExpr);
+    }
+
+    String emitBufferReadExpr(ResolvedDataItem item, String buf, String offExpr) {
       if (item.isGroup() || item.isString()) {
         useImport(IMPORT_CBL_CODEC);
-        return "CblCodec.getAlpha(" + buf + ", " + offExpr + ", " + item.byteLength() + ")";
+        return "CblCodec.getAlpha(" + buf + ", " + offExpr + ", " + item.storageByteLength() + ")";
       }
       int pScale = item.scalingPositions();
       int storageDigits = item.storageDigits();
@@ -779,7 +782,7 @@ public final class JavaCodeGenerator {
                   + ", "
                   + offExpr
                   + ", "
-                  + item.byteLength()
+                  + item.storageByteLength()
                   + ", "
                   + item.signed()
                   + ")";

@@ -3391,4 +3391,229 @@ class SemanticAnalyzerTest {
         sealedBag.errors().size(),
         () -> "Expected only Closed=Unrel error: " + sealedBag.errors());
   }
+
+  @Test
+  void validatesGenericSubtypesShadowingIndexedMinKeyUsageIndexIsolationEditedValueAndOccursKey(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
+    java.nio.file.Path cpDir =
+        java.nio.file.Files.createDirectories(tempDir.resolve("sem-fixes-cp"));
+    String boxSrc =
+        """
+        package com.acme.g2;
+        public class Box<T> {
+          private T v;
+          public void set(T v) { this.v = v; }
+          public T get() { return v; }
+        }
+        """;
+    String strBoxSrc = "package com.acme.g2;\npublic class StrBox extends Box<String> {}\n";
+    String shadowPkgSrc = "package com.app;\npublic class foo {}\n";
+    String fooBarSrc = "package foo;\npublic class Bar { public static int one() { return 1; } }\n";
+    String bufPkgSrc =
+        "package _buf_grp;\npublic class Helper { public static int one() { return 1; } }\n";
+    String filePkgSrc =
+        "package _cblFile0;\npublic class Helper { public static int one() { return 1; } }\n";
+    String ctxPkgSrc =
+        "package _cblCtx;\npublic class Helper { public static int one() { return 1; } }\n";
+    dev.cblang.compiler.CompileResult cr =
+        dev.cblang.compiler.JavaSourceCompiler.compile(
+            List.of(
+                new dev.cblang.codegen.GeneratedJava("com.acme.g2", "Box", boxSrc),
+                new dev.cblang.codegen.GeneratedJava("com.acme.g2", "StrBox", strBoxSrc),
+                new dev.cblang.codegen.GeneratedJava("com.app", "foo", shadowPkgSrc),
+                new dev.cblang.codegen.GeneratedJava("foo", "Bar", fooBarSrc),
+                new dev.cblang.codegen.GeneratedJava("_buf_grp", "Helper", bufPkgSrc),
+                new dev.cblang.codegen.GeneratedJava("_cblFile0", "Helper", filePkgSrc),
+                new dev.cblang.codegen.GeneratedJava("_cblCtx", "Helper", ctxPkgSrc)),
+            cpDir,
+            List.of());
+    assertTrue(cr.success(), () -> "Compile failed: " + cr.diagnostics());
+
+    // 1. StrBox extends Box<String>: set(numeric) rejected, get() -> PIC X valid, -> PIC 9 invalid.
+    String strBoxCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STRBOX-SEM.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS STR-BOX IS "com.acme.g2.StrBox".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 SB  OBJECT REFERENCE STR-BOX.
+        01 S   PIC X(8).
+        01 N   PIC 9(4) VALUE 42.
+        PROCEDURE DIVISION.
+            INVOKE STR-BOX "NEW" RETURNING SB.
+            INVOKE SB "set" USING "HELLO".
+            INVOKE SB "get" RETURNING S.
+            INVOKE SB "set" USING N.
+            INVOKE SB "get" RETURNING N.
+            STOP RUN.
+        """;
+    DiagnosticBag sbBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("sb.cbl", strBoxCobol, SourceFormat.FREE, sbBag),
+                sbBag),
+            sbBag),
+        sbBag,
+        List.of(cpDir),
+        "");
+    assertEquals(2, sbBag.errors().size(), () -> "Errors: " + sbBag.errors());
+
+    // 2. Shadowing: same-package -cp class com.app.foo shadows foo.Bar; _cblCtx.Helper rejected;
+    //    _buf_grp and _cblFile0 are avoided when allocating buffer/file field names.
+    String shadowCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SHD-TEST.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS FBAR IS "foo.Bar"
+            CLASS CTX-H IS "_cblCtx.Helper".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag shdBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("shd.cbl", shadowCobol, SourceFormat.FREE, shdBag),
+                shdBag),
+            shdBag),
+        shdBag,
+        List.of(cpDir),
+        "com.app");
+    assertTrue(
+        hasErrorContaining(shdBag, "same-package class 'com.app.foo'"), () -> "" + shdBag.errors());
+    assertTrue(hasErrorContaining(shdBag, "generated field '_cblCtx'"), () -> "" + shdBag.errors());
+
+    String avoidCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. AVOID-BUF-FILE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS BUF-H IS "_buf_grp.Helper"
+            CLASS FILE-H IS "_cblFile0.Helper".
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 F1-REC PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 GRP.
+           05 G1 PIC X(4).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag avoidBag = new DiagnosticBag();
+    AnalyzedProgram avoidProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "avoid.cbl", avoidCobol, SourceFormat.FREE, avoidBag),
+                    avoidBag),
+                avoidBag),
+            avoidBag,
+            List.of(cpDir),
+            "");
+    assertFalse(avoidBag.hasErrors(), () -> "Errors: " + avoidBag.errors());
+    assertTrue(
+        avoidProg.symbols().recordBuffers().stream()
+            .noneMatch(b -> b.javaFieldName().equals("_buf_grp")));
+    assertNotEquals("_cblFile0", avoidProg.files().lookupFile("F1").javaFieldName());
+
+    // 3. Multi-01 INDEXED key exceeding shortest 01 record, USAGE INDEX isolation, unsigned
+    //    NUMERIC_EDITED negative VALUE / level-88, and direct vs nested OCCURS KEY resolution.
+    String rulesCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEM-FIXES.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-IDX ASSIGN TO "f.idx"
+                ORGANIZATION IS INDEXED
+                RECORD KEY IS LONG-KEY
+                ALTERNATE RECORD KEY IS ALT-KEY WITH DUPLICATES.
+            SELECT F-UIX ASSIGN TO "u.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-IDX.
+        01 SHORT-REC PIC X(4).
+        01 LONG-REC.
+           05 FILLER   PIC X(4).
+           05 LONG-KEY PIC X(4).
+           05 ALT-KEY  PIC X(4).
+        FD F-UIX.
+        01 UIX-REC USAGE INDEX.
+        WORKING-STORAGE SECTION.
+        01 WS-UIX USAGE INDEX.
+        01 WS-N   PIC 9(4) VALUE 0.
+        01 WS-X   PIC X(8) VALUE "ABCDEFGH".
+        01 WS-ED-U PIC ZZ9.99 VALUE -1.
+           88 BAD-88 VALUE -5.
+        01 WS-ED-S PIC +ZZ9.99 VALUE -1.
+           88 OK-88 VALUE -5.
+        01 WS-TBL.
+           05 ROW-E OCCURS 5 TIMES ASCENDING KEY IS K INDEXED BY RI.
+              10 K PIC X(2).
+              10 SUB-E OCCURS 3 TIMES.
+                 15 K PIC X(2).
+        PROCEDURE DIVISION.
+            COMPUTE WS-N = WS-UIX + 1.
+            DISPLAY ROW-E(WS-UIX).
+            DISPLAY WS-X(WS-UIX:2).
+            EVALUATE WS-UIX
+                WHEN 1 CONTINUE
+            END-EVALUATE.
+            DISPLAY FUNCTION MAX(WS-UIX 1).
+            READ F-UIX INTO WS-X.
+            DISPLAY WS-UIX.
+            DISPLAY FUNCTION LENGTH(WS-UIX).
+            IF WS-UIX = 0 CONTINUE END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag rulesBag = new DiagnosticBag();
+    AnalyzedProgram rulesProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "sem_fixes.cbl", rulesCobol, SourceFormat.FREE, rulesBag),
+                    rulesBag),
+                rulesBag),
+            rulesBag);
+    assertTrue(
+        hasErrorContaining(rulesBag, "extends beyond shortest 01 record length (4)"),
+        () -> "Errors: " + rulesBag.errors());
+    assertTrue(
+        hasErrorContaining(rulesBag, "Unsigned numeric-edited data item 'WS-ED-U'"),
+        () -> "Errors: " + rulesBag.errors());
+    assertTrue(
+        hasErrorContaining(rulesBag, "USAGE INDEX item cannot be used as an EVALUATE subject"),
+        () -> "Errors: " + rulesBag.errors());
+    assertTrue(
+        hasErrorContaining(rulesBag, "USAGE INDEX cannot be passed as an argument to FUNCTION MAX"),
+        () -> "Errors: " + rulesBag.errors());
+    assertTrue(
+        hasErrorContaining(rulesBag, "Cannot READ INTO from USAGE INDEX record 'UIX-REC'"),
+        () -> "Errors: " + rulesBag.errors());
+    assertFalse(
+        hasErrorContaining(rulesBag, "OCCURS KEY 'K' is ambiguous"),
+        () -> "Direct OCCURS KEY K should not be ambiguous: " + rulesBag.errors());
+    assertFalse(
+        hasErrorContaining(rulesBag, "WS-ED-S"),
+        () -> "Signed NUMERIC_EDITED should allow negative VALUE/88: " + rulesBag.errors());
+    assertEquals(10, rulesBag.errors().size(), () -> "Errors: " + rulesBag.errors());
+    assertNotNull(rulesProg);
+  }
 }

@@ -1125,6 +1125,40 @@ class CblRuntimeContextTest {
     } finally {
       Thread.currentThread().setContextClassLoader(prevTccl);
     }
+
+    // Whitespace-only DD env/config bindings fall through; Builder case-variant & multi-config
+    // work.
+    CblangConfig cfg1 =
+        CblangConfig.parse(
+            """
+            [runtime]
+            file-backend = "first"
+            [runtime.files]
+            OUTFILE = "   "
+            DATA = "from-cfg1.dat"
+            """);
+    CblangConfig cfg2 =
+        CblangConfig.parse(
+            """
+            [runtime]
+            file-backend = "second"
+            [runtime.files]
+            data = "from-cfg2.dat"
+            """);
+    CblRuntimeContext built =
+        CblRuntimeContext.builder()
+            .config(cfg1)
+            .config(cfg2)
+            .env(Map.of("DD_OUTFILE", "   "))
+            .bindFile("INFILE", "old.dat")
+            .bindFile("infile", "new.dat")
+            .build();
+    assertEquals("second", built.fileBackend());
+    assertEquals("OUTFILE", built.resolveFileTarget("OUTFILE", true));
+    assertEquals("new.dat", built.resolveFileTarget("INFILE", true));
+    assertEquals("from-cfg2.dat", built.resolveFileTarget("DATA", true));
+    org.junit.jupiter.api.Assertions.assertThrows(
+        NullPointerException.class, () -> CblRuntimeContext.builder().bindFile(null, "x"));
   }
 
   private static void writeClassFile(Path classesRoot, Class<?> ownerClass) throws IOException {

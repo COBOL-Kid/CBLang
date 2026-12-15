@@ -638,4 +638,122 @@ class ClasspathResolverTest {
     assertThrows(
         IllegalStateException.class, () -> closedResolver.resolveClass("java.lang.String"));
   }
+
+  @Test
+  void substitutesGenericSupertypeParamsChecksMultiBoundMethodsAndCatchesMissingOuterDeps(
+      @TempDir Path tempDir) throws Exception {
+    Path cpDir = Files.createDirectories(tempDir.resolve("gen-cp"));
+    String boxSrc =
+        """
+        package com.acme.gen;
+        public class Box<T> {
+          private T val;
+          public void set(T v) { this.val = v; }
+          public T get() { return val; }
+        }
+        """;
+    String strBoxSrc =
+        """
+        package com.acme.gen;
+        public class StrBox extends Box<String> {}
+        """;
+    String multiBoundSrc =
+        """
+        package com.acme.gen;
+        public class MultiBound {
+          public static <U extends Number & Comparable<U>> String acceptVal(U val) {
+            return String.valueOf(val);
+          }
+        }
+        """;
+    String missingOuterSrc =
+        """
+        package com.acme.missing;
+        public class Outer {
+          public static class Inner {
+            public Inner() {}
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava("com.acme.gen", "Box", boxSrc),
+                new GeneratedJava("com.acme.gen", "StrBox", strBoxSrc),
+                new GeneratedJava("com.acme.gen", "MultiBound", multiBoundSrc),
+                new GeneratedJava("com.acme.missing", "Outer", missingOuterSrc)),
+            cpDir,
+            List.of());
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+    // Delete Outer.class so Outer$Inner fails getEnclosingClass() with NoClassDefFoundError.
+    Files.delete(cpDir.resolve("com/acme/missing/Outer.class"));
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(cpDir))) {
+      Class<?> box = resolver.resolveClass("com.acme.gen.Box").orElseThrow();
+      Class<?> strBox = resolver.resolveClass("com.acme.gen.StrBox").orElseThrow();
+      Class<?> multi = resolver.resolveClass("com.acme.gen.MultiBound").orElseThrow();
+
+      // StrBox extends Box<String>: set(INT_32) rejected, set(ALPHA) -> String, get() -> String.
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(
+              strBox,
+              "set",
+              false,
+              List.of(ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32))));
+      ClasspathResolver.ResolveResult strSet =
+          resolver.resolveMethod(
+              strBox,
+              "set",
+              false,
+              List.of(ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA)));
+      ClasspathResolver.ResolveResult.Found strSetFound =
+          assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, strSet);
+      assertEquals(String.class, strSetFound.resolvedParamTypes()[0]);
+
+      ClasspathResolver.ResolveResult strGet =
+          resolver.resolveMethod(strBox, "get", false, List.of());
+      ClasspathResolver.ResolveResult.Found strGetFound =
+          assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, strGet);
+      assertEquals(String.class, strGetFound.resolvedReturnType());
+
+      // Raw Box retains erased Object.class.
+      ClasspathResolver.ResolveResult rawGet = resolver.resolveMethod(box, "get", false, List.of());
+      ClasspathResolver.ResolveResult.Found rawGetFound =
+          assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, rawGet);
+      assertEquals(Object.class, rawGetFound.resolvedReturnType());
+
+      // Multi-bound <U extends Number & Comparable<U>> accepts INT_32, rejects AtomicInteger/NULL.
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Found.class,
+          resolver.resolveMethod(
+              multi,
+              "acceptVal",
+              true,
+              List.of(ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32))));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(
+              multi,
+              "acceptVal",
+              true,
+              List.of(
+                  ClasspathResolver.CobolArg.objectRef(
+                      java.util.concurrent.atomic.AtomicInteger.class))));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(
+              multi,
+              "acceptVal",
+              true,
+              List.of(ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.NULL_LITERAL))));
+
+      // Missing enclosing Outer.class turns into NotFound rather than throwing LinkageError.
+      Class<?> inner = resolver.resolveClass("com.acme.missing.Outer$Inner").orElseThrow();
+      ClasspathResolver.ResolveResult ctorRes = resolver.resolveConstructor(inner, List.of());
+      ClasspathResolver.ResolveResult.NotFound nf =
+          assertInstanceOf(ClasspathResolver.ResolveResult.NotFound.class, ctorRes);
+      assertTrue(nf.reason().contains("missing dependency"), nf.reason());
+    }
+  }
 }

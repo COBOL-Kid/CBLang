@@ -70,6 +70,7 @@ final class LocalIndexedHandle implements CblFileHandle {
   private final String primaryNameUpper;
   private final List<CblFileSpec.KeySpec> altSpecsOrdered;
   private final List<String> altNamesOrdered;
+  private final int maxKeyEnd;
   private final Map<String, CblFileSpec.KeySpec> altKeySpecs = new LinkedHashMap<>();
   private final Map<String, TreeMap<ByteKey, List<AltEntry>>> altIndexes = new LinkedHashMap<>();
   private final TreeMap<ByteKey, Integer> primaryIndex = new TreeMap<>();
@@ -102,15 +103,23 @@ final class LocalIndexedHandle implements CblFileHandle {
     this.primaryNameUpper = primarySpec.name().toUpperCase(Locale.ROOT);
     List<CblFileSpec.KeySpec> orderedSpecs = new ArrayList<>();
     List<String> orderedNames = new ArrayList<>();
+    int computedMaxKeyEnd = primarySpec.endOffset();
     for (CblFileSpec.KeySpec alt : spec.alternateKeys()) {
       String key = alt.name().toUpperCase(Locale.ROOT);
       orderedSpecs.add(alt);
       orderedNames.add(key);
       altKeySpecs.put(key, alt);
       altIndexes.put(key, new TreeMap<>());
+      computedMaxKeyEnd = Math.max(computedMaxKeyEnd, alt.endOffset());
     }
     this.altSpecsOrdered = List.copyOf(orderedSpecs);
     this.altNamesOrdered = List.copyOf(orderedNames);
+    this.maxKeyEnd = computedMaxKeyEnd;
+  }
+
+  boolean hasValidKeyBounds() {
+    int maxAllowed = spec.isVariableLength() ? spec.maxRecordLength() : spec.recordLength();
+    return primarySpec != null && maxKeyEnd <= maxAllowed;
   }
 
   private static ByteKey extractKey(byte[] buf, CblFileSpec.KeySpec ks) {
@@ -204,41 +213,11 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (!pendingV1Upgrade) {
       return true;
     }
-    if (!ensureWritableChannel()) {
+    if (!compact() || !ensureWritableChannel()) {
       return false;
     }
-    try {
-      ByteArrayOutputStream baos = new ByteArrayOutputStream();
-      try (DataOutputStream out = new DataOutputStream(baos)) {
-        writeHeader(out);
-        for (Integer id : primaryIndex.values()) {
-          byte[] rec = records.get(id);
-          long[] seqs = altSeqsByRecord.get(id);
-          out.writeByte(OP_SNAPSHOT);
-          out.writeInt(id);
-          for (int k = 0; k < altSpecsOrdered.size(); k++) {
-            out.writeLong(seqs != null ? seqs[k] : 0L);
-          }
-          out.writeInt(rec.length);
-          out.write(rec);
-        }
-      }
-      byte[] snapshotBytes = baos.toByteArray();
-      channel.truncate(0L);
-      channel.position(0L);
-      ByteBuffer buf = ByteBuffer.wrap(snapshotBytes);
-      while (buf.hasRemaining()) {
-        if (channel.write(buf) <= 0) {
-          throw new IOException("Failed to write upgraded indexed snapshot");
-        }
-      }
-      channel.force(false);
-      pendingV1Upgrade = false;
-      needsCompaction = false;
-      return true;
-    } catch (IOException e) {
-      return false;
-    }
+    pendingV1Upgrade = false;
+    return true;
   }
 
   String loadFromDisk() {
@@ -281,7 +260,8 @@ final class LocalIndexedHandle implements CblFileHandle {
 
   private boolean isValidStoredRecordLength(int len) {
     int maxLen = spec.isVariableLength() ? spec.maxRecordLength() : spec.recordLength();
-    return LocalFileBackend.isValidRecordLength(spec, len, maxLen)
+    return len >= maxKeyEnd
+        && LocalFileBackend.isValidRecordLength(spec, len, maxLen)
         && (spec.isVariableLength() || len == spec.recordLength());
   }
 
@@ -997,12 +977,15 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (buf == null) {
       return "30";
     }
-    pendingCurrent = false;
-    positionedBeforeStart = false;
-    lastReadRecordId = -1;
 
     String normalized = normalizeKeyName(keyName);
     if (normalized == null) {
+      if (buf.length < primarySpec.endOffset()) {
+        return "30";
+      }
+      pendingCurrent = false;
+      positionedBeforeStart = false;
+      lastReadRecordId = -1;
       ByteKey pk = extractKey(buf, primarySpec);
       Integer id = primaryIndex.get(pk);
       if (id == null) {
@@ -1021,10 +1004,19 @@ final class LocalIndexedHandle implements CblFileHandle {
     CblFileSpec.KeySpec ks = altKeySpecs.get(normalized);
     TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(normalized);
     if (ks == null || idx == null) {
+      pendingCurrent = false;
+      positionedBeforeStart = false;
+      lastReadRecordId = -1;
       atEof = true;
       currentKey = null;
       return "30";
     }
+    if (buf.length < ks.endOffset()) {
+      return "30";
+    }
+    pendingCurrent = false;
+    positionedBeforeStart = false;
+    lastReadRecordId = -1;
     ByteKey ak = extractKey(buf, ks);
     List<AltEntry> entries = idx.get(ak);
     if (entries == null || entries.isEmpty()) {
@@ -1053,7 +1045,9 @@ final class LocalIndexedHandle implements CblFileHandle {
         return "48";
       }
     }
-    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+    if (buf == null
+        || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)
+        || writeLen < maxKeyEnd) {
       return "44";
     }
     lastReadRecordId = -1;
@@ -1158,7 +1152,9 @@ final class LocalIndexedHandle implements CblFileHandle {
         && (lastReadRecordId < 0 || !records.containsKey(lastReadRecordId))) {
       return "43";
     }
-    if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
+    if (buf == null
+        || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)
+        || writeLen < maxKeyEnd) {
       return "44";
     }
 
@@ -1266,7 +1262,7 @@ final class LocalIndexedHandle implements CblFileHandle {
       }
       targetId = lastReadRecordId;
     } else {
-      if (buf == null) {
+      if (buf == null || buf.length < primarySpec.endOffset()) {
         return "30";
       }
       ByteKey pk = extractKey(buf, primarySpec);
@@ -1304,13 +1300,16 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (spec.accessMode() == CblFileSpec.AccessMode.RANDOM) {
       return "30";
     }
-    if (buf == null) {
+    if (buf == null || op == null) {
       return "30";
     }
-    lastReadRecordId = -1;
     String normalized = normalizeKeyName(keyName);
 
     if (normalized == null) {
+      if (buf.length < primarySpec.endOffset()) {
+        return "30";
+      }
+      lastReadRecordId = -1;
       ByteKey target = extractKey(buf, primarySpec);
       Map.Entry<ByteKey, Integer> found =
           switch (op) {
@@ -1342,9 +1341,10 @@ final class LocalIndexedHandle implements CblFileHandle {
 
     CblFileSpec.KeySpec ks = altKeySpecs.get(normalized);
     TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(normalized);
-    if (ks == null || idx == null) {
+    if (ks == null || idx == null || buf.length < ks.endOffset()) {
       return "30";
     }
+    lastReadRecordId = -1;
     ByteKey target = extractKey(buf, ks);
     Map.Entry<ByteKey, List<AltEntry>> found =
         switch (op) {

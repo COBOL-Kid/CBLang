@@ -30,6 +30,9 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   @Override
   public String read(byte[] buf) {
+    if (buf == null) {
+      return "30";
+    }
     if (atEof) {
       return "46";
     }
@@ -48,7 +51,7 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   @Override
   public String readRelative(byte[] buf, long relKey) {
-    if (spec.organization() != CblFileSpec.Organization.RELATIVE) {
+    if (spec.organization() != CblFileSpec.Organization.RELATIVE || buf == null) {
       return "30";
     }
     atEof = true;
@@ -57,7 +60,9 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   @Override
   public String readByKey(byte[] buf, String keyName) {
-    if (spec.organization() != CblFileSpec.Organization.INDEXED || !hasIndexedKey(keyName)) {
+    if (spec.organization() != CblFileSpec.Organization.INDEXED
+        || buf == null
+        || !hasIndexedKey(keyName)) {
       return "30";
     }
     atEof = true;
@@ -107,7 +112,8 @@ final class OptionalEmptyHandle implements CblFileHandle {
   @Override
   public String startRelative(long relKey, CblStartOp op) {
     if (spec.organization() != CblFileSpec.Organization.RELATIVE
-        || spec.accessMode() == CblFileSpec.AccessMode.RANDOM) {
+        || spec.accessMode() == CblFileSpec.AccessMode.RANDOM
+        || op == null) {
       return "30";
     }
     atEof = true;
@@ -118,6 +124,8 @@ final class OptionalEmptyHandle implements CblFileHandle {
   public String startIndexed(byte[] buf, String keyName, CblStartOp op) {
     if (spec.organization() != CblFileSpec.Organization.INDEXED
         || spec.accessMode() == CblFileSpec.AccessMode.RANDOM
+        || buf == null
+        || op == null
         || !hasIndexedKey(keyName)) {
       return "30";
     }

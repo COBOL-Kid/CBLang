@@ -834,7 +834,8 @@ final class DataDivisionValidator {
       Map<String, FileControlEntry> selectsByKey,
       Map<String, FileDescription> fdsByKey,
       DataLayoutCalculator.LayoutResult layout,
-      Set<String> usedJavaFieldNames) {
+      Set<String> usedJavaFieldNames,
+      Set<String> reservedPackageRoots) {
     if (selectsByKey.isEmpty()) {
       return FileTable.empty();
     }
@@ -1032,6 +1033,11 @@ final class DataDivisionValidator {
                 + accessMode.name());
       }
 
+      int min01LenForKeys = fdLayout.buffer().byteLength();
+      for (ResolvedDataItem rec : fdLayout.records()) {
+        min01LenForKeys = Math.min(min01LenForKeys, rec.byteLength());
+      }
+
       // RECORD KEY validation.
       ResolvedFile.ResolvedFileKey primaryKey = null;
       Set<ResolvedDataItem> seenKeyItems = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1045,7 +1051,12 @@ final class DataDivisionValidator {
         } else {
           primaryKey =
               validateIndexedKey(
-                  recKeyRef, "RECORD KEY", false, fdLayout.buffer(), select.fileName());
+                  recKeyRef,
+                  "RECORD KEY",
+                  false,
+                  fdLayout.buffer(),
+                  min01LenForKeys,
+                  select.fileName());
           if (primaryKey != null) {
             seenKeyItems.add(primaryKey.item());
             seenKeyNames.add(primaryKey.canonicalName());
@@ -1074,6 +1085,7 @@ final class DataDivisionValidator {
                 "ALTERNATE RECORD KEY",
                 altSpec.withDuplicates(),
                 fdLayout.buffer(),
+                min01LenForKeys,
                 select.fileName());
         if (resolvedAlt != null) {
           if (!seenKeyItems.add(resolvedAlt.item())) {
@@ -1182,7 +1194,13 @@ final class DataDivisionValidator {
         }
       }
 
-      String javaFieldName = "_cblFile" + resolvedFiles.size();
+      int fileIdx = resolvedFiles.size();
+      String javaFieldName = "_cblFile" + fileIdx;
+      while (usedJavaFieldNames.contains(javaFieldName)
+          || reservedPackageRoots.contains(javaFieldName)) {
+        fileIdx++;
+        javaFieldName = "_cblFile" + fileIdx;
+      }
       usedJavaFieldNames.add(javaFieldName);
       resolvedFiles.add(
           new ResolvedFile(
@@ -1211,6 +1229,7 @@ final class DataDivisionValidator {
       String clauseName,
       boolean withDuplicates,
       RecordBuffer fdBuffer,
+      int min01Len,
       String fileName) {
     if (keyRef.isSubscripted() || keyRef.refMod() != null) {
       sem.diagnostics.error(
@@ -1258,6 +1277,19 @@ final class DataDivisionValidator {
     if (item.byteLength() <= 0 || item.byteOffset() + item.byteLength() > fdBuffer.byteLength()) {
       sem.diagnostics.error(
           keyRef.span(), clauseName + " item '" + item.cobolName() + "' exceeds FD record bounds");
+      return null;
+    }
+    if (item.byteOffset() + item.byteLength() > min01Len) {
+      sem.diagnostics.error(
+          keyRef.span(),
+          clauseName
+              + " item '"
+              + item.cobolName()
+              + "' extends beyond shortest 01 record length ("
+              + min01Len
+              + ") in FD '"
+              + fileName
+              + "'");
       return null;
     }
     return new ResolvedFile.ResolvedFileKey(
@@ -1540,7 +1572,13 @@ final class DataDivisionValidator {
                     + "' or a subordinate item");
             continue;
           }
-          if (matches.size() > 1) {
+          List<ResolvedDataItem> directMatches =
+              matches.stream()
+                  .filter(m -> m.dimensions().size() == item.dimensions().size())
+                  .toList();
+          List<ResolvedDataItem> effectiveMatches =
+              directMatches.isEmpty() ? matches : directMatches;
+          if (effectiveMatches.size() > 1) {
             sem.diagnostics.error(
                 keySpec.span(),
                 "OCCURS KEY '"
@@ -1550,7 +1588,7 @@ final class DataDivisionValidator {
                     + "'");
             continue;
           }
-          ResolvedDataItem found = matches.getFirst();
+          ResolvedDataItem found = effectiveMatches.getFirst();
           if (found.dimensions().size() > item.dimensions().size()) {
             sem.diagnostics.error(
                 keySpec.span(),
@@ -1678,7 +1716,17 @@ final class DataDivisionValidator {
     } else if (resolved.isNumericEdited()) {
       switch (initialValue) {
         case StringLiteral ignored -> {}
-        case NumericLiteral ignored -> {}
+        case NumericLiteral num -> {
+          if (num.isNegative()
+              && (resolved.ast().pic() == null || !resolved.ast().pic().signed())) {
+            diagnostics.error(
+                num.span(),
+                "Unsigned numeric-edited data item '"
+                    + resolved.cobolName()
+                    + "' cannot have negative VALUE "
+                    + num.raw());
+          }
+        }
         case FigurativeLiteral fig -> {
           if (fig.kind() != FigurativeKind.SPACE && fig.kind() != FigurativeKind.ZERO) {
             diagnostics.error(

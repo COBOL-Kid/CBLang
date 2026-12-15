@@ -384,8 +384,14 @@ public final class TomlParser {
   private void skipWhitespaceAndCommentsAndNewlines() {
     while (pos < len) {
       char c = src.charAt(pos);
-      if (c == ' ' || c == '\t' || c == '\r') {
+      if (c == ' ' || c == '\t') {
         pos++;
+      } else if (c == '\r') {
+        pos++;
+        if (pos < len && src.charAt(pos) == '\n') {
+          pos++;
+        }
+        line++;
       } else if (c == '\n') {
         pos++;
         line++;
@@ -398,7 +404,11 @@ public final class TomlParser {
   }
 
   private void skipCommentToEndOfLine() {
-    while (pos < len && src.charAt(pos) != '\n') {
+    while (pos < len) {
+      char c = src.charAt(pos);
+      if (c == '\n' || c == '\r') {
+        break;
+      }
       pos++;
     }
   }

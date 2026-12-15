@@ -1571,7 +1571,7 @@ class JavaCodeGeneratorTest {
             "01 WS-GRP-INT.",
             "   05 WS-GI PIC X(4) VALUE \"5678\".",
             "01 WS-GRP-DEC.",
-            "   05 WS-GD PIC X(6) VALUE \"123.45\".",
+            "   05 WS-GD PIC X(5) VALUE \"12345\".",
             "01 WS-PLAIN-LONG PIC 9(4) VALUE 0.",
             "01 WS-PLAIN-DEC  PIC 9(3)V99 VALUE 0.",
             "PROCEDURE DIVISION.",
@@ -3473,6 +3473,12 @@ class JavaCodeGeneratorTest {
       proc.append("    IF P-").append(cs.id()).append(" NOT = B-").append(cs.id()).append("\n");
       proc.append("        DISPLAY \"MISMATCH-VAL:").append(cs.id()).append("\"\n");
       proc.append("    END-IF.\n");
+      proc.append("    MOVE 0 TO P-").append(cs.id()).append(" B-").append(cs.id()).append(".\n");
+      proc.append("    MOVE WS-BG TO P-").append(cs.id()).append(".\n");
+      proc.append("    MOVE WS-BG TO B-").append(cs.id()).append(".\n");
+      proc.append("    IF P-").append(cs.id()).append(" NOT = B-").append(cs.id()).append("\n");
+      proc.append("        DISPLAY \"MISMATCH-REV:").append(cs.id()).append("\"\n");
+      proc.append("    END-IF.\n");
     }
     proc.append(
         "    DISPLAY \"MATRIX-OK|\" P-LP-DSP \"|\" B-LP-DSP \"|\" P-TP-C3 \"|\" B-TP-C3.\n");
@@ -3514,5 +3520,153 @@ class JavaCodeGeneratorTest {
     // Invalid package name in 2-arg generate(program, packageName) throws IllegalArgumentException.
     assertThrows(
         IllegalArgumentException.class, () -> JavaCodeGenerator.generate(analyzed, "123.bad"));
+  }
+
+  @Test
+  void
+      handlesSignSeparateStringUnstringInspectConvertingSearchAllFloatAndOverriddenPackageShadowing(
+          @TempDir Path tempDir) throws Exception {
+    // 1. SIGN IS LEADING/TRAILING SEPARATE in STRING & non-delimited UNSTRING, INSPECT
+    //    CONVERTING figurative ALL vs dynamic non-figurative mismatch, and SEARCH ALL with float.
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CG-FIXES.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-SL  PIC S9(3) SIGN IS LEADING SEPARATE VALUE 42.
+        01 WS-ST  PIC S9(3) SIGN IS TRAILING SEPARATE VALUE -42.
+        01 WS-OUT PIC X(12) VALUE SPACES.
+        01 WS-IN  PIC X(10) VALUE "+042-042OK".
+        01 WS-U1  PIC S9(3) SIGN IS LEADING SEPARATE VALUE 0.
+        01 WS-U2  PIC S9(3) SIGN IS TRAILING SEPARATE VALUE 0.
+        01 WS-U3  PIC X(2) VALUE SPACES.
+        01 WS-CV  PIC X(5) VALUE "ABABA".
+        01 WS-F1  PIC X(2) VALUE "AB".
+        01 WS-T1  PIC X(1) VALUE "*".
+        01 WS-TBL.
+           05 WS-ROW OCCURS 3 TIMES ASCENDING KEY IS K-INT INDEXED BY TI.
+              10 K-INT PIC 9(3).
+              10 V-INT PIC X(2).
+        01 WS-FLT USAGE COMP-1 VALUE 20.
+        01 WS-DBL USAGE COMP-2 VALUE 30.
+        01 WS-RES PIC X(6) VALUE SPACES.
+        PROCEDURE DIVISION.
+            STRING WS-SL "|" WS-ST DELIMITED BY SIZE INTO WS-OUT.
+            UNSTRING WS-IN INTO WS-U1 WS-U2 WS-U3.
+            INSPECT WS-CV CONVERTING WS-F1 TO ALL "*".
+            MOVE 10 TO K-INT(1). MOVE "A1" TO V-INT(1).
+            MOVE 20 TO K-INT(2). MOVE "B2" TO V-INT(2).
+            MOVE 30 TO K-INT(3). MOVE "C3" TO V-INT(3).
+            SEARCH ALL WS-ROW
+                WHEN K-INT(TI) = WS-FLT
+                    MOVE V-INT(TI) TO WS-RES(1:2)
+            END-SEARCH.
+            SEARCH ALL WS-ROW
+                WHEN K-INT(TI) = WS-DBL
+                    MOVE V-INT(TI) TO WS-RES(3:2)
+            END-SEARCH.
+            DISPLAY "[" WS-OUT "]|" WS-U1 "|" WS-U2 "|" WS-U3 "|" WS-CV "|" WS-RES.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("cg_fixes.cbl", cobol, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    assertEquals(
+        "[+042|042-   ]|042|-042|OK|*****|B2C3  \n", compileAndRun(gen).replace("\r\n", "\n"));
+
+    // 2. Non-figurative 1-char dynamic TO in INSPECT CONVERTING rejects length mismatch at runtime.
+    String badConv =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-CONV.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CV  PIC X(4) VALUE "ABAB".
+        01 WS-F   PIC X(2) VALUE "AB".
+        01 WS-T   PIC X(1) VALUE "*".
+        01 WS-LEN PIC 9(1) VALUE 2.
+        PROCEDURE DIVISION.
+            INSPECT WS-CV CONVERTING WS-F(1:WS-LEN) TO WS-T.
+            STOP RUN.
+        """;
+    DiagnosticBag badConvBag = new DiagnosticBag();
+    GeneratedJava badConvGen =
+        JavaCodeGenerator.generate(
+            SemanticAnalyzer.analyze(
+                Parser.parse(
+                    Lexer.tokenize(
+                        SourcePreprocessor.preprocess(
+                            "bad_conv.cbl", badConv, SourceFormat.FREE, badConvBag),
+                        badConvBag),
+                    badConvBag),
+                badConvBag));
+    assertFalse(badConvBag.hasErrors(), () -> "Errors: " + badConvBag.errors());
+    Path badConvDir = Files.createDirectories(tempDir.resolve("bad-conv-cls"));
+    CompileResult badConvCr = JavaSourceCompiler.compile(badConvGen, badConvDir);
+    assertTrue(badConvCr.success(), () -> "Compile failed: " + badConvCr.diagnostics());
+    RunResult badConvRr = ProgramRunner.runCapturing(badConvDir, badConvGen.fqcn());
+    assertNotEquals(0, badConvRr.exitCode());
+    assertTrue(badConvRr.stderr().contains("IllegalArgumentException"), badConvRr.stderr());
+
+    // 3. Overridden package validation rejects shadowing of INVOKE return types not in REPOSITORY.
+    Path cpDir = Files.createDirectories(tempDir.resolve("ret-shadow-cp"));
+    String retSrc = "package com.ret;\npublic class Token {}\n";
+    String facSrc =
+        """
+        package com.fac;
+        import com.ret.Token;
+        public class Factory {
+          public static Token make() { return new Token(); }
+        }
+        """;
+    CompileResult facCr =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava("com.ret", "Token", retSrc),
+                new GeneratedJava("com.fac", "Factory", facSrc)),
+            cpDir,
+            List.of());
+    assertTrue(facCr.success(), () -> "Compile failed: " + facCr.diagnostics());
+    String invCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. TOKEN.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS FAC IS "com.fac.Factory".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ OBJECT REFERENCE.
+        PROCEDURE DIVISION.
+            INVOKE FAC "make" RETURNING WS-OBJ.
+            STOP RUN.
+        """;
+    DiagnosticBag invBag = new DiagnosticBag();
+    AnalyzedProgram invAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "inv_ret.cbl", invCobol, SourceFormat.FREE, invBag),
+                    invBag),
+                invBag),
+            invBag,
+            List.of(cpDir),
+            "");
+    assertFalse(invBag.hasErrors(), () -> "Errors: " + invBag.errors());
+    assertThrows(
+        IllegalArgumentException.class, () -> JavaCodeGenerator.generate(invAnalyzed, "com.ret"));
   }
 }

@@ -266,7 +266,8 @@ public final class Lexer {
       }
     } else if (idDivState == IdDivState.SAW_PROGRAM_ID) {
       idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
-    } else if (idDivState == IdDivState.IN_ID_DIV
+    } else if ((idDivState == IdDivState.IN_ID_DIV
+            || (idDivState == IdDivState.SAW_PROGRAM_ID_NAME && isAtLineStart(start)))
         && type == TokenType.IDENT
         && isIdMetadataParagraphName(upper)) {
       checkCommentEntry = true;
@@ -280,12 +281,14 @@ public final class Lexer {
       int dotPos = findHorizontalPeriodAfter(pos, isFree);
       if (dotPos >= 0) {
         if (isFree) {
+          idDivState = IdDivState.IN_ID_DIV;
           pos = dotPos + 1;
           emit(TokenType.PERIOD, ".", dotPos, pos);
           skipFreeIdCommentEntry();
         } else {
           int col = source.columnAt(start);
           if (col >= SourcePreprocessor.AREA_A_START && col <= SourcePreprocessor.AREA_A_END) {
+            idDivState = IdDivState.IN_ID_DIV;
             pos = dotPos + 1;
             emit(TokenType.PERIOD, ".", dotPos, pos);
             skipFixedIdCommentEntry();
@@ -587,6 +590,19 @@ public final class Lexer {
       return false;
     }
     return index + 1 >= length || isWhitespace(source.charAt(index + 1));
+  }
+
+  private boolean isAtLineStart(int offset) {
+    for (int i = offset - 1; i >= 0; i--) {
+      char c = source.charAt(i);
+      if (c == '\n' || c == '\r') {
+        return true;
+      }
+      if (c != ' ' && c != '\t') {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static boolean isIdMetadataParagraphName(String upper) {

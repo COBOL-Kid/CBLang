@@ -16,8 +16,15 @@ public final class CblEdit {
 
   public static String formatNumericEdited(BigDecimal value, String mask, boolean blankWhenZero) {
     ParsedMask pm = parseNumericMask(mask);
-    BigDecimal scaled =
-        (value == null ? BigDecimal.ZERO : value).setScale(pm.fracDigits, RoundingMode.DOWN);
+    BigDecimal raw = value == null ? BigDecimal.ZERO : value;
+    BigDecimal scaled;
+    if (raw.signum() == 0
+        || (long) raw.precision() - raw.scale() <= -(long) pm.fracDigits
+        || (raw.scale() < 0 && -(long) raw.scale() >= pm.intDigits)) {
+      scaled = BigDecimal.ZERO.setScale(pm.fracDigits, RoundingMode.UNNECESSARY);
+    } else {
+      scaled = raw.setScale(pm.fracDigits, RoundingMode.DOWN);
+    }
     if (pm.intDigits > 0 && scaled.signum() != 0) {
       long presentInt = (long) scaled.precision() - scaled.scale();
       if (presentInt > pm.intDigits) {

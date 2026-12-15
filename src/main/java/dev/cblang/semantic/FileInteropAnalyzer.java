@@ -172,30 +172,31 @@ final class FileInteropAnalyzer {
     }
 
     if (targetValid && argsValid && ownerClass != null && !stmt.methodName().isBlank()) {
-      ClasspathResolver resolver = sem.resolverSupplier.get();
-      ClasspathResolver.ResolveResult res =
-          isConstructor
-              ? resolver.resolveConstructor(ownerClass, cobolArgs)
-              : resolver.resolveMethod(
-                  ownerClass, stmt.methodName(), isClassAliasTarget, cobolArgs);
-      switch (res) {
-        case ClasspathResolver.ResolveResult.NotFound(String reason) ->
-            sem.diagnostics.error(stmt.methodNameSpan(), reason);
-        case ClasspathResolver.ResolveResult.Ambiguous(List<String> sigs) ->
-            sem.diagnostics.error(
-                stmt.methodNameSpan(),
-                "Ambiguous INVOKE call for '"
-                    + stmt.methodName()
-                    + "' on '"
-                    + ClasspathResolver.javaSourceTypeName(ownerClass)
-                    + "'; matching overloads: "
-                    + String.join(", ", sigs));
-        case ClasspathResolver.ResolveResult.Found(
-                java.lang.reflect.Executable exec,
-                boolean usedVarArgs,
-                int fixedParamCount) -> {
-          try {
-            Class<?>[] paramTypes = exec.getParameterTypes();
+      try {
+        ClasspathResolver resolver = sem.resolverSupplier.get();
+        ClasspathResolver.ResolveResult res =
+            isConstructor
+                ? resolver.resolveConstructor(ownerClass, cobolArgs)
+                : resolver.resolveMethod(
+                    ownerClass, stmt.methodName(), isClassAliasTarget, cobolArgs);
+        switch (res) {
+          case ClasspathResolver.ResolveResult.NotFound(String reason) ->
+              sem.diagnostics.error(stmt.methodNameSpan(), reason);
+          case ClasspathResolver.ResolveResult.Ambiguous(List<String> sigs) ->
+              sem.diagnostics.error(
+                  stmt.methodNameSpan(),
+                  "Ambiguous INVOKE call for '"
+                      + stmt.methodName()
+                      + "' on '"
+                      + ClasspathResolver.javaSourceTypeName(ownerClass)
+                      + "'; matching overloads: "
+                      + String.join(", ", sigs));
+          case ClasspathResolver.ResolveResult.Found found -> {
+            java.lang.reflect.Executable exec = found.executable();
+            boolean usedVarArgs = found.usedVarArgs();
+            int fixedParamCount = found.fixedParamCount();
+            Class<?>[] paramTypes = found.resolvedParamTypes();
+            Class<?> resolvedReturnType = found.resolvedReturnType();
             List<ResolvedInvoke.ResolvedInvokeArg> resolvedArgs =
                 new ArrayList<>(stmt.arguments().size());
             boolean usesRawTypes = usesRawGenericType(ownerClass);
@@ -203,6 +204,7 @@ final class FileInteropAnalyzer {
             if (usedVarArgs) {
               Class<?> varArgComp = paramTypes[fixedParamCount].getComponentType();
               varArgComponentJavaTypeName = ClasspathResolver.javaSourceTypeName(varArgComp);
+              sem.recordReferencedInteropType(varArgComp);
               String varArgShadowReason = sem.describeProgramIdShadowing(varArgComp);
               if (varArgShadowReason != null) {
                 sem.diagnostics.error(
@@ -228,6 +230,7 @@ final class FileInteropAnalyzer {
                       : paramTypes[i];
               if (cArg.kind() == ClasspathResolver.CobolArgKind.NULL_LITERAL
                   && !(usedVarArgs && i >= fixedParamCount)) {
+                sem.recordReferencedInteropType(paramType);
                 String argShadowReason = sem.describeProgramIdShadowing(paramType);
                 if (argShadowReason != null) {
                   sem.diagnostics.error(
@@ -254,8 +257,7 @@ final class FileInteropAnalyzer {
                       uArg, ClasspathResolver.javaSourceTypeName(paramType), mk, copyBack));
             }
 
-            Class<?> returnType =
-                isConstructor ? ownerClass : ((java.lang.reflect.Method) exec).getReturnType();
+            Class<?> returnType = isConstructor ? ownerClass : resolvedReturnType;
             if (usesRawGenericType(returnType)) {
               usesRawTypes = true;
             }
@@ -275,6 +277,7 @@ final class FileInteropAnalyzer {
                         + stmt.methodName()
                         + "' is not publicly accessible from COBOL program");
               } else {
+                sem.recordReferencedInteropType(returnType);
                 String returnShadowReason = sem.describeProgramIdShadowing(returnType);
                 if (returnShadowReason != null) {
                   sem.diagnostics.error(
@@ -328,18 +331,24 @@ final class FileInteropAnalyzer {
                     throwsThrowable,
                     usesRawTypes,
                     varArgComponentJavaTypeName));
-          } catch (LinkageError | TypeNotPresentException e) {
-            sem.diagnostics.error(
-                stmt.methodNameSpan(),
-                "Cannot inspect signature of '"
-                    + stmt.methodName()
-                    + "' on '"
-                    + ClasspathResolver.javaSourceTypeName(ownerClass)
-                    + "': missing dependency ("
-                    + e.getMessage()
-                    + ")");
           }
         }
+      } catch (LinkageError | TypeNotPresentException e) {
+        String ownerLabel;
+        try {
+          ownerLabel = ClasspathResolver.javaSourceTypeName(ownerClass);
+        } catch (LinkageError | TypeNotPresentException ignored) {
+          ownerLabel = ownerClass.getName();
+        }
+        sem.diagnostics.error(
+            stmt.methodNameSpan(),
+            "Cannot inspect signature of '"
+                + stmt.methodName()
+                + "' on '"
+                + ownerLabel
+                + "': missing dependency ("
+                + e.getMessage()
+                + ")");
       }
     }
 
@@ -689,18 +698,24 @@ final class FileInteropAnalyzer {
           && !file.records().getFirst().isGroup()
           && (stmt.intoTarget().hasRefMod() || !target.isGroup())) {
         ResolvedDataItem firstRec = file.records().getFirst();
-        boolean alphaIntoNumeric =
-            firstRec.isAlphanumeric()
-                && !stmt.intoTarget().hasRefMod()
-                && (target.isNumeric() || target.isNumericEdited());
-        if (!alphaIntoNumeric) {
-          sem.stmtAnalyzer.validateMoveCompatibility(
-              new IdentifierRef(firstRec.cobolName(), stmt.intoTarget().span()),
-              firstRec,
-              false,
-              target,
-              stmt.intoTarget().hasRefMod(),
-              stmt.intoTarget().span());
+        if (firstRec.isUsageIndex()) {
+          sem.diagnostics.error(
+              stmt.intoTarget().span(),
+              "Cannot READ INTO from USAGE INDEX record '" + firstRec.cobolName() + "'");
+        } else {
+          boolean alphaIntoNumeric =
+              firstRec.isAlphanumeric()
+                  && !stmt.intoTarget().hasRefMod()
+                  && (target.isNumeric() || target.isNumericEdited());
+          if (!alphaIntoNumeric) {
+            sem.stmtAnalyzer.validateMoveCompatibility(
+                new IdentifierRef(firstRec.cobolName(), stmt.intoTarget().span()),
+                firstRec,
+                false,
+                target,
+                stmt.intoTarget().hasRefMod(),
+                stmt.intoTarget().span());
+          }
         }
       }
     }

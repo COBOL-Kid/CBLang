@@ -61,7 +61,14 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     }
     if (c == '\f') {
       int next = peekChar();
-      if (next < 0 || next == '\n' || next == '\r' || next == '\f') {
+      if (next < 0 || next == '\f') {
+        return "";
+      }
+      if (next == '\n' || next == '\r') {
+        int term = nextChar();
+        if (term == '\r' && peekChar() == '\n') {
+          nextChar();
+        }
         return "";
       }
       // Leading form-feed from AFTER ADVANCING PAGE prefixes the next record.
@@ -103,10 +110,10 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       if (n < targetWidth) {
         Arrays.fill(buf, n, targetWidth, (byte) 0x20);
       }
-      int recordLen = Math.min(line.length(), recLen);
-      lastReadLength = recordLen;
+      int rawLen = line.length();
+      lastReadLength = Math.min(rawLen, recLen);
       if (spec.isVariableLength()
-          && (recordLen < spec.minRecordLength() || recordLen > spec.maxRecordLength())) {
+          && (rawLen < spec.minRecordLength() || rawLen > spec.maxRecordLength())) {
         return "04";
       }
       return "00";

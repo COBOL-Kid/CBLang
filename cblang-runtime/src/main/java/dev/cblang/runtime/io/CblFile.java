@@ -25,6 +25,7 @@ public final class CblFile {
   private final CblFileSpec spec;
   private final byte[] buf;
   private CblFileHandle handle;
+  private boolean hasCompletedRelativeIo;
 
   public CblFile(CblRuntimeContext context, CblFileSpec spec, byte[] buf) {
     this.context = Objects.requireNonNull(context, "context");
@@ -127,7 +128,7 @@ public final class CblFile {
       return "30";
     }
     String resolvedTarget = context.resolveFileTarget(target, ddName);
-    if (resolvedTarget == null || resolvedTarget.isEmpty()) {
+    if (resolvedTarget == null || resolvedTarget.trim().isEmpty()) {
       return "30";
     }
     CblFileBackend backend = resolveBackend(context.fileBackend());
@@ -135,29 +136,39 @@ public final class CblFile {
         backend.open(spec, openMode, resolvedTarget, target, ddName, context);
     if (result.handle() != null) {
       this.handle = result.handle();
+      this.hasCompletedRelativeIo = false;
     }
     return result.status();
+  }
+
+  private String recordRelativeIo(String status) {
+    if (spec.organization() == CblFileSpec.Organization.RELATIVE
+        && status != null
+        && status.startsWith("0")) {
+      hasCompletedRelativeIo = true;
+    }
+    return status;
   }
 
   public String read() {
     if (handle == null) {
       return "47";
     }
-    return handle.read(buf);
+    return recordRelativeIo(handle.read(buf));
   }
 
   public String readPrevious() {
     if (handle == null) {
       return "47";
     }
-    return handle.readPrevious(buf);
+    return recordRelativeIo(handle.readPrevious(buf));
   }
 
   public String readRelative(long relKey) {
     if (handle == null) {
       return "47";
     }
-    return handle.readRelative(buf, relKey);
+    return recordRelativeIo(handle.readRelative(buf, relKey));
   }
 
   public String readByKey(String keyName) {
@@ -175,21 +186,21 @@ public final class CblFile {
     if (handle == null) {
       return "48";
     }
-    return handle.write(buf, writeLen, advancing, lines);
+    return recordRelativeIo(handle.write(buf, writeLen, advancing, lines));
   }
 
   public String write(int writeLen, int beforeAdv, int afterAdv) {
     if (handle == null) {
       return "48";
     }
-    return handle.write(buf, writeLen, beforeAdv, afterAdv);
+    return recordRelativeIo(handle.write(buf, writeLen, beforeAdv, afterAdv));
   }
 
   public String writeRelative(int writeLen, long relKey) {
     if (handle == null) {
       return "48";
     }
-    return handle.writeRelative(buf, writeLen, relKey);
+    return recordRelativeIo(handle.writeRelative(buf, writeLen, relKey));
   }
 
   public String rewrite() {
@@ -250,14 +261,11 @@ public final class CblFile {
   }
 
   public long lastRelativeKey() {
-    if (handle == null || handle instanceof OptionalEmptyHandle) {
+    if (handle == null || handle instanceof OptionalEmptyHandle || !hasCompletedRelativeIo) {
       return 0L;
     }
     long key = handle.lastRelativeKey();
     if (key <= 0L && spec.organization() == CblFileSpec.Organization.RELATIVE) {
-      if (handle instanceof LocalRelativeHandle) {
-        return 0L;
-      }
       throw new IllegalStateException(
           "CblFileHandle for RELATIVE file did not report a valid lastRelativeKey()");
     }
@@ -270,6 +278,7 @@ public final class CblFile {
     }
     CblFileHandle active = handle;
     handle = null;
+    hasCompletedRelativeIo = false;
     return active.close();
   }
 
@@ -279,6 +288,7 @@ public final class CblFile {
     }
     CblFileHandle active = handle;
     handle = null;
+    hasCompletedRelativeIo = false;
     active.closeQuietly();
   }
 }

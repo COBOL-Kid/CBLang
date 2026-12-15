@@ -25,6 +25,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -39,6 +40,7 @@ public final class SemanticAnalyzer {
 
   enum ExprKind {
     NUMERIC,
+    INDEX_DATA,
     ALPHANUMERIC,
     ALPHABETIC,
     STRING_LITERAL,
@@ -72,6 +74,8 @@ public final class SemanticAnalyzer {
 
   final String programFqcn;
 
+  final String effectivePackage;
+
   FileTable files = FileTable.empty();
 
   final Map<IdentifierRef, ResolvedRef> resolvedRefs = new IdentityHashMap<>();
@@ -85,6 +89,8 @@ public final class SemanticAnalyzer {
   final Map<SearchStmt, AnalyzedProgram.ResolvedSearch> resolvedSearches = new IdentityHashMap<>();
 
   final Map<InvokeStmt, ResolvedInvoke> resolvedInvokes = new IdentityHashMap<>();
+
+  final Set<AnalyzedProgram.ReferencedInteropType> referencedInteropTypes = new LinkedHashSet<>();
 
   final Set<FunctionCall> longRangeIntegerCalls =
       Collections.newSetFromMap(new IdentityHashMap<>());
@@ -124,7 +130,8 @@ public final class SemanticAnalyzer {
       Supplier<ClasspathResolver> resolverSupplier,
       DiagnosticBag diagnostics,
       String programSimpleClassName,
-      String programFqcn) {
+      String programFqcn,
+      String effectivePackage) {
     this.symbols = symbols;
     this.invalidSymbols = invalidSymbols;
     this.invalidFiles = invalidFiles;
@@ -135,6 +142,7 @@ public final class SemanticAnalyzer {
     this.diagnostics = diagnostics;
     this.programSimpleClassName = programSimpleClassName;
     this.programFqcn = programFqcn;
+    this.effectivePackage = effectivePackage == null ? "" : effectivePackage;
   }
 
   public static AnalyzedProgram analyze(Program program, DiagnosticBag diagnostics) {
@@ -219,7 +227,9 @@ public final class SemanticAnalyzer {
               invalidRepositoryAliases.add(aliasKey);
               continue;
             }
-            String shadowReason = describeProgramIdShadowing(cls, javaClassName, programFqcn);
+            String shadowReason =
+                describeProgramIdShadowing(
+                    cls, javaClassName, programFqcn, effectivePackage, resolver);
             if (shadowReason != null) {
               diagnostics.error(
                   entry.classNameSpan(),
@@ -392,11 +402,13 @@ public final class SemanticAnalyzer {
               resolverSupplier,
               diagnostics,
               javaClassName,
-              programFqcn);
+              programFqcn,
+              effectivePackage);
       analyzer.dataValidator.resolveOdoDimensions(layout.allItems());
       analyzer.dataValidator.resolveOccursKeys(layout.allItems());
       FileTable fileTable =
-          analyzer.dataValidator.buildFileTable(selectsByKey, fdsByKey, layout, usedJavaFieldNames);
+          analyzer.dataValidator.buildFileTable(
+              selectsByKey, fdsByKey, layout, usedJavaFieldNames, reservedPackageRoots);
       analyzer.files = fileTable;
 
       // Stage 4: Build procedure table (if paragraphs/sections exist) and analyze statements.
@@ -420,7 +432,8 @@ public final class SemanticAnalyzer {
             analyzer.resolvedInvokes,
             analyzer.usesExceptionObject,
             effectivePackage,
-            analyzer.longRangeIntegerCalls);
+            analyzer.longRangeIntegerCalls,
+            List.copyOf(analyzer.referencedInteropTypes));
       }
 
       ProcedureTable procedures = analyzer.buildAndAnalyzeProcedures(program, usedJavaFieldNames);
@@ -438,7 +451,8 @@ public final class SemanticAnalyzer {
           analyzer.resolvedInvokes,
           analyzer.usesExceptionObject,
           effectivePackage,
-          analyzer.longRangeIntegerCalls);
+          analyzer.longRangeIntegerCalls,
+          List.copyOf(analyzer.referencedInteropTypes));
     }
   }
 
@@ -751,12 +765,38 @@ public final class SemanticAnalyzer {
     };
   }
 
+  void recordReferencedInteropType(Class<?> cls) {
+    if (cls == null) {
+      return;
+    }
+    Class<?> base = cls;
+    while (base.isArray()) {
+      base = base.getComponentType();
+    }
+    if (base.isPrimitive() || base == void.class) {
+      return;
+    }
+    referencedInteropTypes.add(
+        new AnalyzedProgram.ReferencedInteropType(
+            ClasspathResolver.javaSourceTypeName(base), base.getName()));
+  }
+
   String describeProgramIdShadowing(Class<?> cls) {
-    return describeProgramIdShadowing(cls, programSimpleClassName, programFqcn);
+    return describeProgramIdShadowing(
+        cls, programSimpleClassName, programFqcn, effectivePackage, resolverSupplier.get());
   }
 
   public static String describeProgramIdShadowing(
       Class<?> cls, String programSimpleClassName, String programFqcn) {
+    return describeProgramIdShadowing(cls, programSimpleClassName, programFqcn, "", null);
+  }
+
+  static String describeProgramIdShadowing(
+      Class<?> cls,
+      String programSimpleClassName,
+      String programFqcn,
+      String effectivePackage,
+      ClasspathResolver resolver) {
     if (cls == null) {
       return null;
     }
@@ -780,7 +820,7 @@ public final class SemanticAnalyzer {
     }
     String clsPkg = base.getPackageName();
     return describePackageOrTopNameShadowing(
-        clsPkg, topLevel.getSimpleName(), programSimpleClassName);
+        clsPkg, topLevel.getSimpleName(), programSimpleClassName, effectivePackage, resolver);
   }
 
   public static String describeProgramIdShadowing(
@@ -820,11 +860,15 @@ public final class SemanticAnalyzer {
     String topClassBinary = pkgDot >= 0 ? binary.substring(pkgDot + 1) : binary;
     int dollar = topClassBinary.indexOf('$');
     String topSimple = dollar >= 0 ? topClassBinary.substring(0, dollar) : topClassBinary;
-    return describePackageOrTopNameShadowing(clsPkg, topSimple, programSimpleClassName);
+    return describePackageOrTopNameShadowing(clsPkg, topSimple, programSimpleClassName, "", null);
   }
 
   private static String describePackageOrTopNameShadowing(
-      String clsPkg, String topSimpleName, String programSimpleClassName) {
+      String clsPkg,
+      String topSimpleName,
+      String programSimpleClassName,
+      String effectivePackage,
+      ClasspathResolver resolver) {
     int pkgDot = clsPkg.indexOf('.');
     String pkgRoot = pkgDot >= 0 ? clsPkg.substring(0, pkgDot) : clsPkg;
     if (!pkgRoot.isEmpty()) {
@@ -835,13 +879,32 @@ public final class SemanticAnalyzer {
             + programSimpleClassName
             + "'";
       }
+      if (pkgRoot.equals("_cblCtx") || pkgRoot.equals("_NEXT")) {
+        return "package prefix '" + pkgRoot + "' is shadowed by generated field '" + pkgRoot + "'";
+      }
       if (NamingUtil.isShadowedTypeName(pkgRoot)) {
         return "package prefix '" + pkgRoot + "' is shadowed by imported type '" + pkgRoot + "'";
       }
-    } else if (!topSimpleName.isEmpty() && NamingUtil.isShadowedTypeName(topSimpleName)) {
+      if (effectivePackage != null
+          && !effectivePackage.isEmpty()
+          && resolver != null
+          && resolver.resolveClass(effectivePackage + "." + pkgRoot).isPresent()) {
+        return "package prefix '"
+            + pkgRoot
+            + "' is shadowed by same-package class '"
+            + effectivePackage
+            + "."
+            + pkgRoot
+            + "'";
+      }
+    } else if (!topSimpleName.isEmpty()
+        && (NamingUtil.isShadowedTypeName(topSimpleName)
+            || topSimpleName.equals("_cblCtx")
+            || topSimpleName.equals("_NEXT"))) {
       return "unnamed-package type '"
           + topSimpleName
-          + "' is shadowed by imported type '"
+          + "' is shadowed by "
+          + (NamingUtil.isShadowedTypeName(topSimpleName) ? "imported type '" : "generated field '")
           + topSimpleName
           + "'";
     }
@@ -931,6 +994,10 @@ public final class SemanticAnalyzer {
       return (left == ExprKind.OBJECT_REF || left == ExprKind.NULL_FIGURATIVE)
           && (right == ExprKind.OBJECT_REF || right == ExprKind.NULL_FIGURATIVE);
     }
+    if (left == ExprKind.INDEX_DATA || right == ExprKind.INDEX_DATA) {
+      return (left == ExprKind.INDEX_DATA || isNumericOrZero(left))
+          && (right == ExprKind.INDEX_DATA || isNumericOrZero(right));
+    }
     if (isNumericOrZero(left) && isNumericOrZero(right)) {
       return true;
     }
@@ -962,6 +1029,7 @@ public final class SemanticAnalyzer {
   static String describeExprKind(ExprKind kind) {
     return switch (kind) {
       case NUMERIC -> "numeric";
+      case INDEX_DATA -> "USAGE INDEX";
       case ALPHANUMERIC -> "alphanumeric";
       case ALPHABETIC -> "alphabetic";
       case STRING_LITERAL -> "string literal";

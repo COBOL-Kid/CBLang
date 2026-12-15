@@ -65,7 +65,14 @@ public final class CblFunctions {
   }
 
   public static BigDecimal numvalC(String s, String currency) {
-    return parseNumval(s, currency == null ? "$" : trim(currency));
+    if (currency == null) {
+      return parseNumval(s, "$");
+    }
+    String trimmedCurrency = trim(currency);
+    if (trimmedCurrency.isEmpty()) {
+      throw new ArithmeticException("Invalid NUMVAL-C currency string: blank");
+    }
+    return parseNumval(s, trimmedCurrency);
   }
 
   private static BigDecimal parseNumval(String raw, String currency) {
@@ -86,9 +93,17 @@ public final class CblFunctions {
     }
 
     if (currency != null && !currency.isEmpty()) {
+      if (currency.equalsIgnoreCase("CR") || currency.equalsIgnoreCase("DB")) {
+        throw new ArithmeticException("Invalid NUMVAL-C currency string: '" + currency + "'");
+      }
       for (int i = 0; i < currency.length(); i++) {
         char cc = currency.charAt(i);
-        if ((cc >= '0' && cc <= '9') || cc == '+' || cc == '-' || cc == '.' || cc == ',') {
+        if (cc <= ' '
+            || (cc >= '0' && cc <= '9')
+            || cc == '+'
+            || cc == '-'
+            || cc == '.'
+            || cc == ',') {
           throw new ArithmeticException("Invalid NUMVAL-C currency string: '" + currency + "'");
         }
       }
@@ -130,12 +145,22 @@ public final class CblFunctions {
       }
       s = s.replace(",", "");
     }
-    if (s.isEmpty()
-        || s.indexOf(' ') >= 0
-        || s.indexOf('e') >= 0
-        || s.indexOf('E') >= 0
-        || s.startsWith("+")
-        || s.startsWith("-")) {
+    if (s.isEmpty()) {
+      throw new ArithmeticException("Invalid NUMVAL input: '" + raw + "'");
+    }
+    boolean sawDigit = false;
+    boolean sawDot = false;
+    for (int i = 0; i < s.length(); i++) {
+      char ch = s.charAt(i);
+      if (ch >= '0' && ch <= '9') {
+        sawDigit = true;
+      } else if (ch == '.' && !sawDot) {
+        sawDot = true;
+      } else {
+        throw new ArithmeticException("Invalid NUMVAL input: '" + raw + "'");
+      }
+    }
+    if (!sawDigit) {
       throw new ArithmeticException("Invalid NUMVAL input: '" + raw + "'");
     }
     try {

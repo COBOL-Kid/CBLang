@@ -1068,6 +1068,7 @@ public final class Parser {
       return null;
     }
     Token fileNameTok = advance();
+    declaredFileNames.add(fileNameTok.lexeme().toUpperCase(Locale.ROOT));
     RecordVaryingClause recordVarying = null;
 
     // Parse optional FD clauses until period.
@@ -1129,6 +1130,11 @@ public final class Parser {
           Integer secondLen = null;
           if (at(TokenType.NUMBER)) {
             firstLen = parseNonNegativeIntToken(advance(), "RECORD CONTAINS length");
+          } else {
+            diagnostics.error(
+                peek().span(),
+                "Expected integer after 'CONTAINS' in RECORD CONTAINS clause, found "
+                    + describeFound(peek()));
           }
           if (match(TokenType.TO)) {
             if (at(TokenType.NUMBER)) {
@@ -1143,7 +1149,7 @@ public final class Parser {
           if (isIdentAt(0, "CHARACTERS")) {
             advance();
           }
-          if (secondLen != null) {
+          if (firstLen != null && secondLen != null) {
             if (recordVarying != null) {
               diagnostics.error(recTok.span(), "Duplicate RECORD VARYING clause in FD entry");
             } else {
@@ -1917,7 +1923,8 @@ public final class Parser {
                     || atOffset(1, TokenType.FILLER)
                     || (!peek().freeFormat()
                         && peek().span().startColumn() <= SourcePreprocessor.AREA_A_END));
-        if (at(TokenType.NUMBER) && !nextIsNewLineLevel) {
+        boolean sameLineWhitespace = peek().precededByWhitespace() && !startsNewLine(pos);
+        if (at(TokenType.NUMBER) && !sameLineWhitespace && !nextIsNewLineLevel) {
           Token numTok = advance();
           yield NumericLiteral.of(
               signTok.lexeme() + numTok.lexeme(), span(signTok.span(), numTok.span()));
@@ -2790,7 +2797,7 @@ public final class Parser {
     return isStatementStartAt(0);
   }
 
-  private boolean isStatementStartAt(int offset) {
+  boolean isStatementStartAt(int offset) {
     return switch (peekAt(offset).type()) {
       case DISPLAY,
           MOVE,

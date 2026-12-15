@@ -787,9 +787,9 @@ final class StatementParser {
     Token startTok = p.consumeAreaB();
     IdentifierRef target = null;
     boolean valid = true;
-    if (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, true)) {
+    if (p.exprParser.isRequiredIdentifierStart(true, true)) {
       target = p.exprParser.parseIdentifierRef();
-    } else if (p.exprParser.isOperandStart(true, true)) {
+    } else if (p.exprParser.isRequiredOperandStart(true, true)) {
       Token badStart = p.peek();
       Operand bad = p.exprParser.parseOperand();
       p.diagnostics.error(
@@ -835,7 +835,7 @@ final class StatementParser {
       } else if (p.at(TokenType.ENVIRONMENT)) {
         p.advance();
         source = AcceptSource.ENVIRONMENT;
-        if (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0)) {
+        if (p.exprParser.isRequiredOperandStart(true, p.activeSizeErrorDepth > 0)) {
           envName = p.exprParser.parseOperand();
           if (envName == null) {
             valid = false;
@@ -1647,7 +1647,8 @@ final class StatementParser {
   private Statement parseSetStmt() {
     Token startTok = p.consumeAreaB();
     List<IdentifierRef> targets = new ArrayList<>();
-    while (p.at(TokenType.IDENT) && !p.isDeferredKeywordAtCurrentPos(true, false)) {
+    while (p.at(TokenType.IDENT)
+        && !p.isDeferredKeywordAtCurrentPos(true, false, targets.isEmpty())) {
       targets.add(p.exprParser.parseIdentifierRef());
     }
     if (targets.isEmpty()) {
@@ -1661,7 +1662,7 @@ final class StatementParser {
       if (p.match(TokenType.TRUE)) {
         return new SetStmt.ToTrue(targets, Parser.span(startTok.span(), p.lastConsumed().span()));
       }
-      if (p.exprParser.isOperandStart(true, false)) {
+      if (p.exprParser.isRequiredOperandStart(true, false)) {
         Operand value = p.exprParser.parseOperand();
         if (value == null) {
           return null;
@@ -1687,7 +1688,7 @@ final class StatementParser {
         p.synchronizeToStatementOrPeriod();
         return null;
       }
-      if (p.exprParser.isOperandStart(true, false)) {
+      if (p.exprParser.isRequiredOperandStart(true, false)) {
         Operand delta = p.exprParser.parseOperand();
         if (delta == null) {
           return null;
@@ -1737,7 +1738,7 @@ final class StatementParser {
           valid = false;
           break;
         }
-        if (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0)) {
+        if (p.exprParser.isRequiredOperandStart(true, p.activeSizeErrorDepth > 0)) {
           Operand val = p.exprParser.parseOperand();
           if (val != null) {
             replacing.add(

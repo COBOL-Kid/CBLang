@@ -404,10 +404,21 @@ public final class CblStringOps {
 
   public static String inspectConvert(
       String target, String from, String to, String beforeDelim, String afterDelim) {
+    return inspectConvert(target, from, to, true, beforeDelim, afterDelim);
+  }
+
+  public static String inspectConvert(
+      String target,
+      String from,
+      String to,
+      boolean figurativeTo,
+      String beforeDelim,
+      String afterDelim) {
     if (from == null || to == null || from.isEmpty()) {
       return target;
     }
-    if (to.length() != 1 && from.length() != to.length()) {
+    boolean singleTo = figurativeTo && to.length() == 1;
+    if (!singleTo && from.length() != to.length()) {
       throw new IllegalArgumentException(
           "INSPECT CONVERTING FROM and TO must have equal length (or 1-char figurative TO)");
     }
@@ -418,7 +429,6 @@ public final class CblStringOps {
       return target;
     }
     char[] chars = target.toCharArray();
-    boolean singleTo = to.length() == 1;
     char singleChar = to.charAt(0);
     for (int i = start; i < end; i++) {
       int idx = from.indexOf(chars[i]);

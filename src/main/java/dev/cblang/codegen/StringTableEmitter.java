@@ -38,7 +38,7 @@ final class StringTableEmitter {
           yield em.emitRead(ref);
         }
         if (item.ast().sign() != null && item.ast().sign().separate()) {
-          yield em.moveArithEmitter.emitDisplayOperand(op);
+          yield em.moveArithEmitter.emitPlainNumericRawAlpha(item, em.emitRead(ref));
         }
         yield em.moveArithEmitter.emitNumericItemAsAlpha(item, em.emitRead(ref));
       }
@@ -114,7 +114,10 @@ final class StringTableEmitter {
                   + ") + 1L))");
         }
       } else {
-        int itemWidth = item.isGroup() ? item.byteLength() : item.length();
+        int itemWidth =
+            item.isGroup()
+                ? item.byteLength()
+                : (item.isNumeric() ? item.storageByteLength() : item.length());
         lenExprs.add(Integer.toString(Math.max(1, itemWidth)));
       }
     }
@@ -526,6 +529,8 @@ final class StringTableEmitter {
               + ", "
               + toExpr
               + ", "
+              + (conv.to() instanceof FigurativeLiteral)
+              + ", "
               + beforeExpr
               + ", "
               + afterExpr
@@ -659,14 +664,33 @@ final class StringTableEmitter {
         String keyRead = em.emitReadAtOffset(keyItem, keyOff);
         String cmpExpr;
         if (keyItem.isNumeric()) {
-          if (keyItem.isFloatingPoint()) {
+          if (keyItem.isFloatingPoint()
+              || em.controlFlowExprEmitter.exprContainsFloatingPoint(match.valueExpr())) {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            boolean useFloat =
+                keyItem.javaType() != JavaTypeKind.DOUBLE
+                    && !em.controlFlowExprEmitter.exprContainsDouble(match.valueExpr());
+            String lhsExpr;
+            if (useFloat) {
+              lhsExpr =
+                  keyItem.javaType() == JavaTypeKind.BIG_DECIMAL
+                      ? keyRead + ".floatValue()"
+                      : (keyItem.javaType() == JavaTypeKind.FLOAT
+                          ? keyRead
+                          : "((float) " + keyRead + ")");
+            } else {
+              lhsExpr =
+                  keyItem.javaType() == JavaTypeKind.BIG_DECIMAL
+                      ? keyRead + ".doubleValue()"
+                      : (keyItem.javaType() == JavaTypeKind.DOUBLE
+                          ? keyRead
+                          : "((double) " + keyRead + ")");
+            }
             String rhsExpr =
-                keyItem.javaType() == JavaTypeKind.FLOAT
-                        && !em.controlFlowExprEmitter.exprContainsDouble(match.valueExpr())
+                useFloat
                     ? em.controlFlowExprEmitter.emitFloatExpr(match.valueExpr())
                     : em.controlFlowExprEmitter.emitDoubleExpr(match.valueExpr());
-            cmpExpr = "CblData.cmpDouble(" + keyRead + ", " + rhsExpr + ")";
+            cmpExpr = "CblData.cmpDouble(" + lhsExpr + ", " + rhsExpr + ")";
           } else if (keyItem.javaType() == JavaTypeKind.LONG) {
             String rhsLong = em.controlFlowExprEmitter.tryEmitExactLong(match.valueExpr());
             if (rhsLong != null) {

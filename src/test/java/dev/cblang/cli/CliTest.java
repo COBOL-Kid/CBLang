@@ -1028,4 +1028,108 @@ class CliTest {
       }
     }
   }
+
+  @Test
+  void reportsClearMultiSourceRunEntrypointErrorAndCrossFileInvokeReturnShadowing(
+      @TempDir Path workDir) throws Exception {
+    // 1. cblang run with multi-source cblang.toml and no project.entrypoint reports clear error.
+    Path multiDir = Files.createDirectories(workDir.resolve("multi-run"));
+    Files.writeString(
+        multiDir.resolve("a.cbl"),
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PROG-A.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        multiDir.resolve("b.cbl"),
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PROG-B.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        multiDir.resolve("cblang.toml"),
+        """
+        [project]
+        name = "multi-run"
+        sources = ["a.cbl", "b.cbl"]
+
+        [compiler]
+        format = "free"
+        """,
+        StandardCharsets.UTF_8);
+    CliResult runRes = spawnMainJvm(multiDir, null, "run");
+    assertCleanCliError(runRes, "multi-source run without entrypoint");
+    assertTrue(
+        runRes
+            .stderr()
+            .contains(
+                "project.entrypoint must be set in cblang.toml when project.sources contains"
+                    + " multiple files"),
+        () -> "Unexpected stderr: " + runRes.stderr());
+
+    // 2. Multi-file build rejects cross-file PROGRAM-ID shadowing of an INVOKE return type.
+    Path cpDir = Files.createDirectories(workDir.resolve("ret-cp"));
+    dev.cblang.compiler.CompileResult cr =
+        dev.cblang.compiler.JavaSourceCompiler.compile(
+            List.of(
+                new dev.cblang.codegen.GeneratedJava(
+                    "com.ret", "Widget", "package com.ret;\npublic class Widget {}\n"),
+                new dev.cblang.codegen.GeneratedJava(
+                    "com.fac",
+                    "Maker",
+                    "package com.fac;\npublic class Maker { public static com.ret.Widget make() { return new com.ret.Widget(); } }\n")),
+            cpDir,
+            List.of());
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+    Path caller =
+        writeCobol(
+            "Caller.cbl",
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. CALLER-PROG.
+            ENVIRONMENT DIVISION.
+            CONFIGURATION SECTION.
+            REPOSITORY.
+                CLASS MAKER IS "com.fac.Maker".
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 W OBJECT REFERENCE.
+            PROCEDURE DIVISION.
+                INVOKE MAKER "make" RETURNING W.
+                STOP RUN.
+            """);
+    Path collider =
+        writeCobol(
+            "Widget.cbl",
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. WIDGET.
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """);
+    Path outDir = Files.createDirectories(workDir.resolve("cross-ret-out"));
+    CliResult buildRes =
+        runCli(
+            "build",
+            "--free",
+            "--compile",
+            "--package",
+            "com.ret",
+            "-cp",
+            cpDir.toString(),
+            "-o",
+            outDir.toString(),
+            caller.toString(),
+            collider.toString());
+    assertCleanCliError(buildRes, "cross-file invoke return shadowing");
+    assertTrue(
+        buildRes.stderr().contains("collides with generated program class"),
+        () -> "Unexpected stderr: " + buildRes.stderr());
+  }
 }

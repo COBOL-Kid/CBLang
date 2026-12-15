@@ -22,7 +22,6 @@ import dev.cblang.parser.Parser;
 import dev.cblang.runtime.config.CblangConfig;
 import dev.cblang.runtime.config.TomlParseException;
 import dev.cblang.semantic.AnalyzedProgram;
-import dev.cblang.semantic.ResolvedClass;
 import dev.cblang.semantic.SemanticAnalyzer;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -238,6 +237,11 @@ public final class Main {
           runEntrySource = config.project().entrypoint();
         } else if (dedupedConfigSources.size() == 1) {
           runEntrySource = dedupedConfigSources.get(0);
+        } else if (dedupedConfigSources.size() > 1) {
+          err.println(
+              "error: project.entrypoint must be set in cblang.toml when project.sources contains"
+                  + " multiple files");
+          return EXIT_ERROR;
         } else {
           err.println("error: Missing required COBOL source file.");
           err.println(CliOptions.usage());
@@ -282,23 +286,23 @@ public final class Main {
     }
     if (transpiledUnits.size() > 1) {
       for (TranspiledUnit unit : transpiledUnits) {
-        for (ResolvedClass rc : unit.analyzed().resolvedClasses().values()) {
+        for (AnalyzedProgram.ReferencedInteropType rt : unit.analyzed().referencedInteropTypes()) {
           for (TranspiledUnit other : transpiledUnits) {
             if (other == unit) {
               continue;
             }
             String reason =
                 SemanticAnalyzer.describeProgramIdShadowing(
-                    rc.javaSourceTypeName(),
-                    rc.binaryName(),
+                    rt.javaSourceTypeName(),
+                    rt.binaryName(),
                     other.generated().className(),
                     other.generated().fqcn());
             if (reason != null) {
               err.println(
                   "error: "
                       + unit.sourceFile()
-                      + ": REPOSITORY class '"
-                      + rc.javaSourceTypeName()
+                      + ": referenced Java class '"
+                      + rt.javaSourceTypeName()
                       + "' "
                       + reason
                       + " from '"

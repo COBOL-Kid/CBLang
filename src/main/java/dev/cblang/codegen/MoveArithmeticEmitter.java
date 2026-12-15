@@ -299,7 +299,7 @@ final class MoveArithmeticEmitter {
     }
   }
 
-  private String emitPlainNumericRawAlpha(ResolvedDataItem src, String srcNativeExpr) {
+  String emitPlainNumericRawAlpha(ResolvedDataItem src, String srcNativeExpr) {
     em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
     int pScale = src.scalingPositions();
     return switch (src.effectiveUsage()) {
@@ -2451,9 +2451,14 @@ final class MoveArithmeticEmitter {
           indent,
           dst.javaFieldName() + " = CblData.fixAlpha(" + srcStr + ", " + dst.length() + ");");
     } else {
-      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-      assignFromBigDecimal(
-          dstRef, dst, "CblData.parseDec(" + srcStr + ")", false, null, false, indent);
+      // Group/alphanumeric MOVE to PLAIN numeric: copy raw left-aligned space-padded bytes
+      // into a temporary storage buffer and decode using the exact storage codec for dst.
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+      String tmpBuf = em.nextTemp();
+      int byteLen = dst.storageByteLength();
+      em.line(indent, "byte[] " + tmpBuf + " = new byte[" + byteLen + "];");
+      em.line(indent, "CblCodec.putAlpha(" + tmpBuf + ", 0, " + byteLen + ", " + srcStr + ");");
+      em.line(indent, dst.javaFieldName() + " = " + em.emitBufferReadExpr(dst, tmpBuf, "0") + ";");
     }
   }
 

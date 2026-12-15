@@ -369,6 +369,10 @@ public final class CblData {
     if (v.signum() == 0) {
       return 0L;
     }
+    long intDigits = (long) v.precision() - v.scale();
+    if ((rounded ? intDigits < 0L : intDigits <= 0L) || v.scale() <= -64) {
+      return 0L;
+    }
     BigDecimal scaled = v.setScale(0, rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN);
     if (!signed && scaled.signum() < 0) {
       scaled = scaled.abs();
@@ -383,6 +387,13 @@ public final class CblData {
 
   public static long checkDecToComp5Long(BigDecimal v, int bytes, boolean signed, boolean rounded) {
     if (v.signum() == 0) {
+      return 0L;
+    }
+    long intDigits = (long) v.precision() - v.scale();
+    if (intDigits > 20L) {
+      throw new ArithmeticException("Size error");
+    }
+    if (rounded ? intDigits < 0L : intDigits <= 0L) {
       return 0L;
     }
     BigDecimal scaled = v.setScale(0, rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN);
@@ -431,6 +442,15 @@ public final class CblData {
       BigDecimal v, int storageDigits, int pScale, boolean signed, boolean rounded) {
     RoundingMode mode = rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN;
     if (pScale > 0) {
+      if (v.signum() == 0) {
+        return BigDecimal.ZERO;
+      }
+      long shiftedIntDigits = (long) v.precision() - v.scale() - pScale;
+      long shiftedScale = (long) v.scale() + pScale;
+      if ((rounded ? shiftedIntDigits < 0L : shiftedIntDigits <= 0L)
+          || (shiftedScale < 0L && -shiftedScale >= storageDigits)) {
+        return BigDecimal.ZERO;
+      }
       BigDecimal shifted = v.movePointLeft(pScale).setScale(0, mode);
       if (shifted.signum() != 0 && (long) shifted.precision() - shifted.scale() > storageDigits) {
         shifted = shifted.remainder(BigDecimal.ONE.scaleByPowerOfTen(storageDigits));
@@ -442,6 +462,15 @@ public final class CblData {
       return result.signum() == 0 ? BigDecimal.ZERO : result;
     }
     int totalFrac = (-pScale) + storageDigits;
+    BigDecimal zero = BigDecimal.ZERO.setScale(totalFrac, RoundingMode.UNNECESSARY);
+    if (v.signum() == 0) {
+      return zero;
+    }
+    long intDigits = (long) v.precision() - v.scale();
+    if ((rounded ? intDigits < -(long) totalFrac : intDigits <= -(long) totalFrac)
+        || ((long) v.scale() < pScale)) {
+      return zero;
+    }
     BigDecimal scaled = v.setScale(totalFrac, mode);
     BigDecimal limit = BigDecimal.ONE.scaleByPowerOfTen(pScale);
     if (scaled.abs().compareTo(limit) >= 0) {
@@ -450,15 +479,23 @@ public final class CblData {
     if (!signed && scaled.signum() < 0) {
       scaled = scaled.abs();
     }
-    return scaled.signum() == 0
-        ? BigDecimal.ZERO.setScale(totalFrac, RoundingMode.UNNECESSARY)
-        : scaled;
+    return scaled.signum() == 0 ? zero : scaled;
   }
 
   public static BigDecimal checkFixScaledDec(
       BigDecimal v, int storageDigits, int pScale, boolean signed, boolean rounded) {
     RoundingMode mode = rounded ? RoundingMode.HALF_UP : RoundingMode.DOWN;
     if (pScale > 0) {
+      if (v.signum() == 0) {
+        return BigDecimal.ZERO;
+      }
+      long shiftedIntDigits = (long) v.precision() - v.scale() - pScale;
+      if (shiftedIntDigits > storageDigits) {
+        throw new ArithmeticException("Size error");
+      }
+      if (rounded ? shiftedIntDigits < 0L : shiftedIntDigits <= 0L) {
+        return BigDecimal.ZERO;
+      }
       BigDecimal shifted = v.movePointLeft(pScale).setScale(0, mode);
       if (shifted.signum() != 0 && (long) shifted.precision() - shifted.scale() > storageDigits) {
         throw new ArithmeticException("Size error");
@@ -470,6 +507,17 @@ public final class CblData {
       return result.signum() == 0 ? BigDecimal.ZERO : result;
     }
     int totalFrac = (-pScale) + storageDigits;
+    BigDecimal zero = BigDecimal.ZERO.setScale(totalFrac, RoundingMode.UNNECESSARY);
+    if (v.signum() == 0) {
+      return zero;
+    }
+    long intDigits = (long) v.precision() - v.scale();
+    if (intDigits > pScale) {
+      throw new ArithmeticException("Size error");
+    }
+    if (rounded ? intDigits < -(long) totalFrac : intDigits <= -(long) totalFrac) {
+      return zero;
+    }
     BigDecimal scaled = v.setScale(totalFrac, mode);
     BigDecimal limit = BigDecimal.ONE.scaleByPowerOfTen(pScale);
     if (scaled.abs().compareTo(limit) >= 0) {
@@ -478,9 +526,7 @@ public final class CblData {
     if (!signed && scaled.signum() < 0) {
       scaled = scaled.abs();
     }
-    return scaled.signum() == 0
-        ? BigDecimal.ZERO.setScale(totalFrac, RoundingMode.UNNECESSARY)
-        : scaled;
+    return scaled.signum() == 0 ? zero : scaled;
   }
 
   public static String repeatToLength(String pattern, int width) {

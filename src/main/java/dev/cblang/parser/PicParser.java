@@ -318,6 +318,12 @@ public final class PicParser {
                 span, "Invalid PIC '" + rawPic + "': multiple 'V' symbols are not allowed");
             return null;
           }
+          if (seenLeadingP) {
+            diagnostics.error(
+                span,
+                "Invalid PIC '" + rawPic + "': 'V' cannot follow leading 'P' scaling symbols");
+            return null;
+          }
           seenV = true;
         }
         case P -> {
@@ -545,6 +551,8 @@ public final class PicParser {
     boolean seenSuppressAfterDec = false;
     boolean seenAnyDigitBeforeDec = false;
     boolean seenFirstFloat = false;
+    boolean seenFloatBeforeDec = false;
+    boolean seenFloatAfterDec = false;
     int intDigits = 0;
     int fracDigits = 0;
 
@@ -595,10 +603,13 @@ public final class PicParser {
               || (floatingMinus && tok.kind == Kind.MINUS);
 
       if (tok.kind == Kind.NINE) {
-        if (afterDec && seenSuppressAfterDec) {
+        if (afterDec && (seenSuppressAfterDec || (seenFloatBeforeDec && seenFloatAfterDec))) {
           diagnostics.error(
               span,
-              "Invalid PIC '" + rawPic + "': '9' cannot follow 'Z' or '*' after decimal point");
+              "Invalid PIC '"
+                  + rawPic
+                  + "': '9' cannot follow 'Z', '*', or floating insertion symbols after decimal"
+                  + " point");
           return null;
         }
         seenNine = true;
@@ -646,8 +657,10 @@ public final class PicParser {
         long digitCount = seenFirstFloat ? tok.count : tok.count - 1;
         seenFirstFloat = true;
         if (afterDec) {
+          seenFloatAfterDec = true;
           fracDigits += (int) digitCount;
         } else {
+          seenFloatBeforeDec = true;
           if (digitCount > 0) {
             seenAnyDigitBeforeDec = true;
           }

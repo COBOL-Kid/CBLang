@@ -107,6 +107,11 @@ class CblFunctionsTest {
     assertThrows(ArithmeticException.class, () -> CblFunctions.numval("1E5"));
     assertThrows(ArithmeticException.class, () -> CblFunctions.numval("1,23"));
     assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("$100", "1"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("\uFF11\uFF12\uFF13"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("1,234.56", "   "));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("CR 100 CR", "CR"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("DB 100", "db"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("A B 100", "A B"));
     assertTrue(Double.isNaN(CblFunctions.max(Double.NaN, 5.0d)));
     assertTrue(Double.isNaN(CblFunctions.max(5.0d, Double.NaN)));
     assertTrue(Double.isNaN(CblFunctions.min(Double.NaN, 5.0d)));

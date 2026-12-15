@@ -217,6 +217,9 @@ final class DataLayoutCalculator {
       }
     }
     if (!hasValidRoot || maxBytes <= 0) {
+      for (BuildNode root : fdGroup.roots()) {
+        markInvalidSubtree(root);
+      }
       return;
     }
 
@@ -728,13 +731,13 @@ final class DataLayoutCalculator {
 
   private String allocateBufferFieldName(String cobolName) {
     String base = "_buf_" + NamingUtil.toCamelCaseFieldName(cobolName);
-    if (usedJavaFieldNames.add(base)) {
+    if (!reservedPackageRoots.contains(base) && usedJavaFieldNames.add(base)) {
       return base;
     }
     int suffix = 2;
     while (true) {
       String candidate = base + suffix;
-      if (usedJavaFieldNames.add(candidate)) {
+      if (!reservedPackageRoots.contains(candidate) && usedJavaFieldNames.add(candidate)) {
         return candidate;
       }
       suffix++;

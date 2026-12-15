@@ -59,7 +59,7 @@ final class ExpressionConditionParser {
     List<Operand> operands = new ArrayList<>();
     boolean sawAttempt = false;
     while (true) {
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError)) {
+      if (!isOperandStart(stopOnGoTo, stopOnSizeError, operands.isEmpty())) {
         break;
       }
       sawAttempt = true;
@@ -85,7 +85,7 @@ final class ExpressionConditionParser {
         valid = false;
         continue;
       }
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError)) {
+      if (!isOperandStart(stopOnGoTo, stopOnSizeError, operands.isEmpty())) {
         break;
       }
       sawAttempt = true;
@@ -150,7 +150,7 @@ final class ExpressionConditionParser {
         valid = false;
         continue;
       }
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError)) {
+      if (!isOperandStart(stopOnGoTo, stopOnSizeError, targets.isEmpty())) {
         break;
       }
       sawAttempt = true;
@@ -428,14 +428,14 @@ final class ExpressionConditionParser {
       }
       case PLUS, MINUS -> {
         Token signTok = p.advance();
-        if (p.at(TokenType.NUMBER)) {
+        if (p.at(TokenType.NUMBER) && !p.peek().precededByWhitespace()) {
           Token numTok = p.advance();
           yield NumericLiteral.of(
               signTok.lexeme() + numTok.lexeme(), Parser.span(signTok.span(), numTok.span()));
         }
         p.diagnostics.error(
             signTok.span(),
-            "Sign '" + signTok.lexeme() + "' must be followed by a numeric literal");
+            "Sign '" + signTok.lexeme() + "' must be immediately followed by a numeric literal");
         yield null;
       }
       case STRING -> {
@@ -476,6 +476,16 @@ final class ExpressionConditionParser {
 
   boolean isOperandStart(boolean stopOnGoTo, boolean stopOnSizeError) {
     return isOperandStart(stopOnGoTo, stopOnSizeError, false);
+  }
+
+  boolean isRequiredOperandStart(boolean stopOnGoTo, boolean stopOnSizeError) {
+    return isOperandStart(stopOnGoTo, stopOnSizeError, true);
+  }
+
+  boolean isRequiredIdentifierStart(boolean stopOnGoTo, boolean stopOnSizeError) {
+    return p.at(TokenType.IDENT)
+        && !isFunctionCallStart()
+        && !p.isDeferredKeywordAtCurrentPos(stopOnGoTo, stopOnSizeError, true);
   }
 
   boolean isOperandStart(
@@ -525,10 +535,7 @@ final class ExpressionConditionParser {
     return parseAddTail(parseMulExpr(stopOnSizeError), stopOnSizeError);
   }
 
-  private boolean isFunctionArgSignStart() {
-    if (!p.inFunctionArgList) {
-      return false;
-    }
+  private boolean isListElementSignStart() {
     Token opTok = p.peek();
     if (opTok.type() != TokenType.PLUS && opTok.type() != TokenType.MINUS) {
       return false;
@@ -536,13 +543,17 @@ final class ExpressionConditionParser {
     if (opTok.precededByComma()) {
       return true;
     }
-    // Space-separated signed literal (e.g. FUNCTION MAX(10 -5) or FUNCTION MAX((10) -5)):
-    // whitespace before sign, no whitespace between sign and numeric literal.
-    if (p.atOffset(1, TokenType.NUMBER)) {
-      Token numTok = p.peekAt(1);
-      if (opTok.precededByWhitespace() && !numTok.precededByWhitespace()) {
-        return true;
-      }
+    if (!p.inFunctionArgList) {
+      return false;
+    }
+    // Space-separated signed argument inside FUNCTION(...): whitespace before sign, no whitespace
+    // between sign and operand/parenthesized expression (e.g. FUNCTION MAX(10 -WS-X)).
+    Token nextTok = p.peekAt(1);
+    if (opTok.precededByWhitespace() && !nextTok.precededByWhitespace()) {
+      return switch (nextTok.type()) {
+        case NUMBER, IDENT, LPAREN, PLUS, MINUS -> true;
+        default -> false;
+      };
     }
     return false;
   }
@@ -552,7 +563,7 @@ final class ExpressionConditionParser {
       return null;
     }
     int leftHeight = p.lastExprHeight;
-    while ((p.at(TokenType.PLUS) || p.at(TokenType.MINUS)) && !isFunctionArgSignStart()) {
+    while ((p.at(TokenType.PLUS) || p.at(TokenType.MINUS)) && !isListElementSignStart()) {
       Token opTok = p.advance();
       if (p.nestingDepth + leftHeight >= Parser.MAX_NESTING_DEPTH) {
         p.diagnostics.error(
@@ -708,7 +719,7 @@ final class ExpressionConditionParser {
           p.lastExprHeight = 0;
           yield new OperandExpr(fn, fn.span());
         }
-        if (p.isDeferredKeywordAtCurrentPos(false, stopOnSizeError)) {
+        if (p.isDeferredKeywordAtCurrentPos(false, stopOnSizeError, true)) {
           p.diagnostics.error(
               tok.span(), "Expected expression, found " + Parser.describeFound(tok));
           yield null;

@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
@@ -635,8 +636,8 @@ public final class CblRuntimeContext {
       return key;
     }
 
-    String programmatic = lookupBinding(fileBindings, key);
-    if (programmatic != null && !programmatic.isEmpty()) {
+    String programmatic = trimToNull(lookupBinding(fileBindings, key));
+    if (programmatic != null) {
       return programmatic;
     }
 
@@ -645,8 +646,8 @@ public final class CblRuntimeContext {
       return envResolved;
     }
 
-    String configured = lookupBinding(configFiles, key);
-    if (configured != null && !configured.isEmpty()) {
+    String configured = trimToNull(lookupBinding(configFiles, key));
+    if (configured != null) {
       return configured;
     }
 
@@ -703,8 +704,7 @@ public final class CblRuntimeContext {
   }
 
   private String getEnvNonEmpty(String name) {
-    String val = getEnv(name);
-    return (val != null && !val.isEmpty()) ? val : null;
+    return trimToNull(getEnv(name));
   }
 
   private static String lookupBinding(Map<String, String> map, String key) {
@@ -721,7 +721,7 @@ public final class CblRuntimeContext {
       return byUpper;
     }
     for (Map.Entry<String, String> entry : map.entrySet()) {
-      if (entry.getKey().equalsIgnoreCase(key)) {
+      if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key)) {
         return entry.getValue();
       }
     }
@@ -738,6 +738,7 @@ public final class CblRuntimeContext {
 
   public static final class Builder {
     private String fileBackend;
+    private String configFileBackend;
     private final Map<String, String> fileBindings = new LinkedHashMap<>();
     private final Map<String, String> configFiles = new LinkedHashMap<>();
     private List<String> commandLineArgs = List.of();
@@ -752,25 +753,34 @@ public final class CblRuntimeContext {
     }
 
     public Builder bindFile(String name, String target) {
-      this.fileBindings.put(name, target);
+      Objects.requireNonNull(name, "name");
+      Objects.requireNonNull(target, "target");
+      putCaseInsensitive(this.fileBindings, name, target);
       return this;
     }
 
     public Builder fileBindings(Map<String, String> bindings) {
       if (bindings != null) {
-        this.fileBindings.putAll(bindings);
+        for (Map.Entry<String, String> entry : bindings.entrySet()) {
+          bindFile(entry.getKey(), entry.getValue());
+        }
       }
       return this;
     }
 
     public Builder config(CblangConfig config) {
       if (config != null) {
-        if (this.fileBackend == null && config.runtime().fileBackend() != null) {
-          this.fileBackend = config.runtime().fileBackend();
+        this.configFileBackend = config.runtime().fileBackend();
+        for (Map.Entry<String, String> entry : config.runtime().files().entrySet()) {
+          putCaseInsensitive(this.configFiles, entry.getKey(), entry.getValue());
         }
-        this.configFiles.putAll(config.runtime().files());
       }
       return this;
+    }
+
+    private static void putCaseInsensitive(Map<String, String> map, String key, String value) {
+      map.keySet().removeIf(existing -> existing != null && existing.equalsIgnoreCase(key));
+      map.put(key, value);
     }
 
     public Builder commandLineArgs(List<String> args) {
@@ -789,8 +799,9 @@ public final class CblRuntimeContext {
     }
 
     public CblRuntimeContext build() {
+      String effectiveBackend = fileBackend != null ? fileBackend : configFileBackend;
       return new CblRuntimeContext(
-          fileBackend, fileBindings, configFiles, commandLineArgs, envOverrides, console);
+          effectiveBackend, fileBindings, configFiles, commandLineArgs, envOverrides, console);
     }
   }
 }

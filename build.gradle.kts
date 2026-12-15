@@ -55,6 +55,7 @@ tasks.withType<JavaCompile>().configureEach {
 tasks.jar {
     manifest {
         attributes["Main-Class"] = "dev.cblang.cli.Main"
+        attributes["Class-Path"] = "cblang-runtime.jar"
     }
 }
 
@@ -81,12 +82,11 @@ tasks.register<Test>("e2eTest") {
     // so edits under src/main invalidate UP-TO-DATE checks for e2eTest.
     inputs.files(tasks.named("installDist"))
 
-    systemProperty(
-        "cblang.bin",
-        providers.systemProperty("cblang.bin")
-            .orElse(layout.buildDirectory.file("install/cblang/bin/cblang").map { it.asFile.absolutePath })
-            .get()
-    )
+    val cblangBinProvider = providers.systemProperty("cblang.bin")
+        .orElse(layout.buildDirectory.file("install/cblang/bin/cblang").map { it.asFile.absolutePath })
+    jvmArgumentProviders.add(org.gradle.process.CommandLineArgumentProvider {
+        listOf("-Dcblang.bin=${cblangBinProvider.get()}")
+    })
 
     useJUnitPlatform {
         val rawTags = providers.systemProperty("e2e.tags").orNull

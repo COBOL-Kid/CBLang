@@ -4034,4 +4034,160 @@ class ParserTest {
     assertTrue(badAccBag.hasErrors());
     assertTrue(badAccProg.statements().stream().noneMatch(s -> s instanceof AcceptStmt));
   }
+
+  @Test
+  void handlesSignedListArgsHandlerIdentsWhitespaceSignsInvokeModifiersAndFileGuards() {
+    // 1. Signed FUNCTION args and comma-separated signed subscripts.
+    String signedArgsSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SIGNED-ARGS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC S9(4) VALUE 5.
+        01 WS-TBL.
+           05 WS-ROW OCCURS 3 TIMES.
+              10 WS-CELL PIC 9(2) OCCURS 3 TIMES.
+        PROCEDURE DIVISION.
+            DISPLAY FUNCTION MAX(10 -WS-X).
+            DISPLAY WS-CELL(1, +2).
+            STOP RUN.
+        """;
+    DiagnosticBag signedBag = new DiagnosticBag();
+    Program signedProg = parseFree("signed_args.cbl", signedArgsSrc, signedBag);
+    assertFalse(signedBag.hasErrors(), () -> "Errors: " + signedBag.errors());
+    DisplayStmt fnDisp = assertInstanceOf(DisplayStmt.class, signedProg.statements().get(0));
+    FunctionCall fnCall = assertInstanceOf(FunctionCall.class, fnDisp.operands().get(0));
+    assertEquals(2, fnCall.arguments().size(), "FUNCTION MAX(10 -WS-X) must have 2 args");
+    DisplayStmt subDisp = assertInstanceOf(DisplayStmt.class, signedProg.statements().get(1));
+    IdentifierRef cellRef = assertInstanceOf(IdentifierRef.class, subDisp.operands().get(0));
+    assertEquals(2, cellRef.subscripts().size(), "WS-CELL(1, +2) must have 2 subscripts");
+
+    // 2. Variables named OVERFLOW / EXCEPTION / END inside active handlers.
+    String handlerVarSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. HANDLER-VARS.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 F1-REC PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 A        PIC X(5) VALUE "HELLO".
+        01 B        PIC X(3) VALUE SPACES.
+        01 OVERFLOW PIC 9(2) VALUE 1.
+        01 CNT      PIC 9(2) VALUE 0.
+        01 END      PIC 9(2) VALUE 2.
+        01 IDX      USAGE INDEX.
+        PROCEDURE DIVISION.
+        MAIN-P.
+            STRING A DELIMITED BY SIZE INTO B
+                ON OVERFLOW
+                    ADD 1 TO OVERFLOW
+                    IF 1 = OVERFLOW
+                        COMPUTE CNT = OVERFLOW
+                    END-IF
+                    GO TO OVERFLOW
+            END-STRING.
+            READ F1
+                AT END
+                    ACCEPT END
+                    SET IDX TO END
+            END-READ.
+            STOP RUN.
+        OVERFLOW.
+            CONTINUE.
+        """;
+    DiagnosticBag handlerBag = new DiagnosticBag();
+    parseFree("handler_vars.cbl", handlerVarSrc, handlerBag);
+    assertFalse(handlerBag.hasErrors(), () -> "Errors: " + handlerBag.errors());
+
+    // 3. Reject whitespace-separated signs in operand/VALUE and invalid FD/WRITE clauses.
+    for (String badSrc :
+        List.of(
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-DISP-SIGN.
+            PROCEDURE DIVISION.
+                DISPLAY 10 - 5.
+                STOP RUN.
+            """,
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-VAL-SIGN.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-X PIC S9(2) VALUE - 5.
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """,
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-FD-REC.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT F1 ASSIGN TO "f1.dat".
+            DATA DIVISION.
+            FILE SECTION.
+            FD F1 RECORD CONTAINS TO 80 CHARACTERS.
+            01 F1-REC PIC X(80).
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """,
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BAD-WRITE-ADV.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT F1 ASSIGN TO "f1.dat".
+            DATA DIVISION.
+            FILE SECTION.
+            FD F1.
+            01 F1-REC PIC X(10).
+            PROCEDURE DIVISION.
+                WRITE F1-REC AFTER ADVANCING
+                    INVALID KEY DISPLAY "ERR"
+                END-WRITE.
+                STOP RUN.
+            """)) {
+      DiagnosticBag badBag = new DiagnosticBag();
+      parseFree("bad_syntax.cbl", badSrc, badBag);
+      assertTrue(badBag.hasErrors(), "Expected parse error for:\n" + badSrc);
+    }
+
+    // 4. Bare INVOKE USING CONTENT/REFERENCE vs variable named CONTENT.
+    String invokeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INVOKE-MODES.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 OBJ     OBJECT REFERENCE J-STR.
+        01 WS-ARG  PIC X(5) VALUE "HELLO".
+        01 CONTENT PIC X(5) VALUE "WORLD".
+        PROCEDURE DIVISION.
+            INVOKE OBJ "concat" USING CONTENT WS-ARG.
+            INVOKE OBJ "concat" USING CONTENT.
+            STOP RUN.
+        """;
+    DiagnosticBag invBag = new DiagnosticBag();
+    Program invProg = parseFree("invoke_modes.cbl", invokeSrc, invBag);
+    assertFalse(invBag.hasErrors(), () -> "Errors: " + invBag.errors());
+    InvokeStmt inv1 = assertInstanceOf(InvokeStmt.class, invProg.statements().get(0));
+    assertEquals(1, inv1.arguments().size());
+    assertEquals(InvokeStmt.PassingMode.BY_CONTENT, inv1.arguments().get(0).mode());
+    InvokeStmt inv2 = assertInstanceOf(InvokeStmt.class, invProg.statements().get(1));
+    assertEquals(1, inv2.arguments().size());
+    assertEquals(InvokeStmt.PassingMode.BY_VALUE, inv2.arguments().get(0).mode());
+  }
 }
