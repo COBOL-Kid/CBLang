@@ -1120,7 +1120,12 @@ public final class Parser {
         if (match(TokenType.TO) && at(TokenType.NUMBER)) {
           advance();
         }
-        if (isIdentAt(0, "RECORD")
+        // Singular RECORD can also introduce the next FD clause after a unitless BLOCK.
+        if ((isIdentAt(0, "RECORD")
+                && !isIdentAt(1, "CONTAINS")
+                && !atOffset(1, TokenType.NUMBER)
+                && !atOffset(1, TokenType.VARYING)
+                && !(atOffset(1, TokenType.IS) && atOffset(2, TokenType.VARYING)))
             || isIdentAt(0, "RECORDS")
             || isIdentAt(0, "CHARACTER")
             || isIdentAt(0, "CHARACTERS")) {

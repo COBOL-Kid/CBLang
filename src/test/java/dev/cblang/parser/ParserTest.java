@@ -4195,6 +4195,42 @@ class ParserTest {
   }
 
   @Test
+  void distinguishesBlockUnitsFromFollowingRecordClauses() {
+    for (String clause :
+        List.of(
+            "BLOCK CONTAINS 0 RECORD CONTAINS 80 CHARACTERS",
+            "BLOCK CONTAINS 0 RECORD 80 CHARACTER",
+            "BLOCK CONTAINS 0\nRECORD IS VARYING IN SIZE FROM 1 TO 80 CHARACTERS",
+            "BLOCK CONTAINS 0 RECORD VARYING 1 TO 80 CHARACTERS",
+            "BLOCK CONTAINS 10 RECORDS RECORD 80 CHARACTERS")) {
+      DiagnosticBag bag = new DiagnosticBag();
+      Program program =
+          parseFree(
+              "block.cbl",
+              """
+              IDENTIFICATION DIVISION.
+              PROGRAM-ID. BLOCK-TEST.
+              DATA DIVISION.
+              FILE SECTION.
+              FD F %s.
+              01 F-REC PIC X(80).
+              PROCEDURE DIVISION.
+                  STOP RUN.
+              """
+                  .formatted(clause),
+              bag);
+      assertFalse(bag.hasErrors(), () -> clause + ": " + bag.errors());
+      var varying = program.fileDescriptions().getFirst().recordVarying();
+      if (clause.contains("VARYING")) {
+        assertEquals(1, varying.minLength());
+        assertEquals(80, varying.maxLength());
+      } else {
+        assertNull(varying);
+      }
+    }
+  }
+
+  @Test
   void handlesStabilizationConditionBoundariesMultiLineValuesFdOccursAndInspectAll() {
     // 1. startsNewLine decoupled from synthetic REPLACING span line numbers.
     String repSrc =
