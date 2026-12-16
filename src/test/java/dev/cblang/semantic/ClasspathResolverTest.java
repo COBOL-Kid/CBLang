@@ -789,6 +789,9 @@ class ClasspathResolverTest {
         """
         package com.acme.step2;
         public class Step2Api {
+          public static class Overloaded extends PubSub {
+            public String accept(String s) { return s; }
+          }
           public static class Dual<T> {
             public String pick(T a, String b) { return "TS"; }
             public String pick(String a, T b) { return "ST"; }
@@ -856,6 +859,16 @@ class ClasspathResolverTest {
       ClasspathResolver.ResolveResult.Found acceptFound =
           assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, acceptRes);
       assertEquals(Object.class, acceptFound.resolvedParamTypes()[0]);
+      // A subclass overload does not make the inherited accept(Object) a generic bridge.
+      Class<?> overloaded =
+          resolver.resolveClass("com.acme.step2.Step2Api.Overloaded").orElseThrow();
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Found.class,
+          resolver.resolveMethod(
+              overloaded,
+              "accept",
+              false,
+              List.of(ClasspathResolver.CobolArg.objectRef(Integer.class))));
 
       // 3. Erased-overload ambiguity detected after Step 2 substitution
       //    (CharSeqDual.pick("hi", "lo")).
