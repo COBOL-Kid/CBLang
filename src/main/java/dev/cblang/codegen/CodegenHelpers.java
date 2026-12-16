@@ -92,12 +92,17 @@ final class CodegenHelpers {
     if (!signed && scaled.signum() < 0) {
       scaled = scaled.abs();
     }
+    if (bytes == 8 && !signed && scaled.compareTo(BigDecimal.valueOf(Long.MAX_VALUE)) > 0) {
+      return "dev.cblang.runtime.data.CblData.decToComp5Long(new java.math.BigDecimal("
+          + escapeJavaString(value.toString())
+          + "), 8, false, false)";
+    }
     long v = scaled.longValue();
     long fitted =
         switch (bytes) {
           case 2 -> signed ? (short) v : (v & 0xFFFFL);
           case 4 -> signed ? (int) v : (v & 0xFFFFFFFFL);
-          default -> signed ? v : (v & 0x7FFFFFFFFFFFFFFFL);
+          default -> v;
         };
     return fitted + "L";
   }

@@ -43,6 +43,8 @@ public final class CblFile {
   private CblFileHandle handle;
   private CblOpenMode openMode;
   private boolean hasCompletedRelativeIo;
+  private boolean relativeReadOverflow;
+  private byte[] boundedReadBuffer;
 
   public CblFile(CblRuntimeContext context, CblFileSpec spec, byte[] buf) {
     this.context = Objects.requireNonNull(context, "context");
@@ -183,6 +185,7 @@ public final class CblFile {
     this.handle = result.handle();
     this.openMode = openMode;
     this.hasCompletedRelativeIo = false;
+    this.relativeReadOverflow = false;
     return status;
   }
 
@@ -196,17 +199,48 @@ public final class CblFile {
   }
 
   public String read() {
-    if (handle == null) {
-      return "47";
-    }
-    return recordRelativeIo(handle.read(buf));
+    return read(Long.MAX_VALUE);
+  }
+
+  /** Reads the next relative record, returning status 14 if its key exceeds the declared limit. */
+  public String read(long maxRelativeKey) {
+    return readSequential(false, maxRelativeKey);
   }
 
   public String readPrevious() {
+    return readPrevious(Long.MAX_VALUE);
+  }
+
+  /** Reads the previous relative record, returning status 14 if its key exceeds the limit. */
+  public String readPrevious(long maxRelativeKey) {
+    return readSequential(true, maxRelativeKey);
+  }
+
+  private String readSequential(boolean previous, long maxRelativeKey) {
     if (handle == null) {
       return "47";
     }
-    return recordRelativeIo(handle.readPrevious(buf));
+    byte[] readBuffer = buf;
+    if (maxRelativeKey != Long.MAX_VALUE) {
+      if (boundedReadBuffer == null) {
+        boundedReadBuffer = new byte[buf.length];
+      }
+      readBuffer = boundedReadBuffer;
+      System.arraycopy(buf, 0, readBuffer, 0, buf.length);
+    }
+    String status = previous ? handle.readPrevious(readBuffer) : handle.read(readBuffer);
+    if (status != null && status.startsWith("0")) {
+      if (readBuffer != buf && checkedRelativeKey() > maxRelativeKey) {
+        // The backend advanced its cursor, but this was not a successful COBOL read.
+        relativeReadOverflow = true;
+        return "14";
+      }
+      if (readBuffer != buf) {
+        System.arraycopy(readBuffer, 0, buf, 0, buf.length);
+      }
+      relativeReadOverflow = false;
+    }
+    return recordRelativeIo(status);
   }
 
   public String readRelative(long relKey) {
@@ -260,14 +294,14 @@ public final class CblFile {
     if (handle == null) {
       return "49";
     }
-    return handle.rewrite(buf);
+    return overflowBlocksMutation() ? "43" : handle.rewrite(buf);
   }
 
   public String rewrite(int writeLen) {
     if (handle == null) {
       return "49";
     }
-    return handle.rewrite(buf, writeLen);
+    return overflowBlocksMutation() ? "43" : handle.rewrite(buf, writeLen);
   }
 
   public String rewriteRelative(int writeLen, long relKey) {
@@ -281,7 +315,13 @@ public final class CblFile {
     if (handle == null) {
       return "49";
     }
-    return handle.delete(buf);
+    return overflowBlocksMutation() ? "43" : handle.delete(buf);
+  }
+
+  private boolean overflowBlocksMutation() {
+    return relativeReadOverflow
+        && openMode == CblOpenMode.IO
+        && spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL;
   }
 
   public String deleteRelative(long relKey) {
@@ -317,6 +357,10 @@ public final class CblFile {
     if (handle == null || handle instanceof OptionalEmptyHandle || !hasCompletedRelativeIo) {
       return 0L;
     }
+    return checkedRelativeKey();
+  }
+
+  private long checkedRelativeKey() {
     long key = handle.lastRelativeKey();
     if (key <= 0L && spec.organization() == CblFileSpec.Organization.RELATIVE) {
       throw new IllegalStateException(

@@ -151,6 +151,62 @@ class Milestone33Test {
   }
 
   @Test
+  void unsignedEightByteComp5LiteralsAcceptTruncatedMaxMagnitude() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-UNSIGNED-MAX.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 NN PIC 9(18) COMP-5 VALUE 9223372036854775807.9.
+        PROCEDURE DIVISION.
+            DISPLAY NN.
+            MOVE -9223372036854775807.9 TO NN.
+            DISPLAY NN.
+            STOP RUN.
+        """;
+    assertEquals("9223372036854775807\n9223372036854775807\n", compileAndRun(cobol).stdout());
+  }
+
+  @Test
+  void unsignedEightByteComp5MoveLiteralRejectsHighBit() {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-UNSIGNED-MOVE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 NN PIC 9(18) COMP-5.
+        PROCEDURE DIVISION.
+            MOVE 9223372036854775808 TO NN.
+            STOP RUN.
+        """;
+    InvocationTargetException ex =
+        assertThrows(InvocationTargetException.class, () -> compileAndRun(cobol));
+    assertInstanceOf(ArithmeticException.class, ex.getCause());
+  }
+
+  @Test
+  void unsignedEightByteComp5ValueLiteralRejectsMagnitudeBeyond64Bits() {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-UNSIGNED-VALUE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 NN PIC 9(18) COMP-5 VALUE 18446744073709551616.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    InvocationTargetException ex =
+        assertThrows(InvocationTargetException.class, () -> compileAndRun(cobol));
+    assertInstanceOf(ArithmeticException.class, ex.getCause());
+  }
+
+  @Test
   void refModStringUnstringAndInspect() throws Exception {
     String cobol =
         """

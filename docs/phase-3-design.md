@@ -89,6 +89,7 @@ OUTFILE = "//DD:OUTFILE"
 - **Zero-Arg Project Commands:** `cblang build` or `cblang run` with no `.cbl` positional arguments reads `project.sources` (for `build`) or `project.entrypoint` (for `run`) from `cblang.toml`. Explicit `.cbl` CLI arguments always work identically to Phases 1–2.
 - **Precedence:** `CLI flags` > `active --profile <name>` (`[profile.<name>.*]`) > `base cblang.toml` > `built-in defaults`.
 - **Names and paths:** Profile names in TOML, `--profile`, and packaged defaults exclude ISO control characters (U+0000–001F and U+007F–009F). Filesystem paths in TOML preserve surrounding spaces during rebasing and `[runtime.files]` lookup. A leading space before `/` is part of a relative path. DD and URI targets are not rebased.
+- **Case-insensitive mappings:** Names that differ only by case are rejected within a single `[runtime.files]` or `[copybooks.libraries]` table, including their profile counterparts. Profile entries may still override base entries regardless of case.
 
 ### "Build Once, Run Anywhere" Runtime Resolution
 Generated `.java` files do **not** hardcode `[runtime]` `file-backend` or `[runtime.files]` paths from `cblang.toml`. Instead, `cblang-runtime` resolves runtime settings dynamically on startup so the same compiled `.jar` can run locally in development and move to z/OS JCL (`STDENV`) without recompilation:
@@ -119,7 +120,7 @@ Semantic Analyzer & Classpath Resolver   (symbols, layout, OO COBOL & classpath 
 Java Code Generator                      (cblang-runtime imports, --package, CblRuntimeContext constructor)
    │
    ▼
-Multi-Unit JavaSourceCompiler & Runner   (javac + cblang-runtime.jar + -cp, optional --compile/--jar, -- <args>)
+Multi-Unit JavaSourceCompiler & Runner   (javac --release 21 + cblang-runtime.jar + -cp, optional --compile/--jar, -- <args>)
 ```
 
 ## 5. Copybook Preprocessing (`COPY` / `REPLACE`) & Multi-File Builds
@@ -151,13 +152,13 @@ Multi-Unit JavaSourceCompiler & Runner   (javac + cblang-runtime.jar + -cp, opti
   - In a multi-receiver `MOVE CORRESPONDING`, the source subscript is evaluated once. Each receiver's subscript is evaluated once immediately before its transfers, so it sees earlier receivers' updates.
   - `OCCURS ... ASCENDING|DESCENDING KEY IS <key>...` metadata plus linear `SEARCH` (with `AT END` and `WHEN` branches) and binary `SEARCH ALL`.
 - **Simple ODO vs. Phase 4 Complex ODO Boundary:**
-  - Groups containing a trailing `OCCURS ... DEPENDING ON` (`ODO`) table retain static maximum capacity (`byteLength()`) in their backing buffer while computing dynamic effective byte lengths (`fixedPrefix + clampedOdoCount * stride`, applied recursively across nested Simple ODOs) for sending reads, `FUNCTION LENGTH`, `WRITE` (when `RECORD IS VARYING` is absent), `INVOKE BY VALUE byte[]`, and receiving writes or `INVOKE BY REFERENCE byte[]` when the ODO object is external to the receiving group. When receiving into a group containing its own ODO object, code generation uses the group's maximum (`maxTimes`) capacity (`byteLength()`, matching standard IBM Enterprise COBOL behavior).
+  - Groups containing a trailing `OCCURS ... DEPENDING ON` (`ODO`) table retain static maximum capacity (`byteLength()`) in their backing buffer while computing dynamic effective byte lengths (`fixedPrefix + clampedOdoCount * stride`, applied recursively across nested Simple ODOs) for sending reads, `FUNCTION LENGTH`, `WRITE` (when `RECORD IS VARYING` is absent), and `INVOKE BY VALUE byte[]`. Receiving operations (including `STRING INTO` and `INVOKE BY REFERENCE byte[]`) use effective length when the ODO object is external to the receiving group and maximum capacity when the group contains its own ODO object.
   - **Complex ODO** is rejected at layout time and deferred to Phase 4. This covers any sibling item, `REDEFINES`, or `DEPENDING ON` object following an ODO sibling, and any ODO table beneath a fixed or variable `OCCURS` ancestor. Rows must have a fixed stride. A trailing ODO nested through nonrepeating groups remains supported.
 - **Intrinsic Functions, Conditions & Data Clauses:**
   - Core intrinsic `FUNCTION`s: `LENGTH`, `TRIM`, `UPPER-CASE`, `LOWER-CASE`, `NUMVAL`, `NUMVAL-C`, `CURRENT-DATE`, `INTEGER`, `MOD`, `MAX`, `MIN`, and `REVERSE`.
   - Remaining figurative constants (`HIGH-VALUE`/`HIGH-VALUES`, `LOW-VALUE`/`LOW-VALUES`, `QUOTE`/`QUOTES`, `ALL <literal>`), class conditions (`IS [NOT] NUMERIC`, `IS [NOT] ALPHABETIC[-LOWER|-UPPER]`), sign conditions (`IS [NOT] POSITIVE|NEGATIVE|ZERO`), and abbreviated combined relation conditions (`IF A = 1 OR 2`).
   - `JUSTIFIED RIGHT`, `BLANK WHEN ZERO`, native/two's-complement `COMP-5`, `USAGE INDEX`, and `IDENTIFICATION DIVISION` metadata paragraphs (`AUTHOR`, `DATE-WRITTEN`, etc.) plus `END PROGRAM <id>.`.
-  - Unsigned eight-byte binary data uses a nonnegative Java `long` (0–9,223,372,036,854,775,807). Decoding a high-bit-set field, including external or redefined bytes, raises `ArithmeticException`. Unsigned eight-byte `COMP-5` conversion applies the same limit to the absolute integral magnitude after rounding or truncation. Two- and four-byte fields retain their full unsigned ranges.
+  - Unsigned eight-byte binary data uses a nonnegative Java `long` (0–9,223,372,036,854,775,807). Decoding a high-bit-set field, including external or redefined bytes, raises `ArithmeticException`. Unsigned eight-byte `COMP-5` literals follow the same limit as conversions, which apply it to the absolute integral magnitude after rounding or truncation. Two- and four-byte fields retain their full unsigned ranges.
 - **Batch Exit & Environment Ergonomics:**
   - `RETURN-CODE` special register (`PIC S9(9) COMP-5`-compatible semantics, initialized to `0`), settable directly (`MOVE 4 TO RETURN-CODE`) or via `STOP RUN [RETURNING <val>]` / single-program `GOBACK [RETURNING <val>]`.
   - Generated `main(String[] args)` executes `run()` and exits the JVM with `System.exit(program.getReturnCode())` when non-zero (preserving clean JZOS Batch Launcher / JCL `COND` return-code semantics).
@@ -184,9 +185,9 @@ Phase 3 uses standard IBM/ISO OO COBOL surface syntax so programs remain familia
   - Static methods: `INVOKE <ClassAlias> "<methodName>" [USING ...] [RETURNING <target>] [[NOT] ON EXCEPTION ...] [END-INVOKE]`
   - Constructors: `INVOKE <ClassAlias> "NEW" [USING ...] RETURNING <objRef> ...`
   - Instance methods: `INVOKE <objRef> "<methodName>" [USING ...] [RETURNING <target>] ...`
-- **Compile-Time Classpath Validation:** `SemanticAnalyzer` resolves classes, constructors, and methods against the JDK 21 runtime + configured classpath (`-cp` / `cblang.toml`), enforcing static/instance arity and parameter/return compatibility with clear CBLang diagnostics (rather than deferring failures to `javac`).
-  - Method type arguments may be inferred from common supertypes, including for equal argument classes. Raw inputs that cannot establish a required type argument (for example, raw `ArrayList` for `T extends List<? extends Number>`) are rejected. A concrete `ArrayList<Integer>` subclass supplies that information.
-  - Public inherited implementations participate in bridge filtering. Overload checks use the emitted Java call shape: ordinary varargs are passed directly; a single `NULL` or array passed as one vararg element is explicitly packed.
+- **Compile-Time Classpath Validation:** `SemanticAnalyzer` reflects on the host JDK and configured classpath (`-cp` / `cblang.toml`), enforcing static/instance arity and parameter/return compatibility. This also applies to source-only builds, which do not run `javac` to check availability under Java 21.
+  - Method type inference can fall back to a common supertype that satisfies the bounds, even when argument classes are equal. Raw inputs that cannot establish a required type argument (for example, raw `ArrayList` for `T extends List<? extends Number>`) are rejected. A concrete `ArrayList<Integer>` subclass supplies that information.
+  - Public inherited implementations participate in bridge filtering, and public visibility bridges are retained when needed for access. Overload checks use the emitted Java call shape: ordinary varargs are passed directly; a single `NULL` or array passed as one vararg element is explicitly packed.
   - Generated fully qualified class names must be unique ignoring case across a build. Collisions are reported before creating output files for portability to case-insensitive filesystems.
 - **COBOL ↔ Java Type Marshaling:**
   - `PIC X` / `PIC A` ↔ `String` (and `byte[]` when target parameter expects `byte[]`)
@@ -212,8 +213,8 @@ With `LINKAGE SECTION` deferred to Phase 4, Phase 3 keeps the Java-calls-CBLang 
   - `ACCESS MODE IS SEQUENTIAL | RANDOM | DYNAMIC`.
   - Statements: `OPEN`, `READ [NEXT | PREVIOUS] [RECORD] [INTO] [AT END / INVALID KEY]`, `WRITE [FROM] [INVALID KEY]`, `REWRITE [FROM] [INVALID KEY]`, `START <file> KEY [IS EQUAL TO | GREATER THAN | NOT LESS THAN | GREATER THAN OR EQUAL TO | LESS THAN | LESS THAN OR EQUAL TO] <key> [INVALID KEY]`, `DELETE <file> [RECORD] [INVALID KEY]`, and `CLOSE`.
   - Variable-length sequential records (`RECORD IS VARYING IN SIZE [FROM min] [TO max] CHARACTERS DEPENDING ON <ws-len>`) and `SELECT OPTIONAL` (returning `FILE STATUS` `"05"` on `OPEN INPUT` when absent).
-  - Full standard 2-character `FILE STATUS` support (`00`, `02`, `04`, `05`, `10`, `21`, `22`, `23`, `24`, `30`, `35`, `39`, `41`–`49`).
-  - For local `RELATIVE` files, an incompatible header or layout at `OPEN` returns `39`. Invalid occupancy flags, corrupt slot lengths and truncated slots detected after `OPEN` return `30`. Sequential `WRITE` requires `OUTPUT` (`48` otherwise); exceeding the declared relative key in `OUTPUT` returns `24` without appending a record.
+  - Two-character `FILE STATUS` support includes `00`, `02`, `04`, `05`, `10`, `14`, `21`, `22`, `23`, `24`, `30`, `35`, `39`, and `41`–`49`.
+  - `RELATIVE KEY` must be an unsigned unscaled integer. If a sequential `READ` finds a record number that does not fit the key, it returns `14` and prevents sequential `DELETE` or `REWRITE` until a successful read. Sequential `WRITE` requires `OUTPUT` (`48` otherwise); exceeding the declared relative key in `OUTPUT` returns `24` without appending a record.
   - An indexed `WRITE` does not consume the position established by `START`. The next sequential read returns the selected record, even though the write ended prior-read eligibility for sequential `REWRITE`.
 - **`INDEXED` Key Categories & Slice Uniqueness (Phase 3 vs. Phase 4):**
   - `RECORD KEY` and `ALTERNATE RECORD KEY` items are restricted in Phase 3 to `ALPHANUMERIC`, `ALPHABETIC`, `GROUP`, or unsigned unscaled `USAGE DISPLAY` numeric items (aligning with raw unsigned byte collation and z/OS VSAM KSDS), with unique `(byteOffset, byteLength)` slices enforced across all `01` records and `REDEFINES` aliases in the `FD`.
@@ -222,6 +223,8 @@ With `LINKAGE SECTION` deferred to Phase 4, Phase 3 keeps the Java-calls-CBLang 
   - `WRITE ... ADVANCING` (`BEFORE`/`AFTER` `PAGE`, `<n> LINES`, `0 LINES`) operates as a one-way print/report stream preserving carriage-return (`\r`), newline (`\n`), and form-feed (`\f`) formatting rather than a format bijective with text-line `READ` (since distinct `ADVANCING` write histories can emit identical carriage-control sequences).
   - On `INPUT` / `I-O`, `LINE SEQUENTIAL` `READ` caps copied bytes and `lastReadLength` at `maxRecordLength` (`recordLength` for fixed-length specs), and `close()` guarantees OS file-descriptor cleanup even if flushing a trailing newline fails.
 - **Pure-JDK `"local"` Backend:** Ships inside `cblang-runtime` with zero external dependencies—OS files for `SEQUENTIAL`/`LINE SEQUENTIAL`, slot-addressed binary file for `RELATIVE`, and a self-contained pure-JDK binary key-indexed store (primary + alternate keys) for `INDEXED`.
+  - `RELATIVE`: Fixed-length files remain CBLR v1. Legacy variable-length v1 files with flags `1` remain readable without an encoded minimum and are not rewritten on open. New variable-length files use v2 to enforce the minimum record length; older runtimes reject them. Incompatible headers or layouts return `39` at `OPEN`; invalid occupancy flags, corrupt slot lengths, or truncated slots detected after `OPEN` return `30`.
+  - `INDEXED`: A writable `OPEN` takes an exclusive advisory interprocess lock on the persistent sibling file `<file>.cbli.lock` and holds it through close-time compaction. Writers need directory permission to create the sidecar. The `.cbli.lock` suffix is reserved: leave lock files in place and do not use them as data. These locks do not coordinate hard-link aliases or older runtimes. Successful header and journal writes are forced to storage, and the compaction snapshot is forced before replacement. A truncated journal returns `39` at `OPEN`; there is no automatic recovery and no transactional or power-loss guarantee.
 - **DD-Name / `ASSIGN TO` Resolution Order:**
   1. Explicit binding in `CblRuntimeContext`
   2. Environment variables (`DD_<NAME>`, then `<NAME>`) for unquoted DD-names (plus runtime `[runtime.files]` override if DD-name is unset in env)
@@ -257,6 +260,8 @@ cblang --help | -h
 ```
 
 All Phase 1 and Phase 2 flags and defaults (`fixed` format, unnamed package, `.java` output from `build`) remain unchanged. `cblang build --compile` emits `.class` files into `-o <output-dir>`, and `--jar <out.jar>` packages a `.jar` (embedding any loaded `cblang.toml` plus `--profile <name>` default-profile metadata) alongside `--copy-runtime` when bundling `cblang-runtime.jar` for deployment.
+
+`build --compile`, `build --jar`, and `run` invoke `javac --release 21` even on newer JDKs. The JDK 25 CI job checks that emitted class files have major version 65 (Java 21).
 
 ### Milestone Delivery Plan
 

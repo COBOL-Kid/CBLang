@@ -75,12 +75,12 @@ This installs the executable CLI distribution at `build/install/cblang/bin/cblan
 
 Source format defaults to classic 80-column fixed-format COBOL. Pass `--free` / `--format free` (or use `>>SOURCE FORMAT FREE` / `>>SOURCE FORMAT FIXED` directives inside a `.cbl` file) to enable free-format mode with `*>` inline comments and `&` string literal concatenation. When `./cblang.toml` is present in the working directory (unless `--no-config` is passed), `cblang build` and `cblang run` auto-discover project sources, entrypoint, copybook libraries, external JAR dependencies, and `[profile.<name>]` runtime overlays.
 
-Generated `.java` files link against the pure-JDK `cblang-runtime.jar` (unnamed package by default, or opt-in `--package <java.pkg>`):
+Generated `.java` files link against the pure-JDK `cblang-runtime.jar` (unnamed package by default, or opt-in `--package <java.pkg>`). `build --compile`, `build --jar`, and `run` use `javac --release 21` even on newer JDKs. Source-only builds still validate Java interop against the host JDK and configured classpath.
 
 ```bash
 # Compile and run emitted Java directly against cblang-runtime.jar
 CP=$(./build/install/cblang/bin/cblang classpath)
-javac -cp "$CP" out/HelloWorld.java && java -cp "out:$CP" HelloWorld
+javac --release 21 -cp "$CP" out/HelloWorld.java && java -cp "out:$CP" HelloWorld
 
 # Or package a runnable JAR alongside cblang-runtime.jar (embedding cblang.toml when loaded)
 ./build/install/cblang/bin/cblang build HelloWorld.cbl --jar dist/app.jar --copy-runtime
@@ -93,12 +93,13 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
 
 ### Phase 3 compatibility boundaries
 
-- `OCCURS DEPENDING ON` may end a group, including a nested nonrepeating group. Variable-length rows inside another `OCCURS` are diagnosed as complex ODO and deferred to Phase 4.
-- Unsigned eight-byte binary reads and `COMP-5` conversions support values through `Long.MAX_VALUE`. Larger magnitudes raise an arithmetic error rather than discarding the high bit.
-- The local `RELATIVE` backend reports `39` for incompatible file layouts at `OPEN` and `30` for corrupt slots detected after opening.
-- Quoted filesystem paths in `cblang.toml` preserve leading and trailing spaces. Profile names cannot contain control characters (C0, DEL, C1).
+- `OCCURS DEPENDING ON` may end a group, including a nested nonrepeating group. Receiving operations, including `STRING`, use maximum capacity for a group with its own ODO count and effective length when the count is external. Variable-length rows inside another `OCCURS` are deferred to Phase 4.
+- Unsigned eight-byte binary reads and `COMP-5` literals and conversions are limited to `Long.MAX_VALUE`; larger magnitudes are rejected rather than discarding the high bit.
+- Local `RELATIVE` fixed-length files stay on CBLR v1. Legacy variable-length v1 files remain readable without being rewritten on open. New variable-length files use v2 to enforce the record minimum and are rejected by older runtimes. `OPEN` returns `39` for incompatible layouts, and corrupt slots detected after opening return `30`. Relative keys must be unsigned unscaled integers; sequential `READ` key overflow returns `14` and prevents sequential `DELETE` or `REWRITE` until a successful read.
+- Local `INDEXED` writers hold an exclusive advisory interprocess lock on a persistent sibling file, `<file>.cbli.lock`, through close-time compaction. Writers need directory permission to create it. The `.cbli.lock` suffix is reserved: leave lock files in place and do not use them as data. These locks do not coordinate hard-link aliases or older runtimes. Truncated journals are rejected with status `39` at `OPEN`, without automatic recovery or a transactional or power-loss guarantee.
+- Quoted filesystem paths in `cblang.toml` preserve leading and trailing spaces. Profile names cannot contain control characters (C0, DEL, C1). Case-only duplicates within a single `[runtime.files]` or `[copybooks.libraries]` table are rejected, including in profiles; profile overrides of base entries remain allowed.
 - Generated Java class names must be unique even on case-insensitive filesystems. Batch builds report both conflicting names before writing output.
-- `INVOKE` checks method bounds at compile time. Use a concrete typed subclass when a raw Java collection cannot establish the required type argument.
+- `INVOKE` honors public visibility bridges and can use a common supertype that satisfies generic bounds. Use a concrete typed subclass when a raw Java collection cannot establish the required type argument.
 
 ### Running Tests
 
@@ -112,9 +113,9 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
 # Full opaque-box CLI E2E test suite (runs installDist automatically)
 ./gradlew e2eTest
 
-# Interop compatibility on a JDK 25 host (requires both JDKs; compilation stays on 21)
+# JDK 25 host CI checks: interop and Java 21 class-file version 65 (requires both JDKs)
 ./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*Milestone34Test' \
-    e2eTest --tests '*Phase3Milestone4E2eTest'
+    --tests '*CompilerRunnerTest' e2eTest --tests '*Phase3Milestone4E2eTest'
 ```
 
 ### Formatting & Static Analysis

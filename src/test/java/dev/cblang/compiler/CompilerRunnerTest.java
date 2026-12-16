@@ -10,6 +10,7 @@ import dev.cblang.codegen.GeneratedJava;
 import dev.cblang.diagnostic.Diagnostic;
 import dev.cblang.diagnostic.Severity;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
@@ -61,7 +62,11 @@ class CompilerRunnerTest {
     assertTrue(result.success(), () -> "Unexpected diagnostics: " + result.diagnostics());
     assertEquals(outDir, result.outputDir());
     assertTrue(result.diagnostics().stream().noneMatch(d -> d.severity() == Severity.ERROR));
-    assertTrue(Files.isRegularFile(outDir.resolve("HelloComp.class")));
+    try (var classFile =
+        new DataInputStream(Files.newInputStream(outDir.resolve("HelloComp.class")))) {
+      classFile.skipNBytes(6); // Class file magic and minor version precede the major version.
+      assertEquals(65, classFile.readUnsignedShort());
+    }
 
     // Output directory with spaces and leading '-' must work safely.
     Path weirdDir = tempDir.resolve("-dir with space");
@@ -175,6 +180,27 @@ class CompilerRunnerTest {
     assertTrue(
         cafeRes.success(), () -> "Non-ASCII class name compile failed: " + cafeRes.diagnostics());
     assertTrue(Files.isRegularFile(nonAsciiOut.resolve("Caf\u00e9.class")));
+  }
+
+  @Test
+  void rejectsPlatformApiIntroducedAfterJava21() {
+    GeneratedJava newerApi =
+        new GeneratedJava(
+            "NewerApi",
+            """
+            public class NewerApi {
+                Object gatherer() {
+                    return java.util.stream.Gatherers.windowFixed(2);
+                }
+            }
+            """);
+
+    CompileResult result = JavaSourceCompiler.compile(newerApi, tempDir.resolve("newer-api"));
+    assertFalse(result.success());
+    assertTrue(
+        result.diagnostics().stream()
+            .anyMatch(d -> d.severity() == Severity.ERROR && d.message().contains("Gatherers")),
+        () -> "Unexpected diagnostics: " + result.diagnostics());
   }
 
   @Test

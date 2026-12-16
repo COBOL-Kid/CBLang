@@ -744,12 +744,16 @@ final class FileIoInteropEmitter {
         stmt.nextRecord()
             || stmt.previousRecord()
             || file.accessMode() == FileAccessMode.SEQUENTIAL;
+    boolean syncRelKey =
+        isSequentialRead
+            && file.organization() == FileOrganization.RELATIVE
+            && file.relativeKey() != null;
 
     String call;
-    if (stmt.previousRecord()) {
-      call = file.javaFieldName() + ".readPrevious()";
-    } else if (isSequentialRead) {
-      call = file.javaFieldName() + ".read()";
+    if (isSequentialRead) {
+      String maxKeyExpr = syncRelKey ? emitRelativeKeyMaxExpr(file.relativeKey()) : null;
+      String method = stmt.previousRecord() ? ".readPrevious(" : ".read(";
+      call = file.javaFieldName() + method + (maxKeyExpr == null ? "" : maxKeyExpr) + ")";
     } else if (file.organization() == FileOrganization.RELATIVE) {
       call =
           file.javaFieldName()
@@ -762,10 +766,6 @@ final class FileIoInteropEmitter {
     }
 
     boolean syncVarying = file.varyingDependingOn() != null;
-    boolean syncRelKey =
-        isSequentialRead
-            && file.organization() == FileOrganization.RELATIVE
-            && file.relativeKey() != null;
     IdentifierRef intoRef = stmt.intoTarget();
     boolean hasSuccessActions = syncVarying || syncRelKey || intoRef != null;
     boolean needTmp =
@@ -777,22 +777,6 @@ final class FileIoInteropEmitter {
     }
     String tmp = em.nextTemp();
     em.line(indent, "String " + tmp + " = " + call + ";");
-    if (syncRelKey) {
-      String maxKeyExpr = emitRelativeKeyMaxExpr(file.relativeKey());
-      if (maxKeyExpr != null) {
-        em.line(
-            indent,
-            "if ("
-                + tmp
-                + ".startsWith(\"0\") && "
-                + file.javaFieldName()
-                + ".lastRelativeKey() > "
-                + maxKeyExpr
-                + ") {");
-        em.line(indent + 1, tmp + " = \"14\";");
-        em.line(indent, "}");
-      }
-    }
     emitSetFileStatus(file, tmp, indent);
 
     boolean hasAtEnd = !stmt.atEnd().isEmpty();

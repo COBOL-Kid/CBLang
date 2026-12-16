@@ -162,7 +162,8 @@ public final class JavaSourceCompiler {
         fileManager.setLocationFromPaths(StandardLocation.CLASS_PATH, classPath);
         fileManager.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
 
-        List<String> options = List.of("-encoding", "UTF-8", "-proc:none", "-implicit:none");
+        List<String> options =
+            List.of("--release", "21", "-encoding", "UTF-8", "-proc:none", "-implicit:none");
         List<JavaFileObject> units = new ArrayList<>(sources.size());
         for (GeneratedJava source : sources) {
           units.add(new InMemoryJavaSource(source.relativeJavaPath(), source.sourceCode()));

@@ -70,7 +70,7 @@ final class StringTableEmitter {
         "CblStringOps.StringResult "
             + resVar
             + " = CblStringOps.string("
-            + em.emitRead(stmt.intoTarget())
+            + em.emitRead(stmt.intoTarget(), true)
             + ", "
             + ptr.ptrExpr()
             + ", new String[]{"

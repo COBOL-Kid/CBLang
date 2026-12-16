@@ -21,7 +21,9 @@ public final class LocalFileBackend implements CblFileBackend {
 
   static final int RELATIVE_MAGIC = 0x43424C52; // "CBLR"
   static final int INDEXED_MAGIC = 0x43424C49; // "CBLI"
-  static final int RELATIVE_FORMAT_VERSION = 1;
+  private static final int RELATIVE_FORMAT_V1 = 1;
+  private static final int RELATIVE_FORMAT_V2 = 2;
+  private static final int RELATIVE_VARIABLE_FLAG = 1;
   static final int INDEXED_FORMAT_VERSION = 2;
   static final int RELATIVE_HEADER_BYTES = 16;
 
@@ -162,7 +164,8 @@ public final class LocalFileBackend implements CblFileBackend {
       boolean existed = Files.exists(p);
       String okStatus = "00";
       int slotRecLen = spec.isVariableLength() ? spec.maxRecordLength() : spec.recordLength();
-      int flags = spec.isVariableLength() ? ((spec.minRecordLength() << 1) | 1) : 0;
+      int flags =
+          spec.isVariableLength() ? (spec.minRecordLength() << 1) | RELATIVE_VARIABLE_FLAG : 0;
 
       switch (openMode) {
         case INPUT -> {
@@ -226,7 +229,7 @@ public final class LocalFileBackend implements CblFileBackend {
       throws IOException {
     raf.seek(0L);
     raf.writeInt(RELATIVE_MAGIC);
-    raf.writeInt(RELATIVE_FORMAT_VERSION);
+    raf.writeInt(flags == 0 ? RELATIVE_FORMAT_V1 : RELATIVE_FORMAT_V2);
     raf.writeInt(slotRecLen);
     raf.writeInt(flags);
   }
@@ -241,11 +244,18 @@ public final class LocalFileBackend implements CblFileBackend {
     int version = raf.readInt();
     int slotRecLen = raf.readInt();
     int flags = raf.readInt();
+    // Legacy v1 flags=1 means the minimum was not recorded; v2 encodes even a zero minimum.
+    boolean compatibleFlags =
+        switch (version) {
+          case RELATIVE_FORMAT_V1 ->
+              flags == expectedFlags || (flags == RELATIVE_VARIABLE_FLAG && expectedFlags != 0);
+          case RELATIVE_FORMAT_V2 -> expectedFlags != 0 && flags == expectedFlags;
+          default -> false;
+        };
     long slotStride = 5L + expectedSlotRecLen;
     return magic == RELATIVE_MAGIC
-        && version == RELATIVE_FORMAT_VERSION
+        && compatibleFlags
         && slotRecLen == expectedSlotRecLen
-        && flags == expectedFlags
         && (raf.length() - RELATIVE_HEADER_BYTES) % slotStride == 0L;
   }
 
@@ -255,19 +265,20 @@ public final class LocalFileBackend implements CblFileBackend {
     }
     try {
       Path p = Path.of(resolvedTarget);
-      boolean existed = Files.exists(p);
       switch (openMode) {
         case INPUT -> {
-          if (!existed) {
+          if (!Files.exists(p)) {
             if (spec.optional()) {
               return OpenResult.ok("05", new OptionalEmptyHandle(spec));
             }
             return OpenResult.error("35");
           }
-          if (Files.isDirectory(p)) {
+          Path target = p.toRealPath();
+          // Opening and closing the actual sidecar inode can release this JVM's POSIX lock.
+          if (LocalIndexedHandle.isWriterLockPath(target) || Files.isDirectory(target)) {
             return OpenResult.error("30");
           }
-          LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
+          LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, target);
           try {
             if (!handle.hasValidKeyBounds()) {
               handle.closeQuietly();
@@ -284,75 +295,8 @@ public final class LocalFileBackend implements CblFileBackend {
             throw t;
           }
         }
-        case OUTPUT -> {
-          if (Files.isDirectory(p)) {
-            return OpenResult.error("30");
-          }
-          LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-          try {
-            if (!handle.hasValidKeyBounds()
-                || !handle.acquireWriterLock()
-                || !handle.initEmptyOnLockedChannel()) {
-              handle.closeQuietly();
-              return OpenResult.error("30");
-            }
-            return OpenResult.ok("00", handle);
-          } catch (Throwable t) {
-            handle.closeQuietly();
-            throw t;
-          }
-        }
-        case IO -> {
-          if (!existed) {
-            if (!spec.optional()) {
-              return OpenResult.error("35");
-            }
-            LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-            try {
-              if (!handle.hasValidKeyBounds()
-                  || !handle.acquireWriterLock()
-                  || !handle.initEmptyOnLockedChannel()) {
-                handle.closeQuietly();
-                return OpenResult.error("30");
-              }
-              return OpenResult.ok("05", handle);
-            } catch (Throwable t) {
-              handle.closeQuietly();
-              throw t;
-            }
-          }
-          if (Files.isDirectory(p)) {
-            return OpenResult.error("30");
-          }
-          LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-          try {
-            if (!handle.hasValidKeyBounds() || !handle.acquireWriterLock()) {
-              handle.closeQuietly();
-              return OpenResult.error("30");
-            }
-            if (Files.size(p) == 0L) {
-              if (!handle.initEmptyOnLockedChannel()) {
-                handle.closeQuietly();
-                return OpenResult.error("30");
-              }
-              return OpenResult.ok("00", handle);
-            }
-            String loadStatus = handle.loadFromDisk();
-            if (!"00".equals(loadStatus)) {
-              handle.closeQuietly();
-              return OpenResult.error(loadStatus);
-            }
-            if (!handle.ensureWritableChannel()
-                || (handle.hasPendingV1Upgrade()
-                    && !handle.flushPendingV1UpgradeOnLockedChannel())) {
-              handle.closeQuietly();
-              return OpenResult.error("30");
-            }
-            return OpenResult.ok("00", handle);
-          } catch (Throwable t) {
-            handle.closeQuietly();
-            throw t;
-          }
+        case OUTPUT, IO -> {
+          return openWritableIndexed(spec, openMode, p);
         }
         default -> {
           return OpenResult.error("30");
@@ -360,6 +304,49 @@ public final class LocalFileBackend implements CblFileBackend {
       }
     } catch (IOException | IllegalArgumentException e) {
       return OpenResult.error("30");
+    }
+  }
+
+  private OpenResult openWritableIndexed(CblFileSpec spec, CblOpenMode mode, Path path)
+      throws IOException {
+    // Reject-only: a missing required file needs no sidecar, even if its parent is absent.
+    boolean requiredIo = mode == CblOpenMode.IO && !spec.optional();
+    if (requiredIo && !Files.exists(path)) {
+      return OpenResult.error("35");
+    }
+    LocalIndexedHandle handle = new LocalIndexedHandle(spec, mode, path);
+    boolean opened = false;
+    try {
+      if (!handle.hasValidKeyBounds()) {
+        return OpenResult.error("30");
+      }
+      Path target = handle.acquireWriterLock();
+      boolean existed = Files.exists(target);
+      if (Files.isDirectory(target)) {
+        return OpenResult.error("30");
+      }
+      if (requiredIo && !existed) {
+        return OpenResult.error("35");
+      }
+      if (mode == CblOpenMode.OUTPUT || !existed || Files.size(target) == 0L) {
+        if (!handle.initEmptyOnLockedChannel()) {
+          return OpenResult.error("30");
+        }
+      } else {
+        String loadStatus = handle.loadFromDisk();
+        if (!"00".equals(loadStatus)) {
+          return OpenResult.error(loadStatus);
+        }
+        if (!handle.openWritableChannel() || !handle.flushPendingV1UpgradeOnLockedChannel()) {
+          return OpenResult.error("30");
+        }
+      }
+      opened = true;
+      return OpenResult.ok(mode == CblOpenMode.IO && !existed ? "05" : "00", handle);
+    } finally {
+      if (!opened) {
+        handle.closeResources();
+      }
     }
   }
 

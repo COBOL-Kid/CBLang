@@ -14,6 +14,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 
 /** Immutable typed model for {@code cblang.toml} with named profile overlay resolution. */
 public record CblangConfig(
@@ -919,13 +920,27 @@ public record CblangConfig(
       return Map.of();
     }
     Map<String, String> out = new LinkedHashMap<>();
+    Map<String, String> spellings = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     for (Map.Entry<String, Object> entry : table.entrySet()) {
+      String key = entry.getKey();
+      List<String> keyPath = appendPath(tablePath, key);
+      String previous = spellings.putIfAbsent(key, key);
+      if (previous != null) {
+        throw new TomlParseException(
+            lineOf(lines, keyPath),
+            "Duplicate case-insensitive key '"
+                + key
+                + "' in '"
+                + section
+                + "' conflicts with '"
+                + previous
+                + "'");
+      }
       if (!(entry.getValue() instanceof String s)) {
         throw new TomlParseException(
-            lineOf(lines, appendPath(tablePath, entry.getKey())),
-            "Expected string value for '" + section + "." + entry.getKey() + "'");
+            lineOf(lines, keyPath), "Expected string value for '" + section + "." + key + "'");
       }
-      out.put(entry.getKey(), s);
+      out.put(key, s);
     }
     return out;
   }

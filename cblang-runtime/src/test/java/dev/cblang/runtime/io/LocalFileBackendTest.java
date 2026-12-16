@@ -12,6 +12,7 @@ import dev.cblang.runtime.data.CblCodec;
 import java.io.BufferedWriter;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
@@ -20,6 +21,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -189,7 +191,7 @@ class LocalFileBackendTest {
   }
 
   @Test
-  void relativeFileRrdsDynamicOperationsAndStatusCodes() {
+  void relativeFileRrdsDynamicOperationsAndStatusCodes() throws IOException {
     CblRuntimeContext ctx = CblRuntimeContext.builder().build();
     Path relFile = tempDir.resolve("rrds.dat");
     byte[] buf = new byte[10];
@@ -215,6 +217,13 @@ class LocalFileBackendTest {
     CblCodec.putAlpha(buf, 0, 10, "SLOT5");
     assertEquals("00", f.writeRelative(10, 5));
     assertEquals("00", f.close());
+
+    try (var in = new DataInputStream(Files.newInputStream(relFile))) {
+      assertEquals(0x43424C52, in.readInt()); // CBLR
+      assertEquals(1, in.readInt());
+      assertEquals(10, in.readInt());
+      assertEquals(0, in.readInt());
+    }
 
     assertEquals("00", f.open(CblOpenMode.IO, relFile.toString(), false));
     assertEquals("23", f.readRelative(2));
@@ -247,6 +256,98 @@ class LocalFileBackendTest {
     assertEquals("23", f.deleteRelative(3));
     assertEquals("23", f.readRelative(3));
     assertEquals("00", f.close());
+  }
+
+  @Test
+  void legacyRelativeHeaderAllowsNonzeroMinimumWithoutRewriting() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path legacy = tempDir.resolve("legacy.rrds");
+    writeV1VariableRelativeFile(legacy, 1);
+    byte[] original = Files.readAllBytes(legacy);
+    Path truncated =
+        Files.write(
+            tempDir.resolve("truncated.rrds"), Arrays.copyOf(original, original.length - 1));
+    byte[] buf = new byte[8];
+    CblFile reader = new CblFile(ctx, relativeSpec(4, 8), buf);
+    for (CblOpenMode mode : List.of(CblOpenMode.INPUT, CblOpenMode.IO)) {
+      assertEquals("00", reader.open(mode, legacy.toString(), false));
+      assertEquals("00", reader.readRelative(1L));
+      assertEquals(4, reader.lastReadLength());
+      assertEquals("DATA", CblCodec.getAlpha(buf, 0, 4));
+      assertEquals("00", reader.close());
+      assertArrayEquals(original, Files.readAllBytes(legacy));
+
+      assertEquals("39", reader.open(mode, truncated.toString(), false));
+      assertEquals(
+          "39", new CblFile(ctx, relativeSpec(0, 0), buf).open(mode, legacy.toString(), false));
+      assertEquals(
+          "39", new CblFile(ctx, relativeSpec(4, 7), buf).open(mode, legacy.toString(), false));
+    }
+  }
+
+  @Test
+  void v1RelativeHeaderWithEncodedMinimumRequiresExactMatch() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path path = tempDir.resolve("encoded-v1.rrds");
+    writeV1VariableRelativeFile(path, 9); // Encoded minimum of 4 and variable flag.
+    byte[] original = Files.readAllBytes(path);
+    byte[] buf = new byte[8];
+    CblFile reader = new CblFile(ctx, relativeSpec(4, 8), buf);
+    for (CblOpenMode mode : List.of(CblOpenMode.INPUT, CblOpenMode.IO)) {
+      assertEquals("00", reader.open(mode, path.toString(), false));
+      assertEquals("00", reader.close());
+      assertEquals(
+          "39", new CblFile(ctx, relativeSpec(0, 8), buf).open(mode, path.toString(), false));
+      assertArrayEquals(original, Files.readAllBytes(path));
+    }
+  }
+
+  @Test
+  void newVariableRelativeHeaderRequiresDeclaredZeroMinimum() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path path = tempDir.resolve("zero-min.rrds");
+    byte[] buf = new byte[8];
+    CblFile file = new CblFile(ctx, relativeSpec(0, 8), buf);
+    assertEquals("00", file.open(CblOpenMode.OUTPUT, path.toString(), false));
+    assertEquals("00", file.close());
+
+    try (var in = new DataInputStream(Files.newInputStream(path))) {
+      assertEquals(0x43424C52, in.readInt()); // CBLR
+      assertEquals(2, in.readInt());
+      assertEquals(8, in.readInt());
+      assertEquals(1, in.readInt());
+    }
+    for (CblOpenMode mode : List.of(CblOpenMode.INPUT, CblOpenMode.IO)) {
+      assertEquals("00", file.open(mode, path.toString(), false));
+      assertEquals("00", file.close());
+      assertEquals(
+          "39", new CblFile(ctx, relativeSpec(4, 8), buf).open(mode, path.toString(), false));
+    }
+  }
+
+  private static CblFileSpec relativeSpec(int minRecordLength, int maxRecordLength) {
+    return new CblFileSpec(
+        CblFileSpec.Organization.RELATIVE,
+        CblFileSpec.AccessMode.DYNAMIC,
+        false,
+        8,
+        minRecordLength,
+        maxRecordLength,
+        null,
+        List.of());
+  }
+
+  private static void writeV1VariableRelativeFile(Path path, int flags) throws IOException {
+    try (var out = new DataOutputStream(Files.newOutputStream(path))) {
+      out.writeBytes("CBLR");
+      out.writeInt(1);
+      out.writeInt(8);
+      out.writeInt(flags);
+      out.writeByte(1);
+      out.writeInt(4);
+      out.writeBytes("DATA");
+      out.writeInt(0); // Pad to the declared maximum slot record length.
+    }
   }
 
   @Test
@@ -1715,13 +1816,137 @@ class LocalFileBackendTest {
     assertEquals(
         "39", new CblFile(ctx, spec, buf).open(CblOpenMode.IO, truncatedHeader.toString(), false));
 
-    assertCorruptV2(
+    Path truncatedJournal = tempDir.resolve("truncated-v2-frame.idx");
+    writeV2File(
+        truncatedJournal,
         spec,
-        "truncated-v2-frame.idx",
         out -> {
+          writeInsertFrame(out, 1, 1L, "0001ALPHA ".getBytes(StandardCharsets.ISO_8859_1));
           out.writeByte(2); // OP_INSERT
-          out.writeInt(1);
+          out.writeInt(2);
         });
+    byte[] before = Files.readAllBytes(truncatedJournal);
+    for (CblOpenMode mode : List.of(CblOpenMode.INPUT, CblOpenMode.IO)) {
+      assertEquals(
+          "39", new CblFile(ctx, spec, buf).open(mode, truncatedJournal.toString(), false));
+      assertArrayEquals(before, Files.readAllBytes(truncatedJournal));
+    }
+  }
+
+  @Test
+  void requiredIndexedIoMissingTargetDoesNotCreateSidecar() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec spec = indexedWriterProcessSpec();
+    LocalFileBackend backend = new LocalFileBackend();
+    Path missingParent = tempDir.resolve("missing-parent");
+    assertEquals(
+        "35",
+        backend
+            .open(spec, CblOpenMode.IO, missingParent.resolve("new.idx").toString(), ctx)
+            .status());
+    assertFalse(Files.exists(missingParent));
+    assertEquals(
+        "35",
+        backend.open(spec, CblOpenMode.IO, tempDir.resolve("new.idx").toString(), ctx).status());
+    try (var entries = Files.list(tempDir)) {
+      assertEquals(0, entries.count());
+    }
+  }
+
+  @Test
+  void indexedReaderCloseDoesNotReleaseWriterLockAcrossProcesses() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec spec = indexedWriterProcessSpec();
+    Path path = tempDir.resolve("process.idx");
+    byte[] buf = "0001ALPHA ".getBytes(StandardCharsets.ISO_8859_1);
+    CblFile writer = new CblFile(ctx, spec, buf);
+    assertEquals("00", writer.open(CblOpenMode.OUTPUT, path.toString(), false));
+    try {
+      assertEquals("00", writer.write(10));
+      assertIndexedRecord(ctx, spec, path, "0001", "0001ALPHA ");
+      Path lock = tempDir.resolve("process.idx.cbli.lock");
+      CblFile reader = new CblFile(ctx, spec, new byte[10]);
+      assertEquals("30", reader.open(CblOpenMode.INPUT, lock.toString(), false));
+      Path alias = tempDir.resolve("lock-alias.idx");
+      try {
+        Files.createSymbolicLink(alias, lock.getFileName());
+      } catch (IOException | UnsupportedOperationException ignored) {
+        // Symlinks may not be available on the test filesystem.
+      }
+      if (Files.isSymbolicLink(alias)) {
+        assertEquals("30", reader.open(CblOpenMode.INPUT, alias.toString(), false));
+      }
+      assertEquals("30", runIndexedWriterProcess(path));
+    } finally {
+      assertEquals("00", writer.close());
+    }
+
+    assertEquals("00\n00", runIndexedWriterProcess(path));
+    // The child exits without CLOSE; its successful write must be in the uncompacted journal.
+    assertIndexedRecord(ctx, spec, path, "0001", "0001ALPHA ");
+    assertIndexedRecord(ctx, spec, path, "0002", "0002BRAVO ");
+  }
+
+  private static CblFileSpec indexedWriterProcessSpec() {
+    return new CblFileSpec(
+        CblFileSpec.Organization.INDEXED,
+        CblFileSpec.AccessMode.DYNAMIC,
+        false,
+        10,
+        0,
+        0,
+        new CblFileSpec.KeySpec("ID", 0, 4, false),
+        List.of());
+  }
+
+  private static String runIndexedWriterProcess(Path path) throws Exception {
+    String classpath =
+        Path.of(
+                IndexedWriterProcess.class
+                    .getProtectionDomain()
+                    .getCodeSource()
+                    .getLocation()
+                    .toURI())
+            + File.pathSeparator
+            + Path.of(
+                LocalFileBackend.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+    Process process =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp",
+                classpath,
+                IndexedWriterProcess.class.getName(),
+                path.toString())
+            .redirectErrorStream(true)
+            .start();
+    try {
+      assertTrue(process.waitFor(15, TimeUnit.SECONDS), "Indexed writer child JVM timed out");
+      String output =
+          new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8)
+              .strip()
+              .replace(System.lineSeparator(), "\n");
+      assertEquals(0, process.exitValue(), output);
+      return output;
+    } finally {
+      process.destroyForcibly();
+    }
+  }
+
+  public static class IndexedWriterProcess {
+    public static void main(String[] args) {
+      byte[] buf = "0002BRAVO ".getBytes(StandardCharsets.ISO_8859_1);
+      CblFileBackend.OpenResult result =
+          new LocalFileBackend()
+              .open(
+                  indexedWriterProcessSpec(),
+                  CblOpenMode.IO,
+                  args[0],
+                  CblRuntimeContext.builder().build());
+      System.out.println(result.status());
+      if ("00".equals(result.status())) {
+        System.out.println(result.handle().write(buf, buf.length, -1, -1));
+      }
+    }
   }
 
   @Test
@@ -2206,7 +2431,7 @@ class LocalFileBackendTest {
     Path accessPath = targetPath;
     try {
       Path symDir = Files.createSymbolicLink(tempDir.resolve("sym-idx"), realDir);
-      accessPath = symDir.resolve("ksds.idx");
+      accessPath = Files.createSymbolicLink(symDir.resolve("link.idx"), targetPath.getFileName());
     } catch (UnsupportedOperationException | IOException ignored) {
       // Fall back to direct path on platforms disallowing symlinks.
     }
@@ -2638,6 +2863,8 @@ class LocalFileBackendTest {
         roParent.toFile().setWritable(false, false);
       }
       Assumptions.assumeFalse(Files.isWritable(roParent));
+      assertEquals("00", v2Journal.close());
+      assertEquals("00", v2Journal.open(CblOpenMode.IO, v2InRoParent.toString(), false));
       assertEquals("00", v2Journal.close());
     } finally {
       try {

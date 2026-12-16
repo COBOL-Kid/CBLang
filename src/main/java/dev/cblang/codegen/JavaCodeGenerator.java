@@ -770,6 +770,10 @@ public final class JavaCodeGenerator {
     }
 
     String emitRead(IdentifierRef ref) {
+      return emitRead(ref, false);
+    }
+
+    String emitRead(IdentifierRef ref, boolean receiving) {
       ResolvedDataItem item = resolve(ref);
       if (ref.hasRefMod()) {
         useImport(IMPORT_CBL_STRING_OPS);
@@ -786,13 +790,17 @@ public final class JavaCodeGenerator {
             + ", "
             + emitOffsetExpr(item, ref.subscripts())
             + ", "
-            + emitGroupEffectiveByteLengthExpr(item, false)
+            + emitGroupEffectiveByteLengthExpr(item, receiving)
             + ", "
             + startExpr
             + lenArg
             + ")";
       }
-      return emitReadAtOffset(item, emitOffsetExpr(item, ref.subscripts()));
+      String offExpr = emitOffsetExpr(item, ref.subscripts());
+      if (receiving && item.isGroup() && item.isBufferBacked()) {
+        return emitBufferAlphaReadExpr(item, item.recordBuffer().javaFieldName(), offExpr, true);
+      }
+      return emitReadAtOffset(item, offExpr);
     }
 
     String emitReadAtOffset(ResolvedDataItem item, String offExpr) {
@@ -808,16 +816,21 @@ public final class JavaCodeGenerator {
       return emitBufferReadExpr(item, item.recordBuffer().javaFieldName(), offExpr);
     }
 
+    private String emitBufferAlphaReadExpr(
+        ResolvedDataItem item, String buf, String offExpr, boolean receiving) {
+      useImport(IMPORT_CBL_CODEC);
+      return "CblCodec.getAlpha("
+          + buf
+          + ", "
+          + offExpr
+          + ", "
+          + emitGroupEffectiveByteLengthExpr(item, receiving)
+          + ")";
+    }
+
     String emitBufferReadExpr(ResolvedDataItem item, String buf, String offExpr) {
       if (item.isGroup() || item.isString()) {
-        useImport(IMPORT_CBL_CODEC);
-        return "CblCodec.getAlpha("
-            + buf
-            + ", "
-            + offExpr
-            + ", "
-            + emitGroupEffectiveByteLengthExpr(item, false)
-            + ")";
+        return emitBufferAlphaReadExpr(item, buf, offExpr, false);
       }
       int pScale = item.scalingPositions();
       int storageDigits = item.storageDigits();

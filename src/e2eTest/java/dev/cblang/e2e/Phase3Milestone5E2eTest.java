@@ -526,6 +526,111 @@ class Phase3Milestone5E2eTest {
   }
 
   @Test
+  void overflowingRelativeReadCannotAuthorizeSequentialDeleteOrRewrite(@TempDir Path tmp)
+      throws Exception {
+    Path cbl =
+        Files.writeString(
+            tmp.resolve("REL_READ_OVF.cbl"),
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. REL-READ-OVF.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT WIDE-F ASSIGN TO RELDD
+                    ORGANIZATION IS RELATIVE
+                    ACCESS MODE IS DYNAMIC
+                    RELATIVE KEY IS WIDE-KEY
+                    FILE STATUS IS WIDE-STATUS.
+                SELECT SMALL-F ASSIGN TO RELDD
+                    ORGANIZATION IS RELATIVE
+                    ACCESS MODE IS SEQUENTIAL
+                    RELATIVE KEY IS SMALL-KEY
+                    FILE STATUS IS SMALL-STATUS.
+            DATA DIVISION.
+            FILE SECTION.
+            FD WIDE-F.
+            01 WIDE-REC PIC X(4).
+            FD SMALL-F.
+            01 SMALL-REC PIC X(4).
+            WORKING-STORAGE SECTION.
+            01 WIDE-KEY PIC 9(4) COMP-5.
+            01 WIDE-STATUS PIC XX.
+            01 SMALL-KEY PIC 9.
+            01 SMALL-STATUS PIC XX.
+            01 READ-TARGET PIC X(4).
+            PROCEDURE DIVISION.
+                OPEN OUTPUT WIDE-F.
+                MOVE "FILL" TO WIDE-REC.
+                PERFORM VARYING WIDE-KEY FROM 1 BY 1 UNTIL WIDE-KEY = 9
+                    WRITE WIDE-REC
+                END-PERFORM.
+                MOVE "NINE" TO WIDE-REC.
+                WRITE WIDE-REC.
+                MOVE 10 TO WIDE-KEY.
+                MOVE "LAST" TO WIDE-REC.
+                WRITE WIDE-REC.
+                CLOSE WIDE-F.
+
+                OPEN I-O SMALL-F.
+                PERFORM 9 TIMES
+                    READ SMALL-F NEXT RECORD
+                END-PERFORM.
+                DISPLAY "NINTH=" SMALL-STATUS ":" SMALL-KEY ":" SMALL-REC.
+                MOVE "KEEP" TO READ-TARGET.
+                READ SMALL-F NEXT RECORD INTO READ-TARGET
+                    AT END DISPLAY "NEXT=" SMALL-STATUS ":" SMALL-KEY ":" READ-TARGET
+                    NOT AT END DISPLAY "BAD-NEXT"
+                END-READ.
+                DISPLAY "BUFFER=" SMALL-REC.
+                DELETE SMALL-F RECORD.
+                DISPLAY "DELETE=" SMALL-STATUS.
+                MOVE "EDIT" TO SMALL-REC.
+                REWRITE SMALL-REC.
+                DISPLAY "REWRITE=" SMALL-STATUS.
+
+                START SMALL-F KEY > SMALL-KEY.
+                READ SMALL-F PREVIOUS RECORD INTO READ-TARGET
+                    AT END DISPLAY "PREV=" SMALL-STATUS ":" SMALL-KEY ":" READ-TARGET
+                    NOT AT END DISPLAY "BAD-PREV"
+                END-READ.
+                REWRITE SMALL-REC.
+                DISPLAY "PREV-REWRITE=" SMALL-STATUS.
+                READ SMALL-F PREVIOUS RECORD.
+                REWRITE SMALL-REC.
+                DISPLAY "RECOVERED=" SMALL-STATUS ":" SMALL-KEY.
+                CLOSE SMALL-F.
+
+                OPEN INPUT WIDE-F.
+                MOVE 10 TO WIDE-KEY.
+                READ WIDE-F.
+                DISPLAY "TENTH=" WIDE-STATUS ":" WIDE-REC.
+                CLOSE WIDE-F.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+
+    ProcessResult res =
+        runRawCliWithEnv(
+            tmp, Map.of("DD_RELDD", tmp.resolve("rrds.dat").toString()), "run", cbl.toString());
+    assertEquals(0, res.exitCode(), () -> "stderr:\n" + res.stderr());
+    assertEquals(
+        """
+        NINTH=00:9:NINE
+        NEXT=14:9:KEEP
+        BUFFER=NINE
+        DELETE=43
+        REWRITE=43
+        PREV=14:9:KEEP
+        PREV-REWRITE=43
+        RECOVERED=00:9
+        TENTH=00:LAST
+        """,
+        res.normalizedStdout());
+  }
+
+  @Test
   void relativeKey64BitOverflowGuardsAndOneArgVaryingRewrite(@TempDir Path tmp) throws Exception {
     Path relFile = tmp.resolve("rel_ovf.dat");
     Path varFile = tmp.resolve("seq_var_io.dat");

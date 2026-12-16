@@ -1453,6 +1453,7 @@ class SemanticAnalyzerTest {
             "FILE-CONTROL.",
             "    SELECT SEQ-BAD ASSIGN TO \"s.dat\" ORGANIZATION IS SEQUENTIAL ACCESS MODE IS RANDOM.",
             "    SELECT REL-BAD ASSIGN TO \"r.dat\" ORGANIZATION IS RELATIVE ACCESS MODE IS DYNAMIC RELATIVE KEY IS WS-SIGNED.",
+            "    SELECT REL-SCALED ASSIGN TO \"rs.dat\" ORGANIZATION IS RELATIVE RELATIVE KEY IS WS-SCALED.",
             "    SELECT IDX-NOKEY ASSIGN TO \"i1.dat\" ORGANIZATION IS INDEXED.",
             "    SELECT IDX-BADKEY ASSIGN TO \"i2.dat\" ORGANIZATION IS INDEXED ACCESS MODE IS RANDOM RECORD KEY IS WS-SIGNED.",
             "    SELECT VAR-BAD ASSIGN TO \"v.dat\" ORGANIZATION IS SEQUENTIAL.",
@@ -1462,6 +1463,8 @@ class SemanticAnalyzerTest {
             "01 SEQ-REC PIC X(8).",
             "FD REL-BAD.",
             "01 REL-REC PIC X(8).",
+            "FD REL-SCALED.",
+            "01 SCALED-REC PIC X(8).",
             "FD IDX-NOKEY.",
             "01 IDX1-REC PIC X(8).",
             "FD IDX-BADKEY.",
@@ -1470,6 +1473,7 @@ class SemanticAnalyzerTest {
             "01 VAR-REC PIC X(8).",
             "WORKING-STORAGE SECTION.",
             "01 WS-SIGNED PIC S9(4).",
+            "01 WS-SCALED PIC 9P.",
             "PROCEDURE DIVISION.",
             "    OPEN EXTEND REL-BAD.",
             "    OPEN EXTEND IDX-NOKEY.",
@@ -1490,6 +1494,7 @@ class SemanticAnalyzerTest {
     assertTrue(hasErrorContaining(bag, "ACCESS MODE RANDOM is not valid for SEQUENTIAL"));
     assertTrue(
         hasErrorContaining(bag, "RELATIVE KEY item 'WS-SIGNED' must be an unsigned integer"));
+    assertTrue(hasErrorContaining(bag, "RELATIVE KEY item 'WS-SCALED' cannot use 'P' scaling"));
     assertTrue(
         hasErrorContaining(bag, "RECORD KEY clause is required for ORGANIZATION IS INDEXED"));
     assertTrue(hasErrorContaining(bag, "RECORD KEY item 'WS-SIGNED' must be defined within FD"));

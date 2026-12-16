@@ -19,6 +19,7 @@ import java.net.URLClassLoader;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -598,7 +599,32 @@ public final class ClasspathResolver implements AutoCloseable {
         }
       }
       if (allWiderOrEqual && anyStrictlyWider) {
-        return true;
+        return !hasVisibilityBridgeTarget(candidate, owner);
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasVisibilityBridgeTarget(Method bridge, Class<?> owner) {
+    Class<?> superclass = owner.getSuperclass();
+    if (superclass == null) {
+      return false;
+    }
+    // A public inherited declaration hidden by its declaring class needs a visibility bridge
+    // even if the bridge owner also declares a narrower, unrelated overload.
+    for (Method inherited : superclass.getMethods()) {
+      if (inherited.getName().equals(bridge.getName())
+          && !inherited.isSynthetic()
+          && !Modifier.isStatic(inherited.getModifiers())
+          && !Modifier.isPublic(inherited.getDeclaringClass().getModifiers())
+          && inherited.getReturnType() == bridge.getReturnType()
+          && Arrays.equals(inherited.getParameterTypes(), bridge.getParameterTypes())) {
+        Map<TypeVariable<?>, Type> typeArgs =
+            hasRawTypeParameters(owner) ? Map.of() : collectSupertypeTypeArgs(owner);
+        if (Arrays.equals(
+            resolveExecutableParamTypes(inherited, typeArgs), bridge.getParameterTypes())) {
+          return true;
+        }
       }
     }
     return false;
@@ -614,11 +640,33 @@ public final class ClasspathResolver implements AutoCloseable {
     if (exec.getTypeParameters().length == 0) {
       return true;
     }
+    return satisfiesMethodTypeParams(
+        exec,
+        superTypeMap,
+        emittedJavaArgTypes(args, effectiveParamTypes),
+        args,
+        usedVarArgs,
+        fixedParamCount,
+        false);
+  }
+
+  private static boolean satisfiesMethodTypeParams(
+      Executable exec,
+      Map<TypeVariable<?>, Type> superTypeMap,
+      Class<?>[] emittedArgTypes,
+      List<CobolArg> sourceArgs,
+      boolean usedVarArgs,
+      int fixedParamCount,
+      boolean allowUnchecked) {
+    if (exec.getTypeParameters().length == 0) {
+      return true;
+    }
     Type[] genericParams = exec.getGenericParameterTypes();
     if (genericParams.length == 0) {
       return true;
     }
 
+    // Rechecks have no sourceArgs: they use the actual types, including any NULL casts or packing.
     Type varArgCompType = null;
     if (usedVarArgs && fixedParamCount < genericParams.length) {
       Type varArgType = genericParams[fixedParamCount];
@@ -627,14 +675,15 @@ public final class ClasspathResolver implements AutoCloseable {
       } else if (varArgType instanceof Class<?> arrCls && arrCls.isArray()) {
         varArgCompType = arrCls.getComponentType();
       }
-      if (varArgCompType instanceof TypeVariable<?> tv
+      if (sourceArgs != null
+          && varArgCompType instanceof TypeVariable<?> tv
           && exec.equals(tv.getGenericDeclaration())
           && tv.getBounds().length > 1) {
-        if (args.size() == fixedParamCount) {
+        if (sourceArgs.size() == fixedParamCount) {
           return false;
         }
-        if (args.size() == fixedParamCount + 1
-            && args.get(fixedParamCount).kind() == CobolArgKind.NULL_LITERAL) {
+        if (sourceArgs.size() == fixedParamCount + 1
+            && sourceArgs.get(fixedParamCount).kind() == CobolArgKind.NULL_LITERAL) {
           return false;
         }
       }
@@ -643,7 +692,7 @@ public final class ClasspathResolver implements AutoCloseable {
     Map<TypeVariable<?>, List<Class<?>>> tvNonNullArgs = new HashMap<>();
     Map<TypeVariable<?>, List<Class<?>>> tvNullCastArgs = new HashMap<>();
 
-    for (int i = 0; i < args.size(); i++) {
+    for (int i = 0; i < emittedArgTypes.length; i++) {
       Type genParam;
       if (usedVarArgs && i >= fixedParamCount) {
         if (varArgCompType == null) {
@@ -656,12 +705,16 @@ public final class ClasspathResolver implements AutoCloseable {
         }
         genParam = genericParams[i];
       }
+      Class<?> emitted = emittedArgTypes[i];
+      while (genParam instanceof GenericArrayType array && emitted.isArray()) {
+        genParam = array.getGenericComponentType();
+        emitted = emitted.getComponentType();
+      }
       if (!(genParam instanceof TypeVariable<?> tv) || !exec.equals(tv.getGenericDeclaration())) {
         continue;
       }
       Type[] bounds = tv.getBounds();
-      CobolArg arg = args.get(i);
-      if (arg.kind() == CobolArgKind.NULL_LITERAL) {
+      if (sourceArgs != null && sourceArgs.get(i).kind() == CobolArgKind.NULL_LITERAL) {
         Class<?> firstBound =
             bounds.length > 0
                 ? eraseType(bounds[0], superTypeMap, Object.class, new HashSet<>())
@@ -676,9 +729,8 @@ public final class ClasspathResolver implements AutoCloseable {
             }
           }
         }
-        tvNullCastArgs.computeIfAbsent(tv, k -> new ArrayList<>()).add(effectiveParamTypes[i]);
+        tvNullCastArgs.computeIfAbsent(tv, k -> new ArrayList<>()).add(emitted);
       } else {
-        Class<?> emitted = emittedJavaArgType(arg, effectiveParamTypes[i]);
         Class<?> refType = emitted.isPrimitive() ? boxedType(emitted) : emitted;
         if (refType == null) {
           return false;
@@ -719,7 +771,12 @@ public final class ClasspathResolver implements AutoCloseable {
       // Even two Timestamps require T = Date to satisfy Comparable<T>.
       boolean anyCommonSatisfies = false;
       for (Class<?> commonCls : entry.getValue()) {
-        if (satisfiesAllBounds(commonCls, bounds, tv, commonCls, unifiedTypeMap, superTypeMap)) {
+        // javac can accept an explicitly raw bound type via unchecked conversion; an erased
+        // common supertype of distinct concrete arguments is not such an input.
+        boolean allowRawBound =
+            allowUnchecked && tvNonNullArgs.get(tv).stream().allMatch(commonCls::equals);
+        if (satisfiesAllBounds(
+            commonCls, bounds, tv, commonCls, unifiedTypeMap, superTypeMap, allowRawBound)) {
           anyCommonSatisfies = true;
           break;
         }
@@ -806,7 +863,8 @@ public final class ClasspathResolver implements AutoCloseable {
       TypeVariable<?> selfTv,
       Class<?> selfActual,
       Map<TypeVariable<?>, Class<?>> unifiedTypeMap,
-      Map<TypeVariable<?>, Type> superTypeMap) {
+      Map<TypeVariable<?>, Type> superTypeMap,
+      boolean allowRawBound) {
     for (Type bound : bounds) {
       if (bound instanceof Class<?> cls) {
         if (!cls.isAssignableFrom(candidateType)) {
@@ -816,11 +874,18 @@ public final class ClasspathResolver implements AutoCloseable {
         if (!raw.isAssignableFrom(candidateType)) {
           return false;
         }
+        if (allowRawBound && hasRawTypeParameters(candidateType)) {
+          continue;
+        }
         Type[] expectedArgs = pt.getActualTypeArguments();
         TypeVariable<?>[] rawTvars = raw.getTypeParameters();
         int count = Math.min(rawTvars.length, expectedArgs.length);
         if (count > 0) {
           Map<TypeVariable<?>, Type> candSuperMap = collectSupertypeTypeArgs(candidateType);
+          // A non-generic class can also inherit the bound through a raw supertype.
+          if (allowRawBound && !candSuperMap.containsKey(rawTvars[0])) {
+            continue;
+          }
           for (int j = 0; j < count; j++) {
             Type actualArg = candSuperMap.get(rawTvars[j]);
             Type expectedArg = expectedArgs[j];
@@ -991,7 +1056,7 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
     if (!phase1.isEmpty()) {
-      return resolvePhase1(candidates, phase1, args, memberLabel, ownerName);
+      return resolvePhase1(candidates, phase1, superTypeMap, args, memberLabel, ownerName);
     }
 
     // Phase 2: Varargs match (only if Phase 1 yielded 0 compatible candidates)
@@ -1030,7 +1095,8 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
     if (!phase2.isEmpty()) {
-      return resolvePhase2VarArgs(candidates, allVarArgs, phase2, args, memberLabel, ownerName);
+      return resolvePhase2VarArgs(
+          candidates, allVarArgs, phase2, superTypeMap, args, memberLabel, ownerName);
     }
 
     if (!anyArityMatched) {
@@ -1055,6 +1121,7 @@ public final class ClasspathResolver implements AutoCloseable {
       List<CandidateExecutable> candidates,
       List<CandidateExecutable> allVarArgs,
       List<ScoredCandidate> phase2,
+      Map<TypeVariable<?>, Type> superTypeMap,
       List<CobolArg> args,
       String memberLabel,
       String ownerName) {
@@ -1066,19 +1133,18 @@ public final class ClasspathResolver implements AutoCloseable {
 
     // Re-check JLS §15.12.2.5 specificity across every varargs overload applicable in javac to
     // the actual Java argument types emitted for initialWinner.
-    Class<?>[] emittedArgTypes = new Class<?>[args.size()];
-    for (int i = 0; i < args.size(); i++) {
-      emittedArgTypes[i] = emittedJavaArgType(args.get(i), initialWinner.effectiveParamTypes[i]);
-    }
+    Class<?>[] emittedArgTypes = emittedJavaArgTypes(args, initialWinner.effectiveParamTypes);
     List<ScoredCandidate> javaApplicable = new ArrayList<>();
     for (CandidateExecutable cand : allVarArgs) {
       Executable exec = cand.executable();
       Class<?>[] params = cand.resolvedParamTypes();
       int fixed = params.length - 1;
       Class<?> varArgComp = params[fixed].getComponentType();
+      Class<?>[] effective = new Class<?>[args.size()];
       boolean applicable = true;
       for (int i = 0; i < emittedArgTypes.length; i++) {
         Class<?> targetType = i < fixed ? params[i] : varArgComp;
+        effective[i] = targetType;
         if (!isJavaVarArgsArgApplicable(emittedArgTypes[i], targetType)) {
           applicable = false;
           break;
@@ -1087,11 +1153,8 @@ public final class ClasspathResolver implements AutoCloseable {
       if (applicable) {
         if (exec == initialWinner.executable) {
           javaApplicable.add(initialWinner);
-        } else {
-          Class<?>[] effective = new Class<?>[args.size()];
-          for (int i = 0; i < args.size(); i++) {
-            effective[i] = i < fixed ? params[i] : varArgComp;
-          }
+        } else if (satisfiesMethodTypeParams(
+            exec, superTypeMap, emittedArgTypes, null, true, fixed, true)) {
           javaApplicable.add(new ScoredCandidate(cand, exec, true, fixed, 0, effective));
         }
       }
@@ -1101,10 +1164,20 @@ public final class ClasspathResolver implements AutoCloseable {
     if (finalWinner == null) {
       return new ResolveResult.Ambiguous(formatSignatures(javaApplicable));
     }
-    Class<?>[] finalEmittedArgTypes = new Class<?>[args.size()];
-    for (int i = 0; i < args.size(); i++) {
-      finalEmittedArgTypes[i] = emittedJavaArgType(args.get(i), finalWinner.effectiveParamTypes[i]);
+    // An unchecked overload can shadow the scored varargs call, but cannot replace it.
+    if (finalWinner != initialWinner
+        && !satisfiesMethodTypeParams(
+            finalWinner.executable,
+            superTypeMap,
+            emittedArgTypes,
+            null,
+            true,
+            finalWinner.fixedParamCount,
+            false)) {
+      return shadowedOverload(
+          initialWinner.executable, finalWinner.executable, memberLabel, ownerName);
     }
+    Class<?>[] finalEmittedArgTypes = emittedJavaArgTypes(args, finalWinner.effectiveParamTypes);
     int fixed = finalWinner.fixedParamCount;
     Class<?>[] winnerParams = finalWinner.candidate.resolvedParamTypes();
     // A single NULL or array must be passed as one element, not as the varargs array.
@@ -1116,7 +1189,7 @@ public final class ClasspathResolver implements AutoCloseable {
     Class<?>[] emittedCallTypes = finalEmittedArgTypes;
     boolean winnerStrict = true;
     if (!direct) {
-      emittedCallTypes = java.util.Arrays.copyOf(finalEmittedArgTypes, fixed + 1);
+      emittedCallTypes = Arrays.copyOf(finalEmittedArgTypes, fixed + 1);
       emittedCallTypes[fixed] = varArgComponentType(winnerParams, fixed, args).arrayType();
       for (int i = 0; i < fixed; i++) {
         if (!isSubtype(emittedCallTypes[i], winnerParams[i])) {
@@ -1148,7 +1221,10 @@ public final class ClasspathResolver implements AutoCloseable {
       }
       // A direct call loses to any applicable fixed overload. A packed call competes
       // as fixed arity itself, first by strict/loose applicability and then specificity.
-      if (!applicable || (!direct && winnerStrict && !strict)) {
+      if (!applicable
+          || (!direct && winnerStrict && !strict)
+          || !satisfiesMethodTypeParams(
+              exec, superTypeMap, emittedCallTypes, null, false, params.length, true)) {
         continue;
       }
       if (direct || (strict && !winnerStrict) || !isStrictlyMoreSpecific(winnerParams, params)) {
@@ -1197,6 +1273,7 @@ public final class ClasspathResolver implements AutoCloseable {
   private ResolveResult resolvePhase1(
       List<CandidateExecutable> allCandidates,
       List<ScoredCandidate> phase1,
+      Map<TypeVariable<?>, Type> superTypeMap,
       List<CobolArg> args,
       String memberLabel,
       String ownerName) {
@@ -1208,10 +1285,7 @@ public final class ClasspathResolver implements AutoCloseable {
 
     // Re-check JLS §15.12.2.2 (strict) / §15.12.2.3 (loose) + §15.12.2.5 specificity across all
     // fixed-arity overloads applicable in javac to the actual emitted Java argument types.
-    Class<?>[] emittedArgTypes = new Class<?>[args.size()];
-    for (int i = 0; i < args.size(); i++) {
-      emittedArgTypes[i] = emittedJavaArgType(args.get(i), initialWinner.effectiveParamTypes[i]);
-    }
+    Class<?>[] emittedArgTypes = emittedJavaArgTypes(args, initialWinner.effectiveParamTypes);
     List<ScoredCandidate> strictApplicable = new ArrayList<>();
     List<ScoredCandidate> looseApplicable = new ArrayList<>();
     for (CandidateExecutable cand : allCandidates) {
@@ -1240,6 +1314,12 @@ public final class ClasspathResolver implements AutoCloseable {
           break;
         }
       }
+      if (looseOk
+          && exec != initialWinner.executable
+          && !satisfiesMethodTypeParams(
+              exec, superTypeMap, emittedArgTypes, null, false, params.length, true)) {
+        continue;
+      }
       if (strictOk) {
         strictApplicable.add(
             exec == initialWinner.executable
@@ -1262,16 +1342,8 @@ public final class ClasspathResolver implements AutoCloseable {
         return new ResolveResult.Ambiguous(formatSignatures(javaApplicable));
       }
       if (finalWinner.executable != initialWinner.executable) {
-        return new ResolveResult.NotFound(
-            "Overload '"
-                + formatSignature(initialWinner.executable)
-                + "' of "
-                + memberLabel
-                + " on '"
-                + ownerName
-                + "' is shadowed in Java by '"
-                + formatSignature(finalWinner.executable)
-                + "'");
+        return shadowedOverload(
+            initialWinner.executable, finalWinner.executable, memberLabel, ownerName);
       }
     }
     return new ResolveResult.Found(
@@ -1281,6 +1353,20 @@ public final class ClasspathResolver implements AutoCloseable {
         initialWinner.candidate.resolvedParamTypes(),
         initialWinner.candidate.resolvedReturnType(),
         initialWinner.executable.isVarArgs());
+  }
+
+  private static ResolveResult.NotFound shadowedOverload(
+      Executable initialWinner, Executable finalWinner, String memberLabel, String ownerName) {
+    return new ResolveResult.NotFound(
+        "Overload '"
+            + formatSignature(initialWinner)
+            + "' of "
+            + memberLabel
+            + " on '"
+            + ownerName
+            + "' is shadowed in Java by '"
+            + formatSignature(finalWinner)
+            + "'");
   }
 
   private static List<ScoredCandidate> bestScoredCandidates(List<ScoredCandidate> scored) {
@@ -1371,6 +1457,14 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
     return strictlyBetterInAtLeastOne;
+  }
+
+  private static Class<?>[] emittedJavaArgTypes(List<CobolArg> args, Class<?>[] targetParamTypes) {
+    Class<?>[] emitted = new Class<?>[args.size()];
+    for (int i = 0; i < emitted.length; i++) {
+      emitted[i] = emittedJavaArgType(args.get(i), targetParamTypes[i]);
+    }
+    return emitted;
   }
 
   static Class<?> emittedJavaArgType(CobolArg arg, Class<?> targetParamType) {

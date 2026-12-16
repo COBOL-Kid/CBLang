@@ -8,11 +8,14 @@ import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.NotLinkException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -36,6 +39,7 @@ final class LocalIndexedHandle implements CblFileHandle {
   private static final byte OP_DELETE = 4;
   private static final Comparator<AltEntry> ALT_ENTRY_COMPARATOR =
       Comparator.comparingLong(AltEntry::seq).thenComparingInt(AltEntry::recordId);
+  private static final String LOCK_SUFFIX = ".cbli.lock";
   private static final Set<Path> ACTIVE_WRITERS = ConcurrentHashMap.newKeySet();
 
   private static final class ByteKey implements Comparable<ByteKey> {
@@ -65,7 +69,7 @@ final class LocalIndexedHandle implements CblFileHandle {
 
   private final CblFileSpec spec;
   private final CblOpenMode mode;
-  private final Path path;
+  private Path path;
   private final CblFileSpec.KeySpec primarySpec;
   private final String primaryNameUpper;
   private final List<CblFileSpec.KeySpec> altSpecsOrdered;
@@ -91,9 +95,10 @@ final class LocalIndexedHandle implements CblFileHandle {
   private ByteKey lastWrittenPrimaryKey = null;
   private boolean needsCompaction = false;
   private boolean pendingV1Upgrade = false;
+  private boolean journalFailed = false;
   private FileChannel channel = null;
-  private FileLock fileLock = null;
-  private Path lockedWriterKey = null;
+  private FileChannel lockChannel = null;
+  private Path lockPath = null;
 
   LocalIndexedHandle(CblFileSpec spec, CblOpenMode mode, Path path) {
     this.spec = spec;
@@ -180,7 +185,7 @@ final class LocalIndexedHandle implements CblFileHandle {
   }
 
   boolean initEmptyOnLockedChannel() {
-    if (!ensureWritableChannel()) {
+    if (!openWritableChannel()) {
       return false;
     }
     try {
@@ -197,6 +202,7 @@ final class LocalIndexedHandle implements CblFileHandle {
           throw new IOException("Failed to write indexed header");
         }
       }
+      channel.force(true);
       needsCompaction = false;
       pendingV1Upgrade = false;
       return true;
@@ -205,15 +211,11 @@ final class LocalIndexedHandle implements CblFileHandle {
     }
   }
 
-  boolean hasPendingV1Upgrade() {
-    return pendingV1Upgrade;
-  }
-
   boolean flushPendingV1UpgradeOnLockedChannel() {
     if (!pendingV1Upgrade) {
       return true;
     }
-    if (!compact() || !ensureWritableChannel()) {
+    if (!compact() || !openWritableChannel()) {
       return false;
     }
     pendingV1Upgrade = false;
@@ -571,67 +573,90 @@ final class LocalIndexedHandle implements CblFileHandle {
     return appendJournalFrame(buf.array());
   }
 
-  private static Path canonicalWriterKey(Path target) {
-    Path normalized = target.toAbsolutePath().normalize();
+  private static Path canonicalWriterTarget(Path target) throws IOException {
+    Path candidate = target.toAbsolutePath();
+    for (int links = 0; links < 40; links++) {
+      try {
+        return candidate.toRealPath();
+      } catch (NoSuchFileException missing) {
+        // A new file (including a dangling symlink target) still needs a stable lock name.
+        Path parent = candidate.getParent().toRealPath();
+        candidate = parent.resolve(candidate.getFileName());
+        try {
+          candidate = parent.resolve(Files.readSymbolicLink(candidate));
+        } catch (NoSuchFileException | NotLinkException ignored) {
+          return candidate;
+        }
+      }
+    }
+    throw new IOException("Too many symbolic links: " + target);
+  }
+
+  static boolean isWriterLockPath(Path path) {
+    Path name = path.getFileName();
+    return name != null && name.toString().toLowerCase(Locale.ROOT).endsWith(LOCK_SUFFIX);
+  }
+
+  Path acquireWriterLock() throws IOException {
+    Path target = canonicalWriterTarget(path);
+    Path name = target.getFileName();
+    if (name == null || isWriterLockPath(target)) {
+      throw new IOException("Invalid indexed data path: " + target);
+    }
+    Path sibling = target.resolveSibling(name + LOCK_SUFFIX);
+    // On POSIX, closing any descriptor for the lock inode can drop this JVM's lock.
+    if (!ACTIVE_WRITERS.add(sibling)) {
+      throw new IOException("Indexed file is already open for writing");
+    }
+    lockPath = sibling;
+    // Unlike the data file, this inode is never opened by INPUT or replaced during compaction.
+    lockChannel =
+        FileChannel.open(
+            sibling,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            LinkOption.NOFOLLOW_LINKS);
     try {
-      if (Files.exists(normalized)) {
-        return normalized.toRealPath();
+      if (lockChannel.tryLock() == null) {
+        throw new IOException("Indexed file is locked by another process");
       }
-      Path parent = normalized.getParent();
-      if (parent != null && Files.exists(parent)) {
-        return parent.toRealPath().resolve(normalized.getFileName());
-      }
-    } catch (IOException ignored) {
+    } catch (OverlappingFileLockException e) {
+      throw new IOException("Indexed file is already open for writing", e);
     }
-    return normalized;
+    path = target;
+    return target;
   }
 
-  boolean acquireWriterLock() {
-    if (lockedWriterKey != null) {
+  private boolean releaseWriterLock() {
+    try {
+      // Closing the dedicated channel releases the lock, but its file must remain in place.
+      if (lockChannel != null) {
+        lockChannel.close();
+      }
       return true;
-    }
-    Path key = canonicalWriterKey(path);
-    if (!ACTIVE_WRITERS.add(key)) {
+    } catch (IOException e) {
       return false;
-    }
-    lockedWriterKey = key;
-    return true;
-  }
-
-  private void releaseWriterLock() {
-    Path key = lockedWriterKey;
-    lockedWriterKey = null;
-    if (key != null) {
-      ACTIVE_WRITERS.remove(key);
+    } finally {
+      lockChannel = null;
+      if (lockPath != null) {
+        ACTIVE_WRITERS.remove(lockPath);
+        lockPath = null;
+      }
     }
   }
 
-  boolean ensureWritableChannel() {
+  boolean openWritableChannel() {
     if (channel != null) {
       return true;
     }
     FileChannel opened = null;
-    FileLock lock = null;
     try {
       // Avoid APPEND so appendJournalFrame can roll back failed writes via truncate/position.
       opened = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-      lock = opened.tryLock();
-      if (lock == null) {
-        throw new IOException("Indexed file is locked by another process");
-      }
       opened.position(opened.size());
       this.channel = opened;
-      this.fileLock = lock;
       return true;
-    } catch (IOException | OverlappingFileLockException e) {
-      // Clear pending compaction when OPEN I-O fails so closeQuietly() never rewrites the file.
-      needsCompaction = false;
-      if (lock != null) {
-        try {
-          lock.release();
-        } catch (IOException ignored) {
-        }
-      }
+    } catch (IOException e) {
       if (opened != null) {
         try {
           opened.close();
@@ -643,15 +668,15 @@ final class LocalIndexedHandle implements CblFileHandle {
   }
 
   private boolean appendJournalFrame(byte[] frame) {
-    if (!ensureWritableChannel()) {
+    FileChannel ch = channel;
+    if (journalFailed || ch == null) {
       return false;
     }
-    FileChannel ch;
     long posBefore;
     try {
-      ch = channel;
       posBefore = ch.position();
     } catch (IOException e) {
+      journalFailed = true;
       return false;
     }
     try {
@@ -661,63 +686,52 @@ final class LocalIndexedHandle implements CblFileHandle {
           throw new IOException("Failed to write indexed journal frame");
         }
       }
+      ch.force(true);
       needsCompaction = true;
       return true;
     } catch (IOException e) {
       try {
         ch.truncate(posBefore);
         ch.position(posBefore);
+        ch.force(true);
       } catch (IOException ignored) {
+        // The on-disk tail is uncertain. Don't append to it or replace it with a snapshot.
+        journalFailed = true;
       }
       return false;
     }
   }
 
   private boolean closeChannel() {
-    FileLock lock = fileLock;
-    fileLock = null;
     FileChannel ch = channel;
     channel = null;
-    boolean ok = true;
-    if (lock != null) {
-      try {
-        if (lock.isValid()) {
-          lock.release();
-        }
-      } catch (IOException e) {
-        ok = false;
-      }
-    }
-    if (ch != null) {
-      try {
+    try {
+      if (ch != null) {
         ch.close();
-      } catch (IOException e) {
-        ok = false;
       }
+      return true;
+    } catch (IOException e) {
+      return false;
     }
-    return ok;
   }
 
   private boolean compact() {
     Path tmp = null;
     try {
-      Path target = Files.exists(path) ? path.toRealPath() : path.toAbsolutePath();
-      Path parent = target.getParent();
-      Path tmpDir = parent != null ? parent : Path.of(".");
-      String prefix = target.getFileName().toString() + ".";
+      Path tmpDir = path.getParent();
+      String prefix = path.getFileName().toString() + ".";
       try {
         tmp = Files.createTempFile(tmpDir, prefix, ".cbli.tmp");
       } catch (IOException e) {
-        return !hasPendingV1Upgrade();
+        if (!pendingV1Upgrade && !Files.isWritable(tmpDir)) {
+          // A v2 journal already holds the forced writes; compaction is optional here.
+          return true;
+        }
+        throw e;
       }
-      try (DataOutputStream out =
-          new DataOutputStream(
-              new BufferedOutputStream(
-                  Files.newOutputStream(
-                      tmp,
-                      StandardOpenOption.CREATE,
-                      StandardOpenOption.TRUNCATE_EXISTING,
-                      StandardOpenOption.WRITE)))) {
+      try (FileChannel snapshot = FileChannel.open(tmp, StandardOpenOption.WRITE);
+          DataOutputStream out =
+              new DataOutputStream(new BufferedOutputStream(Channels.newOutputStream(snapshot)))) {
         writeHeader(out);
         for (Integer id : primaryIndex.values()) {
           byte[] rec = records.get(id);
@@ -730,22 +744,21 @@ final class LocalIndexedHandle implements CblFileHandle {
           out.writeInt(rec.length);
           out.write(rec);
         }
+        out.flush();
+        try {
+          Files.setPosixFilePermissions(tmp, Files.getPosixFilePermissions(path));
+        } catch (UnsupportedOperationException | IOException ignored) {
+        }
+        snapshot.force(true);
       }
       if (!closeChannel()) {
         Files.deleteIfExists(tmp);
         return false;
       }
-      if (Files.exists(target)) {
-        try {
-          Files.setPosixFilePermissions(tmp, Files.getPosixFilePermissions(target));
-        } catch (UnsupportedOperationException | IOException ignored) {
-        }
-      }
       try {
-        Files.move(
-            tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
       } catch (AtomicMoveNotSupportedException ignored) {
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+        Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
       }
       needsCompaction = false;
       return true;
@@ -1401,36 +1414,31 @@ final class LocalIndexedHandle implements CblFileHandle {
   @Override
   public String close() {
     lastReadRecordId = -1;
-    boolean ok = true;
+    boolean ok = !journalFailed;
     try {
-      if (needsCompaction && (mode == CblOpenMode.OUTPUT || mode == CblOpenMode.IO)) {
+      if (ok && needsCompaction) {
         ok = compact();
       }
     } finally {
-      try {
-        if (!closeChannel()) {
-          ok = false;
-        }
-      } finally {
-        releaseWriterLock();
-      }
+      ok = closeResources() && ok;
     }
     return ok ? "00" : "30";
   }
 
   @Override
   public void closeQuietly() {
-    lastReadRecordId = -1;
+    close();
+  }
+
+  boolean closeResources() {
+    needsCompaction = false;
+    boolean dataClosed;
+    boolean lockClosed;
     try {
-      if (needsCompaction && (mode == CblOpenMode.OUTPUT || mode == CblOpenMode.IO)) {
-        compact();
-      }
+      dataClosed = closeChannel();
     } finally {
-      try {
-        closeChannel();
-      } finally {
-        releaseWriterLock();
-      }
+      lockClosed = releaseWriterLock();
     }
+    return dataClosed && lockClosed;
   }
 }

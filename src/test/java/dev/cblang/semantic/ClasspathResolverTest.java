@@ -778,12 +778,18 @@ class ClasspathResolverTest {
         package com.acme.step2;
         class PkgBase {
           public String accept(Object x) { return "pkg:" + x; }
+          private void unused(UnusedSignature value) {}
         }
+        class UnusedSignature {}
         """;
     String pubSubSrc =
         """
         package com.acme.step2;
-        public class PubSub extends PkgBase {}
+        public class PubSub extends PkgBase {
+          public static class OwnOverload extends PkgBase {
+            public String accept(String s) { return s; }
+          }
+        }
         """;
     String apiSrc =
         """
@@ -821,6 +827,7 @@ class ClasspathResolverTest {
             cpDir,
             List.of());
     assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+    Files.delete(cpDir.resolve("com/acme/step2/UnusedSignature.class"));
 
     try (ClasspathResolver resolver = ClasspathResolver.create(List.of(cpDir))) {
       ClasspathResolver.CobolArg alphaArg =
@@ -859,6 +866,25 @@ class ClasspathResolverTest {
       ClasspathResolver.ResolveResult.Found acceptFound =
           assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, acceptRes);
       assertEquals(Object.class, acceptFound.resolvedParamTypes()[0]);
+      Class<?> ownOverload =
+          resolver.resolveClass("com.acme.step2.PubSub.OwnOverload").orElseThrow();
+      Method visibilityBridge = ownOverload.getMethod("accept", Object.class);
+      assertTrue(visibilityBridge.isBridge());
+      assertEquals(ownOverload, visibilityBridge.getDeclaringClass());
+      var broadAccept =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(
+                  ownOverload,
+                  "accept",
+                  false,
+                  List.of(ClasspathResolver.CobolArg.objectRef(Object.class))));
+      assertEquals(visibilityBridge, broadAccept.executable());
+      var narrowAccept =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(ownOverload, "accept", false, List.of(alphaArg)));
+      assertEquals(ownOverload.getMethod("accept", String.class), narrowAccept.executable());
       // A subclass overload does not make the inherited accept(Object) a generic bridge.
       Class<?> overloaded =
           resolver.resolveClass("com.acme.step2.Step2Api.Overloaded").orElseThrow();
@@ -926,6 +952,125 @@ class ClasspathResolverTest {
       assertInstanceOf(
           ClasspathResolver.ResolveResult.Found.class,
           resolver.resolveMethod(api, "pairSame", true, List.of(alphaArg, intArg)));
+    }
+  }
+
+  @Test
+  void checksGenericBoundsAgainstEmittedTypesDuringOverloadRechecks(@TempDir Path tempDir)
+      throws Exception {
+    String source =
+        """
+        package com.acme.bounds;
+        public class Overloads {
+          public static String pick(Object a, Object b) { return "fixed"; }
+          public static <T extends Comparable<T>> int pick(T a, T b) { return 1; }
+          public static String spread(Object... xs) { return "varargs"; }
+          public static <T extends Comparable<T>> int spread(T... xs) { return 2; }
+          public static String mixed(Object... xs) { return "varargs"; }
+          public static <T extends Comparable<T>> int mixed(T a, T b) { return 3; }
+          public static String[] javacPicks(String s, Integer n) {
+            return new String[] { pick(s, n), spread(s, n), mixed(s, n) };
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.bounds", "Overloads", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.bounds.Overloads").orElseThrow();
+      var str = ClasspathResolver.CobolArg.objectRef(String.class);
+      var integer = ClasspathResolver.CobolArg.objectRef(Integer.class);
+      var alpha = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      var number = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+
+      var fixed =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(api, "pick", true, List.of(str, integer)));
+      assertEquals(api.getMethod("pick", Object.class, Object.class), fixed.executable());
+      for (String name : List.of("spread", "mixed")) {
+        var varargs =
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.Found.class,
+                resolver.resolveMethod(api, name, true, List.of(alpha, number)));
+        assertEquals(api.getMethod(name, Object[].class), varargs.executable());
+        assertTrue(varargs.directVarArgs());
+      }
+
+      // ALPHA cannot score against Comparable, but two emitted Strings satisfy the bound.
+      for (String name : List.of("pick", "mixed")) {
+        var shadowed =
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.NotFound.class,
+                resolver.resolveMethod(api, name, true, List.of(alpha, alpha)));
+        assertTrue(shadowed.reason().contains("shadowed in Java"), shadowed.reason());
+      }
+      var raw = ClasspathResolver.CobolArg.objectRef(Comparable.class);
+      var uncheckedShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(api, "pick", true, List.of(raw, raw)));
+      assertTrue(uncheckedShadow.reason().contains("shadowed in Java"), uncheckedShadow.reason());
+    }
+  }
+
+  @Test
+  void rejectsUncheckedShadowFromRawBoundSubtypeButKeepsTypedFallback(@TempDir Path tempDir)
+      throws Exception {
+    String source =
+        """
+        package com.acme.bounds;
+        import java.util.ArrayList;
+        import java.util.List;
+        public class RawBounds {
+          public static class RawSubclass extends ArrayList {}
+          public static class Strings extends ArrayList<String> {}
+          public static <T extends List<? extends Number>> int only(T value) { return 1; }
+          public static <T extends List<? extends Number>> int pick(T value) { return 1; }
+          public static String pick(Object value) { return "fallback"; }
+          public static <T extends List<? extends Number>> int spread(T... values) { return 1; }
+          public static String spread(Object... values) { return "fallback"; }
+          public static int javacPicksRaw(ArrayList value) { return pick(value); }
+          public static int javacSpreadsRaw(ArrayList value) { return spread(value, value); }
+          public static String javacPicksTyped(Strings value) { return pick(value); }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.bounds", "RawBounds", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.bounds.RawBounds").orElseThrow();
+      var raw = ClasspathResolver.CobolArg.objectRef(java.util.ArrayList.class);
+      var rawSubclass =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.RawBounds.RawSubclass").orElseThrow());
+      var strings =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.RawBounds.Strings").orElseThrow());
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "only", true, List.of(raw)));
+      for (var arg : List.of(raw, rawSubclass)) {
+        var shadow =
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.NotFound.class,
+                resolver.resolveMethod(api, "pick", true, List.of(arg)));
+        assertTrue(shadow.reason().contains("shadowed in Java"), shadow.reason());
+      }
+      var varargsShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(api, "spread", true, List.of(raw, raw)));
+      assertTrue(varargsShadow.reason().contains("shadowed in Java"), varargsShadow.reason());
+      var fallback =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(api, "pick", true, List.of(strings)));
+      assertEquals(api.getMethod("pick", Object.class), fallback.executable());
     }
   }
 }

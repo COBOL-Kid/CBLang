@@ -39,7 +39,8 @@ jobs:
       - name: Run formatting check, unit tests, and E2E tests
         run: ./gradlew check e2eTest
 
-      - name: Verify Java interop on JDK 25
+      - name: Verify Java compilation and interop on JDK 25
         run: >-
           ./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*Milestone34Test'
+          --tests '*CompilerRunnerTest'
           e2eTest --tests '*Phase3Milestone4E2eTest'

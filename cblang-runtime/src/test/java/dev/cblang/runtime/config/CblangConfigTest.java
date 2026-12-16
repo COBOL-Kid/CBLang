@@ -181,6 +181,31 @@ class CblangConfigTest {
   }
 
   @Test
+  void rejectsCaseInsensitiveDuplicateMapKeysInBaseAndProfileTables() {
+    for (String section :
+        List.of(
+            "runtime.files",
+            "copybooks.libraries",
+            "profile.test.runtime.files",
+            "profile.test.copybooks.libraries")) {
+      String toml =
+          """
+          [%s]
+          myfile = "first"
+          # A differently cased key in the same table is not an override.
+          MYFILE = "second"
+          """
+              .formatted(section);
+      TomlParseException error =
+          assertThrows(TomlParseException.class, () -> CblangConfig.parse(toml), section);
+      assertEquals(4, error.line(), section);
+      assertTrue(error.getMessage().contains("'" + section + "'"));
+      assertTrue(error.getMessage().contains("'myfile'"));
+      assertTrue(error.getMessage().contains("'MYFILE'"));
+    }
+  }
+
+  @Test
   void withProfileMergesCopybookLibrariesAndRuntimeFilesCaseInsensitively() {
     CblangConfig base =
         CblangConfig.parse(
@@ -209,6 +234,7 @@ class CblangConfigTest {
     assertThrows(IllegalArgumentException.class, () -> base.withProfile("ZOS"));
 
     CblangConfig zos = base.withProfile("zos");
+    assertEquals(zos, CblangConfig.parse(base.toToml()).withProfile("zos"));
     assertEquals(2, zos.copybooks().libraries().size());
     assertFalse(zos.copybooks().libraries().containsKey("PAYLIB"));
     assertEquals("copybooks/zos-pay", zos.copybooks().libraries().get("paylib"));

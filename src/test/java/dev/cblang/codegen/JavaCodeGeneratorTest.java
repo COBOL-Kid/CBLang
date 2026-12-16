@@ -3826,6 +3826,65 @@ class JavaCodeGeneratorTest {
   }
 
   @Test
+  void stringUsesFullReceiverLengthForGroupContainingItsOdoObject() throws Exception {
+    String src =
+        programWithWs(
+            "STRING-SELF-ODO",
+            fixedLines(
+                areaA("01 GR."),
+                areaA("   05 CNT PIC 9 VALUE 1."),
+                areaA("   05 ITEMS PIC X OCCURS 1 TO 4 DEPENDING ON CNT.")),
+            fixedLines(
+                areaB("STRING \"4ABCD\" DELIMITED BY SIZE INTO GR"),
+                areaB("    ON OVERFLOW DISPLAY \"overflow\""),
+                areaB("END-STRING"),
+                areaB("DISPLAY \"[\" GR \"]\""),
+                areaB("STOP RUN.")));
+    assertEquals("[4ABCD]\n", compileAndRun(transpile(src)));
+  }
+
+  @Test
+  void stringUsesReceiverLengthForRefmodButEffectiveLengthForSender() throws Exception {
+    String src =
+        programWithWs(
+            "STRING-ODO-REFMOD",
+            fixedLines(
+                areaA("01 GR."),
+                areaA("   05 CNT PIC 9 VALUE 1."),
+                areaA("   05 ITEMS PIC X OCCURS 1 TO 4 DEPENDING ON CNT.")),
+            fixedLines(
+                areaB("MOVE \"1ABCD\" TO GR"),
+                areaB("STRING GR DELIMITED BY SIZE INTO GR(3:3)"),
+                areaB("    ON OVERFLOW DISPLAY \"overflow\""),
+                areaB("END-STRING"),
+                areaB("MOVE 4 TO CNT"),
+                areaB("DISPLAY \"[\" GR \"]\""),
+                areaB("STOP RUN.")));
+    assertEquals("[4A1AD]\n", compileAndRun(transpile(src)));
+  }
+
+  @Test
+  void stringUsesEffectiveReceiverLengthForExternalOdoObject() throws Exception {
+    String src =
+        programWithWs(
+            "STRING-EXTERNAL-ODO",
+            fixedLines(
+                areaA("01 CNT PIC 9 VALUE 4."),
+                areaA("01 GR."),
+                areaA("   05 ITEMS PIC X OCCURS 1 TO 4 DEPENDING ON CNT.")),
+            fixedLines(
+                areaB("MOVE \"ABCD\" TO GR"),
+                areaB("MOVE 2 TO CNT"),
+                areaB("STRING \"WXYZ\" DELIMITED BY SIZE INTO GR"),
+                areaB("    ON OVERFLOW DISPLAY \"overflow\""),
+                areaB("END-STRING"),
+                areaB("MOVE 4 TO CNT"),
+                areaB("DISPLAY \"[\" GR \"]\""),
+                areaB("STOP RUN.")));
+    assertEquals("overflow\n[WXCD]\n", compileAndRun(transpile(src)));
+  }
+
+  @Test
   void exitSectionStructuredAndDispatcherSimpleOdoLengthsAndEvaluateWhenAnySideEffects()
       throws Exception {
     // 1. STRUCTURED vs DISPATCHER EXIT SECTION across inner PERFORM paragraph/section.
