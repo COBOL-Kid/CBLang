@@ -150,26 +150,33 @@ final class MoveArithmeticEmitter {
             indent,
             "int " + srcBaseVar + " = " + em.emitOffsetExpr(srcGroup, srcRef.subscripts()) + ";");
       }
-      Map<IdentifierRef, String> dstBaseVars = new IdentityHashMap<>();
-      for (IdentifierRef tRef : stmt.targets()) {
-        ResolvedDataItem tGroup = em.resolve(tRef);
-        if (tGroup.isBufferBacked() && !tRef.subscripts().isEmpty()) {
-          String tVar = em.nextTemp();
-          em.line(
-              indent, "int " + tVar + " = " + em.emitOffsetExpr(tGroup, tRef.subscripts()) + ";");
-          dstBaseVars.put(tRef, tVar);
-        }
-      }
+      IdentifierRef currentTarget = null;
+      String dstBaseVar = null;
       List<AnalyzedProgram.CorrespondingPair> pairs = em.program.correspondingPairs(stmt);
       for (AnalyzedProgram.CorrespondingPair pair : pairs) {
         IdentifierRef dstRef =
             pair.targetRef() != null ? pair.targetRef() : stmt.targets().getFirst();
+        // Pairs are grouped in receiver order. Earlier transfers can change later subscripts.
+        if (dstRef != currentTarget) {
+          currentTarget = dstRef;
+          dstBaseVar = null;
+          ResolvedDataItem dstGroup = em.resolve(dstRef);
+          if (dstGroup.isBufferBacked() && !dstRef.subscripts().isEmpty()) {
+            dstBaseVar = em.nextTemp();
+            em.line(
+                indent,
+                "int "
+                    + dstBaseVar
+                    + " = "
+                    + em.emitOffsetExpr(dstGroup, dstRef.subscripts())
+                    + ";");
+          }
+        }
         String srcOff =
             srcBaseVar != null
                 ? JavaCodeGenerator.Emitter.addOffset(
                     srcBaseVar, pair.source().byteOffset() - srcGroup.byteOffset())
                 : em.emitOffsetExpr(pair.source(), srcRef.subscripts());
-        String dstBaseVar = dstBaseVars.get(dstRef);
         String dstOff =
             dstBaseVar != null
                 ? JavaCodeGenerator.Emitter.addOffset(

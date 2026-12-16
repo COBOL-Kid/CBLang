@@ -3811,6 +3811,21 @@ class JavaCodeGeneratorTest {
   }
 
   @Test
+  void correspondingEvaluatesEachReceiverAfterPreviousTransfers() throws Exception {
+    String src =
+        programWithWs(
+            "MOVE-ORDER",
+            fixedLines(
+                areaA("01 SRC. 05 J PIC 9 VALUE 2. 05 V PIC X VALUE \"Z\"."),
+                areaA("01 HDR. 05 J PIC 9 VALUE 1."),
+                areaA("01 TB. 05 TR OCCURS 3. 10 V PIC X VALUE \".\".")),
+            fixedLines(
+                areaB("MOVE CORRESPONDING SRC TO HDR TR(J OF HDR)"),
+                areaB("DISPLAY \"[\" TB \"]\" STOP RUN.")));
+    assertEquals("[.Z.]", compileAndRun(transpile(src)).strip());
+  }
+
+  @Test
   void exitSectionStructuredAndDispatcherSimpleOdoLengthsAndEvaluateWhenAnySideEffects()
       throws Exception {
     // 1. STRUCTURED vs DISPATCHER EXIT SECTION across inner PERFORM paragraph/section.
