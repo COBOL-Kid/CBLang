@@ -102,7 +102,7 @@ final class LocalIndexedHandle implements CblFileHandle {
   private boolean journalFailed = false;
   private FileChannel channel = null;
   private FileChannel lockChannel = null;
-  private ObjectName lockRegistration = null;
+  private WriterReservation writerReservation = null;
 
   LocalIndexedHandle(CblFileSpec spec, CblOpenMode mode, Path path) {
     this.spec = spec;
@@ -611,16 +611,9 @@ final class LocalIndexedHandle implements CblFileHandle {
     // On POSIX, closing any descriptor for the lock inode can drop this JVM's lock.
     // Reserve the path across runtime class loaders before opening it, using a JDK-only marker.
     try {
-      UUID lockId = UUID.nameUUIDFromBytes(sibling.toString().getBytes(StandardCharsets.UTF_8));
-      ObjectName registration =
-          new ObjectName("dev.cblang.runtime.io:type=IndexedWriterLock,id=" + lockId);
-      ManagementFactory.getPlatformMBeanServer()
-          .registerMBean(new RequiredModelMBean(), registration);
-      lockRegistration = registration;
-    } catch (InstanceAlreadyExistsException e) {
-      throw new IOException("Indexed file is already open for writing", e);
-    } catch (JMException | SecurityException e) {
-      throw new IOException("Failed to reserve indexed writer lock", e);
+      writerReservation = new WriterReservation(sibling);
+    } catch (NoClassDefFoundError e) {
+      throw new IOException("Indexed writers require java.management", e);
     }
     // Unlike the data file, this inode is never opened by INPUT or replaced during compaction.
     lockChannel =
@@ -651,17 +644,42 @@ final class LocalIndexedHandle implements CblFileHandle {
       released = false;
     } finally {
       lockChannel = null;
-      if (lockRegistration != null) {
+      if (writerReservation != null) {
         try {
-          ManagementFactory.getPlatformMBeanServer().unregisterMBean(lockRegistration);
-        } catch (JMException | SecurityException e) {
-          released = false;
+          released = writerReservation.release() && released;
         } finally {
-          lockRegistration = null;
+          writerReservation = null;
         }
       }
     }
     return released;
+  }
+
+  // Keep JMX types out of the reader's class so INPUT works without java.management.
+  private static final class WriterReservation {
+    private final ObjectName registration;
+
+    WriterReservation(Path sibling) throws IOException {
+      try {
+        UUID lockId = UUID.nameUUIDFromBytes(sibling.toString().getBytes(StandardCharsets.UTF_8));
+        registration = new ObjectName("dev.cblang.runtime.io:type=IndexedWriterLock,id=" + lockId);
+        ManagementFactory.getPlatformMBeanServer()
+            .registerMBean(new RequiredModelMBean(), registration);
+      } catch (InstanceAlreadyExistsException e) {
+        throw new IOException("Indexed file is already open for writing", e);
+      } catch (JMException | SecurityException e) {
+        throw new IOException("Failed to reserve indexed writer lock", e);
+      }
+    }
+
+    boolean release() {
+      try {
+        ManagementFactory.getPlatformMBeanServer().unregisterMBean(registration);
+        return true;
+      } catch (JMException | SecurityException e) {
+        return false;
+      }
+    }
   }
 
   boolean openWritableChannel() {

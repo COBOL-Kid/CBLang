@@ -1208,6 +1208,13 @@ final class DataDivisionValidator {
                       "RECORD VARYING DEPENDING ON item '"
                           + item.cobolName()
                           + "' must be an integer numeric item");
+                } else if (boundsValid && !canHoldRecordLength(item, maxLen)) {
+                  sem.diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item '"
+                          + item.cobolName()
+                          + "' cannot hold maximum record length "
+                          + maxLen);
                 } else {
                   varyingDependingOn = item;
                 }
@@ -1270,6 +1277,14 @@ final class DataDivisionValidator {
               select.span()));
     }
     return resolvedFiles.isEmpty() ? FileTable.empty() : new FileTable(resolvedFiles);
+  }
+
+  private static boolean canHoldRecordLength(ResolvedDataItem item, int maxLength) {
+    if (item.isComp5()) {
+      int valueBits = Byte.SIZE * item.comp5ByteWidth() - (item.signed() ? 1 : 0);
+      return Integer.SIZE - Integer.numberOfLeadingZeros(maxLength) <= valueBits;
+    }
+    return Integer.toString(maxLength).length() <= item.integerDigits();
   }
 
   private ResolvedFile.ResolvedFileKey validateIndexedKey(

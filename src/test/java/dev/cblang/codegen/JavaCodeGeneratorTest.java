@@ -2698,6 +2698,116 @@ class JavaCodeGeneratorTest {
   }
 
   @Test
+  void readIntoUsesEffectiveWidthForSingleFixedOdoRecordsOnly() throws Exception {
+    Path fixedFile = tempDir.resolve("fixed-odo.dat");
+    Path varyingFile = tempDir.resolve("varying-odo.dat");
+    Files.writeString(fixedFile, "1ABCD");
+    Files.write(
+        varyingFile, new byte[] {0, 0, 0, 5, '1', 'A', 'B', 'C', 'D', 0, 0, 0, 2, '4', 'Q'});
+
+    String src =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. READ-ODO.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT FIXED-FILE ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL.
+            SELECT VARYING-FILE ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL.
+            SELECT MULTI-FILE ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD FIXED-FILE.
+        01 FIXED-REC.
+           05 FIXED-COUNT PIC 9.
+           05 FIXED-ITEM PIC X OCCURS 1 TO 4 DEPENDING ON FIXED-COUNT.
+        FD VARYING-FILE RECORD IS VARYING FROM 1 TO 5.
+        01 VARYING-REC.
+           05 VARYING-COUNT PIC 9.
+           05 VARYING-ITEM PIC X OCCURS 1 TO 4 DEPENDING ON VARYING-COUNT.
+        FD MULTI-FILE.
+        01 MULTI-REC.
+           05 MULTI-COUNT PIC 9.
+           05 MULTI-ITEM PIC X OCCURS 1 TO 4 DEPENDING ON MULTI-COUNT.
+        01 MULTI-ALT PIC X(5).
+        WORKING-STORAGE SECTION.
+        01 INTO-TARGET PIC X(5).
+        01 MOVE-TARGET PIC X(5).
+        01 RIGHT-TARGET PIC X(5) JUSTIFIED RIGHT.
+        PROCEDURE DIVISION.
+            OPEN INPUT FIXED-FILE VARYING-FILE MULTI-FILE.
+            READ FIXED-FILE INTO INTO-TARGET.
+            MOVE FIXED-REC TO MOVE-TARGET.
+            DISPLAY "[" INTO-TARGET "] [" MOVE-TARGET "]".
+            READ VARYING-FILE INTO RIGHT-TARGET.
+            DISPLAY "[" RIGHT-TARGET "]".
+            READ VARYING-FILE INTO RIGHT-TARGET.
+            DISPLAY "[" RIGHT-TARGET "]".
+            READ MULTI-FILE INTO INTO-TARGET.
+            DISPLAY "[" INTO-TARGET "]".
+            CLOSE FIXED-FILE VARYING-FILE MULTI-FILE.
+        """
+            .formatted(fixedFile, varyingFile, fixedFile);
+
+    assertEquals("[1A   ] [1A   ]\n[1ABCD]\n[   4Q]\n[1ABCD]\n", compileAndRun(transpile(src)));
+  }
+
+  @Test
+  void writesAndRewritesZeroWidthOdoRecordsWithoutStaleBytes() throws Exception {
+    Path lineFile = tempDir.resolve("line-odo.dat");
+    Path seqFile = tempDir.resolve("seq-odo.dat");
+    String src =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WRITE-ODO.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT LINE-FILE ASSIGN TO "%s"
+                ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS WS-STATUS.
+            SELECT SEQ-FILE ASSIGN TO "%s"
+                ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-STATUS.
+        DATA DIVISION.
+        FILE SECTION.
+        FD LINE-FILE.
+        01 LINE-REC.
+           05 LINE-ITEM PIC X OCCURS 0 TO 4 DEPENDING ON WS-COUNT.
+        FD SEQ-FILE.
+        01 SEQ-REC.
+           05 SEQ-ITEM PIC X OCCURS 0 TO 4 DEPENDING ON WS-COUNT.
+        WORKING-STORAGE SECTION.
+        01 WS-COUNT PIC 9 VALUE 4.
+        01 WS-STATUS PIC XX.
+        PROCEDURE DIVISION.
+            OPEN OUTPUT LINE-FILE SEQ-FILE.
+            MOVE "ABCD" TO LINE-REC SEQ-REC.
+            MOVE 0 TO WS-COUNT.
+            WRITE LINE-REC. DISPLAY "LINE ZERO=" WS-STATUS.
+            WRITE SEQ-REC. DISPLAY "SEQ ZERO=" WS-STATUS.
+            MOVE 2 TO WS-COUNT.
+            WRITE LINE-REC. DISPLAY "LINE TWO=" WS-STATUS.
+            WRITE SEQ-REC. DISPLAY "SEQ TWO=" WS-STATUS.
+            CLOSE LINE-FILE SEQ-FILE.
+            OPEN I-O SEQ-FILE.
+            MOVE 4 TO WS-COUNT.
+            READ SEQ-FILE. DISPLAY "[" SEQ-REC "]".
+            READ SEQ-FILE. DISPLAY "[" SEQ-REC "]".
+            MOVE 0 TO WS-COUNT.
+            REWRITE SEQ-REC. DISPLAY "REWRITE ZERO=" WS-STATUS.
+            CLOSE SEQ-FILE.
+        """
+            .formatted(lineFile, seqFile);
+
+    assertEquals(
+        "LINE ZERO=00\nSEQ ZERO=00\nLINE TWO=00\nSEQ TWO=00\n[    ]\n[AB  ]\nREWRITE ZERO=00\n",
+        compileAndRun(transpile(src)));
+    assertEquals("\nAB\n", Files.readString(lineFile));
+    assertEquals("        ", Files.readString(seqFile));
+  }
+
+  @Test
   void multiTargetBigDecimalTempImportRegressions() throws Exception {
     // 1. Multi-target MOVE from BigDecimal-returning FUNCTION into LONG targets (no BigDecimal
     //    fields).

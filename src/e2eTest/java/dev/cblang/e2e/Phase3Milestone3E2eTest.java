@@ -474,6 +474,31 @@ class Phase3Milestone3E2eTest {
   }
 
   @Test
+  void comp5MoveUsesSenderPictureOnlyForNonnumericReceiver(@TempDir Path workDir) throws Exception {
+    String prog =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-COMP5-ALPHA.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-COMP5 PIC 9(4) COMP-5 VALUE 65535.
+        01 WS-ALPHA PIC X(5).
+        01 WS-NUMERIC PIC 9(5).
+        PROCEDURE DIVISION.
+            MOVE WS-COMP5 TO WS-ALPHA WS-NUMERIC.
+            DISPLAY "[" WS-ALPHA "][" WS-NUMERIC "]".
+            STOP RUN.
+        """;
+    Path src =
+        Files.writeString(workDir.resolve("m33_comp5_alpha.cbl"), prog, StandardCharsets.UTF_8);
+    ProcessResult runRes = runClean(src, workDir);
+    assertEquals(0, runRes.exitCode(), runRes.stderr());
+    // IBM Enterprise COBOL 6.4 Language Reference, p. 239.
+    assertEquals("[5535 ][65535]\n", runRes.normalizedStdout());
+  }
+
+  @Test
   void level88JustifiedAlphaEditedComp1EvaluateSpaceAndLargeCounters(@TempDir Path workDir)
       throws Exception {
     String prog =

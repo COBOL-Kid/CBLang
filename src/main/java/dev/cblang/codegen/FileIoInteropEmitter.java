@@ -861,16 +861,20 @@ final class FileIoInteropEmitter {
   private void emitReadIntoTransfer(ResolvedFile file, IdentifierRef intoRef, int indent) {
     ResolvedDataItem target = em.resolve(intoRef);
     ResolvedDataItem firstRec = file.records().getFirst();
-    boolean groupSend = file.records().size() != 1 || firstRec.isGroup();
+    boolean singleRecord = file.records().size() == 1;
+    boolean groupSend = !singleRecord || firstRec.isGroup();
     String fdBuf = file.recordBuffer().javaFieldName();
-    String readLenExpr =
-        file.isVariableLength()
-            ? "Math.min("
-                + file.recordLength()
-                + ", Math.max(0, "
-                + file.javaFieldName()
-                + ".lastReadLength()))"
-            : String.valueOf(file.recordLength());
+    String readLenExpr = String.valueOf(file.recordLength());
+    if (file.isVariableLength()) {
+      readLenExpr =
+          "Math.min("
+              + readLenExpr
+              + ", Math.max(0, "
+              + file.javaFieldName()
+              + ".lastReadLength()))";
+    } else if (singleRecord && em.isDynamicOdoGroup(firstRec)) {
+      readLenExpr = em.emitGroupEffectiveByteLengthExpr(firstRec, false);
+    }
     String alphaExpr = "CblCodec.getAlpha(" + fdBuf + ", 0, " + readLenExpr + ")";
     if (intoRef.hasRefMod()) {
       if (!groupSend && firstRec.isNumeric()) {

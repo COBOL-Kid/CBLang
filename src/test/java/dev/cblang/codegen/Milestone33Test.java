@@ -272,6 +272,88 @@ class Milestone33Test {
   }
 
   @Test
+  void unstringUsesOriginalOdoWidthForConsumptionAndWriteBack() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNSTRING-ODO.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 CNT PIC 9 VALUE 4.
+        01 GR.
+           05 ITEMS PIC X OCCURS 0 TO 4 DEPENDING ON CNT.
+        01 SRC PIC X(5) VALUE "2ABCD".
+        01 TAIL-ITEM PIC XX VALUE "ZZ".
+        01 OWN-GR.
+           05 OWN-CNT PIC 9 VALUE 1.
+           05 OWN-ITEMS PIC X OCCURS 0 TO 4 DEPENDING ON OWN-CNT.
+        PROCEDURE DIVISION.
+            UNSTRING SRC INTO CNT GR TAIL-ITEM
+                ON OVERFLOW DISPLAY "overflow"
+                NOT ON OVERFLOW DISPLAY "ok"
+            END-UNSTRING.
+            DISPLAY CNT "[" GR "][" TAIL-ITEM "]".
+            MOVE 4 TO CNT.
+            DISPLAY "storage=[" GR "]".
+
+            MOVE "2XYZ!" TO SRC.
+            UNSTRING SRC INTO CNT GR(2:) TAIL-ITEM
+                ON OVERFLOW DISPLAY "overflow"
+                NOT ON OVERFLOW DISPLAY "ok"
+            END-UNSTRING.
+            DISPLAY CNT "[" GR "][" TAIL-ITEM "]".
+            MOVE 4 TO CNT.
+            DISPLAY "storage=[" GR "]".
+
+            MOVE "4WXYZ" TO SRC.
+            UNSTRING SRC INTO OWN-GR
+                ON OVERFLOW DISPLAY "overflow"
+            END-UNSTRING.
+            DISPLAY "[" OWN-GR "]".
+            STOP RUN.
+        """;
+    assertEquals(
+        "ok\n2[AB][ZZ]\nstorage=[ABCD]\nok\n2[AX][! ]\nstorage=[AXYZ]\n[4WXYZ]\n",
+        compileAndRun(cobol).stdout());
+  }
+
+  @Test
+  void unstringSnapshotsOdoReferenceModificationsAndDelimiterReceivers() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNSTRING-ODO-DELIMS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 CNT PIC 9 VALUE 4.
+        01 GR.
+           05 ITEMS PIC X OCCURS 0 TO 4 DEPENDING ON CNT.
+        01 DEL-GR.
+           05 DEL-ITEMS PIC X OCCURS 0 TO 4 DEPENDING ON CNT.
+        01 DEL-SLICE.
+           05 SLICE-ITEMS PIC X OCCURS 0 TO 4 DEPENDING ON CNT.
+        01 SRC PIC X(11) VALUE "2,HI--BYE--".
+        01 LAST-ITEM PIC XXX.
+        PROCEDURE DIVISION.
+            MOVE "ABCD" TO GR.
+            MOVE "WXYZ" TO DEL-GR.
+            MOVE "LMNO" TO DEL-SLICE.
+            UNSTRING SRC DELIMITED BY "," OR "--"
+                INTO CNT GR(2:CNT - 1) DELIMITER IN DEL-GR
+                     LAST-ITEM DELIMITER IN DEL-SLICE(CNT - 2:)
+                ON OVERFLOW DISPLAY "overflow"
+            END-UNSTRING.
+            DISPLAY CNT "[" LAST-ITEM "]".
+            MOVE 4 TO CNT.
+            DISPLAY "[" GR "][" DEL-GR "][" DEL-SLICE "]".
+            STOP RUN.
+        """;
+    assertEquals("2[BYE]\n[AHI ][--  ][L-- ]\n", compileAndRun(cobol).stdout());
+  }
+
+  @Test
   void intrinsicFunctionsClassSignAndAbbreviatedConditions() throws Exception {
     String cobol =
         """

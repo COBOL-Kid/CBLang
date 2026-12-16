@@ -42,6 +42,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class SemanticAnalyzerTest {
 
@@ -1517,6 +1519,66 @@ class SemanticAnalyzerTest {
 
   @Test
   void recordVaryingDependingOnRejectsPScalingButAcceptsSignedInteger() {
+    DiagnosticBag scaledBag = new DiagnosticBag();
+    analyzeRecordVarying("FROM 0 TO 20", 20, "9P", scaledBag);
+    assertTrue(
+        hasErrorContaining(
+            scaledBag, "RECORD VARYING DEPENDING ON item 'REC-LEN' cannot use 'P' scaling"),
+        () -> "Errors: " + scaledBag.errors());
+
+    DiagnosticBag unscaledBag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeRecordVarying("FROM 0 TO 20", 20, "S9(2)", unscaledBag);
+    assertFalse(unscaledBag.hasErrors(), () -> "Unexpected errors: " + unscaledBag.errors());
+    assertEquals("REC-LEN", analyzed.files().lookupFile("F-VARY").varyingDependingOn().cobolName());
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "FROM 0 TO 20, 30, 9, 20",
+    "FROM 0, 20, 9 COMP, 20",
+    "FROM 0, 32768, S9 COMP-5, 32768",
+    "FROM 0, 65536, 9 COMP-5, 65536"
+  })
+  void rejectsRecordVaryingDependingOnWithoutCapacityForMaximum(
+      String bounds, int recordLength, String picture, int maximum) {
+    DiagnosticBag bag = new DiagnosticBag();
+    analyzeRecordVarying(bounds, recordLength, picture, bag);
+    assertTrue(
+        hasErrorContaining(
+            bag,
+            "RECORD VARYING DEPENDING ON item 'REC-LEN' cannot hold maximum record length "
+                + maximum),
+        () -> "Errors: " + bag.errors());
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "FROM 0 TO 9, 20, 9, 9",
+    "FROM 0, 20, 9(1000), 20",
+    "FROM 0, 32767, S9 COMP-5, 32767",
+    "FROM 0, 65535, 9 COMP-5, 65535",
+    "FROM 0, 65536, S9(5) COMP-5, 65536"
+  })
+  void acceptsRecordVaryingDependingOnWithCapacityForMaximum(
+      String bounds, int recordLength, String picture, int maximum) {
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeRecordVarying(bounds, recordLength, picture, bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    ResolvedFile file = analyzed.files().lookupFile("F-VARY");
+    assertEquals(maximum, file.maxRecordLength());
+    assertEquals("REC-LEN", file.varyingDependingOn().cobolName());
+  }
+
+  @Test
+  void invalidRecordVaryingBoundsDoNotAlsoReportCapacityError() {
+    DiagnosticBag bag = new DiagnosticBag();
+    analyzeRecordVarying("FROM 0 TO 21", 20, "9", bag);
+    assertTrue(hasErrorContaining(bag, "Invalid RECORD IS VARYING bounds"));
+    assertEquals(1, bag.errors().size(), () -> "Errors: " + bag.errors());
+  }
+
+  private static AnalyzedProgram analyzeRecordVarying(
+      String bounds, int recordLength, String picture, DiagnosticBag bag) {
     String source =
         """
         IDENTIFICATION DIVISION.
@@ -1527,32 +1589,16 @@ class SemanticAnalyzerTest {
             SELECT F-VARY ASSIGN TO "v.dat" ORGANIZATION IS SEQUENTIAL.
         DATA DIVISION.
         FILE SECTION.
-        FD F-VARY RECORD IS VARYING IN SIZE FROM 0 TO 20 CHARACTERS DEPENDING ON REC-LEN.
-        01 F-REC PIC X(20).
+        FD F-VARY RECORD IS VARYING IN SIZE %s CHARACTERS DEPENDING ON REC-LEN.
+        01 F-REC PIC X(%d).
         WORKING-STORAGE SECTION.
         01 REC-LEN PIC %s.
         PROCEDURE DIVISION.
             STOP RUN.
-        """;
-    DiagnosticBag scaledBag = new DiagnosticBag();
-    var scaled =
-        SourcePreprocessor.preprocess(
-            "vary.cbl", source.formatted("9P"), SourceFormat.FREE, scaledBag);
-    SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(scaled, scaledBag), scaledBag), scaledBag);
-    assertTrue(
-        hasErrorContaining(
-            scaledBag, "RECORD VARYING DEPENDING ON item 'REC-LEN' cannot use 'P' scaling"),
-        () -> "Errors: " + scaledBag.errors());
-
-    DiagnosticBag unscaledBag = new DiagnosticBag();
-    var unscaled =
-        SourcePreprocessor.preprocess(
-            "vary.cbl", source.formatted("S9(2)"), SourceFormat.FREE, unscaledBag);
-    AnalyzedProgram analyzed =
-        SemanticAnalyzer.analyze(
-            Parser.parse(Lexer.tokenize(unscaled, unscaledBag), unscaledBag), unscaledBag);
-    assertFalse(unscaledBag.hasErrors(), () -> "Unexpected errors: " + unscaledBag.errors());
-    assertEquals("REC-LEN", analyzed.files().lookupFile("F-VARY").varyingDependingOn().cobolName());
+        """
+            .formatted(bounds, recordLength, picture);
+    var preprocessed = SourcePreprocessor.preprocess("vary.cbl", source, SourceFormat.FREE, bag);
+    return SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(preprocessed, bag), bag), bag);
   }
 
   @Test

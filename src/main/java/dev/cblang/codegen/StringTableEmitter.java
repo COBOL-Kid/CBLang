@@ -98,39 +98,14 @@ final class StringTableEmitter {
       allExprs.add(Boolean.toString(spec.all()));
     }
     List<String> lenExprs = new ArrayList<>();
+    List<UnstringGroupExtent> targetExtents = new ArrayList<>();
+    List<UnstringGroupExtent> delimiterExtents = new ArrayList<>();
+    // Earlier receivers may change the ODO counter or the reference modification operands.
     for (UnstringStmt.IntoTarget t : stmt.intoTargets()) {
-      ResolvedDataItem item = em.resolve(t.target());
-      if (t.target().hasRefMod()) {
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-        IdentifierRef.RefMod rm = t.target().refMod();
-        if (rm.length() != null) {
-          lenExprs.add(
-              "Math.max(0, CblData.clampToInt(" + em.emitSubscriptLongExpr(rm.length()) + "))");
-        } else {
-          String baseWidthLongExpr =
-              em.isDynamicOdoGroup(item)
-                  ? "((long) (" + em.emitGroupEffectiveByteLengthExpr(item, true) + "))"
-                  : item.storageByteLength() + "L";
-          lenExprs.add(
-              "Math.max(0, CblData.clampToInt("
-                  + baseWidthLongExpr
-                  + " - ("
-                  + em.emitSubscriptLongExpr(rm.start())
-                  + ") + 1L))");
-        }
-      } else if (em.isDynamicOdoGroup(item)) {
-        lenExprs.add(em.emitGroupEffectiveByteLengthExpr(item, true));
-      } else {
-        int itemWidth =
-            item.isGroup()
-                ? item.byteLength()
-                : (item.isNumeric()
-                    ? (item.effectiveUsage() == Usage.DISPLAY
-                        ? item.storageByteLength()
-                        : item.length())
-                    : item.length());
-        lenExprs.add(Integer.toString(Math.max(1, itemWidth)));
-      }
+      UnstringGroupExtent targetExtent = snapshotUnstringGroupExtent(t.target(), indent);
+      targetExtents.add(targetExtent);
+      lenExprs.add(emitUnstringTargetLengthExpr(t.target(), targetExtent));
+      delimiterExtents.add(snapshotUnstringGroupExtent(t.delimiterIn(), indent));
     }
     ClampedPointer ptr = emitClampedPointerInit(stmt.pointer(), indent);
     String resVar = em.nextTemp();
@@ -154,14 +129,11 @@ final class StringTableEmitter {
       em.line(indent, "if (" + resVar + ".receivingCount() > " + i + ") {");
       ResolvedDataItem targetItem = em.resolve(t.target());
       String valExpr = resVar + ".values()[" + i + "]";
-      if (t.target().hasRefMod()) {
-        em.line(indent + 1, em.emitWriteStmt(t.target(), valExpr));
-      } else if (targetItem.isGroup() || (targetItem.isString() && !targetItem.isNumericEdited())) {
-        em.moveArithEmitter.emitMoveStringExprToTarget(
-            valExpr,
-            targetItem,
-            em.emitOffsetExpr(targetItem, t.target().subscripts()),
-            indent + 1);
+      if (t.target().hasRefMod()
+          || targetItem.isGroup()
+          || (targetItem.isString() && !targetItem.isNumericEdited())) {
+        emitUnstringAlphaWriteBack(
+            t.target(), targetItem, targetExtents.get(i), valExpr, indent + 1);
       } else {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
         String parseExpr =
@@ -180,12 +152,8 @@ final class StringTableEmitter {
       if (t.delimiterIn() != null) {
         ResolvedDataItem dItem = em.resolve(t.delimiterIn());
         String dVal = resVar + ".delimiters()[" + i + "]";
-        if (t.delimiterIn().hasRefMod()) {
-          em.line(indent + 1, em.emitWriteStmt(t.delimiterIn(), dVal));
-        } else {
-          em.moveArithEmitter.emitMoveStringExprToTarget(
-              dVal, dItem, em.emitOffsetExpr(dItem, t.delimiterIn().subscripts()), indent + 1);
-        }
+        emitUnstringAlphaWriteBack(
+            t.delimiterIn(), dItem, delimiterExtents.get(i), dVal, indent + 1);
       }
       if (t.countIn() != null) {
         ResolvedDataItem cItem = em.resolve(t.countIn());
@@ -207,6 +175,92 @@ final class StringTableEmitter {
     }
     return emitOverflowBranches(
         resVar + ".overflow()", stmt.onOverflow(), stmt.notOnOverflow(), indent);
+  }
+
+  private record UnstringGroupExtent(String offset, String width, String start, String length) {}
+
+  private UnstringGroupExtent snapshotUnstringGroupExtent(IdentifierRef ref, int indent) {
+    if (ref == null) {
+      return null;
+    }
+    ResolvedDataItem item = em.resolve(ref);
+    if (!em.isDynamicOdoGroup(item)) {
+      return null;
+    }
+    String offset = em.emitOffsetExpr(item, ref.subscripts());
+    if (!ref.subscripts().isEmpty()) {
+      String offsetVar = em.nextTemp();
+      em.line(indent, "int " + offsetVar + " = " + offset + ";");
+      offset = offsetVar;
+    }
+    String width = em.nextTemp();
+    em.line(indent, "int " + width + " = " + em.emitGroupEffectiveByteLengthExpr(item, true) + ";");
+    String start = null;
+    String length = null;
+    if (ref.hasRefMod()) {
+      start = em.nextTemp();
+      em.line(
+          indent, "long " + start + " = " + em.emitSubscriptLongExpr(ref.refMod().start()) + ";");
+      if (ref.refMod().length() != null) {
+        length = em.nextTemp();
+        em.line(
+            indent,
+            "long " + length + " = " + em.emitSubscriptLongExpr(ref.refMod().length()) + ";");
+      }
+    }
+    return new UnstringGroupExtent(offset, width, start, length);
+  }
+
+  private String emitUnstringTargetLengthExpr(IdentifierRef ref, UnstringGroupExtent extent) {
+    ResolvedDataItem item = em.resolve(ref);
+    if (ref.hasRefMod()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      IdentifierRef.RefMod rm = ref.refMod();
+      String lengthExpr;
+      if (rm.length() != null) {
+        lengthExpr = extent == null ? em.emitSubscriptLongExpr(rm.length()) : extent.length();
+      } else {
+        String baseWidth =
+            extent == null ? item.storageByteLength() + "L" : "((long) " + extent.width() + ")";
+        String start = extent == null ? em.emitSubscriptLongExpr(rm.start()) : extent.start();
+        lengthExpr = baseWidth + " - (" + start + ") + 1L";
+      }
+      return "Math.max(0, CblData.clampToInt(" + lengthExpr + "))";
+    }
+    if (extent != null) {
+      return extent.width();
+    }
+    int itemWidth =
+        item.isGroup()
+            ? item.byteLength()
+            : (item.isNumeric() && item.effectiveUsage() == Usage.DISPLAY
+                ? item.storageByteLength()
+                : item.length());
+    return Integer.toString(Math.max(1, itemWidth));
+  }
+
+  private void emitUnstringAlphaWriteBack(
+      IdentifierRef ref,
+      ResolvedDataItem item,
+      UnstringGroupExtent extent,
+      String value,
+      int indent) {
+    if (extent != null) {
+      emitAlphaWriteBack(
+          ref,
+          item,
+          extent.offset(),
+          extent.width(),
+          extent.start(),
+          extent.length(),
+          value,
+          indent);
+    } else if (ref.hasRefMod()) {
+      em.line(indent, em.emitWriteStmt(ref, value));
+    } else {
+      em.moveArithEmitter.emitMoveStringExprToTarget(
+          value, item, em.emitOffsetExpr(item, ref.subscripts()), indent);
+    }
   }
 
   private record ClampedPointer(ResolvedDataItem item, String ptrExpr, String writeBackGuard) {}
@@ -690,7 +744,7 @@ final class StringTableEmitter {
                 + String.join(", ", afters)
                 + "});");
       }
-      emitInspectWriteBack(
+      emitAlphaWriteBack(
           targetRef, targetItem, offExpr, widthExpr, rmStartVar, rmLenVar, sVar, indent);
     }
     if (stmt.converting() != null) {
@@ -744,12 +798,12 @@ final class StringTableEmitter {
               + ", "
               + afterExpr
               + ");");
-      emitInspectWriteBack(
+      emitAlphaWriteBack(
           targetRef, targetItem, offExpr, widthExpr, rmStartVar, rmLenVar, sVar, indent);
     }
   }
 
-  private void emitInspectWriteBack(
+  private void emitAlphaWriteBack(
       IdentifierRef targetRef,
       ResolvedDataItem targetItem,
       String offExpr,

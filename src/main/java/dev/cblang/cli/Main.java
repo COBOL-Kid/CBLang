@@ -30,6 +30,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -496,6 +497,35 @@ public final class Main {
     }
   }
 
+  private static boolean isRuntimeCopyTarget(Path target, Path outputJar) {
+    if (isOutputJar(target, outputJar)) {
+      return true;
+    }
+    try {
+      // JAR creation follows symlinks; the runtime copy replaces the destination entry.
+      Path copyPath = resolveJarPath(target.getParent()).resolve(target.getFileName());
+      return copyPath.equals(resolveJarPath(outputJar));
+    } catch (IOException ignored) {
+      return false;
+    }
+  }
+
+  private static Path resolveJarPath(Path path) throws IOException {
+    try {
+      return path.toRealPath();
+    } catch (NoSuchFileException e) {
+      if (path.getParent() == null) {
+        throw e;
+      }
+      // Resolve existing ancestors even when the destination does not exist yet.
+      Path parent = resolveJarPath(path.getParent());
+      Path resolved = parent.resolve(path.getFileName());
+      return Files.isSymbolicLink(resolved)
+          ? resolveJarPath(parent.resolve(Files.readSymbolicLink(resolved)))
+          : resolved;
+    }
+  }
+
   private static CopybookResolver buildCopybookResolver(
       List<Path> cliCopybookPaths,
       CblangConfig config,
@@ -630,6 +660,38 @@ public final class Main {
     }
 
     if (options.jarFile() != null) {
+      Path normalizedJar = options.jarFile().toAbsolutePath().normalize();
+      Path runtimeJar = null;
+      try {
+        runtimeJar = RuntimeClasspath.runtimeJar();
+      } catch (IllegalStateException e) {
+        // A no-copy build can use the runtime classes from an exploded classpath.
+        if (options.copyRuntime()) {
+          err.println("error: " + e.getMessage());
+          return EXIT_ERROR;
+        }
+      }
+      if (runtimeJar != null && isOutputJar(runtimeJar, normalizedJar)) {
+        err.println(
+            "error: --jar output '" + options.jarFile() + "' refers to the bundled runtime JAR");
+        return EXIT_ERROR;
+      }
+      Path jarParent = normalizedJar.getParent();
+      Path runtimeTargetDir =
+          options.copyRuntime()
+              ? (options.explicitOutputDir() ? outputDir.toAbsolutePath().normalize() : jarParent)
+              : null;
+      Path runtimeJarTarget =
+          runtimeTargetDir != null ? runtimeTargetDir.resolve(runtimeJar.getFileName()) : null;
+      if (runtimeJarTarget != null && isRuntimeCopyTarget(runtimeJarTarget, normalizedJar)) {
+        err.println(
+            "error: --copy-runtime destination '"
+                + runtimeJarTarget
+                + "' refers to the --jar output '"
+                + options.jarFile()
+                + "'");
+        return EXIT_ERROR;
+      }
       if (generatedUnits.size() > 1 && mainClass == null) {
         if (!options.sourceFiles().isEmpty()) {
           err.println(
@@ -639,16 +701,6 @@ public final class Main {
               "warning: multiple source files packaged into JAR without project.entrypoint; omitting Main-Class from MANIFEST.MF");
         }
       }
-      Path normalizedJar = options.jarFile().toAbsolutePath().normalize();
-      Path jarParent = normalizedJar.getParent();
-      Path runtimeTargetDir =
-          options.copyRuntime()
-              ? (options.explicitOutputDir() ? outputDir.toAbsolutePath().normalize() : jarParent)
-              : null;
-      Path runtimeJarTarget =
-          runtimeTargetDir != null
-              ? runtimeTargetDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH)
-              : null;
       String runtimeCpEntry = computeRuntimeClassPath(jarParent, runtimeJarTarget);
       List<String> jarClassPathEntries = new ArrayList<>();
       jarClassPathEntries.add(runtimeCpEntry);
@@ -705,7 +757,7 @@ public final class Main {
         TempDirectories.deleteRecursively(tempDir);
       }
       if (options.copyRuntime()) {
-        return copyRuntimeJar(runtimeTargetDir, err);
+        return copyRuntimeJar(runtimeJar, runtimeTargetDir, err);
       }
       return EXIT_OK;
     }
@@ -748,14 +800,21 @@ public final class Main {
 
   private static int copyRuntimeJar(Path targetDir, PrintStream err) {
     try {
-      Path runtimeJar = RuntimeClasspath.runtimeJar();
-      Files.createDirectories(targetDir);
-      Path destination = targetDir.resolve(runtimeJar.getFileName());
-      Files.copy(runtimeJar, destination, StandardCopyOption.REPLACE_EXISTING);
-      return EXIT_OK;
+      return copyRuntimeJar(RuntimeClasspath.runtimeJar(), targetDir, err);
     } catch (IllegalStateException e) {
       err.println("error: " + e.getMessage());
       return EXIT_ERROR;
+    }
+  }
+
+  private static int copyRuntimeJar(Path runtimeJar, Path targetDir, PrintStream err) {
+    try {
+      Files.createDirectories(targetDir);
+      Files.copy(
+          runtimeJar,
+          targetDir.resolve(runtimeJar.getFileName()),
+          StandardCopyOption.REPLACE_EXISTING);
+      return EXIT_OK;
     } catch (IOException e) {
       err.println("error: failed to copy cblang-runtime.jar: " + describeIoError(e));
       return EXIT_ERROR;

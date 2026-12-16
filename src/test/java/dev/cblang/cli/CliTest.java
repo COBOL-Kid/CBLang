@@ -9,8 +9,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.compiler.JarPackager;
+import dev.cblang.compiler.RuntimeClasspath;
 import dev.cblang.runtime.config.CblangConfig;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
@@ -980,6 +982,13 @@ class CliTest {
 
   private static CliResult spawnMainJvm(Path workingDir, Path customTmpDir, String... cliArgs)
       throws IOException, InterruptedException {
+    return spawnMainJvmWithClasspath(
+        workingDir, customTmpDir, System.getProperty("java.class.path"), cliArgs);
+  }
+
+  private static CliResult spawnMainJvmWithClasspath(
+      Path workingDir, Path customTmpDir, String classpath, String... cliArgs)
+      throws IOException, InterruptedException {
     boolean isWindows =
         System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("win");
     Path javaBin = Path.of(System.getProperty("java.home"), "bin", isWindows ? "java.exe" : "java");
@@ -991,7 +1000,7 @@ class CliTest {
       cmd.add("-Djava.io.tmpdir=" + customTmpDir.toAbsolutePath());
     }
     cmd.add("-cp");
-    cmd.add(System.getProperty("java.class.path"));
+    cmd.add(classpath);
     cmd.add(Main.class.getName());
     cmd.addAll(List.of(cliArgs));
 
@@ -1030,6 +1039,114 @@ class CliTest {
     try (Stream<Path> entries = Files.list(dir)) {
       return entries.toList();
     }
+  }
+
+  @Test
+  void rejectsRuntimeCopyToJarOutputBeforeCreatingDirectoryOrReplacingFile() throws Exception {
+    Path source = writeJarBuildSource();
+    Path outputDir = tempDir.resolve("dist");
+    Path outputJar = outputDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+    String[] args = {
+      "build",
+      "--no-config",
+      "--free",
+      source.toString(),
+      "--jar",
+      outputDir.resolve("unused/..").resolve(outputJar.getFileName()).toString(),
+      "--copy-runtime"
+    };
+
+    assertRuntimeCopyCollision(runCli(args));
+    assertFalse(Files.exists(outputDir));
+
+    Files.createDirectory(outputDir);
+    Files.writeString(outputJar, "keep original");
+    assertRuntimeCopyCollision(runCli(args));
+    assertEquals("keep original", Files.readString(outputJar));
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void rejectsRuntimeCopyAliasesWithExplicitOutputDirectory() throws Exception {
+    Path source = writeJarBuildSource();
+    Path runtimeDir = Files.createDirectory(tempDir.resolve("runtime"));
+    Path runtimeTarget = runtimeDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+    Path outputLink = Files.createSymbolicLink(tempDir.resolve("app.jar"), runtimeTarget);
+    Path dirAlias = Files.createSymbolicLink(tempDir.resolve("dist"), runtimeDir);
+
+    for (Path alias : List.of(outputLink, dirAlias.resolve(runtimeTarget.getFileName()))) {
+      assertRuntimeCopyCollision(
+          runCli(
+              "build",
+              "--no-config",
+              "--free",
+              source.toString(),
+              "--jar",
+              alias.toString(),
+              "--copy-runtime",
+              "-o",
+              runtimeDir.toString()));
+      assertFalse(Files.exists(runtimeTarget));
+      assertTrue(Files.isSymbolicLink(outputLink));
+    }
+
+    Files.writeString(runtimeTarget, "keep original");
+    Path hardLink = Files.createLink(tempDir.resolve("hardlink.jar"), runtimeTarget);
+    assertRuntimeCopyCollision(
+        runCli(
+            "build",
+            "--no-config",
+            "--free",
+            source.toString(),
+            "--jar",
+            hardLink.toString(),
+            "--copy-runtime",
+            "-o",
+            runtimeDir.toString()));
+    assertEquals("keep original", Files.readString(runtimeTarget));
+    assertTrue(Files.isSameFile(hardLink, runtimeTarget));
+  }
+
+  @Test
+  void rejectsJarOutputOverBundledRuntimeEvenWithoutCopyFlag() throws Exception {
+    Path source = writeJarBuildSource();
+    Path isolatedRuntime =
+        Files.copy(RuntimeClasspath.runtimeJar(), tempDir.resolve("isolated-runtime.jar"));
+    byte[] originalBytes = Files.readAllBytes(isolatedRuntime);
+    String classpath = isolatedRuntime + File.pathSeparator + System.getProperty("java.class.path");
+
+    CliResult res =
+        spawnMainJvmWithClasspath(
+            tempDir,
+            null,
+            classpath,
+            "build",
+            "--no-config",
+            "--free",
+            source.toString(),
+            "--jar",
+            isolatedRuntime.toString());
+
+    assertCleanCliError(res, "bundled runtime JAR");
+    assertTrue(res.stderr().contains("refers to the bundled runtime JAR"), res.stderr());
+    assertArrayEquals(originalBytes, Files.readAllBytes(isolatedRuntime));
+  }
+
+  private Path writeJarBuildSource() throws IOException {
+    return writeCobol(
+        "app.cbl",
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. APP.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """);
+  }
+
+  private static void assertRuntimeCopyCollision(CliResult res) {
+    assertCleanCliError(res, "runtime copy collision");
+    assertTrue(res.stderr().contains("--copy-runtime destination"), res.stderr());
+    assertTrue(res.stderr().contains("refers to the --jar output"), res.stderr());
   }
 
   @Test

@@ -1071,10 +1071,12 @@ class ClasspathResolverTest {
         import java.util.LinkedList;
         import java.util.List;
         public class RawBounds {
+          public interface Marker {}
           public static class RawSubclass extends ArrayList {}
           public static class Strings extends ArrayList<String> {}
-          public static class A extends ArrayList<Integer> {}
-          public static class B extends LinkedList<Integer> {}
+          public static class A extends ArrayList<Integer> implements Marker {}
+          public static class B extends LinkedList<Integer> implements Marker {}
+          public static class NonMarker extends LinkedList<Integer> {}
           public static <T extends List<? extends Number>> int only(T value) { return 1; }
           public static <T extends List<? extends Number>> int pick(T value) { return 1; }
           public static String pick(Object value) { return "fallback"; }
@@ -1082,11 +1084,19 @@ class ClasspathResolverTest {
           public static String spread(Object... values) { return "fallback"; }
           public static <T extends List<? extends Number>> long wide(T a, T b) { return 7L; }
           public static int wide(Object a, Object b) { return 42; }
+          public static <T extends List<? extends Number> & Marker> long intersect(T a, T b) {
+            return 7L;
+          }
+          public static int intersect(Object a, Object b) { return 42; }
+          public static <T extends List<? extends Number> & Marker> long intersectShadow(
+              T a, T b, Comparable<?> tag) { return 7L; }
+          public static int intersectShadow(Object a, Object b, Object tag) { return 42; }
           public static <T extends List<? extends Number>> long mixed(T a, T b) { return 7L; }
           public static int mixed(Object... values) { return 42; }
           public static int javacPicksRaw(ArrayList value) { return pick(value); }
           public static int javacSpreadsRaw(ArrayList value) { return spread(value, value); }
           public static String javacPicksTyped(Strings value) { return pick(value); }
+          public static Long javacPicksIntersection(A a, B b) { return intersect(a, b); }
         }
         """;
     CompileResult cr =
@@ -1130,12 +1140,30 @@ class ClasspathResolverTest {
       var b =
           ClasspathResolver.CobolArg.objectRef(
               resolver.resolveClass("com.acme.bounds.RawBounds.B").orElseThrow());
-      var wide =
+      for (String name : List.of("wide", "intersect")) {
+        var wide =
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.Found.class,
+                resolver.resolveMethod(api, name, true, List.of(a, b)));
+        assertEquals(api.getMethod(name, List.class, List.class), wide.executable());
+        assertEquals(long.class, wide.resolvedReturnType());
+      }
+      var nonMarker =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.RawBounds.NonMarker").orElseThrow());
+      var intersectionFallback =
           assertInstanceOf(
               ClasspathResolver.ResolveResult.Found.class,
-              resolver.resolveMethod(api, "wide", true, List.of(a, b)));
-      assertEquals(api.getMethod("wide", List.class, List.class), wide.executable());
-      assertEquals(long.class, wide.resolvedReturnType());
+              resolver.resolveMethod(api, "intersect", true, List.of(a, nonMarker)));
+      assertEquals(int.class, intersectionFallback.resolvedReturnType());
+      // ALPHA cannot score against Comparable<?>, but the emitted String is applicable.
+      var alpha = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      var intersectionShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(api, "intersectShadow", true, List.of(a, b, alpha)));
+      assertTrue(
+          intersectionShadow.reason().contains("shadowed in Java"), intersectionShadow.reason());
       var spread =
           assertInstanceOf(
               ClasspathResolver.ResolveResult.Found.class,
@@ -1160,6 +1188,79 @@ class ClasspathResolverTest {
                 : api.getMethod(name, Object[].class),
             typedFallback.executable());
       }
+    }
+  }
+
+  @Test
+  void checksConcreteGenericProjectionsBeforeScoringAndDuringRechecks(@TempDir Path tempDir)
+      throws Exception {
+    String source =
+        """
+        package com.acme.bounds;
+        import java.util.ArrayList;
+        import java.util.LinkedList;
+        import java.util.List;
+        public class Projections {
+          public static class Ints extends ArrayList<Integer> {}
+          public static class OtherInts extends LinkedList<Integer> {}
+          public static class Strings extends LinkedList<String> {}
+          public static int direct(List<String> a, List<String> b) { return 1; }
+          public static String direct(Object a, Object b) { return "fallback"; }
+          public static <E, T extends List<E>> int pair(T a, T b) { return 2; }
+          public static String pair(Object a, Object b) { return "fallback"; }
+          public static <E, T extends List<E>> int only(T a, T b) { return 3; }
+          public static <E, T extends List<E>> int spread(T... values) { return 4; }
+          public static String spread(Object... values) { return "fallback"; }
+          public static String[] javacPicks(Ints a, Strings b) {
+            return new String[] { direct(a, b), pair(a, b), spread(a, b) };
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.bounds", "Projections", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.bounds.Projections").orElseThrow();
+      var ints =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Projections.Ints").orElseThrow());
+      var otherInts =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Projections.OtherInts").orElseThrow());
+      var strings =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Projections.Strings").orElseThrow());
+      for (String name : List.of("direct", "pair", "spread")) {
+        var fallback =
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.Found.class,
+                resolver.resolveMethod(api, name, true, List.of(ints, strings)));
+        assertEquals(String.class, fallback.resolvedReturnType(), name);
+        assertEquals(
+            name.equals("spread")
+                ? api.getMethod(name, Object[].class)
+                : api.getMethod(name, Object.class, Object.class),
+            fallback.executable());
+      }
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "only", true, List.of(ints, strings)));
+
+      for (var arg :
+          List.of(strings, ClasspathResolver.CobolArg.objectRef(java.util.ArrayList.class))) {
+        var direct =
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.Found.class,
+                resolver.resolveMethod(api, "direct", true, List.of(arg, strings)));
+        assertEquals(api.getMethod("direct", List.class, List.class), direct.executable());
+      }
+      var pair =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(api, "pair", true, List.of(ints, otherInts)));
+      assertEquals(api.getMethod("pair", List.class, List.class), pair.executable());
     }
   }
 }

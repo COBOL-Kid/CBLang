@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -1838,7 +1839,7 @@ class LocalFileBackendTest {
   @Test
   void requiredIndexedIoMissingTargetDoesNotCreateSidecar() throws IOException {
     CblRuntimeContext ctx = CblRuntimeContext.builder().build();
-    CblFileSpec spec = indexedWriterProcessSpec();
+    CblFileSpec spec = indexedProcessSpec();
     LocalFileBackend backend = new LocalFileBackend();
     Path missingParent = tempDir.resolve("missing-parent");
     assertEquals(
@@ -1856,9 +1857,27 @@ class LocalFileBackendTest {
   }
 
   @Test
+  void indexedInputWorksWithoutJavaManagement() throws Exception {
+    Path path = tempDir.resolve("base-only.idx");
+    try (var out = new DataOutputStream(Files.newOutputStream(path))) {
+      out.writeInt(LocalFileBackend.INDEXED_MAGIC);
+      out.writeInt(1);
+      out.writeInt(1);
+      out.writeInt(10);
+      out.writeBytes("0001ALPHA ");
+    }
+    byte[] original = Files.readAllBytes(path);
+    assertEquals(
+        "00\n00\n0001ALPHA \n00\n30\n30",
+        runIndexedProcess(path, IndexedBaseOnlyProcess.class, "--limit-modules", "java.base"));
+    assertArrayEquals(original, Files.readAllBytes(path));
+    assertFalse(Files.exists(tempDir.resolve("base-only.idx.cbli.lock")));
+  }
+
+  @Test
   void indexedReaderCloseDoesNotReleaseWriterLockAcrossProcesses() throws Exception {
     CblRuntimeContext ctx = CblRuntimeContext.builder().build();
-    CblFileSpec spec = indexedWriterProcessSpec();
+    CblFileSpec spec = indexedProcessSpec();
     Path path = tempDir.resolve("process.idx");
     byte[] buf = "0001ALPHA ".getBytes(StandardCharsets.ISO_8859_1);
     CblFile writer = new CblFile(ctx, spec, buf);
@@ -1892,7 +1911,7 @@ class LocalFileBackendTest {
   @Test
   void indexedWriterRejectionInIsolatedLoaderDoesNotReleaseProcessLock() throws Exception {
     CblRuntimeContext ctx = CblRuntimeContext.builder().build();
-    CblFileSpec spec = indexedWriterProcessSpec();
+    CblFileSpec spec = indexedProcessSpec();
     Path path = tempDir.resolve("isolated-writer.idx");
     byte[] buf = "0001ALPHA ".getBytes(StandardCharsets.ISO_8859_1);
     URL[] classpath = {
@@ -1919,7 +1938,7 @@ class LocalFileBackendTest {
     }
   }
 
-  private static CblFileSpec indexedWriterProcessSpec() {
+  private static CblFileSpec indexedProcessSpec() {
     return new CblFileSpec(
         CblFileSpec.Organization.INDEXED,
         CblFileSpec.AccessMode.DYNAMIC,
@@ -1932,27 +1951,23 @@ class LocalFileBackendTest {
   }
 
   private static String runIndexedWriterProcess(Path path) throws Exception {
+    return runIndexedProcess(path, IndexedWriterProcess.class);
+  }
+
+  private static String runIndexedProcess(Path path, Class<?> probe, String... javaOptions)
+      throws Exception {
     String classpath =
-        Path.of(
-                IndexedWriterProcess.class
-                    .getProtectionDomain()
-                    .getCodeSource()
-                    .getLocation()
-                    .toURI())
+        Path.of(probe.getProtectionDomain().getCodeSource().getLocation().toURI())
             + File.pathSeparator
             + Path.of(
                 LocalFileBackend.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-    Process process =
-        new ProcessBuilder(
-                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-cp",
-                classpath,
-                IndexedWriterProcess.class.getName(),
-                path.toString())
-            .redirectErrorStream(true)
-            .start();
+    List<String> command = new ArrayList<>();
+    command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+    command.addAll(List.of(javaOptions));
+    command.addAll(List.of("-cp", classpath, probe.getName(), path.toString()));
+    Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
     try {
-      assertTrue(process.waitFor(15, TimeUnit.SECONDS), "Indexed writer child JVM timed out");
+      assertTrue(process.waitFor(15, TimeUnit.SECONDS), "Indexed child JVM timed out");
       String output =
           new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8)
               .strip()
@@ -1961,6 +1976,24 @@ class LocalFileBackendTest {
       return output;
     } finally {
       process.destroyForcibly();
+    }
+  }
+
+  public static class IndexedBaseOnlyProcess {
+    public static void main(String[] args) {
+      LocalFileBackend backend = new LocalFileBackend();
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      CblFileSpec spec = indexedProcessSpec();
+      byte[] buf = new byte[spec.recordLength()];
+      CblFileBackend.OpenResult result = backend.open(spec, CblOpenMode.INPUT, args[0], ctx);
+      System.out.println(result.status());
+      if (result.handle() != null) {
+        System.out.println(result.handle().read(buf));
+        System.out.println(new String(buf, StandardCharsets.ISO_8859_1));
+        System.out.println(result.handle().close());
+      }
+      System.out.println(backend.open(spec, CblOpenMode.IO, args[0], ctx).status());
+      System.out.println(backend.open(spec, CblOpenMode.OUTPUT, args[0], ctx).status());
     }
   }
 
@@ -1981,11 +2014,7 @@ class LocalFileBackendTest {
 
     private static CblFileBackend.OpenResult open(String path) {
       return new LocalFileBackend()
-          .open(
-              indexedWriterProcessSpec(),
-              CblOpenMode.IO,
-              path,
-              CblRuntimeContext.builder().build());
+          .open(indexedProcessSpec(), CblOpenMode.IO, path, CblRuntimeContext.builder().build());
     }
   }
 

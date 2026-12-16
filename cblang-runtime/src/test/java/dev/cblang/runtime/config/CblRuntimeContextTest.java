@@ -3,6 +3,7 @@ package dev.cblang.runtime.config;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 import dev.cblang.runtime.io.CblConsole;
 import java.io.ByteArrayInputStream;
@@ -19,8 +20,11 @@ import java.net.URLClassLoader;
 import java.net.URLConnection;
 import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.security.cert.Certificate;
@@ -34,6 +38,8 @@ import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class CblRuntimeContextTest {
 
@@ -109,6 +115,49 @@ class CblRuntimeContextTest {
     assertEquals("hello", custom.console().readLine());
     assertEquals("world", custom.console().readLine());
     assertEquals("", custom.console().readLine());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {" cfg.toml", "cfg.toml "})
+  void preservesSpacesInExplicitConfigFilename(String filename) throws IOException {
+    Files.writeString(tempDir.resolve("cfg.toml"), "[runtime.files]\nMYFILE = \"wrong.txt\"\n");
+    try {
+      Files.writeString(
+          tempDir.resolve(filename),
+          "[runtime.files]\nMYFILE = \"intended.txt\"\n",
+          StandardOpenOption.CREATE_NEW,
+          StandardOpenOption.WRITE);
+    } catch (InvalidPathException | FileSystemException e) {
+      if (!filename.endsWith(" ")) {
+        throw e;
+      }
+      abort("Cannot create a distinct config file with a trailing space: " + e);
+    }
+
+    Properties props = new Properties();
+    props.setProperty("cblang.config", filename);
+    CblRuntimeContext ctx =
+        CblRuntimeContext.resolveFromEnvironment(List.of(), props, Map.of(), tempDir, null);
+    assertEquals("intended.txt", ctx.resolveFileTarget("MYFILE", true));
+  }
+
+  @Test
+  void blankExplicitConfigFallsBackAndProfileIsStillTrimmed() throws IOException {
+    Files.writeString(
+        tempDir.resolve("cblang.toml"),
+        """
+        [runtime.files]
+        MYFILE = "base.txt"
+
+        [profile.prod.runtime.files]
+        MYFILE = "prod.txt"
+        """);
+    Properties props = new Properties();
+    props.setProperty("cblang.config", " \t ");
+    props.setProperty("cblang.profile", " prod ");
+    CblRuntimeContext ctx =
+        CblRuntimeContext.resolveFromEnvironment(List.of(), props, Map.of(), tempDir, null);
+    assertEquals("prod.txt", ctx.resolveFileTarget("MYFILE", true));
   }
 
   @Test

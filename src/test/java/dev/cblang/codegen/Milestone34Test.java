@@ -2,6 +2,7 @@ package dev.cblang.codegen;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import dev.cblang.ast.InvokeStmt;
 import dev.cblang.ast.Program;
 import dev.cblang.cli.CliOptions;
 import dev.cblang.compiler.CompileResult;
@@ -323,6 +324,50 @@ class Milestone34Test {
 
     GeneratedJava gen = JavaCodeGenerator.generate(analyzed, "");
     compileStrictXlint(gen, tempDir, List.of());
+  }
+
+  @Test
+  void invokeSelectsIntegerOverloadsByComp5NativeRange(@TempDir Path tempDir) throws IOException {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-INVOKE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JMATH IS "java.lang.Math".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-UNSIGNED PIC 9(9) COMP-5 VALUE 4294967295.
+        01 WS-SIGNED   PIC S9(9) COMP-5 VALUE -2147483647.
+        01 WS-SMALL    PIC 9(4) COMP-5 VALUE 65535.
+        01 WS-RESULT   PIC 9(10).
+        PROCEDURE DIVISION.
+        INVOKE JMATH "abs" USING WS-UNSIGNED RETURNING WS-RESULT.
+        DISPLAY WS-RESULT.
+        INVOKE JMATH "abs" USING WS-SIGNED RETURNING WS-RESULT.
+        DISPLAY WS-RESULT.
+        INVOKE JMATH "abs" USING WS-SMALL RETURNING WS-RESULT.
+        DISPLAY WS-RESULT.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, List.of(), diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    compileStrictXlint(gen, tempDir, List.of());
+    RunResult run = ProgramRunner.runCapturing(tempDir, gen.fqcn());
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals("4294967295\n2147483647\n0000065535\n", run.stdout().replace("\r\n", "\n"));
+
+    List<String> parameterTypes =
+        analyzed.ast().statements().stream()
+            .filter(InvokeStmt.class::isInstance)
+            .map(
+                stmt -> analyzed.resolvedInvokes().get(stmt).args().getFirst().targetJavaTypeName())
+            .toList();
+    assertEquals(List.of("long", "int", "int"), parameterTypes);
   }
 
   @Test

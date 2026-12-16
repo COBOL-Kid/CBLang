@@ -138,8 +138,8 @@ public final class CblRuntimeContext {
     Path normWorkDir = effectiveWorkDir.toAbsolutePath().normalize();
 
     if (!noConfig) {
-      String explicitConfig = trimToNull(sysProps.getProperty("cblang.config"));
-      if (explicitConfig != null) {
+      String explicitConfig = sysProps.getProperty("cblang.config");
+      if (explicitConfig != null && !explicitConfig.trim().isEmpty()) {
         Path rawPath = Path.of(explicitConfig);
         Path path = rawPath.isAbsolute() ? rawPath : effectiveWorkDir.resolve(rawPath);
         try {
