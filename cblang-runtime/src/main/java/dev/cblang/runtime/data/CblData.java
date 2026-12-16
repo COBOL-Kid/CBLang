@@ -403,6 +403,9 @@ public final class CblData {
   public static long fixComp5Long(long v, int bytes, boolean signed) {
     if (!signed) {
       if (v == Long.MIN_VALUE) {
+        if (bytes == 8) {
+          throw new ArithmeticException("Size error");
+        }
         return 0L;
       }
       if (v < 0L) {
@@ -417,6 +420,9 @@ public final class CblData {
   }
 
   public static long decToComp5Long(BigDecimal v, int bytes, boolean signed, boolean rounded) {
+    if (bytes == 8 && !signed) {
+      return checkDecToComp5Long(v, bytes, false, rounded);
+    }
     if (v.signum() == 0) {
       return 0L;
     }
@@ -432,7 +438,7 @@ public final class CblData {
     return switch (bytes) {
       case 2 -> signed ? (short) lowBits : (lowBits & 0xFFFFL);
       case 4 -> signed ? (int) lowBits : (lowBits & 0xFFFFFFFFL);
-      default -> (!signed && lowBits < 0L) ? (lowBits & Long.MAX_VALUE) : lowBits;
+      default -> lowBits;
     };
   }
 

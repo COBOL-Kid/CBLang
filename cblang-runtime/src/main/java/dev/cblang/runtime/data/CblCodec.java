@@ -261,7 +261,10 @@ public final class CblCodec {
     for (int i = 0; i < 8; i++) {
       v = (v << 8) | (buf[off + i] & 0xFFL);
     }
-    return (!signed && v < 0L) ? (v & Long.MAX_VALUE) : v;
+    if (!signed && v < 0L) {
+      throw new ArithmeticException("Unsigned binary value exceeds Long.MAX_VALUE");
+    }
+    return v;
   }
 
   public static void putBinLong(byte[] buf, int off, int bytes, long v) {

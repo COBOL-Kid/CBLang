@@ -178,11 +178,18 @@ class CblDataTest {
     assertEquals("123", CblData.intToAlpha(12345L, 5, 3));
     assertEquals("123", CblData.decIntToAlpha(new BigDecimal("12345"), 5, 3));
 
-    // Unsigned 8-byte COMP-5 masks bit 63 consistently and signed Long.MIN_VALUE stays valid.
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblData.decToComp5Long(new BigDecimal("9223372036854775808"), 8, false, false));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblData.decToComp5Long(new BigDecimal("18446744073709551616"), 8, false, false));
     assertEquals(
-        0L, CblData.decToComp5Long(new BigDecimal("9223372036854775808"), 8, false, false));
+        Long.MAX_VALUE,
+        CblData.decToComp5Long(BigDecimal.valueOf(Long.MAX_VALUE), 8, false, false));
     assertEquals(Long.MIN_VALUE, CblData.fixComp5Long(Long.MIN_VALUE, 8, true));
-    assertEquals(0L, CblData.fixComp5Long(Long.MIN_VALUE, 8, false));
+    assertThrows(ArithmeticException.class, () -> CblData.fixComp5Long(Long.MIN_VALUE, 8, false));
+    assertEquals(0L, CblData.fixComp5Long(Long.MIN_VALUE, 4, false));
 
     // CblCodec.isValidComp3 checks digit nibbles, leading zero nibble for even digits, and sign.
     byte[] validPacked = new byte[3];
@@ -199,7 +206,7 @@ class CblDataTest {
     BigDecimal tiny = new BigDecimal("1E-999999999");
 
     assertEquals(0L, CblData.decToComp5Long(huge, 4, true, false));
-    assertEquals(0L, CblData.decToComp5Long(huge, 8, false, true));
+    assertThrows(ArithmeticException.class, () -> CblData.decToComp5Long(huge, 8, false, true));
     assertEquals(0L, CblData.decToComp5Long(tiny, 4, true, false));
     assertEquals(0L, CblData.decToComp5Long(tiny, 4, true, true));
     assertThrows(

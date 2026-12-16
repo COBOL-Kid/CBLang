@@ -1,6 +1,7 @@
 package dev.cblang.runtime.data;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.math.BigDecimal;
 import org.junit.jupiter.api.Test;
@@ -68,17 +69,17 @@ class CblCodecTest {
   void handlesUnsigned8ByteBinaryAndTruncatedZeroSignCanonicalization() {
     byte[] buf = new byte[16];
 
-    // Unsigned 8-byte getBinLong masks bit 63 consistently with decToComp5Long.
+    // Unsigned eight-byte values must fit in the runtime's long representation.
     CblCodec.putBinLong(buf, 0, 8, Long.MAX_VALUE);
     assertEquals(Long.MAX_VALUE, CblCodec.getBinLong(buf, 0, 8, false));
     assertEquals(Long.MAX_VALUE, CblCodec.getBinLong(buf, 0, 8, true));
 
     CblCodec.putBinLong(buf, 0, 8, Long.MIN_VALUE);
-    assertEquals(0L, CblCodec.getBinLong(buf, 0, 8, false));
+    assertThrows(ArithmeticException.class, () -> CblCodec.getBinLong(buf, 0, 8, false));
     assertEquals(Long.MIN_VALUE, CblCodec.getBinLong(buf, 0, 8, true));
 
     CblCodec.putBinLong(buf, 0, 8, -1L);
-    assertEquals(Long.MAX_VALUE, CblCodec.getBinLong(buf, 0, 8, false));
+    assertThrows(ArithmeticException.class, () -> CblCodec.getBinLong(buf, 0, 8, false));
     assertEquals(-1L, CblCodec.getBinLong(buf, 0, 8, true));
 
     // High-order truncation of negative values to all zeros emits positive zero ({, +, 0x0C).

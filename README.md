@@ -94,6 +94,7 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
 ### Phase 3 compatibility boundaries
 
 - `OCCURS DEPENDING ON` may end a group, including a nested nonrepeating group. Variable-length rows inside another `OCCURS` are diagnosed as complex ODO and deferred to Phase 4.
+- Unsigned eight-byte binary reads and `COMP-5` conversions support values through `Long.MAX_VALUE`. Larger magnitudes raise an arithmetic error rather than discarding the high bit.
 
 ### Running Tests
 
