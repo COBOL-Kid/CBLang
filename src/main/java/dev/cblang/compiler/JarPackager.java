@@ -1,5 +1,6 @@
 package dev.cblang.compiler;
 
+import dev.cblang.runtime.config.CblangConfig;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -58,6 +59,11 @@ public final class JarPackager {
       throws IOException {
     Objects.requireNonNull(classesDir, "classesDir");
     Objects.requireNonNull(jarPath, "jarPath");
+    if (embeddedConfigToml != null
+        && defaultProfile != null
+        && CblangConfig.containsProfileControl(defaultProfile)) {
+      throw new IllegalArgumentException("Default profile must not contain control characters");
+    }
 
     Path normalizedClasses = classesDir.toAbsolutePath().normalize();
     Path normalizedJar = jarPath.toAbsolutePath().normalize();
@@ -102,7 +108,7 @@ public final class JarPackager {
     if (classPath != null && !classPath.isBlank()) {
       attrs.put(Attributes.Name.CLASS_PATH, classPath);
     }
-    if (writeDefaultProfile && !containsControlChars(normalizedProfile)) {
+    if (writeDefaultProfile) {
       attrs.putValue(MANIFEST_DEFAULT_PROFILE_ATTR, normalizedProfile);
     }
 
@@ -129,14 +135,5 @@ public final class JarPackager {
         jarOut.closeEntry();
       }
     }
-  }
-
-  private static boolean containsControlChars(String value) {
-    for (int i = 0; i < value.length(); i++) {
-      if (value.charAt(i) < 0x20) {
-        return true;
-      }
-    }
-    return false;
   }
 }

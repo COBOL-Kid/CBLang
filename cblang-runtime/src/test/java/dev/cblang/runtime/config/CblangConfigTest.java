@@ -578,17 +578,20 @@ class CblangConfigTest {
     assertEquals("dd:IN", context.resolveFileTarget("DD", true));
     assertEquals("s3://bucket/key", context.resolveFileTarget("URI", true));
 
-    // Profile names containing NUL or ASCII control chars < 0x20 are rejected.
+    // C0, DEL and C1 control characters are rejected in profile names.
     for (String ctrlToml :
         List.of(
             "[profile.\"qa\\u0000bad\".runtime]\nfile-backend = \"local\"\n",
             "[profile.\"qa\\u0007bad\".runtime]\nfile-backend = \"local\"\n",
+            "[profile.\"qa\\u007Fbad\".runtime]\nfile-backend = \"local\"\n",
+            "[profile.\"qa\\u0085bad\".runtime]\nfile-backend = \"local\"\n",
             "[profile.\"qa\\u001Fbad\".runtime]\nfile-backend = \"local\"\n")) {
       TomlParseException ctrlEx =
           assertThrows(TomlParseException.class, () -> CblangConfig.parse(ctrlToml));
       assertEquals(1, ctrlEx.line());
     }
-    for (String badName : List.of("qa\0bad", "qa\u0007bad", "qa\u001Fbad")) {
+    for (String badName :
+        List.of("qa\0bad", "qa\u0007bad", "qa\u001Fbad", "qa\u007Fbad", "qa\u0085bad")) {
       Map<String, CblangConfig.ProfileConfig> ctrlProfiles = new LinkedHashMap<>();
       ctrlProfiles.put(
           badName,

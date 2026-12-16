@@ -49,11 +49,9 @@ public record CblangConfig(
                   + key
                   + "'");
         }
-        if (containsAsciiControlChar(key)) {
+        if (containsProfileControl(key)) {
           throw new IllegalArgumentException(
-              "Profile name in cblang.toml must not contain ASCII control characters: '"
-                  + key
-                  + "'");
+              "Profile name in cblang.toml must not contain control characters");
         }
         Objects.requireNonNull(
             entry.getValue(), "Profile value for '" + key + "' must not be null");
@@ -753,12 +751,10 @@ public record CblangConfig(
                 + profileName
                 + "'");
       }
-      if (containsAsciiControlChar(profileName)) {
+      if (containsProfileControl(profileName)) {
         throw new TomlParseException(
             lineOf(lines, profPath),
-            "Profile name in cblang.toml must not contain ASCII control characters: '"
-                + profileName
-                + "'");
+            "Profile name in cblang.toml must not contain control characters");
       }
       String profSection = "profile." + profileName;
       Map<String, Object> pt = asTable(entry.getValue(), profSection, profPath, lines);
@@ -829,13 +825,8 @@ public record CblangConfig(
     return result;
   }
 
-  private static boolean containsAsciiControlChar(String s) {
-    for (int i = 0; i < s.length(); i++) {
-      if (s.charAt(i) < 0x20) {
-        return true;
-      }
-    }
-    return false;
+  public static boolean containsProfileControl(String name) {
+    return name.chars().anyMatch(Character::isISOControl);
   }
 
   private static void validateAllowedKeys(

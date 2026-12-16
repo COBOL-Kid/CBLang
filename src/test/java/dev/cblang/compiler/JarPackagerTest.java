@@ -1,8 +1,10 @@
 package dev.cblang.compiler;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -102,30 +104,15 @@ class JarPackagerTest {
           jf.getManifest().getMainAttributes().getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
     }
 
-    // CR/LF inside defaultProfile must not corrupt MANIFEST.MF.
-    Path crlfProfile = tempDir.resolve("crlf-profile.jar");
-    JarPackager.packageJar(
-        classesDir, crlfProfile, "App", "cblang-runtime.jar", cfgBytes, "qa\r\nInjected: bad");
-    try (JarFile jf = new JarFile(crlfProfile.toFile())) {
-      Attributes attrs = jf.getManifest().getMainAttributes();
-      assertNull(attrs.getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
-      assertNull(attrs.getValue("Injected"));
-      assertEquals(
-          "qa\r\nInjected: bad", readEntry(jf, JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
-    }
-
-    // NUL and other ASCII control characters < 0x20 must not be written to MANIFEST.MF.
-    for (String ctrlProfileName : List.of("qa\0bad", "qa\u0007bad", "qa\u001Fbad")) {
-      Path ctrlJar =
-          tempDir.resolve("ctrl-" + Integer.toHexString(ctrlProfileName.charAt(2)) + ".jar");
-      JarPackager.packageJar(
-          classesDir, ctrlJar, "App", "cblang-runtime.jar", cfgBytes, ctrlProfileName);
-      try (JarFile jf = new JarFile(ctrlJar.toFile())) {
-        assertNull(
-            jf.getManifest()
-                .getMainAttributes()
-                .getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
-      }
+    for (String name :
+        List.of("qa\r\nInjected: bad", "qa\0bad", "qa\u001Fbad", "qa\u007Fbad", "qa\u0085bad")) {
+      Path ctrlJar = tempDir.resolve("ctrl.jar");
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              JarPackager.packageJar(
+                  classesDir, ctrlJar, "App", "cblang-runtime.jar", cfgBytes, name));
+      assertFalse(Files.exists(ctrlJar));
     }
   }
 

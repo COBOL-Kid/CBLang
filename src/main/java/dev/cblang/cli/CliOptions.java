@@ -2,6 +2,7 @@ package dev.cblang.cli;
 
 import dev.cblang.compiler.JavaSourceCompiler;
 import dev.cblang.frontend.SourceFormat;
+import dev.cblang.runtime.config.CblangConfig;
 import java.io.File;
 import java.io.Serial;
 import java.nio.file.InvalidPathException;
@@ -330,12 +331,10 @@ public record CliOptions(
         if (arg.equals("--profile")) {
           i++;
         }
-        if (val.isBlank() || !val.equals(val.trim()) || containsControlChars(val)) {
+        if (val.isBlank() || !val.equals(val.trim()) || CblangConfig.containsProfileControl(val)) {
           throw new ParseException(
               "Profile name must not be blank, have leading/trailing whitespace, or contain control"
-                  + " characters: '"
-                  + val
-                  + "'.");
+                  + " characters.");
         }
         profile = val;
       } else if (arg.equals("--compile")) {
@@ -451,15 +450,6 @@ public record CliOptions(
           throw new ParseException(
               "Invalid source format '" + value + "'. Expected 'fixed' or 'free'.");
     };
-  }
-
-  private static boolean containsControlChars(String s) {
-    for (int i = 0; i < s.length(); i++) {
-      if (s.charAt(i) < 0x20) {
-        return true;
-      }
-    }
-    return false;
   }
 
   public static String usage() {

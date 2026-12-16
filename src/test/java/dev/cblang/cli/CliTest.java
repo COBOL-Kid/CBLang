@@ -862,6 +862,11 @@ class CliTest {
         CliOptions.ParseException.class,
         () -> CliOptions.parse(new String[] {"build", "--profile=qa\u001Fbad", "hello.cbl"}));
     CliResult ctrlProfileRes = runCli("build", "--profile", "qa\0bad", "hello.cbl");
+    for (String name : List.of("qa\u007Fbad", "qa\u0085bad")) {
+      assertThrows(
+          CliOptions.ParseException.class,
+          () -> CliOptions.parse(new String[] {"build", "--profile", name, "hello.cbl"}));
+    }
     assertCleanCliError(ctrlProfileRes, "NUL in --profile");
     assertTrue(ctrlProfileRes.stderr().contains("Usage:"), ctrlProfileRes.stderr());
 
