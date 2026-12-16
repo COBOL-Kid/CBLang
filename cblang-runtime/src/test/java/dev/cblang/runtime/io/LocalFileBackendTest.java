@@ -1915,7 +1915,7 @@ class LocalFileBackendTest {
     assertEquals("10", seq.read());
     assertEquals("00", seq.close());
 
-    // 3. RELATIVE corrupt slot actualLen > slotLen returns "39".
+    // 3. RELATIVE corrupt slot actualLen > slotLen after OPEN is a permanent I/O error.
     Path relCorrupt = tempDir.resolve("corrupt-slot.rel");
     CblFileSpec relSpec =
         new CblFileSpec(
@@ -1942,7 +1942,9 @@ class LocalFileBackendTest {
     Files.write(relCorrupt, rawRel);
     CblFile relReader = new CblFile(ctx, relSpec, relBuf);
     assertEquals("00", relReader.open(CblOpenMode.INPUT, relCorrupt.toString(), false));
-    assertEquals("39", relReader.readRelative(1L));
+    assertEquals("30", relReader.readRelative(1L));
+    Files.write(relCorrupt, java.util.Arrays.copyOf(rawRel, rawRel.length - 1));
+    assertEquals("30", relReader.read());
     assertEquals("00", relReader.close());
 
     // 4. INDEXED concurrent writer lock returns "30", and alt-changing OP_REWRITE with seq==0 is
@@ -2699,7 +2701,7 @@ class LocalFileBackendTest {
       assertEquals("00", relHandle.close());
     }
 
-    // Bad slot occupancy (2) and fixed-width actualLen != slotRecLen both return "39".
+    // Bad slot occupancy (2) and fixed-width actualLen != slotRecLen both return "30".
     byte[] relBytes = Files.readAllBytes(relStatePath);
     byte[] badOcc = relBytes.clone();
     badOcc[16] = 2;
@@ -2707,10 +2709,10 @@ class LocalFileBackendTest {
     Files.write(badOccPath, badOcc);
     CblFile badOccFile = new CblFile(ctx, relFixedSpec, relBuf);
     assertEquals("00", badOccFile.open(CblOpenMode.IO, badOccPath.toString(), false));
-    assertEquals("39", badOccFile.readRelative(1L));
-    assertEquals("39", badOccFile.read());
-    assertEquals("39", badOccFile.startRelative(1L, CblStartOp.EQUAL));
-    assertEquals("39", badOccFile.deleteRelative(1L));
+    assertEquals("30", badOccFile.readRelative(1L));
+    assertEquals("30", badOccFile.read());
+    assertEquals("30", badOccFile.startRelative(1L, CblStartOp.EQUAL));
+    assertEquals("30", badOccFile.deleteRelative(1L));
     assertEquals("00", badOccFile.close());
 
     byte[] badWidth = relBytes.clone();
@@ -2719,7 +2721,7 @@ class LocalFileBackendTest {
     Files.write(badWidthPath, badWidth);
     CblFile badWidthFile = new CblFile(ctx, relFixedSpec, relBuf);
     assertEquals("00", badWidthFile.open(CblOpenMode.INPUT, badWidthPath.toString(), false));
-    assertEquals("39", badWidthFile.readRelative(1L));
+    assertEquals("30", badWidthFile.readRelative(1L));
     assertEquals("00", badWidthFile.close());
 
     // LocalIndexedHandle SEQUENTIAL read(null) and write() clear lastReadRecordId ("43");
