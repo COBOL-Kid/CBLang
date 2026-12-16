@@ -7,10 +7,12 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -27,9 +29,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.UUID;
+import javax.management.InstanceAlreadyExistsException;
+import javax.management.JMException;
+import javax.management.ObjectName;
+import javax.management.modelmbean.RequiredModelMBean;
 
 /** Package-private {@link CblFileHandle} for local {@code INDEXED} (KSDS v2 journal) files. */
 final class LocalIndexedHandle implements CblFileHandle {
@@ -40,7 +45,6 @@ final class LocalIndexedHandle implements CblFileHandle {
   private static final Comparator<AltEntry> ALT_ENTRY_COMPARATOR =
       Comparator.comparingLong(AltEntry::seq).thenComparingInt(AltEntry::recordId);
   private static final String LOCK_SUFFIX = ".cbli.lock";
-  private static final Set<Path> ACTIVE_WRITERS = ConcurrentHashMap.newKeySet();
 
   private static final class ByteKey implements Comparable<ByteKey> {
     private final byte[] bytes;
@@ -98,7 +102,7 @@ final class LocalIndexedHandle implements CblFileHandle {
   private boolean journalFailed = false;
   private FileChannel channel = null;
   private FileChannel lockChannel = null;
-  private Path lockPath = null;
+  private ObjectName lockRegistration = null;
 
   LocalIndexedHandle(CblFileSpec spec, CblOpenMode mode, Path path) {
     this.spec = spec;
@@ -605,10 +609,19 @@ final class LocalIndexedHandle implements CblFileHandle {
     }
     Path sibling = target.resolveSibling(name + LOCK_SUFFIX);
     // On POSIX, closing any descriptor for the lock inode can drop this JVM's lock.
-    if (!ACTIVE_WRITERS.add(sibling)) {
-      throw new IOException("Indexed file is already open for writing");
+    // Reserve the path across runtime class loaders before opening it, using a JDK-only marker.
+    try {
+      UUID lockId = UUID.nameUUIDFromBytes(sibling.toString().getBytes(StandardCharsets.UTF_8));
+      ObjectName registration =
+          new ObjectName("dev.cblang.runtime.io:type=IndexedWriterLock,id=" + lockId);
+      ManagementFactory.getPlatformMBeanServer()
+          .registerMBean(new RequiredModelMBean(), registration);
+      lockRegistration = registration;
+    } catch (InstanceAlreadyExistsException e) {
+      throw new IOException("Indexed file is already open for writing", e);
+    } catch (JMException | SecurityException e) {
+      throw new IOException("Failed to reserve indexed writer lock", e);
     }
-    lockPath = sibling;
     // Unlike the data file, this inode is never opened by INPUT or replaced during compaction.
     lockChannel =
         FileChannel.open(
@@ -628,21 +641,27 @@ final class LocalIndexedHandle implements CblFileHandle {
   }
 
   private boolean releaseWriterLock() {
+    boolean released = true;
     try {
       // Closing the dedicated channel releases the lock, but its file must remain in place.
       if (lockChannel != null) {
         lockChannel.close();
       }
-      return true;
     } catch (IOException e) {
-      return false;
+      released = false;
     } finally {
       lockChannel = null;
-      if (lockPath != null) {
-        ACTIVE_WRITERS.remove(lockPath);
-        lockPath = null;
+      if (lockRegistration != null) {
+        try {
+          ManagementFactory.getPlatformMBeanServer().unregisterMBean(lockRegistration);
+        } catch (JMException | SecurityException e) {
+          released = false;
+        } finally {
+          lockRegistration = null;
+        }
       }
     }
+    return released;
   }
 
   boolean openWritableChannel() {

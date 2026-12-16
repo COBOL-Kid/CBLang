@@ -15,6 +15,8 @@ import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.Writer;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1887,6 +1889,36 @@ class LocalFileBackendTest {
     assertIndexedRecord(ctx, spec, path, "0002", "0002BRAVO ");
   }
 
+  @Test
+  void indexedWriterRejectionInIsolatedLoaderDoesNotReleaseProcessLock() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec spec = indexedWriterProcessSpec();
+    Path path = tempDir.resolve("isolated-writer.idx");
+    byte[] buf = "0001ALPHA ".getBytes(StandardCharsets.ISO_8859_1);
+    URL[] classpath = {
+      IndexedWriterProcess.class.getProtectionDomain().getCodeSource().getLocation(),
+      LocalFileBackend.class.getProtectionDomain().getCodeSource().getLocation()
+    };
+    try (var loader = new URLClassLoader(classpath, ClassLoader.getPlatformClassLoader())) {
+      assertSame(loader, loader.loadClass(LocalFileBackend.class.getName()).getClassLoader());
+      var openAndClose =
+          loader
+              .loadClass(IndexedWriterProcess.class.getName())
+              .getMethod("openAndClose", String.class);
+      CblFile writer = new CblFile(ctx, spec, buf);
+      assertEquals("00", writer.open(CblOpenMode.OUTPUT, path.toString(), false));
+      try {
+        assertEquals("00", writer.write(10));
+        assertEquals("30", openAndClose.invoke(null, path.toString()));
+        assertEquals("30", runIndexedWriterProcess(path));
+      } finally {
+        assertEquals("00", writer.close());
+      }
+      assertEquals("00", openAndClose.invoke(null, path.toString()));
+      assertEquals("00\n00", runIndexedWriterProcess(path));
+    }
+  }
+
   private static CblFileSpec indexedWriterProcessSpec() {
     return new CblFileSpec(
         CblFileSpec.Organization.INDEXED,
@@ -1935,17 +1967,25 @@ class LocalFileBackendTest {
   public static class IndexedWriterProcess {
     public static void main(String[] args) {
       byte[] buf = "0002BRAVO ".getBytes(StandardCharsets.ISO_8859_1);
-      CblFileBackend.OpenResult result =
-          new LocalFileBackend()
-              .open(
-                  indexedWriterProcessSpec(),
-                  CblOpenMode.IO,
-                  args[0],
-                  CblRuntimeContext.builder().build());
+      CblFileBackend.OpenResult result = open(args[0]);
       System.out.println(result.status());
       if ("00".equals(result.status())) {
         System.out.println(result.handle().write(buf, buf.length, -1, -1));
       }
+    }
+
+    public static String openAndClose(String path) {
+      CblFileBackend.OpenResult result = open(path);
+      return result.handle() == null ? result.status() : result.handle().close();
+    }
+
+    private static CblFileBackend.OpenResult open(String path) {
+      return new LocalFileBackend()
+          .open(
+              indexedWriterProcessSpec(),
+              CblOpenMode.IO,
+              path,
+              CblRuntimeContext.builder().build());
     }
   }
 
@@ -2734,7 +2774,7 @@ class LocalFileBackendTest {
                     new CblFileSpec.KeySpec("ALT-A", 4, 2, false),
                     new CblFileSpec.KeySpec(" alt-a ", 6, 2, false))));
 
-    // 2. LocalFileBackend.openIndexed releases ACTIVE_WRITERS if open fails mid-open.
+    // 2. LocalFileBackend.openIndexed releases the writer reservation if open fails mid-open.
     Path failedIdx = tempDir.resolve("mid-open-fail.idx");
     Files.writeString(failedIdx, "NOT-A-VALID-INDEXED-FILE", StandardCharsets.ISO_8859_1);
     CblFileSpec dynIdxSpec =

@@ -1516,6 +1516,46 @@ class SemanticAnalyzerTest {
   }
 
   @Test
+  void recordVaryingDependingOnRejectsPScalingButAcceptsSignedInteger() {
+    String source =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VARYING-LENGTH.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-VARY ASSIGN TO "v.dat" ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-VARY RECORD IS VARYING IN SIZE FROM 0 TO 20 CHARACTERS DEPENDING ON REC-LEN.
+        01 F-REC PIC X(20).
+        WORKING-STORAGE SECTION.
+        01 REC-LEN PIC %s.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag scaledBag = new DiagnosticBag();
+    var scaled =
+        SourcePreprocessor.preprocess(
+            "vary.cbl", source.formatted("9P"), SourceFormat.FREE, scaledBag);
+    SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(scaled, scaledBag), scaledBag), scaledBag);
+    assertTrue(
+        hasErrorContaining(
+            scaledBag, "RECORD VARYING DEPENDING ON item 'REC-LEN' cannot use 'P' scaling"),
+        () -> "Errors: " + scaledBag.errors());
+
+    DiagnosticBag unscaledBag = new DiagnosticBag();
+    var unscaled =
+        SourcePreprocessor.preprocess(
+            "vary.cbl", source.formatted("S9(2)"), SourceFormat.FREE, unscaledBag);
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(Lexer.tokenize(unscaled, unscaledBag), unscaledBag), unscaledBag);
+    assertFalse(unscaledBag.hasErrors(), () -> "Unexpected errors: " + unscaledBag.errors());
+    assertEquals("REC-LEN", analyzed.files().lookupFile("F-VARY").varyingDependingOn().cobolName());
+  }
+
+  @Test
   void rejectsAmbiguousNestedOccursAndObjectRefOccursKeys(
       @org.junit.jupiter.api.io.TempDir java.nio.file.Path tmp) {
     String cobol =

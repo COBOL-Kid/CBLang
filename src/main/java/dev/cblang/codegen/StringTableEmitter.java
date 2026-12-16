@@ -118,8 +118,8 @@ final class StringTableEmitter {
                   + em.emitSubscriptLongExpr(rm.start())
                   + ") + 1L))");
         }
-      } else if (item.isGroup() && em.isDynamicOdoGroup(item)) {
-        lenExprs.add("Math.max(1, " + em.emitGroupEffectiveByteLengthExpr(item, true) + ")");
+      } else if (em.isDynamicOdoGroup(item)) {
+        lenExprs.add(em.emitGroupEffectiveByteLengthExpr(item, true));
       } else {
         int itemWidth =
             item.isGroup()
@@ -410,6 +410,18 @@ final class StringTableEmitter {
                 + ";");
       }
     }
+    boolean mutating = !stmt.replacements().isEmpty() || stmt.converting() != null;
+    boolean dynamicGroup = em.isDynamicOdoGroup(targetItem);
+    String widthExpr = null;
+    if (dynamicGroup || (targetRef.hasRefMod() && targetItem.isBufferBacked())) {
+      widthExpr = em.emitGroupEffectiveByteLengthExpr(targetItem, mutating);
+      if (mutating && dynamicGroup) {
+        // A tally may change the ODO counter before write-back.
+        String widthVar = em.nextTemp();
+        em.line(indent, "int " + widthVar + " = " + widthExpr + ";");
+        widthExpr = widthVar;
+      }
+    }
     String readExpr;
     if (targetRef.hasRefMod()) {
       String lenArg = rmLenVar != null ? ", " + rmLenVar : "";
@@ -428,12 +440,15 @@ final class StringTableEmitter {
                 + ", "
                 + offExpr
                 + ", "
-                + em.emitGroupEffectiveByteLengthExpr(targetItem, false)
+                + widthExpr
                 + ", "
                 + rmStartVar
                 + lenArg
                 + ")";
       }
+    } else if (dynamicGroup) {
+      readExpr =
+          em.emitBufferAlphaReadExpr(targetItem.recordBuffer().javaFieldName(), offExpr, widthExpr);
     } else {
       readExpr = em.emitReadAtOffset(targetItem, offExpr);
     }
@@ -675,7 +690,8 @@ final class StringTableEmitter {
                 + String.join(", ", afters)
                 + "});");
       }
-      emitInspectWriteBack(targetRef, targetItem, offExpr, rmStartVar, rmLenVar, sVar, indent);
+      emitInspectWriteBack(
+          targetRef, targetItem, offExpr, widthExpr, rmStartVar, rmLenVar, sVar, indent);
     }
     if (stmt.converting() != null) {
       String fromExpr;
@@ -728,7 +744,8 @@ final class StringTableEmitter {
               + ", "
               + afterExpr
               + ");");
-      emitInspectWriteBack(targetRef, targetItem, offExpr, rmStartVar, rmLenVar, sVar, indent);
+      emitInspectWriteBack(
+          targetRef, targetItem, offExpr, widthExpr, rmStartVar, rmLenVar, sVar, indent);
     }
   }
 
@@ -736,6 +753,7 @@ final class StringTableEmitter {
       IdentifierRef targetRef,
       ResolvedDataItem targetItem,
       String offExpr,
+      String widthExpr,
       String rmStartVar,
       String rmLenVar,
       String sVar,
@@ -762,7 +780,7 @@ final class StringTableEmitter {
                 + ", "
                 + offExpr
                 + ", "
-                + em.emitGroupEffectiveByteLengthExpr(targetItem, true)
+                + widthExpr
                 + ", "
                 + rmStartVar
                 + lenArg
@@ -770,9 +788,14 @@ final class StringTableEmitter {
                 + sVar
                 + ");");
       }
-      return;
+    } else if (widthExpr != null) {
+      em.line(
+          indent,
+          em.emitBufferAlphaWriteStmt(
+              targetItem.recordBuffer().javaFieldName(), offExpr, widthExpr, sVar));
+    } else {
+      em.line(indent, em.emitWriteStmtAtOffset(targetItem, offExpr, sVar));
     }
-    em.line(indent, em.emitWriteStmtAtOffset(targetItem, offExpr, sVar));
   }
 
   private String snapshotInspectBound(

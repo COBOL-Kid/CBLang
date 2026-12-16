@@ -3885,6 +3885,104 @@ class JavaCodeGeneratorTest {
   }
 
   @Test
+  void inspectUsesReceivingWidthForOwnCounterButSendingWidthForTallyOnly() throws Exception {
+    String src =
+        programWithWs(
+            "INSPECT-SELF-ODO",
+            fixedLines(
+                areaA("01 GR."),
+                areaA("   05 CNT PIC 9 VALUE 1."),
+                areaA("   05 ITEMS PIC X OCCURS 1 TO 4 DEPENDING ON CNT."),
+                areaA("01 TALLY-COUNT PIC 9 VALUE 0.")),
+            fixedLines(
+                areaB("MOVE \"1ABCD\" TO GR"),
+                areaB("INSPECT GR TALLYING TALLY-COUNT FOR CHARACTERS"),
+                areaB("INSPECT GR REPLACING ALL \"Z\" BY \"Y\""),
+                areaB("MOVE 4 TO CNT"),
+                areaB("DISPLAY TALLY-COUNT \":[\" GR \"]\""),
+                areaB("MOVE 1 TO CNT"),
+                areaB("INSPECT GR REPLACING ALL \"D\" BY \"K\""),
+                areaB("INSPECT GR(3:) CONVERTING \"BC\" TO \"XY\""),
+                areaB("MOVE 4 TO CNT"),
+                areaB("DISPLAY \"[\" GR \"]\""),
+                areaB("STOP RUN.")));
+    assertEquals("2:[4ABCD]\n[4AXYK]\n", compileAndRun(transpile(src)));
+  }
+
+  @Test
+  void inspectWritesOnlyTheOriginalExtentWhenTallyingChangesExternalOdoCounter() throws Exception {
+    String src =
+        programWithWs(
+            "INSPECT-EXTERNAL-ODO",
+            fixedLines(
+                areaA("01 CNT PIC 9 VALUE 4."),
+                areaA("01 GR."),
+                areaA("   05 ITEMS PIC X OCCURS 1 TO 4 DEPENDING ON CNT.")),
+            fixedLines(
+                areaB("MOVE \"ABCD\" TO GR"),
+                areaB("MOVE 1 TO CNT"),
+                areaB("INSPECT GR TALLYING CNT FOR CHARACTERS"),
+                areaB("    REPLACING ALL \"A\" BY \"Z\""),
+                areaB("DISPLAY CNT \":[\" GR \"]\""),
+                areaB("INSPECT GR(2:) TALLYING CNT FOR CHARACTERS"),
+                areaB("    REPLACING ALL \"B\" BY \"Y\""),
+                areaB("DISPLAY CNT \":[\" GR \"]\""),
+                areaB("STOP RUN.")));
+    assertEquals("2:[ZB]\n3:[ZYC]\n", compileAndRun(transpile(src)));
+  }
+
+  @Test
+  void odoGroupConditionNamesCompareFigurativesAtEffectiveLength() throws Exception {
+    String src =
+        programWithWs(
+            "CONDITION-ODO",
+            fixedLines(
+                areaA("01 CNT PIC 9 VALUE 1."),
+                areaA("01 GR."),
+                areaA("   88 HI-GR VALUE HIGH-VALUES."),
+                areaA("   88 PATTERN-GR VALUE ALL \"AB\"."),
+                areaA("   05 ITEMS PIC X OCCURS 0 TO 4 DEPENDING ON CNT.")),
+            fixedLines(
+                areaB("MOVE HIGH-VALUES TO GR"),
+                areaB("IF GR = HIGH-VALUES DISPLAY \"direct\" END-IF"),
+                areaB("IF HI-GR DISPLAY \"88\" ELSE DISPLAY \"not-88\" END-IF"),
+                areaB("MOVE 3 TO CNT"),
+                areaB("MOVE ALL \"AB\" TO GR"),
+                areaB("IF GR = ALL \"AB\" DISPLAY \"direct pattern\" END-IF"),
+                areaB("IF PATTERN-GR DISPLAY \"88 pattern\" END-IF"),
+                areaB("MOVE 1 TO CNT"),
+                areaB("IF GR NOT = ALL \"AB\" AND NOT PATTERN-GR"),
+                areaB("    DISPLAY \"short pattern\" END-IF"),
+                areaB("STOP RUN.")));
+    assertEquals(
+        "direct\n88\ndirect pattern\n88 pattern\nshort pattern\n", compileAndRun(transpile(src)));
+  }
+
+  @Test
+  void nonDelimitedUnstringDoesNotConsumeCharactersForZeroWidthOdoReceiver() throws Exception {
+    String src =
+        programWithWs(
+            "UNSTRING-ZERO-ODO",
+            fixedLines(
+                areaA("01 CNT PIC 9 VALUE 0."),
+                areaA("01 GR."),
+                areaA("   05 ITEMS PIC X OCCURS 0 TO 4 DEPENDING ON CNT."),
+                areaA("01 SRC PIC XX VALUE \"AB\"."),
+                areaA("01 REST-ARG PIC XX VALUE \"ZZ\"."),
+                areaA("01 POSN PIC 9 VALUE 1."),
+                areaA("01 FIRST-COUNT PIC 9 VALUE 9."),
+                areaA("01 REST-COUNT PIC 9 VALUE 9.")),
+            fixedLines(
+                areaB("UNSTRING SRC INTO GR COUNT IN FIRST-COUNT"),
+                areaB("    REST-ARG COUNT IN REST-COUNT WITH POINTER POSN"),
+                areaB("    ON OVERFLOW DISPLAY \"overflow\""),
+                areaB("END-UNSTRING"),
+                areaB("DISPLAY \"[\" REST-ARG \"]:\" FIRST-COUNT REST-COUNT POSN"),
+                areaB("STOP RUN.")));
+    assertEquals("[AB]:023\n", compileAndRun(transpile(src)));
+  }
+
+  @Test
   void exitSectionStructuredAndDispatcherSimpleOdoLengthsAndEvaluateWhenAnySideEffects()
       throws Exception {
     // 1. STRUCTURED vs DISPATCHER EXIT SECTION across inner PERFORM paragraph/section.

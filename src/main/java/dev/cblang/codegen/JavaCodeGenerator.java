@@ -798,7 +798,10 @@ public final class JavaCodeGenerator {
       }
       String offExpr = emitOffsetExpr(item, ref.subscripts());
       if (receiving && item.isGroup() && item.isBufferBacked()) {
-        return emitBufferAlphaReadExpr(item, item.recordBuffer().javaFieldName(), offExpr, true);
+        return emitBufferAlphaReadExpr(
+            item.recordBuffer().javaFieldName(),
+            offExpr,
+            emitGroupEffectiveByteLengthExpr(item, true));
       }
       return emitReadAtOffset(item, offExpr);
     }
@@ -816,21 +819,14 @@ public final class JavaCodeGenerator {
       return emitBufferReadExpr(item, item.recordBuffer().javaFieldName(), offExpr);
     }
 
-    private String emitBufferAlphaReadExpr(
-        ResolvedDataItem item, String buf, String offExpr, boolean receiving) {
+    String emitBufferAlphaReadExpr(String buf, String offExpr, String widthExpr) {
       useImport(IMPORT_CBL_CODEC);
-      return "CblCodec.getAlpha("
-          + buf
-          + ", "
-          + offExpr
-          + ", "
-          + emitGroupEffectiveByteLengthExpr(item, receiving)
-          + ")";
+      return "CblCodec.getAlpha(" + buf + ", " + offExpr + ", " + widthExpr + ")";
     }
 
     String emitBufferReadExpr(ResolvedDataItem item, String buf, String offExpr) {
       if (item.isGroup() || item.isString()) {
-        return emitBufferAlphaReadExpr(item, buf, offExpr, false);
+        return emitBufferAlphaReadExpr(buf, offExpr, emitGroupEffectiveByteLengthExpr(item, false));
       }
       int pScale = item.scalingPositions();
       int storageDigits = item.storageDigits();
@@ -1015,6 +1011,11 @@ public final class JavaCodeGenerator {
       return emitWriteStmtAtOffset(item, emitOffsetExpr(item, ref.subscripts()), valExpr);
     }
 
+    String emitBufferAlphaWriteStmt(String buf, String offExpr, String widthExpr, String valExpr) {
+      useImport(IMPORT_CBL_CODEC);
+      return "CblCodec.putAlpha(" + buf + ", " + offExpr + ", " + widthExpr + ", " + valExpr + ");";
+    }
+
     String emitWriteStmtAtOffset(ResolvedDataItem item, String offExpr, String valExpr) {
       if (item == SymbolTable.RETURN_CODE_ITEM) {
         return "_cblCtx.setReturnCode((int) (" + valExpr + "));";
@@ -1027,16 +1028,8 @@ public final class JavaCodeGenerator {
       }
       String buf = item.recordBuffer().javaFieldName();
       if (item.isGroup() || item.isString()) {
-        useImport(IMPORT_CBL_CODEC);
-        return "CblCodec.putAlpha("
-            + buf
-            + ", "
-            + offExpr
-            + ", "
-            + emitGroupEffectiveByteLengthExpr(item, true)
-            + ", "
-            + valExpr
-            + ");";
+        return emitBufferAlphaWriteStmt(
+            buf, offExpr, emitGroupEffectiveByteLengthExpr(item, true), valExpr);
       }
       int pScale = item.scalingPositions();
       int storageDigits = item.storageDigits();

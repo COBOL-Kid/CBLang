@@ -193,13 +193,12 @@ public final class Main {
       effectivePackage = "";
     }
 
-    // Resolve extra classpath (CLI -cp + cblang.toml [libraries].classpath + sorted *.jar in
-    // lib-dirs), excluding the output --jar path itself so rebuilds never read or self-reference
-    // it.
-    Path excludedOutputJar =
+    // Reject explicit references to the output JAR, but skip it during lib-dirs discovery so
+    // rebuilding into a library directory still works.
+    Path outputJar =
         options.jarFile() != null ? options.jarFile().toAbsolutePath().normalize() : null;
     List<Path> extraClasspath =
-        resolveExtraClasspath(config, options.classpathEntries(), excludedOutputJar, err);
+        resolveExtraClasspath(config, options.classpathEntries(), outputJar, err);
     if (extraClasspath == null) {
       return EXIT_ERROR;
     }
@@ -413,14 +412,19 @@ public final class Main {
   }
 
   private static List<Path> resolveExtraClasspath(
-      CblangConfig config, List<Path> cliClasspath, Path excludedOutputJar, PrintStream err) {
+      CblangConfig config, List<Path> cliClasspath, Path outputJar, PrintStream err) {
     Set<Path> entries = new LinkedHashSet<>();
-    for (Path p : cliClasspath) {
-      entries.add(p.toAbsolutePath().normalize());
+    for (Path entry : cliClasspath) {
+      if (!addExplicitClasspathEntry(entries, entry, outputJar, "-cp/--classpath", err)) {
+        return null;
+      }
     }
     for (String raw : config.libraries().classpath()) {
       try {
-        entries.add(Path.of(raw).toAbsolutePath().normalize());
+        if (!addExplicitClasspathEntry(
+            entries, Path.of(raw), outputJar, "libraries.classpath", err)) {
+          return null;
+        }
       } catch (InvalidPathException e) {
         err.println("error: invalid libraries.classpath entry '" + raw + "': " + e.getMessage());
         return null;
@@ -446,10 +450,9 @@ public final class Main {
                 .toList();
         for (Path jar : jars) {
           Path normalizedJar = jar.toAbsolutePath().normalize();
-          if (normalizedJar.equals(excludedOutputJar)) {
-            continue;
+          if (!isOutputJar(normalizedJar, outputJar)) {
+            entries.add(normalizedJar);
           }
-          entries.add(normalizedJar);
         }
       } catch (IOException e) {
         err.println(
@@ -458,6 +461,39 @@ public final class Main {
       }
     }
     return new ArrayList<>(entries);
+  }
+
+  private static boolean addExplicitClasspathEntry(
+      Set<Path> entries, Path entry, Path outputJar, String source, PrintStream err) {
+    Path normalized = entry.toAbsolutePath().normalize();
+    if (isOutputJar(normalized, outputJar)) {
+      err.println(
+          "error: "
+              + source
+              + " entry '"
+              + entry
+              + "' refers to the --jar output '"
+              + outputJar
+              + "'");
+      return false;
+    }
+    entries.add(normalized);
+    return true;
+  }
+
+  private static boolean isOutputJar(Path entry, Path outputJar) {
+    if (outputJar == null) {
+      return false;
+    }
+    if (entry.equals(outputJar)) {
+      return true;
+    }
+    try {
+      return Files.isSameFile(entry, outputJar);
+    } catch (IOException ignored) {
+      // One of the paths may not exist yet; aliases are only checked when they can be resolved.
+      return false;
+    }
   }
 
   private static CopybookResolver buildCopybookResolver(
@@ -616,11 +652,7 @@ public final class Main {
       String runtimeCpEntry = computeRuntimeClassPath(jarParent, runtimeJarTarget);
       List<String> jarClassPathEntries = new ArrayList<>();
       jarClassPathEntries.add(runtimeCpEntry);
-      for (Path cpEntry : extraClasspath) {
-        Path absEntry = cpEntry.toAbsolutePath().normalize();
-        if (absEntry.equals(normalizedJar)) {
-          continue;
-        }
+      for (Path absEntry : extraClasspath) {
         String formatted;
         if (jarParent != null) {
           try {

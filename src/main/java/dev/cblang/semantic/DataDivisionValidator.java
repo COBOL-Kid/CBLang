@@ -1194,6 +1194,12 @@ final class DataDivisionValidator {
                       "RECORD VARYING DEPENDING ON item '"
                           + item.cobolName()
                           + "' cannot be an OCCURS item");
+                } else if (item.scalingPositions() != 0) {
+                  sem.diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item '"
+                          + item.cobolName()
+                          + "' cannot use 'P' scaling");
                 } else if (!item.isNumeric()
                     || item.isFloatingPoint()
                     || item.fractionalDigits() != 0) {

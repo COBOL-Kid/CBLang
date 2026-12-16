@@ -1,5 +1,6 @@
 package dev.cblang.cli;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -30,6 +31,8 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 class CliTest {
@@ -1027,6 +1030,94 @@ class CliTest {
     try (Stream<Path> entries = Files.list(dir)) {
       return entries.toList();
     }
+  }
+
+  @Test
+  void rejectsNormalizedJarOutputFromCliClasspathBeforeCreatingOutputDirectory() {
+    Path outputDir = tempDir.resolve("dist");
+    CliResult res =
+        runCli(
+            "build",
+            "--no-config",
+            tempDir.resolve("missing.cbl").toString(),
+            "-cp",
+            outputDir.resolve("unused/../app.jar").toString(),
+            "--jar",
+            outputDir.resolve("app.jar").toString(),
+            "--copy-runtime");
+
+    assertJarClasspathCollision(res, "-cp/--classpath");
+    assertFalse(Files.exists(outputDir));
+  }
+
+  @Test
+  void rejectsJarOutputFromConfigClasspathWithoutReplacingExistingJar() throws Exception {
+    Path src =
+        writeCobol(
+            "app.cbl",
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. APP.
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """);
+    Path outJar = tempDir.resolve("app.jar");
+    CliResult original =
+        runCli("build", "--no-config", "--free", src.toString(), "--jar", outJar.toString());
+    assertEquals(0, original.exitCode(), original.stderr());
+    byte[] originalBytes = Files.readAllBytes(outJar);
+
+    Path config = Files.createDirectory(tempDir.resolve("config")).resolve("cblang.toml");
+    Files.writeString(
+        config,
+        """
+        [libraries]
+        classpath = ["../app.jar"]
+        """,
+        StandardCharsets.UTF_8);
+    CliResult res =
+        runCli(
+            "build",
+            "--config",
+            config.toString(),
+            "--free",
+            src.toString(),
+            "--jar",
+            outJar.toString(),
+            "--copy-runtime");
+
+    assertJarClasspathCollision(res, "libraries.classpath");
+    assertArrayEquals(originalBytes, Files.readAllBytes(outJar));
+    assertFalse(Files.exists(tempDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH)));
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void rejectsExistingSymlinkAndHardlinkClasspathAliases() throws Exception {
+    Path outJar = Files.writeString(tempDir.resolve("app.jar"), "keep original");
+    Path symLink = Files.createSymbolicLink(tempDir.resolve("symlink.jar"), outJar.getFileName());
+    Path hardLink = Files.createLink(tempDir.resolve("hardlink.jar"), outJar);
+
+    for (Path alias : List.of(symLink, hardLink)) {
+      CliResult res =
+          runCli(
+              "build",
+              "--no-config",
+              tempDir.resolve("missing.cbl").toString(),
+              "--classpath",
+              alias.toString(),
+              "--jar",
+              outJar.toString());
+      assertJarClasspathCollision(res, "-cp/--classpath");
+      assertTrue(res.stderr().contains(alias.toString()), res.stderr());
+    }
+    assertEquals("keep original", Files.readString(outJar));
+  }
+
+  private static void assertJarClasspathCollision(CliResult res, String source) {
+    assertCleanCliError(res, source);
+    assertTrue(res.stderr().contains(source), res.stderr());
+    assertTrue(res.stderr().contains("refers to the --jar output"), res.stderr());
   }
 
   @Test

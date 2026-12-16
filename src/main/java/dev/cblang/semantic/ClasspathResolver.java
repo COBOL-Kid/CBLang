@@ -276,7 +276,7 @@ public final class ClasspathResolver implements AutoCloseable {
       for (Constructor<?> c : ctors) {
         if (!c.isSynthetic()) {
           candidates.add(
-              new CandidateExecutable(c, c.isVarArgs(), c.getParameterTypes(), targetClass));
+              new CandidateExecutable(c, c, c.isVarArgs(), c.getParameterTypes(), targetClass));
         }
       }
       if (candidates.isEmpty()) {
@@ -326,13 +326,20 @@ public final class ClasspathResolver implements AutoCloseable {
       // bridges by erased parameter signature.
       Map<List<Class<?>>, ErasedCandidate> byErasedParams = new LinkedHashMap<>();
       for (Method m : matchingNameMethods) {
-        if (!staticCall && isGenericOverrideParameterBridge(m, targetClass, allMethods)) {
-          continue;
+        Method declaration = m;
+        if (!staticCall && m.isBridge()) {
+          Method visibilityTarget = findVisibilityBridgeTarget(m);
+          if (isGenericOverrideParameterBridge(m, visibilityTarget, targetClass, allMethods)) {
+            continue;
+          }
+          if (visibilityTarget != null) {
+            declaration = visibilityTarget;
+          }
         }
         List<Class<?>> erasedKey = List.of(m.getParameterTypes());
         ErasedCandidate existingEntry = byErasedParams.get(erasedKey);
         if (existingEntry == null) {
-          byErasedParams.put(erasedKey, new ErasedCandidate(m, m.isVarArgs()));
+          byErasedParams.put(erasedKey, new ErasedCandidate(m, declaration, m.isVarArgs()));
         } else {
           Method existing = existingEntry.method();
           Method chosen = existing;
@@ -370,7 +377,10 @@ public final class ClasspathResolver implements AutoCloseable {
             chosenVarArgs =
                 anyBridge ? (existingEntry.varArgs() || m.isVarArgs()) : chosen.isVarArgs();
           }
-          byErasedParams.put(erasedKey, new ErasedCandidate(chosen, chosenVarArgs));
+          byErasedParams.put(
+              erasedKey,
+              new ErasedCandidate(
+                  chosen, chosen == m ? declaration : existingEntry.declaration(), chosenVarArgs));
         }
       }
       if (targetClass.isInterface() && !staticCall) {
@@ -379,7 +389,7 @@ public final class ClasspathResolver implements AutoCloseable {
             continue;
           }
           byErasedParams.putIfAbsent(
-              List.of(m.getParameterTypes()), new ErasedCandidate(m, m.isVarArgs()));
+              List.of(m.getParameterTypes()), new ErasedCandidate(m, m, m.isVarArgs()));
         }
       }
 
@@ -388,10 +398,16 @@ public final class ClasspathResolver implements AutoCloseable {
       List<CandidateExecutable> matching = new ArrayList<>(byErasedParams.size());
       for (ErasedCandidate erased : byErasedParams.values()) {
         Method chosen = erased.method();
-        Class<?>[] resolvedParams = resolveExecutableParamTypes(chosen, superTypeMap);
-        Class<?> resolvedReturn = resolveMethodReturnType(chosen, superTypeMap);
+        Method declaration = erased.declaration();
+        Class<?>[] resolvedParams = resolveExecutableParamTypes(declaration, superTypeMap);
+        Class<?> resolvedReturn = resolveMethodReturnType(declaration, superTypeMap);
         matching.add(
-            new CandidateExecutable(chosen, erased.varArgs(), resolvedParams, resolvedReturn));
+            new CandidateExecutable(
+                chosen,
+                declaration,
+                erased.varArgs() || declaration.isVarArgs(),
+                resolvedParams,
+                resolvedReturn));
       }
       if (matching.isEmpty()) {
         if (existsOppositeStaticness) {
@@ -568,10 +584,7 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   private static boolean isGenericOverrideParameterBridge(
-      Method candidate, Class<?> targetClass, Method[] allMethods) {
-    if (!candidate.isBridge()) {
-      return false;
-    }
+      Method candidate, Method visibilityTarget, Class<?> targetClass, Method[] allMethods) {
     Class<?>[] candParams = candidate.getParameterTypes();
     // Only the bridge owner's public API matters: implementations may be inherited,
     // but overloads added by subclasses cannot be the target of this bridge.
@@ -599,16 +612,25 @@ public final class ClasspathResolver implements AutoCloseable {
         }
       }
       if (allWiderOrEqual && anyStrictlyWider) {
-        return !hasVisibilityBridgeTarget(candidate, owner);
+        if (visibilityTarget == null) {
+          return true;
+        }
+        Map<TypeVariable<?>, Type> typeArgs =
+            hasRawTypeParameters(owner) ? Map.of() : collectSupertypeTypeArgs(owner);
+        // A narrower overload doesn't replace a hidden declaration unless it actually overrides
+        // its substituted signature.
+        if (Arrays.equals(resolveExecutableParamTypes(visibilityTarget, typeArgs), otherParams)) {
+          return true;
+        }
       }
     }
     return false;
   }
 
-  private static boolean hasVisibilityBridgeTarget(Method bridge, Class<?> owner) {
-    Class<?> superclass = owner.getSuperclass();
+  private static Method findVisibilityBridgeTarget(Method bridge) {
+    Class<?> superclass = bridge.getDeclaringClass().getSuperclass();
     if (superclass == null) {
-      return false;
+      return null;
     }
     // A public inherited declaration hidden by its declaring class needs a visibility bridge
     // even if the bridge owner also declares a narrower, unrelated overload.
@@ -619,15 +641,10 @@ public final class ClasspathResolver implements AutoCloseable {
           && !Modifier.isPublic(inherited.getDeclaringClass().getModifiers())
           && inherited.getReturnType() == bridge.getReturnType()
           && Arrays.equals(inherited.getParameterTypes(), bridge.getParameterTypes())) {
-        Map<TypeVariable<?>, Type> typeArgs =
-            hasRawTypeParameters(owner) ? Map.of() : collectSupertypeTypeArgs(owner);
-        if (Arrays.equals(
-            resolveExecutableParamTypes(inherited, typeArgs), bridge.getParameterTypes())) {
-          return true;
-        }
+        return inherited;
       }
     }
-    return false;
+    return null;
   }
 
   private static boolean satisfiesMethodTypeParams(
@@ -689,7 +706,7 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
 
-    Map<TypeVariable<?>, List<Class<?>>> tvNonNullArgs = new HashMap<>();
+    Map<TypeVariable<?>, List<Class<?>>> tvArgs = new HashMap<>();
     Map<TypeVariable<?>, List<Class<?>>> tvNullCastArgs = new HashMap<>();
 
     for (int i = 0; i < emittedArgTypes.length; i++) {
@@ -741,15 +758,15 @@ public final class ClasspathResolver implements AutoCloseable {
             return false;
           }
         }
-        tvNonNullArgs.computeIfAbsent(tv, k -> new ArrayList<>()).add(refType);
+        tvArgs.computeIfAbsent(tv, k -> new ArrayList<>()).add(refType);
       }
     }
 
     Map<TypeVariable<?>, Class<?>> unifiedTypeMap = new HashMap<>();
     Map<TypeVariable<?>, Set<Class<?>>> commonSupertypesByTv = new HashMap<>();
-    for (Map.Entry<TypeVariable<?>, List<Class<?>>> entry : tvNonNullArgs.entrySet()) {
+    for (Map.Entry<TypeVariable<?>, List<Class<?>>> entry : tvArgs.entrySet()) {
       TypeVariable<?> tv = entry.getKey();
-      List<Class<?>> combined = new ArrayList<>(entry.getValue());
+      List<Class<?>> combined = entry.getValue();
       List<Class<?>> nullCasts = tvNullCastArgs.get(tv);
       if (nullCasts != null) {
         combined.addAll(nullCasts);
@@ -771,12 +788,8 @@ public final class ClasspathResolver implements AutoCloseable {
       // Even two Timestamps require T = Date to satisfy Comparable<T>.
       boolean anyCommonSatisfies = false;
       for (Class<?> commonCls : entry.getValue()) {
-        // javac can accept an explicitly raw bound type via unchecked conversion; an erased
-        // common supertype of distinct concrete arguments is not such an input.
-        boolean allowRawBound =
-            allowUnchecked && tvNonNullArgs.get(tv).stream().allMatch(commonCls::equals);
         if (satisfiesAllBounds(
-            commonCls, bounds, tv, commonCls, unifiedTypeMap, superTypeMap, allowRawBound)) {
+            commonCls, bounds, tv, tvArgs.get(tv), unifiedTypeMap, superTypeMap, allowUnchecked)) {
           anyCommonSatisfies = true;
           break;
         }
@@ -861,10 +874,10 @@ public final class ClasspathResolver implements AutoCloseable {
       Class<?> candidateType,
       Type[] bounds,
       TypeVariable<?> selfTv,
-      Class<?> selfActual,
+      List<Class<?>> inputTypes,
       Map<TypeVariable<?>, Class<?>> unifiedTypeMap,
       Map<TypeVariable<?>, Type> superTypeMap,
-      boolean allowRawBound) {
+      boolean allowUnchecked) {
     for (Type bound : bounds) {
       if (bound instanceof Class<?> cls) {
         if (!cls.isAssignableFrom(candidateType)) {
@@ -874,27 +887,26 @@ public final class ClasspathResolver implements AutoCloseable {
         if (!raw.isAssignableFrom(candidateType)) {
           return false;
         }
-        if (allowRawBound && hasRawTypeParameters(candidateType)) {
-          continue;
-        }
         Type[] expectedArgs = pt.getActualTypeArguments();
         TypeVariable<?>[] rawTvars = raw.getTypeParameters();
-        int count = Math.min(rawTvars.length, expectedArgs.length);
-        if (count > 0) {
-          Map<TypeVariable<?>, Type> candSuperMap = collectSupertypeTypeArgs(candidateType);
-          // A non-generic class can also inherit the bound through a raw supertype.
-          if (allowRawBound && !candSuperMap.containsKey(rawTvars[0])) {
+        // Check each input's projection onto the bound. The common Class is erased even when
+        // javac can infer a parameterized supertype shared by distinct inputs.
+        for (Class<?> inputType : inputTypes) {
+          Map<TypeVariable<?>, Type> inputSuperMap =
+              hasRawTypeParameters(inputType) ? Map.of() : collectSupertypeTypeArgs(inputType);
+          // A non-generic input can also inherit the bound through a raw supertype.
+          if (allowUnchecked && rawTvars.length > 0 && !inputSuperMap.containsKey(rawTvars[0])) {
             continue;
           }
-          for (int j = 0; j < count; j++) {
-            Type actualArg = candSuperMap.get(rawTvars[j]);
+          for (int j = 0; j < rawTvars.length; j++) {
+            Type actualArg = inputSuperMap.get(rawTvars[j]);
             Type expectedArg = expectedArgs[j];
             if (!matchesTypeArg(
                 actualArg,
                 expectedArg,
-                candSuperMap,
+                inputSuperMap,
                 selfTv,
-                selfActual,
+                candidateType,
                 unifiedTypeMap,
                 superTypeMap)) {
               return false;
@@ -1010,10 +1022,11 @@ public final class ClasspathResolver implements AutoCloseable {
     return null;
   }
 
-  private record ErasedCandidate(Method method, boolean varArgs) {}
+  private record ErasedCandidate(Method method, Method declaration, boolean varArgs) {}
 
   private record CandidateExecutable(
       Executable executable,
+      Executable declaration,
       boolean varArgs,
       Class<?>[] resolvedParamTypes,
       Class<?> resolvedReturnType) {}
@@ -1051,7 +1064,8 @@ public final class ClasspathResolver implements AutoCloseable {
       anyArityMatched = true;
       int total = scoreFixed(args, params);
       if (total >= 0
-          && satisfiesMethodTypeParams(exec, superTypeMap, args, params, false, params.length)) {
+          && satisfiesMethodTypeParams(
+              cand.declaration(), superTypeMap, args, params, false, params.length)) {
         phase1.add(new ScoredCandidate(cand, exec, false, params.length, total, params));
       }
     }
@@ -1090,7 +1104,9 @@ public final class ClasspathResolver implements AutoCloseable {
         }
         total += s;
       }
-      if (ok && satisfiesMethodTypeParams(exec, superTypeMap, args, effective, true, fixed)) {
+      if (ok
+          && satisfiesMethodTypeParams(
+              cand.declaration(), superTypeMap, args, effective, true, fixed)) {
         phase2.add(new ScoredCandidate(cand, exec, true, fixed, total, effective));
       }
     }
@@ -1154,7 +1170,7 @@ public final class ClasspathResolver implements AutoCloseable {
         if (exec == initialWinner.executable) {
           javaApplicable.add(initialWinner);
         } else if (satisfiesMethodTypeParams(
-            exec, superTypeMap, emittedArgTypes, null, true, fixed, true)) {
+            cand.declaration(), superTypeMap, emittedArgTypes, null, true, fixed, true)) {
           javaApplicable.add(new ScoredCandidate(cand, exec, true, fixed, 0, effective));
         }
       }
@@ -1167,7 +1183,7 @@ public final class ClasspathResolver implements AutoCloseable {
     // An unchecked overload can shadow the scored varargs call, but cannot replace it.
     if (finalWinner != initialWinner
         && !satisfiesMethodTypeParams(
-            finalWinner.executable,
+            finalWinner.candidate.declaration(),
             superTypeMap,
             emittedArgTypes,
             null,
@@ -1182,7 +1198,7 @@ public final class ClasspathResolver implements AutoCloseable {
     Class<?>[] winnerParams = finalWinner.candidate.resolvedParamTypes();
     // A single NULL or array must be passed as one element, not as the varargs array.
     boolean direct =
-        finalWinner.executable.isVarArgs()
+        finalWinner.candidate.declaration().isVarArgs()
             && !(args.size() == fixed + 1
                 && (args.get(fixed).kind() == CobolArgKind.NULL_LITERAL
                     || finalEmittedArgTypes[fixed].isArray()));
@@ -1224,7 +1240,13 @@ public final class ClasspathResolver implements AutoCloseable {
       if (!applicable
           || (!direct && winnerStrict && !strict)
           || !satisfiesMethodTypeParams(
-              exec, superTypeMap, emittedCallTypes, null, false, params.length, true)) {
+              cand.declaration(),
+              superTypeMap,
+              emittedCallTypes,
+              null,
+              false,
+              params.length,
+              true)) {
         continue;
       }
       if (direct || (strict && !winnerStrict) || !isStrictlyMoreSpecific(winnerParams, params)) {
@@ -1317,7 +1339,13 @@ public final class ClasspathResolver implements AutoCloseable {
       if (looseOk
           && exec != initialWinner.executable
           && !satisfiesMethodTypeParams(
-              exec, superTypeMap, emittedArgTypes, null, false, params.length, true)) {
+              cand.declaration(),
+              superTypeMap,
+              emittedArgTypes,
+              null,
+              false,
+              params.length,
+              true)) {
         continue;
       }
       if (strictOk) {
@@ -1352,7 +1380,7 @@ public final class ClasspathResolver implements AutoCloseable {
         initialWinner.fixedParamCount,
         initialWinner.candidate.resolvedParamTypes(),
         initialWinner.candidate.resolvedReturnType(),
-        initialWinner.executable.isVarArgs());
+        initialWinner.candidate.declaration().isVarArgs());
   }
 
   private static ResolveResult.NotFound shadowedOverload(

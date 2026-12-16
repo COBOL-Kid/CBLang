@@ -1758,6 +1758,7 @@ final class ControlFlowExprEmitter {
           op == ComparisonOp.LE ? lit : null);
     }
     // Alphanumeric, alphabetic, or group parent
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
     String rightStr;
     if (lit instanceof StringLiteral str) {
       rightStr =
@@ -1767,6 +1768,14 @@ final class ControlFlowExprEmitter {
     } else if (lit instanceof FigurativeLiteral fig) {
       if (fig.kind() == FigurativeKind.SPACE) {
         rightStr = "\"\"";
+      } else if (isNonSpaceFigurative(fig) && em.isDynamicOdoGroup(parent)) {
+        return "(CblData.cmpAlphaToFigurative("
+            + parentRead
+            + ", "
+            + em.emitFigurativeSingleChar(fig)
+            + ") "
+            + opSym
+            + " 0)";
       } else {
         rightStr = em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, parent.length()));
       }
@@ -1774,7 +1783,6 @@ final class ControlFlowExprEmitter {
       throw new IllegalArgumentException(
           "Incompatible level-88 literal for non-numeric parent: " + parent.cobolName());
     }
-    em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
     return "(CblData.cmpAlpha(" + parentRead + ", " + rightStr + ") " + opSym + " 0)";
   }
 
