@@ -314,6 +314,22 @@ class LocalFileBackendTest {
     CblCodec.putAlpha(buf, 4, 2, "D9");
     assertEquals("00", f.readByKey("REC-DEPT"));
     assertEquals("0300D9C003GAMMA2", CblCodec.getAlpha(buf, 0, 16));
+
+    // WRITE changes the record area, not the position selected by START.
+    CblCodec.putAlpha(buf, 0, 4, "0300");
+    assertEquals("00", f.startIndexed(null, CblStartOp.GREATER_EQUAL));
+    CblCodec.putAlpha(buf, 0, 16, "0400D4C004DELTA ");
+    assertEquals("00", f.write(16));
+    assertEquals("00", f.read());
+    assertEquals("0300D9C003GAMMA2", CblCodec.getAlpha(buf, 0, 16));
+
+    assertEquals("00", f.startIndexed("REC-CODE", CblStartOp.EQUAL));
+    CblCodec.putAlpha(buf, 0, 16, "0400D4C004DELTA ");
+    assertEquals("22", f.write(16));
+    assertEquals("00", f.readPrevious());
+    assertEquals("0300D9C003GAMMA2", CblCodec.getAlpha(buf, 0, 16));
+    assertEquals("00", f.readPrevious());
+    assertEquals("0100", CblCodec.getAlpha(buf, 0, 4));
     assertEquals("00", f.close());
   }
 

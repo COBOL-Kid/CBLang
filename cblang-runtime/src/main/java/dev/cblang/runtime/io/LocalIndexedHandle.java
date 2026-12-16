@@ -1049,8 +1049,8 @@ final class LocalIndexedHandle implements CblFileHandle {
 
   @Override
   public String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv) {
+    // WRITE ends prior-read eligibility but does not consume a pending START.
     lastReadRecordId = -1;
-    pendingCurrent = false;
     if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL) {
       if (mode != CblOpenMode.OUTPUT) {
         return "48";
