@@ -708,10 +708,6 @@ public final class JavaCodeGenerator {
       if (node.ast().occurs() != null && node.ast().occurs().isVariable()) {
         return true;
       }
-      return hasChildOdo(node);
-    }
-
-    static boolean hasChildOdo(ResolvedDataItem node) {
       for (ResolvedDataItem child : node.children()) {
         if (!child.isRedefines() && containsOdo(child)) {
           return true;
@@ -764,32 +760,9 @@ public final class JavaCodeGenerator {
       if (lastChild.ast().occurs() != null) {
         OccursDimension dim = lastChild.dimensions().getLast();
         int stride = dim.elementStride();
-        boolean childHasNestedOdo = lastChild.isGroup() && hasChildOdo(lastChild);
-        if (dim.isVariable()) {
-          String countExpr = emitOccursLimitExpr(dim);
-          if (!childHasNestedOdo) {
-            tailExpr = stride == 1 ? countExpr : "(" + countExpr + " * " + stride + ")";
-          } else {
-            String elemLen = emitGroupEffectiveBodyLengthExpr(lastChild);
-            tailExpr =
-                "(("
-                    + countExpr
-                    + ") <= 0 ? 0 : (((("
-                    + countExpr
-                    + ") - 1) * "
-                    + stride
-                    + ") + ("
-                    + elemLen
-                    + ")))";
-          }
-        } else {
-          String elemLen = emitGroupEffectiveBodyLengthExpr(lastChild);
-          int prefixElementsBytes = (dim.maxTimes() - 1) * stride;
-          tailExpr =
-              prefixElementsBytes == 0
-                  ? elemLen
-                  : "(" + prefixElementsBytes + " + (" + elemLen + "))";
-        }
+        // Layout rejects variable-length elements, so only the row count can vary.
+        String countExpr = emitOccursLimitExpr(dim);
+        tailExpr = stride == 1 ? countExpr : "(" + countExpr + " * " + stride + ")";
       } else {
         tailExpr = emitGroupEffectiveBodyLengthExpr(lastChild);
       }

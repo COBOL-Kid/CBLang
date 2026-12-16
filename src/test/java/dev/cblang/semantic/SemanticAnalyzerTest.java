@@ -3697,6 +3697,13 @@ class SemanticAnalyzerTest {
         01 G4.
            05 ARR4 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT-AFTER.
            05 CNT-AFTER PIC 9(2) VALUE 1.
+        01 G5.
+           05 FIXED-ROWS OCCURS 3.
+              10 CELLS PIC X OCCURS 1 TO 5 DEPENDING ON CNT.
+        01 G6.
+           05 VARIABLE-ROWS OCCURS 1 TO 3 DEPENDING ON CNT.
+              10 CELL-GROUP.
+                 15 CELLS PIC X OCCURS 1 TO 5 DEPENDING ON CNT.
         PROCEDURE DIVISION.
             STOP RUN.
         """;
@@ -3713,7 +3720,9 @@ class SemanticAnalyzerTest {
         complexOdoBag.errors().stream()
             .filter(d -> d.message().contains("Complex OCCURS DEPENDING ON (Complex ODO)"))
             .count();
-    assertEquals(4, complexCount, () -> "Errors: " + complexOdoBag.errors());
+    assertEquals(6, complexCount, () -> "Errors: " + complexOdoBag.errors());
+    assertTrue(hasErrorContaining(complexOdoBag, "FIXED-ROWS"));
+    assertTrue(hasErrorContaining(complexOdoBag, "VARIABLE-ROWS"));
 
     // 4. INDEXED key categories, duplicate (byteOffset, byteLength) slices, and RECORD VARYING.
     String okKeysSrc =

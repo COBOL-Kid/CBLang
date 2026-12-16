@@ -91,6 +91,10 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
 
 **Diagnostics:** Area A/B placement warnings print to `stderr` (`<file>:<line>:<col>: warning: ...`) without aborting execution. Diagnostics originating inside copybooks include the full include chain (`<copybook>:<line>:<col> (included from <parent>:<line>:<col>): <level>: ...`). Lex, parse, semantic, and Java compilation errors print to `stderr` and exit with a non-zero status code without emitting broken `.java` files.
 
+### Phase 3 compatibility boundaries
+
+- `OCCURS DEPENDING ON` may end a group, including a nested nonrepeating group. Variable-length rows inside another `OCCURS` are diagnosed as complex ODO and deferred to Phase 4.
+
 ### Running Tests
 
 ```bash

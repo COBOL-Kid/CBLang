@@ -352,6 +352,16 @@ final class DataLayoutCalculator {
     }
     OccursClause occurs = node.ast.occurs();
     if (occurs != null) {
+      if (node.children.stream().anyMatch(DataLayoutCalculator::containsOdo)) {
+        diagnostics.error(
+            occurs.span(),
+            "Complex OCCURS DEPENDING ON (Complex ODO) is deferred to Phase 4: table '"
+                + node.ast.displayName()
+                + "' cannot contain variable-length elements");
+        node.valid = false;
+        markInvalidSubtree(node);
+        return;
+      }
       int min = occurs.minTimes();
       int max = occurs.maxTimes();
       boolean validBounds = true;
