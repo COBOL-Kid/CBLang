@@ -642,6 +642,8 @@ class Phase3Milestone4E2eTest {
                   public static String varCall(HiddenArg... xs) {
                     return "BAD";
                   }
+                  public static int pick(CharSequence prefix, String... args) { return args.length; }
+                  public static int pick(String prefix, Object arg) { return -1; }
 
                   public static class Nested {
                     public static String ok() {
@@ -715,17 +717,21 @@ class Phase3Milestone4E2eTest {
             CONFIGURATION SECTION.
             REPOSITORY.
                 CLASS SUBMAKER IS "com.acme.lib.SubMaker"
+                CLASS GUARD IS "com.acme.lib.GuardApi"
                 CLASS PUBITEM IS "com.acme.lib.PubItem".
             DATA DIVISION.
             WORKING-STORAGE SECTION.
             01 WS-MAKER USAGE OBJECT REFERENCE SUBMAKER.
             01 WS-PUB   USAGE OBJECT REFERENCE PUBITEM.
             01 WS-OUT   PIC X(12) VALUE SPACES.
+            01 WS-N PIC 9.
             PROCEDURE DIVISION.
                 INVOKE SUBMAKER "NEW" RETURNING WS-MAKER.
                 INVOKE WS-MAKER "make" RETURNING WS-PUB.
                 INVOKE WS-PUB "label" RETURNING WS-OUT.
                 DISPLAY FUNCTION TRIM(WS-OUT).
+                INVOKE GUARD "pick" USING "A" "B" "C" RETURNING WS-N.
+                DISPLAY WS-N.
                 STOP RUN.
             """,
             StandardCharsets.UTF_8);
@@ -733,7 +739,7 @@ class Phase3Milestone4E2eTest {
         CblangCliHarness.runRawCli(
             tempDir, "run", "-cp", guardJar.toString(), bridgeSrc.toString());
     assertEquals(0, bridgeRes.exitCode(), bridgeRes.stderr());
-    assertEquals("BRIDGE-OK\n", bridgeRes.normalizedStdout());
+    assertEquals("BRIDGE-OK\n2\n", bridgeRes.normalizedStdout());
 
     // 2. Negative 0-arg INVOKE to inaccessible varargs GuardApi.varCall(HiddenArg...) rejected at
     // semantic phase.

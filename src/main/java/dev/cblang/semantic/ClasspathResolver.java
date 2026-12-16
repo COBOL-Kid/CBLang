@@ -1102,16 +1102,23 @@ public final class ClasspathResolver implements AutoCloseable {
     }
     int fixed = finalWinner.fixedParamCount;
     Class<?>[] winnerParams = finalWinner.candidate.resolvedParamTypes();
-    Class<?>[] emittedCallTypes = new Class<?>[fixed + 1];
+    // A single NULL or array must be passed as one element, not as the varargs array.
+    boolean direct =
+        finalWinner.executable.isVarArgs()
+            && !(args.size() == fixed + 1
+                && (args.get(fixed).kind() == CobolArgKind.NULL_LITERAL
+                    || finalEmittedArgTypes[fixed].isArray()));
+    Class<?>[] emittedCallTypes = finalEmittedArgTypes;
     boolean winnerStrict = true;
-    for (int i = 0; i < fixed; i++) {
-      emittedCallTypes[i] = finalEmittedArgTypes[i];
-      if (args.get(i).kind() != CobolArgKind.NULL_LITERAL
-          && !isSubtype(emittedCallTypes[i], winnerParams[i])) {
-        winnerStrict = false;
+    if (!direct) {
+      emittedCallTypes = java.util.Arrays.copyOf(finalEmittedArgTypes, fixed + 1);
+      emittedCallTypes[fixed] = varArgComponentType(winnerParams, fixed, args).arrayType();
+      for (int i = 0; i < fixed; i++) {
+        if (!isSubtype(emittedCallTypes[i], winnerParams[i])) {
+          winnerStrict = false;
+        }
       }
     }
-    emittedCallTypes[fixed] = winnerParams[fixed];
 
     for (CandidateExecutable cand : candidates) {
       if (cand.varArgs()) {
@@ -1119,70 +1126,35 @@ public final class ClasspathResolver implements AutoCloseable {
       }
       Executable exec = cand.executable();
       Class<?>[] params = cand.resolvedParamTypes();
-      if (params.length == args.size()) {
-        boolean shadowedByArity = true;
-        for (int i = 0; i < args.size(); i++) {
-          boolean argApplicable =
-              args.get(i).kind() == CobolArgKind.NULL_LITERAL
-                  ? !params[i].isPrimitive() && params[i].isAssignableFrom(finalEmittedArgTypes[i])
-                  : isJavaVarArgsArgApplicable(finalEmittedArgTypes[i], params[i]);
-          if (!argApplicable) {
-            shadowedByArity = false;
-            break;
-          }
-        }
-        if (shadowedByArity) {
-          return new ResolveResult.NotFound(
-              "Varargs overload of "
-                  + memberLabel
-                  + " on '"
-                  + ownerName
-                  + "' is shadowed in Java by fixed-arity overload '"
-                  + formatSignature(exec)
-                  + "'");
-        }
+      if (params.length != emittedCallTypes.length) {
+        continue;
       }
-      // Codegen lowers every varargs call to fixed-arity (fixed + 1): m(fixedArgs..., new T[]{}).
-      // Reject whenever a non-varargs (fixed + 1) overload wins or collides with finalWinner in
-      // javac Phase 1 (strict) or Phase 2 (loose).
-      if (params.length == fixed + 1) {
-        boolean strictOk = true;
-        boolean looseOk = true;
-        for (int i = 0; i <= fixed; i++) {
-          boolean isNull = i < fixed && args.get(i).kind() == CobolArgKind.NULL_LITERAL;
-          boolean sOk =
-              isNull
-                  ? !params[i].isPrimitive() && params[i].isAssignableFrom(emittedCallTypes[i])
-                  : isSubtype(emittedCallTypes[i], params[i]);
-          if (!sOk) {
-            strictOk = false;
-          }
-          boolean lOk =
-              isNull
-                  ? !params[i].isPrimitive() && params[i].isAssignableFrom(emittedCallTypes[i])
-                  : isJavaVarArgsArgApplicable(emittedCallTypes[i], params[i]);
-          if (!lOk) {
-            looseOk = false;
-            break;
-          }
+      boolean strict = true;
+      boolean applicable = true;
+      for (int i = 0; i < params.length; i++) {
+        boolean nullLiteral =
+            (direct || i < fixed) && args.get(i).kind() == CobolArgKind.NULL_LITERAL;
+        if ((nullLiteral && params[i].isPrimitive())
+            || !isJavaVarArgsArgApplicable(emittedCallTypes[i], params[i])) {
+          applicable = false;
+          break;
         }
-        boolean shadowedByEmittedCall;
-        if (winnerStrict) {
-          shadowedByEmittedCall = strictOk && !isStrictlyMoreSpecific(winnerParams, params);
-        } else {
-          shadowedByEmittedCall =
-              strictOk || (looseOk && !isStrictlyMoreSpecific(winnerParams, params));
-        }
-        if (shadowedByEmittedCall) {
-          return new ResolveResult.NotFound(
-              "Varargs overload of "
-                  + memberLabel
-                  + " on '"
-                  + ownerName
-                  + "' is shadowed in Java by fixed-arity overload '"
-                  + formatSignature(exec)
-                  + "'");
-        }
+        strict &= isSubtype(emittedCallTypes[i], params[i]);
+      }
+      // A direct call loses to any applicable fixed overload. A packed call competes
+      // as fixed arity itself, first by strict/loose applicability and then specificity.
+      if (!applicable || (!direct && winnerStrict && !strict)) {
+        continue;
+      }
+      if (direct || (strict && !winnerStrict) || !isStrictlyMoreSpecific(winnerParams, params)) {
+        return new ResolveResult.NotFound(
+            "Varargs overload of "
+                + memberLabel
+                + " on '"
+                + ownerName
+                + "' is shadowed in Java by fixed-arity overload '"
+                + formatSignature(exec)
+                + "'");
       }
     }
     Class<?> varArgComponent =
@@ -1203,7 +1175,18 @@ public final class ClasspathResolver implements AutoCloseable {
         finalWinner.fixedParamCount,
         finalWinner.candidate.resolvedParamTypes(),
         finalWinner.candidate.resolvedReturnType(),
-        finalWinner.executable.isVarArgs());
+        direct);
+  }
+
+  static Class<?> varArgComponentType(Class<?>[] params, int fixed, List<CobolArg> args) {
+    Class<?> component = params[fixed].getComponentType();
+    if (args.size() == fixed + 1) {
+      Class<?> emitted = emittedJavaArgType(args.get(fixed), component);
+      if (emitted.isArray()) {
+        return emitted;
+      }
+    }
+    return component;
   }
 
   private ResolveResult resolvePhase1(

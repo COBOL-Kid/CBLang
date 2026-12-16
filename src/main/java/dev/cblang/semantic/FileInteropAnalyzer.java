@@ -203,7 +203,8 @@ final class FileInteropAnalyzer {
             boolean usesRawTypes = usesRawGenericType(ownerClass);
             String varArgComponentJavaTypeName = null;
             if (usedVarArgs) {
-              Class<?> varArgComp = paramTypes[fixedParamCount].getComponentType();
+              Class<?> varArgComp =
+                  ClasspathResolver.varArgComponentType(paramTypes, fixedParamCount, cobolArgs);
               varArgComponentJavaTypeName = ClasspathResolver.javaSourceTypeName(varArgComp);
               sem.recordReferencedInteropType(varArgComp);
               String varArgShadowReason = sem.describeProgramIdShadowing(varArgComp);

@@ -1254,6 +1254,8 @@ class Milestone34Test {
         public class OracleApi {
           public static int hijacked(CharSequence tag, int... xs) { return xs.length; }
           public static String hijacked(String tag, int[] xs) { return "hijacked"; }
+          public static int packed(CharSequence tag, byte[]... xs) { return xs.length; }
+          public static String packed(String tag, byte[][] xs) { return "hijacked"; }
 
           public static String log(Object x) { return "obj"; }
           public static String log(String... xs) { return "var:" + xs.length; }
@@ -1321,6 +1323,10 @@ class Milestone34Test {
         PROCEDURE DIVISION.
             INVOKE API "log" RETURNING WS-S1.
             INVOKE API "log" USING "A" "B" RETURNING WS-S2.
+            INVOKE API "hijacked" USING BY VALUE "hi" RETURNING WS-N.
+            DISPLAY WS-N.
+            INVOKE API "hijacked" USING BY VALUE "hi" 10 20 RETURNING WS-N.
+            DISPLAY WS-N.
             INVOKE API "makeGenericArray" RETURNING WS-OBJ.
             INVOKE API "takeGenericVarargs" RETURNING WS-N.
             INVOKE API "negZeroFloat" RETURNING WS-F1.
@@ -1352,36 +1358,21 @@ class Milestone34Test {
             new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()));
     assertEquals(0, rr.exitCode(), rr.stderr());
     assertEquals(
-        "var:0|var:2|000000000|0.0|0.0|CAUT|CAUT|42000\n", rr.stdout().replace("\r\n", "\n"));
+        "000000000\n000000002\nvar:0|var:2|000000000|0.0|0.0|CAUT|CAUT|42000\n",
+        rr.stdout().replace("\r\n", "\n"));
 
-    // 2. Negative: fixed-arity (fixed + 1) String, int[] shadows CharSequence, int... on 0 and 2
-    //    varargs arguments (preventing javac Phase 1 hijack of new int[]{} / new int[]{10, 20}).
-    for (String callLine :
-        List.of(
-            "INVOKE API \"hijacked\" USING BY VALUE \"hi\" RETURNING WS-RC.",
-            "INVOKE API \"hijacked\" USING BY VALUE \"hi\" 10 20 RETURNING WS-RC.")) {
-      String badVarargs =
-          """
-          IDENTIFICATION DIVISION.
-          PROGRAM-ID. HIJACK-TEST.
-          ENVIRONMENT DIVISION.
-          CONFIGURATION SECTION.
-          REPOSITORY.
-              CLASS API IS "com.acme.oracle.OracleApi".
-          DATA DIVISION.
-          WORKING-STORAGE SECTION.
-          01 WS-RC PIC S9(9) VALUE 0.
-          PROCEDURE DIVISION.
-              %s
-              STOP RUN.
-          """
-              .formatted(callLine);
-      DiagnosticBag badDiag = new DiagnosticBag();
-      analyzeFree(badVarargs, extraCp, badDiag);
-      assertTrue(
-          badDiag.errors().stream().anyMatch(d -> d.message().contains("shadowed in Java")),
-          () -> "Expected varargs shadowing error for: " + callLine + " got: " + badDiag.all());
-    }
+    // 2. A single group is packed as byte[][], so the fixed-arity overload really does win.
+    String badVarargs =
+        okCobol.replace(
+            "INVOKE API \"hijacked\" USING BY VALUE \"hi\" 10 20",
+            "INVOKE API \"packed\" USING BY VALUE \"hi\" WS-GRP");
+    DiagnosticBag badDiag = new DiagnosticBag();
+    analyzeFree(badVarargs, extraCp, badDiag);
+    assertTrue(
+        badDiag.errors().stream()
+            .anyMatch(
+                d -> d.message().contains("shadowed in Java") && d.message().contains("packed")),
+        () -> "Expected packed varargs shadowing error, got: " + badDiag.all());
 
     // 3. Negative: PROGRAM-ID ACME shadowing varArgComp Acme.lib.Tag on 0-vararg call.
     String varArgShadow =

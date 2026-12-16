@@ -176,34 +176,14 @@ final class FileIoInteropEmitter {
     }
 
     String joinedArgs;
-    if (resolved.varArgs() && resolved.varArgComponentJavaTypeName() != null) {
+    if (resolved.varArgs()
+        && !resolved.directVarArgs()
+        && resolved.varArgComponentJavaTypeName() != null) {
       int fixed = resolved.fixedParamCount();
-      int varArgCount = argExprs.size() - fixed;
-      boolean packVarArgs =
-          !resolved.directVarArgs()
-              || (varArgCount == 1
-                  && (resolved.args().get(fixed).marshalKind() == ResolvedInvoke.MarshalKind.NULL
-                      || isArrayTypedInvokeArg(resolved.args().get(fixed))));
-      if (packVarArgs) {
-        List<String> finalArgs = new ArrayList<>(fixed + 1);
-        for (int i = 0; i < fixed; i++) {
-          finalArgs.add(argExprs.get(i));
-        }
-        String packCompType = resolveVarArgPackComponentType(resolved, fixed, varArgCount);
-        StringBuilder varArgArr = new StringBuilder();
-        varArgArr.append("new ").append(packCompType).append("[] {");
-        for (int i = fixed; i < argExprs.size(); i++) {
-          if (i > fixed) {
-            varArgArr.append(", ");
-          }
-          varArgArr.append(argExprs.get(i));
-        }
-        varArgArr.append('}');
-        finalArgs.add(varArgArr.toString());
-        joinedArgs = String.join(", ", finalArgs);
-      } else {
-        joinedArgs = String.join(", ", argExprs);
-      }
+      List<String> finalArgs = new ArrayList<>(argExprs.subList(0, fixed));
+      String elements = String.join(", ", argExprs.subList(fixed, argExprs.size()));
+      finalArgs.add("new " + resolved.varArgComponentJavaTypeName() + "[] {" + elements + "}");
+      joinedArgs = String.join(", ", finalArgs);
     } else {
       joinedArgs = String.join(", ", argExprs);
     }
@@ -282,39 +262,6 @@ final class FileIoInteropEmitter {
               : expr;
       default -> expr;
     };
-  }
-
-  private String resolveVarArgPackComponentType(
-      ResolvedInvoke resolved, int fixed, int varArgCount) {
-    if (varArgCount == 1) {
-      ResolvedInvoke.ResolvedInvokeArg single = resolved.args().get(fixed);
-      if (single.marshalKind() == ResolvedInvoke.MarshalKind.BYTES_FROM_GROUP
-          || single.marshalKind() == ResolvedInvoke.MarshalKind.BYTES_FROM_ALPHA) {
-        return "byte[]";
-      }
-      if (single.marshalKind() == ResolvedInvoke.MarshalKind.OBJECT_REF
-          && single.astArg().operand() instanceof IdentifierRef idRef) {
-        ResolvedDataItem item = em.resolve(idRef);
-        if (item.objectClassTypeName() != null && item.objectClassTypeName().endsWith("[]")) {
-          return item.objectClassTypeName();
-        }
-      }
-    }
-    return resolved.varArgComponentJavaTypeName();
-  }
-
-  private boolean isArrayTypedInvokeArg(ResolvedInvoke.ResolvedInvokeArg rArg) {
-    if (rArg.marshalKind() == ResolvedInvoke.MarshalKind.BYTES_FROM_GROUP
-        || rArg.marshalKind() == ResolvedInvoke.MarshalKind.BYTES_FROM_ALPHA
-        || rArg.targetJavaTypeName().endsWith("[]")) {
-      return true;
-    }
-    if (rArg.marshalKind() == ResolvedInvoke.MarshalKind.OBJECT_REF
-        && rArg.astArg().operand() instanceof IdentifierRef idRef) {
-      ResolvedDataItem item = em.resolve(idRef);
-      return item.objectClassTypeName() != null && item.objectClassTypeName().endsWith("[]");
-    }
-    return false;
   }
 
   private static boolean isBoxedWrapperType(String javaTypeName) {
