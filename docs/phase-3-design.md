@@ -88,6 +88,7 @@ OUTFILE = "//DD:OUTFILE"
 - **Discovery:** If neither `--config <path>` nor `--no-config` is passed, `cblang` checks **only the current working directory** for `./cblang.toml` (no surprise upward directory traversal). Passing `--config <path>` fails cleanly if the file does not exist or cannot be parsed.
 - **Zero-Arg Project Commands:** `cblang build` or `cblang run` with no `.cbl` positional arguments reads `project.sources` (for `build`) or `project.entrypoint` (for `run`) from `cblang.toml`. Explicit `.cbl` CLI arguments always work identically to Phases 1–2.
 - **Precedence:** `CLI flags` > `active --profile <name>` (`[profile.<name>.*]`) > `base cblang.toml` > `built-in defaults`.
+- **Names and paths:** Profile names in TOML, `--profile`, and packaged defaults exclude ISO control characters (U+0000–001F and U+007F–009F). Filesystem paths in TOML preserve surrounding spaces during rebasing and `[runtime.files]` lookup. A leading space before `/` is part of a relative path. DD and URI targets are not rebased.
 
 ### "Build Once, Run Anywhere" Runtime Resolution
 Generated `.java` files do **not** hardcode `[runtime]` `file-backend` or `[runtime.files]` paths from `cblang.toml`. Instead, `cblang-runtime` resolves runtime settings dynamically on startup so the same compiled `.jar` can run locally in development and move to z/OS JCL (`STDENV`) without recompilation:
@@ -147,6 +148,7 @@ Multi-Unit JavaSourceCompiler & Runner   (javac + cblang-runtime.jar + -cp, opti
   - 1-based COBOL reference modification `item(start[:length])` for both reads and writes with runtime bounds validation.
 - **`CORRESPONDING` & Table Search:**
   - Compile-time matching of identically named subordinate elementary items for `MOVE CORRESPONDING`, `ADD CORRESPONDING`, and `SUBTRACT CORRESPONDING`.
+  - In a multi-receiver `MOVE CORRESPONDING`, the source subscript is evaluated once. Each receiver's subscript is evaluated once immediately before its transfers, so it sees earlier receivers' updates.
   - `OCCURS ... ASCENDING|DESCENDING KEY IS <key>...` metadata plus linear `SEARCH` (with `AT END` and `WHEN` branches) and binary `SEARCH ALL`.
 - **Simple ODO vs. Phase 4 Complex ODO Boundary:**
   - Groups containing a trailing `OCCURS ... DEPENDING ON` (`ODO`) table retain static maximum capacity (`byteLength()`) in their backing buffer while computing dynamic effective byte lengths (`fixedPrefix + clampedOdoCount * stride`, applied recursively across nested Simple ODOs) for sending reads, `FUNCTION LENGTH`, `WRITE` (when `RECORD IS VARYING` is absent), `INVOKE BY VALUE byte[]`, and receiving writes or `INVOKE BY REFERENCE byte[]` when the ODO object is external to the receiving group. When receiving into a group containing its own ODO object, code generation uses the group's maximum (`maxTimes`) capacity (`byteLength()`, matching standard IBM Enterprise COBOL behavior).
@@ -183,6 +185,9 @@ Phase 3 uses standard IBM/ISO OO COBOL surface syntax so programs remain familia
   - Constructors: `INVOKE <ClassAlias> "NEW" [USING ...] RETURNING <objRef> ...`
   - Instance methods: `INVOKE <objRef> "<methodName>" [USING ...] [RETURNING <target>] ...`
 - **Compile-Time Classpath Validation:** `SemanticAnalyzer` resolves classes, constructors, and methods against the JDK 21 runtime + configured classpath (`-cp` / `cblang.toml`), enforcing static/instance arity and parameter/return compatibility with clear CBLang diagnostics (rather than deferring failures to `javac`).
+  - Method type arguments may be inferred from common supertypes, including for equal argument classes. Raw inputs that cannot establish a required type argument (for example, raw `ArrayList` for `T extends List<? extends Number>`) are rejected. A concrete `ArrayList<Integer>` subclass supplies that information.
+  - Public inherited implementations participate in bridge filtering. Overload checks use the emitted Java call shape: ordinary varargs are passed directly; a single `NULL` or array passed as one vararg element is explicitly packed.
+  - Generated fully qualified class names must be unique ignoring case across a build. Collisions are reported before creating output files for portability to case-insensitive filesystems.
 - **COBOL ↔ Java Type Marshaling:**
   - `PIC X` / `PIC A` ↔ `String` (and `byte[]` when target parameter expects `byte[]`)
   - Integer `PIC 9`/`COMP`/`COMP-5` ↔ `byte` / `short` / `int` / `long` (and `boolean` ↔ numeric `0`/`1` so predicates like `Files.exists()` or `String.contains()` work seamlessly)

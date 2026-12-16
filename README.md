@@ -96,6 +96,9 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
 - `OCCURS DEPENDING ON` may end a group, including a nested nonrepeating group. Variable-length rows inside another `OCCURS` are diagnosed as complex ODO and deferred to Phase 4.
 - Unsigned eight-byte binary reads and `COMP-5` conversions support values through `Long.MAX_VALUE`. Larger magnitudes raise an arithmetic error rather than discarding the high bit.
 - The local `RELATIVE` backend reports `39` for incompatible file layouts at `OPEN` and `30` for corrupt slots detected after opening.
+- Quoted filesystem paths in `cblang.toml` preserve leading and trailing spaces. Profile names cannot contain control characters (C0, DEL, C1).
+- Generated Java class names must be unique even on case-insensitive filesystems. Batch builds report both conflicting names before writing output.
+- `INVOKE` checks method bounds at compile time. Use a concrete typed subclass when a raw Java collection cannot establish the required type argument.
 
 ### Running Tests
 
