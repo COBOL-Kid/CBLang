@@ -1405,4 +1405,145 @@ class Milestone34Test {
         shadowDiag.errors().stream().anyMatch(d -> d.message().contains("Varargs element type")),
         () -> "Expected varArgComp shadowing diagnostic, got: " + shadowDiag.all());
   }
+
+  @Test
+  void invokeMultiBoundVarArgsSingleNullAndSimpleOdoByteArrays(@TempDir Path tempDir)
+      throws Exception {
+    Path extraCp = Files.createTempDirectory(tempDir, "cp-varargs-odo-");
+    Path pkgDir = extraCp.resolve("acme");
+    Files.createDirectories(pkgDir);
+    Path javaSrc = pkgDir.resolve("VarArgsOdoHelper.java");
+    Files.writeString(
+        javaSrc,
+        """
+        package acme;
+
+        public final class VarArgsOdoHelper {
+          private VarArgsOdoHelper() {}
+
+          @SafeVarargs
+          public static <T extends CharSequence & Comparable<T>> String firstBound(T... items) {
+            return items.length == 0 ? "NONE" : items[0].toString() + ":" + items.length;
+          }
+
+          public static String joinTags(String prefix, String... tags) {
+            return prefix + ":" + tags.length + ":" + String.join(",", tags);
+          }
+
+          public static String countObjs(Object... objs) {
+            return objs == null ? "NULL_ARR" : objs.length + ":" + (objs.length > 0 && objs[0] == null);
+          }
+
+          public static String[] makePair() {
+            return new String[] {"X", "Y"};
+          }
+
+          public static String takeGenericArr(String... items) {
+            return items == null ? "NULL" : String.join("|", items);
+          }
+
+          public static int byteLen(byte[] data) {
+            return data.length;
+          }
+
+          public static void bumpFirstByte(byte[] data) {
+            if (data.length > 0) {
+              data[0] = (byte) 'Z';
+            }
+          }
+
+          @SafeVarargs
+          public static <T extends Cloneable & java.io.Serializable> int countMultiArray(T... xs) {
+            return xs.length;
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertNotNull(compiler);
+    try (StandardJavaFileManager fm =
+        compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
+      assertTrue(
+          Boolean.TRUE.equals(
+              compiler
+                  .getTask(
+                      null,
+                      fm,
+                      null,
+                      List.of("-d", extraCp.toString()),
+                      null,
+                      fm.getJavaFileObjectsFromPaths(List.of(javaSrc)))
+                  .call()));
+    }
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VARARGS-ODO.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS HELPER IS "acme.VarArgsOdoHelper"
+            CLASS STR-ARR IS "[Ljava.lang.String;".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RES PIC X(32) VALUE SPACES.
+        01 WS-N PIC 9(4) VALUE 0.
+        01 WS-ARR OBJECT REFERENCE STR-ARR.
+        01 WS-ARR-N PIC 9(4) VALUE 0.
+        01 WS-ODO-N PIC 9 VALUE 2.
+        01 WS-ODO-GRP.
+           05 WS-HDR PIC X(2) VALUE "AB".
+           05 WS-EL PIC X(3) OCCURS 1 TO 4 TIMES DEPENDING ON WS-ODO-N.
+        PROCEDURE DIVISION.
+            INVOKE HELPER "firstBound" USING "ALPHA" "BETA" RETURNING WS-RES.
+            DISPLAY "FB:" FUNCTION TRIM(WS-RES).
+            INVOKE HELPER "joinTags" USING "K" RETURNING WS-RES.
+            DISPLAY "JT0:" FUNCTION TRIM(WS-RES).
+            INVOKE HELPER "countObjs" USING NULL RETURNING WS-RES.
+            DISPLAY "CN:" FUNCTION TRIM(WS-RES).
+            MOVE "AB111222333444" TO WS-ODO-GRP.
+            MOVE 2 TO WS-ODO-N.
+            INVOKE HELPER "byteLen" USING BY VALUE WS-ODO-GRP RETURNING WS-N.
+            DISPLAY "BL:" WS-N.
+            INVOKE HELPER "bumpFirstByte" USING BY REFERENCE WS-ODO-GRP.
+            DISPLAY "CB:" WS-ODO-GRP.
+            INVOKE HELPER "makePair" RETURNING WS-ARR.
+            INVOKE HELPER "countMultiArray" USING WS-ARR RETURNING WS-ARR-N.
+            DISPLAY "MA:" WS-ARR-N.
+            STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, List.of(extraCp), diag);
+    assertNotNull(analyzed, () -> "Errors: " + diag.all());
+    assertFalse(diag.hasErrors(), () -> "Errors: " + diag.all());
+
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    // Multi-bound <T extends CharSequence & Comparable<T>> emits plain varargs (not new
+    // CharSequence[])
+    assertTrue(
+        gen.sourceCode().contains("acme.VarArgsOdoHelper.firstBound(\"ALPHA\", \"BETA\")"),
+        gen.sourceCode());
+    // Single NULL trailing vararg packs into Object[] {(Object) null}
+    assertTrue(
+        gen.sourceCode()
+            .contains(
+                "acme.VarArgsOdoHelper.countObjs(new java.lang.Object[] {((java.lang.Object)"
+                    + " null)})"),
+        gen.sourceCode());
+    compileStrictXlint(gen, tempDir, List.of(extraCp));
+
+    Path outDir = Files.createTempDirectory(tempDir, "out-");
+    CompileResult compiled = JavaSourceCompiler.compile(List.of(gen), outDir, List.of(extraCp));
+    assertTrue(compiled.success(), () -> "Compile failed: " + compiled.diagnostics());
+    RunResult run =
+        ProgramRunner.runCapturing(
+            outDir,
+            gen.className(),
+            new ProgramRunner.RunOptions(List.of(extraCp), java.util.Map.of(), List.of()));
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals(
+        "FB:ALPHA:2\nJT0:K:0:\nCN:1:true\nBL:0008\nCB:ZB111222\nMA:0001\n",
+        run.stdout().replace("\r\n", "\n"));
+  }
 }

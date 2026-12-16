@@ -39,6 +39,8 @@ import java.util.Map;
 import java.util.Set;
 
 final class DataDivisionValidator {
+  private record KeySlice(int byteOffset, int byteLength) {}
+
   private final SemanticAnalyzer sem;
 
   DataDivisionValidator(SemanticAnalyzer sem) {
@@ -1041,6 +1043,7 @@ final class DataDivisionValidator {
       // RECORD KEY validation.
       ResolvedFile.ResolvedFileKey primaryKey = null;
       Set<ResolvedDataItem> seenKeyItems = Collections.newSetFromMap(new IdentityHashMap<>());
+      Set<KeySlice> seenKeySlices = new HashSet<>();
       Set<String> seenKeyNames = new HashSet<>();
       if (select.recordKey() != null) {
         IdentifierRef recKeyRef = select.recordKey();
@@ -1059,6 +1062,7 @@ final class DataDivisionValidator {
                   select.fileName());
           if (primaryKey != null) {
             seenKeyItems.add(primaryKey.item());
+            seenKeySlices.add(new KeySlice(primaryKey.byteOffset(), primaryKey.byteLength()));
             seenKeyNames.add(primaryKey.canonicalName());
           }
         }
@@ -1092,6 +1096,19 @@ final class DataDivisionValidator {
             sem.diagnostics.error(
                 altSpec.span(),
                 "Duplicate key '"
+                    + resolvedAlt.item().cobolName()
+                    + "' in SELECT for file '"
+                    + select.fileName()
+                    + "'");
+          } else if (!seenKeySlices.add(
+              new KeySlice(resolvedAlt.byteOffset(), resolvedAlt.byteLength()))) {
+            sem.diagnostics.error(
+                altSpec.span(),
+                "Duplicate key slice (offset="
+                    + resolvedAlt.byteOffset()
+                    + ", length="
+                    + resolvedAlt.byteLength()
+                    + ") for ALTERNATE RECORD KEY '"
                     + resolvedAlt.item().cobolName()
                     + "' in SELECT for file '"
                     + select.fileName()
@@ -1133,6 +1150,7 @@ final class DataDivisionValidator {
           int maxLen = varying.maxLength() != null ? varying.maxLength() : recordLen;
           int minLen =
               varying.minLength() != null ? varying.minLength() : Math.min(min01Len, maxLen);
+          boolean boundsValid = false;
           if (minLen < 0 || maxLen <= 0 || minLen > maxLen || maxLen > recordLen) {
             sem.diagnostics.error(
                 varying.span(),
@@ -1147,6 +1165,7 @@ final class DataDivisionValidator {
           } else {
             minRecordLength = minLen;
             maxRecordLength = maxLen;
+            boundsValid = true;
           }
           if (varying.dependingOn() != null) {
             IdentifierRef depRef = varying.dependingOn();
@@ -1188,6 +1207,25 @@ final class DataDivisionValidator {
                     "RECORD VARYING DEPENDING ON item '"
                         + depRef.name()
                         + "' must be a data item, not a condition or index name");
+              }
+            }
+          } else if (boundsValid) {
+            for (ResolvedDataItem rec : fdLayout.records()) {
+              int recLen = rec.byteLength();
+              if (recLen < minLen || recLen > maxLen) {
+                sem.diagnostics.error(
+                    rec.ast().span(),
+                    "Level 01 record '"
+                        + rec.cobolName()
+                        + "' length ("
+                        + recLen
+                        + ") falls outside RECORD IS VARYING bounds ["
+                        + minLen
+                        + ", "
+                        + maxLen
+                        + "] for FD '"
+                        + select.fileName()
+                        + "'");
               }
             }
           }
@@ -1265,6 +1303,15 @@ final class DataDivisionValidator {
           keyRef.span(), clauseName + " item '" + item.cobolName() + "' cannot be an OCCURS item");
       return null;
     }
+    if (item.isGroup() && containsOdoDescendant(item)) {
+      sem.diagnostics.error(
+          keyRef.span(),
+          clauseName
+              + " group item '"
+              + item.cobolName()
+              + "' cannot contain an OCCURS DEPENDING ON item");
+      return null;
+    }
     if (item.isObjectRef() || item.isUsageIndex()) {
       sem.diagnostics.error(
           keyRef.span(),
@@ -1272,6 +1319,34 @@ final class DataDivisionValidator {
               + " item '"
               + item.cobolName()
               + "' cannot be USAGE OBJECT REFERENCE or USAGE INDEX");
+      return null;
+    }
+    if (item.isNumeric()) {
+      if (item.effectiveUsage() != Usage.DISPLAY
+          || item.signed()
+          || item.scalingPositions() != 0
+          || item.fractionalDigits() != 0) {
+        sem.diagnostics.error(
+            keyRef.span(),
+            clauseName
+                + " item '"
+                + item.cobolName()
+                + "' uses unsupported key format ("
+                + SemanticAnalyzer.formatUsage(item.effectiveUsage())
+                + (item.signed() ? " signed" : "")
+                + (item.scalingPositions() != 0 || item.fractionalDigits() != 0 ? " scaled" : "")
+                + "); non-DISPLAY, signed, and scaled/binary INDEXED keys are deferred to"
+                + " Phase 4");
+        return null;
+      }
+    } else if (!item.isGroup() && !item.isAlphanumeric() && !item.isAlphabetic()) {
+      sem.diagnostics.error(
+          keyRef.span(),
+          clauseName
+              + " item '"
+              + item.cobolName()
+              + "' must be GROUP, ALPHANUMERIC, ALPHABETIC, or unsigned unscaled USAGE DISPLAY"
+              + " numeric (extended INDEXED key categories are deferred to Phase 4)");
       return null;
     }
     if (item.byteLength() <= 0 || item.byteOffset() + item.byteLength() > fdBuffer.byteLength()) {
@@ -1298,6 +1373,16 @@ final class DataDivisionValidator {
         item.byteOffset(),
         item.byteLength(),
         withDuplicates);
+  }
+
+  private static boolean containsOdoDescendant(ResolvedDataItem item) {
+    for (ResolvedDataItem child : item.children()) {
+      if ((child.ast().occurs() != null && child.ast().occurs().isVariable())
+          || containsOdoDescendant(child)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean isInsideRedefines(ResolvedDataItem item) {

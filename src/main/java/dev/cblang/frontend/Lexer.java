@@ -172,6 +172,7 @@ public final class Lexer {
   private int lastTokenEnd = 0;
   private PicState picState = PicState.NONE;
   private boolean pendingComma = false;
+  private boolean pendingNewline = true;
   private IdDivState idDivState = IdDivState.NONE;
 
   private Lexer(PreprocessedSource source, DiagnosticBag diagnostics) {
@@ -211,7 +212,16 @@ public final class Lexer {
         scanOperatorOrError();
       }
     }
-    tokens.add(new Token(TokenType.EOF, "", SourceSpan.point(source.eofPosition())));
+    boolean eofPrecededByNewline = tokens.isEmpty() || pendingNewline;
+    tokens.add(
+        new Token(
+            TokenType.EOF,
+            "",
+            SourceSpan.point(source.eofPosition()),
+            false,
+            false,
+            true,
+            eofPrecededByNewline));
     return List.copyOf(tokens);
   }
 
@@ -376,14 +386,17 @@ public final class Lexer {
   }
 
   private void scanString() {
+    boolean tokenPrecededByNewline = pendingNewline;
     int firstStart = pos;
     StringBuilder value = new StringBuilder();
     if (!scanQuotedSegment(value)) {
       return;
     }
     int lastEnd = pos;
+    boolean trailingNewlineAfterError = false;
     while (true) {
       int savedPos = pos;
+      pendingNewline = false;
       skipWhitespace();
       if (!eof() && peek() == '&' && source.isFreeFormatAt(pos)) {
         int ampPos = pos++;
@@ -397,6 +410,7 @@ public final class Lexer {
           diagnostics.error(
               source.positionAt(ampPos),
               "String concatenation operator '&' must be followed by a string literal");
+          trailingNewlineAfterError = pendingNewline;
           break;
         }
       } else {
@@ -407,7 +421,9 @@ public final class Lexer {
     if (idDivState == IdDivState.SAW_PROGRAM_ID) {
       idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
     }
+    pendingNewline = tokenPrecededByNewline;
     emit(TokenType.STRING, value.toString(), firstStart, lastEnd);
+    pendingNewline = trailingNewlineAfterError;
   }
 
   private boolean scanQuotedSegment(StringBuilder value) {
@@ -547,6 +563,7 @@ public final class Lexer {
     // Derive whitespace provenance directly from source offsets so skipped comments, separators,
     // and string-concatenation lookahead cannot desynchronize token spacing metadata.
     boolean precededByWhitespace = tokens.isEmpty() || start > lastTokenEnd;
+    boolean precededByNewline = tokens.isEmpty() || pendingNewline;
     tokens.add(
         new Token(
             type,
@@ -554,9 +571,11 @@ public final class Lexer {
             source.span(start, end),
             source.isFreeFormatAt(start),
             pendingComma,
-            precededByWhitespace));
+            precededByWhitespace,
+            precededByNewline));
     lastTokenEnd = end;
     pendingComma = false;
+    pendingNewline = false;
   }
 
   private void emitSingle(TokenType type, String lexeme) {
@@ -567,13 +586,21 @@ public final class Lexer {
 
   private void skipWhitespace() {
     while (!eof() && isWhitespace(peek())) {
+      char ch = peek();
+      if (ch == '\n' || ch == '\r') {
+        pendingNewline = true;
+      }
       pos++;
     }
   }
 
   private void skipWhitespaceAndValidSeparators() {
     while (!eof()) {
-      if (isWhitespace(peek()) || isValidSeparatorAt(pos)) {
+      char ch = peek();
+      if (isWhitespace(ch) || isValidSeparatorAt(pos)) {
+        if (ch == '\n' || ch == '\r') {
+          pendingNewline = true;
+        }
         pos++;
       } else {
         break;
@@ -683,9 +710,11 @@ public final class Lexer {
 
   private void consumeLineTerminator() {
     if (!eof() && peek() == '\r') {
+      pendingNewline = true;
       pos++;
     }
     if (!eof() && peek() == '\n') {
+      pendingNewline = true;
       pos++;
     }
   }
@@ -739,6 +768,7 @@ public final class Lexer {
       char ch = peek();
       if (ch == '\n' || ch == '\r') {
         atLineStart = true;
+        pendingNewline = true;
         pos++;
         continue;
       }

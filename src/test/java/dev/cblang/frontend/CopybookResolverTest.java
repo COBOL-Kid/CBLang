@@ -315,4 +315,38 @@ class CopybookResolverTest {
     assertInstanceOf(
         CopybookResolver.NotFound.class, resolver.resolve("MISSING_REL", null, Path.of(".")));
   }
+
+  @Test
+  void skipsMalformedAndNonDefaultFilesystemClasspathJarsGracefully() throws Exception {
+    Path badBytesJar = tempDir.resolve("bad-name.jar");
+    writeJar(badBytesJar, Map.of("META-INF/cblang/copybooks/BADX.cpy", "BAD"));
+    byte[] raw = Files.readAllBytes(badBytesJar);
+    for (int i = 0; i <= raw.length - 4; i++) {
+      if (raw[i] == 'B' && raw[i + 1] == 'A' && raw[i + 2] == 'D' && raw[i + 3] == 'X') {
+        raw[i + 3] = (byte) 0xFF; // Invalid UTF-8 triggers IllegalArgumentException in JarFile
+      }
+    }
+    Files.write(badBytesJar, raw);
+
+    Path goodJar = tempDir.resolve("good.jar");
+    writeJar(goodJar, Map.of("META-INF/cblang/copybooks/GOOD.cpy", "GOOD-CONTENT"));
+
+    Path zipContainer = tempDir.resolve("foreign.zip");
+    java.net.URI zipUri = java.net.URI.create("jar:" + zipContainer.toUri());
+    try (java.nio.file.FileSystem zipFs =
+        java.nio.file.FileSystems.newFileSystem(zipUri, Map.of("create", "true"))) {
+      Path nonDefaultFsJar = zipFs.getPath("/nested.jar");
+      Files.write(nonDefaultFsJar, Files.readAllBytes(goodJar));
+
+      CopybookResolver resolver =
+          new CopybookResolver(
+              List.of(),
+              Map.of(),
+              List.of(),
+              k -> null,
+              List.of(nonDefaultFsJar, badBytesJar, goodJar));
+      assertFoundContent("GOOD-CONTENT", resolver.resolve("GOOD", null, null));
+      assertInstanceOf(CopybookResolver.NotFound.class, resolver.resolve("MISSING", null, null));
+    }
+  }
 }

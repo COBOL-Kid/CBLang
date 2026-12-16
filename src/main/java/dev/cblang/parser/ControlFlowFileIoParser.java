@@ -210,11 +210,17 @@ final class ControlFlowFileIoParser {
     List<Statement> notAtEnd = List.of();
     List<Statement> invalidKey = List.of();
     List<Statement> notInvalidKey = List.of();
-    if (p.isInvalidKeyStart()) {
+    boolean deferOuterNotInvalidKey =
+        (nextRecord || previousRecord)
+            && p.isNotInvalidKeyStart()
+            && p.openInvalidKeyAwaitingNot > 0;
+    boolean deferOuterNotAtEnd =
+        keyRef != null && p.isNotAtEndStart() && p.openAtEndAwaitingNot > 0;
+    if (p.isInvalidKeyStart() && !deferOuterNotInvalidKey) {
       InvalidKeyResult ik = parseInvalidKeyClauses("READ", TokenType.END_READ, startTok);
       invalidKey = ik.invalidKey();
       notInvalidKey = ik.notInvalidKey();
-    } else if (keyRef == null && p.isAtEndStart()) {
+    } else if (p.isAtEndStart() && !deferOuterNotAtEnd) {
       AtEndResult atEndResult = parseAtEndClauses(startTok);
       atEnd = atEndResult.atEnd();
       notAtEnd = atEndResult.notAtEnd();
@@ -562,7 +568,13 @@ final class ControlFlowFileIoParser {
       }
     }
 
-    InvalidKeyResult ik = parseInvalidKeyClauses("WRITE", TokenType.END_WRITE, startTok);
+    InvalidKeyResult ik;
+    if (advancing != null && p.isNotInvalidKeyStart() && p.openInvalidKeyAwaitingNot > 0) {
+      p.matchAreaBClause(TokenType.END_WRITE);
+      ik = InvalidKeyResult.EMPTY;
+    } else {
+      ik = parseInvalidKeyClauses("WRITE", TokenType.END_WRITE, startTok);
+    }
     return new WriteStmt(
         recordName,
         fromSource,
@@ -749,6 +761,24 @@ final class ControlFlowFileIoParser {
         nameTok.lexeme(), sectionQualifier, Parser.span(nameTok, p.lastConsumed()));
   }
 
+  private int skipBalancedParensOffset(int offset) {
+    int depth = 0;
+    while (true) {
+      TokenType t = p.peekAt(offset).type();
+      if (t == TokenType.LPAREN) {
+        depth++;
+      } else if (t == TokenType.RPAREN) {
+        depth--;
+        if (depth == 0) {
+          return offset + 1;
+        }
+      } else if (t == TokenType.EOF || t == TokenType.PERIOD) {
+        return -1;
+      }
+      offset++;
+    }
+  }
+
   private boolean isInlineTimesAfterCurrentOperand() {
     int offset = 0;
     Token first = p.peekAt(offset);
@@ -767,6 +797,19 @@ final class ControlFlowFileIoParser {
     if (first.type() == TokenType.NUMBER) {
       return p.peekAt(offset + 1).type() == TokenType.TIMES;
     }
+    if (p.isIdentAt(0, "FUNCTION") && p.atOffset(1, TokenType.IDENT)) {
+      String fnName = p.peekAt(1).lexeme().toUpperCase(Locale.ROOT);
+      if (Parser.KNOWN_INTRINSIC_FUNCTIONS.contains(fnName) || p.atOffset(2, TokenType.LPAREN)) {
+        offset = 2;
+        for (int parens = 0; parens < 2 && p.peekAt(offset).type() == TokenType.LPAREN; parens++) {
+          offset = skipBalancedParensOffset(offset);
+          if (offset < 0) {
+            return false;
+          }
+        }
+        return p.peekAt(offset).type() == TokenType.TIMES;
+      }
+    }
     if (first.type() == TokenType.IDENT) {
       offset++;
       while (true) {
@@ -774,21 +817,9 @@ final class ControlFlowFileIoParser {
             && p.peekAt(offset + 1).type() == TokenType.IDENT) {
           offset += 2;
         } else if (p.peekAt(offset).type() == TokenType.LPAREN) {
-          int depth = 0;
-          while (true) {
-            TokenType t = p.peekAt(offset).type();
-            if (t == TokenType.LPAREN) {
-              depth++;
-            } else if (t == TokenType.RPAREN) {
-              depth--;
-              if (depth == 0) {
-                offset++;
-                break;
-              }
-            } else if (t == TokenType.EOF || t == TokenType.PERIOD) {
-              return false;
-            }
-            offset++;
+          offset = skipBalancedParensOffset(offset);
+          if (offset < 0) {
+            return false;
           }
         } else {
           break;
@@ -1612,9 +1643,7 @@ final class ControlFlowFileIoParser {
           MINUS ->
           true;
       case IDENT ->
-          !p.isIdentAt(1, "RETURNING")
-              && !(p.isIdentAt(1, "ON") && p.isIdentAt(2, "EXCEPTION"))
-              && !p.isStatementStartAt(1);
+          !p.isIdentAt(1, "RETURNING") && !p.isExceptionStartAt(1) && !p.isStatementStartAt(1);
       default -> false;
     };
   }

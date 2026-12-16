@@ -9,18 +9,29 @@ public record Token(
     SourceSpan span,
     boolean freeFormat,
     boolean precededByComma,
-    boolean precededByWhitespace) {
+    boolean precededByWhitespace,
+    boolean precededByNewline) {
   public Token(TokenType type, String lexeme, SourceSpan span) {
-    this(type, lexeme, span, false, false, true);
+    this(type, lexeme, span, false, false, true, false);
   }
 
   public Token(TokenType type, String lexeme, SourceSpan span, boolean freeFormat) {
-    this(type, lexeme, span, freeFormat, false, true);
+    this(type, lexeme, span, freeFormat, false, true, false);
   }
 
   public Token(
       TokenType type, String lexeme, SourceSpan span, boolean freeFormat, boolean precededByComma) {
-    this(type, lexeme, span, freeFormat, precededByComma, true);
+    this(type, lexeme, span, freeFormat, precededByComma, true, false);
+  }
+
+  public Token(
+      TokenType type,
+      String lexeme,
+      SourceSpan span,
+      boolean freeFormat,
+      boolean precededByComma,
+      boolean precededByWhitespace) {
+    this(type, lexeme, span, freeFormat, precededByComma, precededByWhitespace, false);
   }
 
   public Token {

@@ -554,5 +554,46 @@ class CblangConfigTest {
     nullKeyMap.put(null, "v");
     assertThrows(
         NullPointerException.class, () -> new CblangConfig.RuntimeConfig("local", nullKeyMap));
+
+    // resolveFsPath trims whitespace-padded relative paths before resolving.
+    CblangConfig paddedPathCfg =
+        CblangConfig.parse(
+            """
+            [copybooks]
+            paths = ["  copy/sub  "]
+
+            [runtime.files]
+            PADDED = "  data/padded.dat  "
+            """);
+    CblangConfig rebasedPadded = paddedPathCfg.resolveRelativePaths(Path.of("sub"));
+    assertEquals(List.of("sub/copy/sub"), rebasedPadded.copybooks().paths());
+    assertEquals("sub/data/padded.dat", rebasedPadded.runtime().files().get("PADDED"));
+
+    // Profile names containing NUL or ASCII control chars < 0x20 are rejected.
+    for (String ctrlToml :
+        List.of(
+            "[profile.\"qa\\u0000bad\".runtime]\nfile-backend = \"local\"\n",
+            "[profile.\"qa\\u0007bad\".runtime]\nfile-backend = \"local\"\n",
+            "[profile.\"qa\\u001Fbad\".runtime]\nfile-backend = \"local\"\n")) {
+      TomlParseException ctrlEx =
+          assertThrows(TomlParseException.class, () -> CblangConfig.parse(ctrlToml));
+      assertEquals(1, ctrlEx.line());
+    }
+    for (String badName : List.of("qa\0bad", "qa\u0007bad", "qa\u001Fbad")) {
+      Map<String, CblangConfig.ProfileConfig> ctrlProfiles = new LinkedHashMap<>();
+      ctrlProfiles.put(
+          badName,
+          new CblangConfig.ProfileConfig(null, null, null, null, null, Map.of(), null, null, null));
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              new CblangConfig(
+                  CblangConfig.ProjectConfig.EMPTY,
+                  CblangConfig.CompilerConfig.EMPTY,
+                  CblangConfig.CopybooksConfig.EMPTY,
+                  CblangConfig.LibrariesConfig.EMPTY,
+                  CblangConfig.RuntimeConfig.EMPTY,
+                  ctrlProfiles));
+    }
   }
 }

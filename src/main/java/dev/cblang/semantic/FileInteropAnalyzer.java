@@ -194,6 +194,7 @@ final class FileInteropAnalyzer {
           case ClasspathResolver.ResolveResult.Found found -> {
             java.lang.reflect.Executable exec = found.executable();
             boolean usedVarArgs = found.usedVarArgs();
+            boolean directVarArgs = found.directVarArgs();
             int fixedParamCount = found.fixedParamCount();
             Class<?>[] paramTypes = found.resolvedParamTypes();
             Class<?> resolvedReturnType = found.resolvedReturnType();
@@ -330,7 +331,8 @@ final class FileInteropAnalyzer {
                     throwsChecked,
                     throwsThrowable,
                     usesRawTypes,
-                    varArgComponentJavaTypeName));
+                    varArgComponentJavaTypeName,
+                    directVarArgs));
           }
         }
       } catch (LinkageError | TypeNotPresentException e) {

@@ -100,12 +100,12 @@ final class LocalIndexedHandle implements CblFileHandle {
     this.mode = mode;
     this.path = path;
     this.primarySpec = spec.primaryKey();
-    this.primaryNameUpper = primarySpec.name().toUpperCase(Locale.ROOT);
+    this.primaryNameUpper = primarySpec.name().trim().toUpperCase(Locale.ROOT);
     List<CblFileSpec.KeySpec> orderedSpecs = new ArrayList<>();
     List<String> orderedNames = new ArrayList<>();
     int computedMaxKeyEnd = primarySpec.endOffset();
     for (CblFileSpec.KeySpec alt : spec.alternateKeys()) {
-      String key = alt.name().toUpperCase(Locale.ROOT);
+      String key = alt.name().trim().toUpperCase(Locale.ROOT);
       orderedSpecs.add(alt);
       orderedNames.add(key);
       altKeySpecs.put(key, alt);
@@ -699,13 +699,17 @@ final class LocalIndexedHandle implements CblFileHandle {
   }
 
   private boolean compact() {
-    Path abs = path.toAbsolutePath();
-    Path parent = abs.getParent();
-    Path tmpDir = parent != null ? parent : Path.of(".");
-    String prefix = abs.getFileName().toString() + ".";
     Path tmp = null;
     try {
-      tmp = Files.createTempFile(tmpDir, prefix, ".cbli.tmp");
+      Path target = Files.exists(path) ? path.toRealPath() : path.toAbsolutePath();
+      Path parent = target.getParent();
+      Path tmpDir = parent != null ? parent : Path.of(".");
+      String prefix = target.getFileName().toString() + ".";
+      try {
+        tmp = Files.createTempFile(tmpDir, prefix, ".cbli.tmp");
+      } catch (IOException e) {
+        return !hasPendingV1Upgrade();
+      }
       try (DataOutputStream out =
           new DataOutputStream(
               new BufferedOutputStream(
@@ -731,16 +735,17 @@ final class LocalIndexedHandle implements CblFileHandle {
         Files.deleteIfExists(tmp);
         return false;
       }
-      if (Files.exists(abs)) {
+      if (Files.exists(target)) {
         try {
-          Files.setPosixFilePermissions(tmp, Files.getPosixFilePermissions(abs));
+          Files.setPosixFilePermissions(tmp, Files.getPosixFilePermissions(target));
         } catch (UnsupportedOperationException | IOException ignored) {
         }
       }
       try {
-        Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        Files.move(
+            tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
       } catch (AtomicMoveNotSupportedException ignored) {
-        Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING);
+        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
       }
       needsCompaction = false;
       return true;
@@ -807,15 +812,17 @@ final class LocalIndexedHandle implements CblFileHandle {
   @Override
   public String read(byte[] buf) {
     if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      lastReadRecordId = -1;
       return "47";
     }
     if (atEof) {
+      lastReadRecordId = -1;
       return "46";
     }
+    lastReadRecordId = -1;
     if (buf == null) {
       return "30";
     }
-    lastReadRecordId = -1;
 
     if (pendingCurrent) {
       pendingCurrent = false;
@@ -895,15 +902,17 @@ final class LocalIndexedHandle implements CblFileHandle {
   @Override
   public String readPrevious(byte[] buf) {
     if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      lastReadRecordId = -1;
       return "47";
     }
     if (atEof) {
+      lastReadRecordId = -1;
       return "46";
     }
+    lastReadRecordId = -1;
     if (buf == null) {
       return "30";
     }
-    lastReadRecordId = -1;
 
     if (pendingCurrent) {
       pendingCurrent = false;
@@ -972,15 +981,18 @@ final class LocalIndexedHandle implements CblFileHandle {
   @Override
   public String readByKey(byte[] buf, String keyName) {
     if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      lastReadRecordId = -1;
       return "47";
     }
     if (buf == null) {
+      lastReadRecordId = -1;
       return "30";
     }
 
     String normalized = normalizeKeyName(keyName);
     if (normalized == null) {
       if (buf.length < primarySpec.endOffset()) {
+        lastReadRecordId = -1;
         return "30";
       }
       pendingCurrent = false;
@@ -1012,6 +1024,7 @@ final class LocalIndexedHandle implements CblFileHandle {
       return "30";
     }
     if (buf.length < ks.endOffset()) {
+      lastReadRecordId = -1;
       return "30";
     }
     pendingCurrent = false;
@@ -1036,6 +1049,8 @@ final class LocalIndexedHandle implements CblFileHandle {
 
   @Override
   public String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv) {
+    lastReadRecordId = -1;
+    pendingCurrent = false;
     if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL) {
       if (mode != CblOpenMode.OUTPUT) {
         return "48";
@@ -1050,7 +1065,6 @@ final class LocalIndexedHandle implements CblFileHandle {
         || writeLen < maxKeyEnd) {
       return "44";
     }
-    lastReadRecordId = -1;
 
     int actualLen = spec.isVariableLength() ? writeLen : spec.recordLength();
     int copyLen = Math.min(Math.max(0, writeLen), actualLen);
@@ -1263,6 +1277,7 @@ final class LocalIndexedHandle implements CblFileHandle {
       targetId = lastReadRecordId;
     } else {
       if (buf == null || buf.length < primarySpec.endOffset()) {
+        lastReadRecordId = -1;
         return "30";
       }
       ByteKey pk = extractKey(buf, primarySpec);
@@ -1292,8 +1307,19 @@ final class LocalIndexedHandle implements CblFileHandle {
     return "00";
   }
 
+  private void invalidateScanCursor() {
+    lastReadRecordId = -1;
+    pendingCurrent = false;
+    positionedBeforeStart = false;
+    atEof = true;
+    currentKey = null;
+    currentRecordId = -1;
+    currentAltSeq = -1L;
+  }
+
   @Override
   public String startIndexed(byte[] buf, String keyName, CblStartOp op) {
+    invalidateScanCursor();
     if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
       return "47";
     }
@@ -1309,7 +1335,6 @@ final class LocalIndexedHandle implements CblFileHandle {
       if (buf.length < primarySpec.endOffset()) {
         return "30";
       }
-      lastReadRecordId = -1;
       ByteKey target = extractKey(buf, primarySpec);
       Map.Entry<ByteKey, Integer> found =
           switch (op) {
@@ -1323,10 +1348,6 @@ final class LocalIndexedHandle implements CblFileHandle {
             case LESS_EQUAL -> primaryIndex.floorEntry(target);
           };
       if (found == null) {
-        pendingCurrent = false;
-        positionedBeforeStart = false;
-        atEof = true;
-        currentKey = null;
         return "23";
       }
       activeKeyName = null;
@@ -1344,7 +1365,6 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (ks == null || idx == null || buf.length < ks.endOffset()) {
       return "30";
     }
-    lastReadRecordId = -1;
     ByteKey target = extractKey(buf, ks);
     Map.Entry<ByteKey, List<AltEntry>> found =
         switch (op) {
@@ -1358,10 +1378,6 @@ final class LocalIndexedHandle implements CblFileHandle {
           case LESS_EQUAL -> idx.floorEntry(target);
         };
     if (found == null || found.getValue().isEmpty()) {
-      pendingCurrent = false;
-      positionedBeforeStart = false;
-      atEof = true;
-      currentKey = null;
       return "23";
     }
     activeKeyName = normalized;

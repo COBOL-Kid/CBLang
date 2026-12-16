@@ -3616,4 +3616,308 @@ class SemanticAnalyzerTest {
     assertEquals(10, rulesBag.errors().size(), () -> "Errors: " + rulesBag.errors());
     assertNotNull(rulesProg);
   }
+
+  @Test
+  void enforcesLevel77RedefinesSimpleVsComplexOdoIndexedKeysVaryingBoundsAndShadowing(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
+    // 1. Reject REDEFINES on level 77 items (both redefining item and target).
+    String lvl77RedefSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. L77-REDEF.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        77 WS-A PIC X(4).
+        77 WS-B REDEFINES WS-A PIC X(4).
+        01 WS-C REDEFINES WS-A PIC X(4).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag l77Bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("l77.cbl", lvl77RedefSrc, SourceFormat.FREE, l77Bag),
+                l77Bag),
+            l77Bag),
+        l77Bag);
+    assertTrue(
+        hasErrorContaining(l77Bag, "REDEFINES clause is not allowed on level 77 data item 'WS-B'"),
+        () -> "Errors: " + l77Bag.errors());
+    assertTrue(
+        hasErrorContaining(l77Bag, "Cannot REDEFINES level 77 data item 'WS-A'"),
+        () -> "Errors: " + l77Bag.errors());
+
+    // 2. Simple ODO (trailing & nested trailing ODO) succeeds cleanly.
+    String simpleOdoSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SIMPLE-ODO.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 CNT1 PIC 9(2) VALUE 2.
+        01 CNT2 PIC 9(2) VALUE 3.
+        01 OUTER-REC.
+           05 HDR PIC X(4).
+           05 INNER-GRP.
+              10 SUB-HDR PIC X(2).
+              10 SUB-ARR PIC X(3) OCCURS 1 TO 4 DEPENDING ON CNT1.
+        01 TOP-ODO.
+           05 TOP-HDR PIC X(2).
+           05 TOP-ARR PIC X(2) OCCURS 1 TO 5 DEPENDING ON CNT2.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag simpleOdoBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "simple_odo.cbl", simpleOdoSrc, SourceFormat.FREE, simpleOdoBag),
+                simpleOdoBag),
+            simpleOdoBag),
+        simpleOdoBag);
+    assertFalse(simpleOdoBag.hasErrors(), () -> "Errors: " + simpleOdoBag.errors());
+
+    // 3. Complex ODO (sibling, REDEFINES, or DEPENDING ON object after ODO sibling) rejected.
+    String complexOdoSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMPLEX-ODO.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 CNT PIC 9(2) VALUE 2.
+        01 G1.
+           05 ARR1 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.
+           05 TAIL1 PIC X(2).
+        01 G2.
+           05 SUB2.
+              10 ARR2 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.
+           05 AFTER-SUB2 PIC X(2).
+        01 G3.
+           05 ARR3 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.
+           05 ALT3 REDEFINES ARR3 PIC X(6).
+        01 G4.
+           05 ARR4 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT-AFTER.
+           05 CNT-AFTER PIC 9(2) VALUE 1.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag complexOdoBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "complex_odo.cbl", complexOdoSrc, SourceFormat.FREE, complexOdoBag),
+                complexOdoBag),
+            complexOdoBag),
+        complexOdoBag);
+    long complexCount =
+        complexOdoBag.errors().stream()
+            .filter(d -> d.message().contains("Complex OCCURS DEPENDING ON (Complex ODO)"))
+            .count();
+    assertEquals(4, complexCount, () -> "Errors: " + complexOdoBag.errors());
+
+    // 4. INDEXED key categories, duplicate (byteOffset, byteLength) slices, and RECORD VARYING.
+    String okKeysSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. IDX-KEYS-OK.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-OK ASSIGN TO "ok.idx"
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS K-GRP
+                ALTERNATE RECORD KEY IS K-ALPHA WITH DUPLICATES
+                ALTERNATE RECORD KEY IS K-NUM WITH DUPLICATES.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-OK.
+        01 OK-REC.
+           05 K-GRP.
+              10 K-G1 PIC X(2).
+              10 K-G2 PIC A(2).
+           05 K-ALPHA PIC A(4).
+           05 K-NUM   PIC 9(4).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag okKeysBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "idx_ok.cbl", okKeysSrc, SourceFormat.FREE, okKeysBag),
+                okKeysBag),
+            okKeysBag),
+        okKeysBag);
+    assertFalse(okKeysBag.hasErrors(), () -> "Errors: " + okKeysBag.errors());
+
+    String badKeysAndVaryingSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. IDX-KEYS-BAD.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-SIGN ASSIGN TO "s.idx" ORGANIZATION IS INDEXED RECORD KEY IS KS.
+            SELECT F-DEC  ASSIGN TO "d.idx" ORGANIZATION IS INDEXED RECORD KEY IS KD.
+            SELECT F-COMP ASSIGN TO "c.idx" ORGANIZATION IS INDEXED RECORD KEY IS KC.
+            SELECT F-C3   ASSIGN TO "p.idx" ORGANIZATION IS INDEXED RECORD KEY IS KP.
+            SELECT F-FLT  ASSIGN TO "f.idx" ORGANIZATION IS INDEXED RECORD KEY IS KF.
+            SELECT F-DUP  ASSIGN TO "dup.idx"
+                ORGANIZATION IS INDEXED
+                RECORD KEY IS PK-1
+                ALTERNATE RECORD KEY IS ALT-REDEF
+                ALTERNATE RECORD KEY IS ALT-REC2.
+            SELECT F-VAR  ASSIGN TO "var.dat" ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-SIGN.
+        01 R-SIGN.
+           05 KS PIC S9(4).
+        FD F-DEC.
+        01 R-DEC.
+           05 KD PIC 9(3)V9(2).
+        FD F-COMP.
+        01 R-COMP.
+           05 KC PIC 9(4) COMP.
+        FD F-C3.
+        01 R-C3.
+           05 KP PIC 9(4) COMP-3.
+        FD F-FLT.
+        01 R-FLT.
+           05 KF COMP-1.
+        FD F-DUP.
+        01 R-DUP-1.
+           05 PK-1 PIC X(4).
+           05 ALT-REDEF REDEFINES PK-1 PIC 9(4).
+           05 REST-1 PIC X(4).
+        01 R-DUP-2.
+           05 ALT-REC2 PIC X(4).
+           05 REST-2 PIC X(4).
+        FD F-VAR RECORD IS VARYING IN SIZE FROM 6 TO 10 CHARACTERS.
+        01 VAR-SHORT PIC X(4).
+        01 VAR-OK    PIC X(8).
+        01 VAR-LONG  PIC X(12).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag badKvBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "bad_kv.cbl", badKeysAndVaryingSrc, SourceFormat.FREE, badKvBag),
+                badKvBag),
+            badKvBag),
+        badKvBag);
+    assertEquals(
+        5,
+        badKvBag.errors().stream().filter(d -> d.message().contains("deferred to Phase 4")).count(),
+        () -> "Errors: " + badKvBag.errors());
+    assertEquals(
+        2,
+        badKvBag.errors().stream().filter(d -> d.message().contains("Duplicate key slice")).count(),
+        () -> "Errors: " + badKvBag.errors());
+    assertTrue(
+        hasErrorContaining(badKvBag, "Level 01 record 'VAR-SHORT' length (4) falls outside"),
+        () -> "Errors: " + badKvBag.errors());
+    assertTrue(
+        hasErrorContaining(badKvBag, "Level 01 record 'VAR-LONG' length (12) falls outside"),
+        () -> "Errors: " + badKvBag.errors());
+
+    // 5. Generated-field shadowing guards for _STOP, _EXIT_SEC, _cblExceptionObject, and _tmp0
+    //    (while _tmpABC is allowed).
+    java.nio.file.Path cpDir = java.nio.file.Files.createDirectories(tempDir.resolve("gen-shd"));
+    dev.cblang.compiler.CompileResult cr =
+        dev.cblang.compiler.JavaSourceCompiler.compile(
+            List.of(
+                new dev.cblang.codegen.GeneratedJava(
+                    "_STOP", "H", "package _STOP;\npublic class H {}\n"),
+                new dev.cblang.codegen.GeneratedJava(
+                    "_EXIT_SEC", "H", "package _EXIT_SEC;\npublic class H {}\n"),
+                new dev.cblang.codegen.GeneratedJava(
+                    "_cblExceptionObject",
+                    "H",
+                    "package _cblExceptionObject;\npublic class H {}\n"),
+                new dev.cblang.codegen.GeneratedJava(
+                    "_tmp0", "H", "package _tmp0;\npublic class H {}\n"),
+                new dev.cblang.codegen.GeneratedJava(
+                    "_tmpABC", "H", "package _tmpABC;\npublic class H {}\n")),
+            cpDir,
+            List.of());
+    assertTrue(cr.success(), () -> "Compile failed: " + cr.diagnostics());
+    String genShadowSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GEN-SHD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS C-STOP IS "_STOP.H"
+            CLASS C-EXIT IS "_EXIT_SEC.H"
+            CLASS C-EX   IS "_cblExceptionObject.H"
+            CLASS C-TMP0 IS "_tmp0.H"
+            CLASS C-OK   IS "_tmpABC.H".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag genShdBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "gen_shd.cbl", genShadowSrc, SourceFormat.FREE, genShdBag),
+                genShdBag),
+            genShdBag),
+        genShdBag,
+        List.of(cpDir),
+        "");
+    assertTrue(hasErrorContaining(genShdBag, "generated field '_STOP'"));
+    assertTrue(hasErrorContaining(genShdBag, "generated field '_EXIT_SEC'"));
+    assertTrue(hasErrorContaining(genShdBag, "generated field '_cblExceptionObject'"));
+    assertTrue(hasErrorContaining(genShdBag, "generated field '_tmp0'"));
+    assertFalse(hasErrorContaining(genShdBag, "_tmpABC"));
+    assertEquals(4, genShdBag.errors().size(), () -> "Errors: " + genShdBag.errors());
+
+    // 6. Reject INDEXED RECORD KEY on a GROUP containing a subordinate OCCURS DEPENDING ON.
+    String odoKeySrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-KEY.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-IDX ASSIGN TO "f.idx"
+                ORGANIZATION IS INDEXED
+                RECORD KEY IS F-KEY-GRP.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-IDX.
+        01 F-REC.
+           05 F-VAL PIC X(4).
+           05 F-KEY-GRP.
+              10 F-KHDR PIC X(2).
+              10 F-KEL PIC X(2) OCCURS 1 TO 3 DEPENDING ON WS-N.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 9 VALUE 1.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag odoKeyBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "odo_key.cbl", odoKeySrc, SourceFormat.FREE, odoKeyBag),
+                odoKeyBag),
+            odoKeyBag),
+        odoKeyBag);
+    assertTrue(
+        hasErrorContaining(odoKeyBag, "cannot contain an OCCURS DEPENDING ON item"),
+        () -> "Expected ODO RECORD KEY rejection, got: " + odoKeyBag.all());
+  }
 }

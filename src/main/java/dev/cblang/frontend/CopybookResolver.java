@@ -485,7 +485,10 @@ public final class CopybookResolver {
       if (matched != null) {
         return readJarCopybook(jarPath, jar, matched);
       }
-    } catch (IOException | UnsupportedOperationException ignored) {
+    } catch (IOException
+        | UnsupportedOperationException
+        | IllegalArgumentException
+        | SecurityException ignored) {
       // Non-JAR, non-default filesystem, or unreadable classpath entry: skip cleanly.
       return null;
     }

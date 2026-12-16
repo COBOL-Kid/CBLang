@@ -171,5 +171,14 @@ class CblStringOpsTest {
     org.junit.jupiter.api.Assertions.assertThrows(
         IllegalArgumentException.class,
         () -> CblStringOps.inspectConvert("ABCD", "ABCD", "*", false, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectConvert("ABCD", "", "ABC", false, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectConvert("ABCD", "", "A", false, null, null));
+    assertEquals("ABCD", CblStringOps.inspectConvert("ABCD", null, "ABC", false, null, null));
+    assertEquals("ABCD", CblStringOps.inspectConvert("ABCD", "ABC", null, false, null, null));
+    assertEquals("ABCD", CblStringOps.inspectConvert("ABCD", null, null, false, null, null));
   }
 }

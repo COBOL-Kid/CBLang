@@ -82,6 +82,20 @@ class TomlParserTest {
         assertThrows(TomlParseException.class, () -> TomlParser.parse("a = \"ok\" garbage\n"));
     assertTrue(trailing.getMessage().contains("Line 1:"));
 
+    TomlParseException multiLineArrTrailing =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                TomlParser.parse(
+                    """
+                    sources = [
+                      "a.cbl",
+                      "b.cbl"
+                    ] garbage
+                    """));
+    assertEquals(4, multiLineArrTrailing.line());
+    assertTrue(multiLineArrTrailing.getMessage().contains("Line 4:"));
+
     assertEquals("A", TomlParser.parse("a = \"\\u0041\"\n").get("a"));
     TomlParseException plusEscape =
         assertThrows(TomlParseException.class, () -> TomlParser.parse("a = \"\\u+041\"\n"));

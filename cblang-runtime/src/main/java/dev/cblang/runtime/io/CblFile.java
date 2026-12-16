@@ -20,6 +20,22 @@ public final class CblFile {
   // key (preventing WeakHashMap ClassLoader leaks for custom TCCLs).
   private static final Map<ClassLoader, Map<String, WeakReference<Class<? extends CblFileBackend>>>>
       TCCL_BACKEND_CLASSES = new WeakHashMap<>();
+  private static final ThreadLocal<CblFileBackend> PENDING_BACKEND = new ThreadLocal<>();
+  private static final ClassValue<CblFileBackend> TCCL_BACKEND_INSTANCES =
+      new ClassValue<>() {
+        @Override
+        protected CblFileBackend computeValue(Class<?> type) {
+          CblFileBackend pending = PENDING_BACKEND.get();
+          if (type.isInstance(pending)) {
+            return pending;
+          }
+          try {
+            return (CblFileBackend) type.getDeclaredConstructor().newInstance();
+          } catch (ReflectiveOperationException e) {
+            return null;
+          }
+        }
+      };
 
   private final CblRuntimeContext context;
   private final CblFileSpec spec;
@@ -88,11 +104,11 @@ public final class CblFile {
       }
     }
     if (cachedClass != null) {
-      try {
-        return cachedClass.getDeclaredConstructor().newInstance();
-      } catch (ReflectiveOperationException ignored) {
-        // Fall through to ServiceLoader (e.g. provider() factory method).
+      CblFileBackend cached = TCCL_BACKEND_INSTANCES.get(cachedClass);
+      if (cached != null) {
+        return cached;
       }
+      TCCL_BACKEND_INSTANCES.remove(cachedClass);
     }
 
     Map<String, WeakReference<Class<? extends CblFileBackend>>> discovered = new LinkedHashMap<>();
@@ -103,9 +119,12 @@ public final class CblFile {
         String cname = candidate.name();
         if (cname != null) {
           String norm = cname.toLowerCase(Locale.ROOT);
-          discovered.putIfAbsent(norm, new WeakReference<>(candidate.getClass()));
-          if (matched == null && norm.equals(lowerName)) {
-            matched = candidate;
+          if (!discovered.containsKey(norm)) {
+            CblFileBackend singleton = cacheBackendInstance(candidate);
+            discovered.put(norm, new WeakReference<>(candidate.getClass()));
+            if (matched == null && norm.equals(lowerName)) {
+              matched = singleton;
+            }
           }
         }
       }
@@ -118,6 +137,16 @@ public final class CblFile {
       }
     }
     return matched;
+  }
+
+  private static CblFileBackend cacheBackendInstance(CblFileBackend candidate) {
+    PENDING_BACKEND.set(candidate);
+    try {
+      CblFileBackend instance = TCCL_BACKEND_INSTANCES.get(candidate.getClass());
+      return instance != null ? instance : candidate;
+    } finally {
+      PENDING_BACKEND.remove();
+    }
   }
 
   public String open(CblOpenMode openMode, String target, boolean ddName) {
@@ -134,11 +163,25 @@ public final class CblFile {
     CblFileBackend backend = resolveBackend(context.fileBackend());
     CblFileBackend.OpenResult result =
         backend.open(spec, openMode, resolvedTarget, target, ddName, context);
-    if (result.handle() != null) {
-      this.handle = result.handle();
-      this.hasCompletedRelativeIo = false;
+    if (result == null || result.status() == null) {
+      if (result != null && result.handle() != null) {
+        result.handle().closeQuietly();
+      }
+      return "30";
     }
-    return result.status();
+    String status = result.status();
+    if (!status.startsWith("0")) {
+      if (result.handle() != null) {
+        result.handle().closeQuietly();
+      }
+      return status;
+    }
+    if (result.handle() == null) {
+      return "30";
+    }
+    this.handle = result.handle();
+    this.hasCompletedRelativeIo = false;
+    return status;
   }
 
   private String recordRelativeIo(String status) {

@@ -122,7 +122,11 @@ final class ControlFlowExprEmitter {
         } else {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_EXIT_SECTION);
           em.emittedExitSection = true;
-          em.line(indent, "throw CblExitSection.INSTANCE;");
+          String expr =
+              em.currentSectionIndex >= 0
+                  ? "CblExitSection.forSection(" + em.currentSectionIndex + ")"
+                  : "CblExitSection.INSTANCE";
+          em.line(indent, "throw " + expr + ";");
         }
         yield true;
       }
@@ -572,9 +576,21 @@ final class ControlFlowExprEmitter {
             ? em.program.resolveProcedure(stmt.thruTarget()).endPc()
             : startProc.endPc();
     if (em.mode == ControlFlowMode.DISPATCHER) {
-      em.line(indent, "if (_cblExec(" + startPc + ", " + endPc + ") == _STOP) {");
-      em.line(indent + 1, "return _STOP;");
-      em.line(indent, "}");
+      if (em.procedures.hasExitSection()) {
+        String resVar = em.nextTemp();
+        em.line(indent, "int " + resVar + " = _cblExec(" + startPc + ", " + endPc + ");");
+        String propCond =
+            em.currentSectionIndex >= 0
+                ? resVar + " == _STOP || " + resVar + " == " + (-(em.currentSectionIndex + 10))
+                : resVar + " == _STOP";
+        em.line(indent, "if (" + propCond + ") {");
+        em.line(indent + 1, "return " + resVar + ";");
+        em.line(indent, "}");
+      } else {
+        em.line(indent, "if (_cblExec(" + startPc + ", " + endPc + ") == _STOP) {");
+        em.line(indent + 1, "return _STOP;");
+        em.line(indent, "}");
+      }
       return;
     }
     em.emitStructuredCallRange(startPc, endPc, indent);
@@ -611,6 +627,9 @@ final class ControlFlowExprEmitter {
 
   boolean emitEvaluate(EvaluateStmt stmt, int indent) {
     if (stmt.whenBranches().isEmpty()) {
+      for (EvaluateStmt.EvaluateSubject subj : stmt.subjects()) {
+        emitEvaluateSubjectSnapshot(subj, true, indent);
+      }
       return em.emitStatements(stmt.whenOther(), indent);
     }
 
@@ -654,21 +673,54 @@ final class ControlFlowExprEmitter {
     return true;
   }
 
+  private static boolean conditionMayHaveSideEffects(Condition cond) {
+    return switch (cond) {
+      case NotCondition not -> conditionMayHaveSideEffects(not.inner());
+      case LogicalCondition logical ->
+          conditionMayHaveSideEffects(logical.left())
+              || conditionMayHaveSideEffects(logical.right());
+      case ComparisonCondition cmp ->
+          exprMayHaveSideEffects(cmp.left()) || exprMayHaveSideEffects(cmp.right());
+      case ConditionNameCondition condName ->
+          !condName.conditionName().subscripts().isEmpty() || condName.conditionName().hasRefMod();
+      case ClassCondition classCond -> operandMayHaveSideEffects(classCond.operand());
+      case SignCondition signCond -> exprMayHaveSideEffects(signCond.operand());
+    };
+  }
+
+  private static boolean exprMayHaveSideEffects(Expr expr) {
+    return switch (expr) {
+      case BinaryExpr ignored -> true;
+      case UnaryExpr ignored -> true;
+      case OperandExpr opExpr -> operandMayHaveSideEffects(opExpr.operand());
+    };
+  }
+
+  private static boolean operandMayHaveSideEffects(Operand op) {
+    return switch (op) {
+      case IdentifierRef ref -> !ref.subscripts().isEmpty() || ref.hasRefMod();
+      case FunctionCall ignored -> true;
+      case NumericLiteral ignored -> false;
+      case StringLiteral ignored -> false;
+      case FigurativeLiteral ignored -> false;
+    };
+  }
+
   private EvalSnap emitEvaluateSubjectSnapshot(
       EvaluateStmt.EvaluateSubject subj, boolean allAny, int indent) {
     return switch (subj) {
       case EvaluateStmt.EvaluateSubject.True ignored -> new EvalSnap.ConstBool(true);
       case EvaluateStmt.EvaluateSubject.False ignored -> new EvalSnap.ConstBool(false);
       case EvaluateStmt.EvaluateSubject.ConditionSubject(Condition cond, var ignored) -> {
-        if (allAny) {
+        if (allAny && !conditionMayHaveSideEffects(cond)) {
           yield new EvalSnap.ConstBool(true);
         }
         String tmp = em.nextTemp();
         em.line(indent, "boolean " + tmp + " = " + emitCondition(cond) + ";");
-        yield new EvalSnap.BoolVar(tmp);
+        yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.BoolVar(tmp);
       }
       case EvaluateStmt.EvaluateSubject.ExprSubject(Expr expr, var ignored) -> {
-        if (allAny) {
+        if (allAny && !exprMayHaveSideEffects(expr)) {
           yield new EvalSnap.ConstBool(true);
         }
         if (expr instanceof OperandExpr(IdentifierRef ref, var ignored2)
@@ -681,7 +733,7 @@ final class ControlFlowExprEmitter {
                   + " = "
                   + emitCondition(new ConditionNameCondition(ref, ref.span()))
                   + ";");
-          yield new EvalSnap.BoolVar(tmp);
+          yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.BoolVar(tmp);
         }
         if (expr
                 instanceof
@@ -700,26 +752,26 @@ final class ControlFlowExprEmitter {
             String tmp = em.nextTemp();
             if (!exprContainsDouble(expr)) {
               em.line(indent, "float " + tmp + " = " + emitFloatExpr(expr) + ";");
-              yield new EvalSnap.FloatVar(tmp);
+              yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.FloatVar(tmp);
             }
             em.line(indent, "double " + tmp + " = " + emitDoubleExpr(expr) + ";");
-            yield new EvalSnap.DoubleVar(tmp);
+            yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.DoubleVar(tmp);
           }
           String exactLong = tryEmitExactLong(expr);
           if (exactLong != null) {
             String tmp = em.nextTemp();
             em.line(indent, "long " + tmp + " = " + exactLong + ";");
-            yield new EvalSnap.LongVar(tmp);
+            yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.LongVar(tmp);
           }
           em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
           String tmp = em.nextTemp();
           em.line(indent, "BigDecimal " + tmp + " = " + emitBigDecimalExpr(expr) + ";");
-          yield new EvalSnap.BigDecimalVar(tmp);
+          yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.BigDecimalVar(tmp);
         }
         int width = inferAlphaSubjectWidth(expr);
         String tmp = em.nextTemp();
         em.line(indent, "String " + tmp + " = " + emitAlphaEvalOperand(expr, width) + ";");
-        yield new EvalSnap.StringVar(tmp, width);
+        yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.StringVar(tmp, width);
       }
     };
   }
@@ -727,7 +779,11 @@ final class ControlFlowExprEmitter {
   private int inferAlphaSubjectWidth(Expr expr) {
     if (expr instanceof OperandExpr opExpr) {
       if (opExpr.operand() instanceof IdentifierRef ref) {
-        return ref.hasRefMod() ? -1 : em.resolve(ref).length();
+        if (ref.hasRefMod()) {
+          return -1;
+        }
+        ResolvedDataItem item = em.resolve(ref);
+        return em.isDynamicOdoGroup(item) ? -1 : item.length();
       }
       if (opExpr.operand() instanceof StringLiteral str) {
         return str.value().isEmpty() ? -1 : str.value().length();
@@ -1323,6 +1379,9 @@ final class ControlFlowExprEmitter {
     if (arg instanceof OperandExpr(IdentifierRef ref, var ignored) && !ref.hasRefMod()) {
       ResolvedRef resolved = em.resolveRef(ref);
       if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+        if (em.isDynamicOdoGroup(item)) {
+          return "((long) (" + em.emitGroupEffectiveByteLengthExpr(item, false) + "))";
+        }
         return item.storageByteLength() + "L";
       }
     }
@@ -1803,8 +1862,10 @@ final class ControlFlowExprEmitter {
     return fig.kind() != FigurativeKind.SPACE && fig.kind() != FigurativeKind.NULL;
   }
 
-  private static boolean isDynamicAlphaOperand(Operand op) {
-    return (op instanceof IdentifierRef ref && ref.hasRefMod()) || op instanceof FunctionCall;
+  private boolean isDynamicAlphaOperand(Operand op) {
+    return (op instanceof IdentifierRef ref
+            && (ref.hasRefMod() || em.isDynamicOdoGroup(em.resolve(ref))))
+        || op instanceof FunctionCall;
   }
 
   private boolean isObjectRefOrNull(Expr expr) {
@@ -1932,7 +1993,8 @@ final class ControlFlowExprEmitter {
           yield "\"\"";
         }
         if (other instanceof IdentifierRef otherRef) {
-          if (otherRef.hasRefMod()) {
+          ResolvedDataItem otherItem = em.resolve(otherRef);
+          if (otherRef.hasRefMod() || em.isDynamicOdoGroup(otherItem)) {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
             String pat = em.emitFigurativeSingleChar(fig);
             yield "CblData.repeatToLength("
@@ -1943,7 +2005,6 @@ final class ControlFlowExprEmitter {
                 + em.emitRead(otherRef)
                 + ").length()))";
           }
-          ResolvedDataItem otherItem = em.resolve(otherRef);
           yield em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, otherItem.length()));
         }
         if (other instanceof StringLiteral otherStr) {

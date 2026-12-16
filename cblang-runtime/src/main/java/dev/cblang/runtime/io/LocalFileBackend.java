@@ -162,7 +162,7 @@ public final class LocalFileBackend implements CblFileBackend {
       boolean existed = Files.exists(p);
       String okStatus = "00";
       int slotRecLen = spec.isVariableLength() ? spec.maxRecordLength() : spec.recordLength();
-      int flags = spec.isVariableLength() ? 1 : 0;
+      int flags = spec.isVariableLength() ? ((spec.minRecordLength() << 1) | 1) : 0;
 
       switch (openMode) {
         case INPUT -> {
@@ -268,28 +268,39 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-          if (!handle.hasValidKeyBounds()) {
-            return OpenResult.error("30");
-          }
-          String loadStatus = handle.loadFromDisk();
-          if (!"00".equals(loadStatus)) {
+          try {
+            if (!handle.hasValidKeyBounds()) {
+              handle.closeQuietly();
+              return OpenResult.error("30");
+            }
+            String loadStatus = handle.loadFromDisk();
+            if (!"00".equals(loadStatus)) {
+              handle.closeQuietly();
+              return OpenResult.error(loadStatus);
+            }
+            return OpenResult.ok("00", handle);
+          } catch (Throwable t) {
             handle.closeQuietly();
-            return OpenResult.error(loadStatus);
+            throw t;
           }
-          return OpenResult.ok("00", handle);
         }
         case OUTPUT -> {
           if (Files.isDirectory(p)) {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-          if (!handle.hasValidKeyBounds()
-              || !handle.acquireWriterLock()
-              || !handle.initEmptyOnLockedChannel()) {
+          try {
+            if (!handle.hasValidKeyBounds()
+                || !handle.acquireWriterLock()
+                || !handle.initEmptyOnLockedChannel()) {
+              handle.closeQuietly();
+              return OpenResult.error("30");
+            }
+            return OpenResult.ok("00", handle);
+          } catch (Throwable t) {
             handle.closeQuietly();
-            return OpenResult.error("30");
+            throw t;
           }
-          return OpenResult.ok("00", handle);
         }
         case IO -> {
           if (!existed) {
@@ -297,40 +308,51 @@ public final class LocalFileBackend implements CblFileBackend {
               return OpenResult.error("35");
             }
             LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-            if (!handle.hasValidKeyBounds()
-                || !handle.acquireWriterLock()
-                || !handle.initEmptyOnLockedChannel()) {
+            try {
+              if (!handle.hasValidKeyBounds()
+                  || !handle.acquireWriterLock()
+                  || !handle.initEmptyOnLockedChannel()) {
+                handle.closeQuietly();
+                return OpenResult.error("30");
+              }
+              return OpenResult.ok("05", handle);
+            } catch (Throwable t) {
               handle.closeQuietly();
-              return OpenResult.error("30");
+              throw t;
             }
-            return OpenResult.ok("05", handle);
           }
           if (Files.isDirectory(p)) {
             return OpenResult.error("30");
           }
           LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, p);
-          if (!handle.hasValidKeyBounds() || !handle.acquireWriterLock()) {
-            handle.closeQuietly();
-            return OpenResult.error("30");
-          }
-          if (Files.size(p) == 0L) {
-            if (!handle.initEmptyOnLockedChannel()) {
+          try {
+            if (!handle.hasValidKeyBounds() || !handle.acquireWriterLock()) {
+              handle.closeQuietly();
+              return OpenResult.error("30");
+            }
+            if (Files.size(p) == 0L) {
+              if (!handle.initEmptyOnLockedChannel()) {
+                handle.closeQuietly();
+                return OpenResult.error("30");
+              }
+              return OpenResult.ok("00", handle);
+            }
+            String loadStatus = handle.loadFromDisk();
+            if (!"00".equals(loadStatus)) {
+              handle.closeQuietly();
+              return OpenResult.error(loadStatus);
+            }
+            if (!handle.ensureWritableChannel()
+                || (handle.hasPendingV1Upgrade()
+                    && !handle.flushPendingV1UpgradeOnLockedChannel())) {
               handle.closeQuietly();
               return OpenResult.error("30");
             }
             return OpenResult.ok("00", handle);
-          }
-          String loadStatus = handle.loadFromDisk();
-          if (!"00".equals(loadStatus)) {
+          } catch (Throwable t) {
             handle.closeQuietly();
-            return OpenResult.error(loadStatus);
+            throw t;
           }
-          if (!handle.ensureWritableChannel()
-              || (handle.hasPendingV1Upgrade() && !handle.flushPendingV1UpgradeOnLockedChannel())) {
-            handle.closeQuietly();
-            return OpenResult.error("30");
-          }
-          return OpenResult.ok("00", handle);
         }
         default -> {
           return OpenResult.error("30");

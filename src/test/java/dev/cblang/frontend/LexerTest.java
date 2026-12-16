@@ -1333,4 +1333,51 @@ class LexerTest {
             TokenType.EOF),
         types(toks));
   }
+
+  @Test
+  void tracksTokenPrecededByNewlineAcrossSpacesCommasConcatAndEof() {
+    SourceSpan span = SourceSpan.point(new SourcePosition("t.cbl", 1, 1));
+    assertFalse(new Token(TokenType.IDENT, "A", span).precededByNewline());
+    assertFalse(new Token(TokenType.IDENT, "A", span, true).precededByNewline());
+    assertFalse(new Token(TokenType.IDENT, "A", span, true, false).precededByNewline());
+    assertFalse(new Token(TokenType.IDENT, "A", span, true, false, true).precededByNewline());
+    assertTrue(new Token(TokenType.IDENT, "A", span, true, false, true, true).precededByNewline());
+
+    String src = String.join("\n", "  DISPLAY \"A\"", "  & \"B\", C,", "  D.", "  STOP RUN.");
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre = SourcePreprocessor.preprocess("nl.cbl", src, SourceFormat.FREE, bag);
+    List<Token> toks = Lexer.tokenize(pre, bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.all());
+
+    assertEquals(TokenType.DISPLAY, toks.get(0).type());
+    assertTrue(toks.get(0).precededByNewline(), "First token must be precededByNewline");
+
+    assertEquals(TokenType.STRING, toks.get(1).type());
+    assertEquals("AB", toks.get(1).lexeme());
+    assertFalse(toks.get(1).precededByNewline(), "String on same line as DISPLAY");
+
+    assertEquals("C", toks.get(2).lexeme());
+    assertTrue(toks.get(2).precededByComma());
+    assertFalse(toks.get(2).precededByNewline(), "Same line after & continuation and comma");
+
+    assertEquals("D", toks.get(3).lexeme());
+    assertTrue(toks.get(3).precededByComma());
+    assertTrue(toks.get(3).precededByNewline(), "Newline after comma");
+
+    assertEquals(TokenType.PERIOD, toks.get(4).type());
+    assertFalse(toks.get(4).precededByNewline());
+
+    assertEquals(TokenType.STOP, toks.get(5).type());
+    assertTrue(toks.get(5).precededByNewline());
+
+    Token eofNoTrailingNl = toks.get(toks.size() - 1);
+    assertEquals(TokenType.EOF, eofNoTrailingNl.type());
+    assertFalse(eofNoTrailingNl.precededByNewline());
+
+    DiagnosticBag nlBag = new DiagnosticBag();
+    List<Token> trailingNlToks = lex("STOP\r\nRUN.\r\n", nlBag);
+    assertFalse(nlBag.hasErrors());
+    assertTrue(trailingNlToks.get(1).precededByNewline());
+    assertTrue(trailingNlToks.get(trailingNlToks.size() - 1).precededByNewline());
+  }
 }

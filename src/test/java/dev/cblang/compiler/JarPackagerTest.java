@@ -9,6 +9,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -111,6 +112,20 @@ class JarPackagerTest {
       assertNull(attrs.getValue("Injected"));
       assertEquals(
           "qa\r\nInjected: bad", readEntry(jf, JarPackager.EMBEDDED_DEFAULT_PROFILE_ENTRY));
+    }
+
+    // NUL and other ASCII control characters < 0x20 must not be written to MANIFEST.MF.
+    for (String ctrlProfileName : List.of("qa\0bad", "qa\u0007bad", "qa\u001Fbad")) {
+      Path ctrlJar =
+          tempDir.resolve("ctrl-" + Integer.toHexString(ctrlProfileName.charAt(2)) + ".jar");
+      JarPackager.packageJar(
+          classesDir, ctrlJar, "App", "cblang-runtime.jar", cfgBytes, ctrlProfileName);
+      try (JarFile jf = new JarFile(ctrlJar.toFile())) {
+        assertNull(
+            jf.getManifest()
+                .getMainAttributes()
+                .getValue(JarPackager.MANIFEST_DEFAULT_PROFILE_ATTR));
+      }
     }
   }
 

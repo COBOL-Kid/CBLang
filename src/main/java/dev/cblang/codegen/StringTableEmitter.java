@@ -10,10 +10,12 @@ import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.SearchStmt;
+import dev.cblang.ast.SignPosition;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.StringStmt;
 import dev.cblang.ast.UnstringStmt;
+import dev.cblang.ast.Usage;
 import dev.cblang.semantic.AnalyzedProgram;
 import dev.cblang.semantic.JavaTypeKind;
 import dev.cblang.semantic.OccursDimension;
@@ -100,24 +102,33 @@ final class StringTableEmitter {
       ResolvedDataItem item = em.resolve(t.target());
       if (t.target().hasRefMod()) {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-        int refModBaseWidth = item.storageByteLength();
         IdentifierRef.RefMod rm = t.target().refMod();
         if (rm.length() != null) {
           lenExprs.add(
               "Math.max(0, CblData.clampToInt(" + em.emitSubscriptLongExpr(rm.length()) + "))");
         } else {
+          String baseWidthLongExpr =
+              em.isDynamicOdoGroup(item)
+                  ? "((long) (" + em.emitGroupEffectiveByteLengthExpr(item, true) + "))"
+                  : item.storageByteLength() + "L";
           lenExprs.add(
               "Math.max(0, CblData.clampToInt("
-                  + refModBaseWidth
-                  + "L - ("
+                  + baseWidthLongExpr
+                  + " - ("
                   + em.emitSubscriptLongExpr(rm.start())
                   + ") + 1L))");
         }
+      } else if (item.isGroup() && em.isDynamicOdoGroup(item)) {
+        lenExprs.add("Math.max(1, " + em.emitGroupEffectiveByteLengthExpr(item, true) + ")");
       } else {
         int itemWidth =
             item.isGroup()
                 ? item.byteLength()
-                : (item.isNumeric() ? item.storageByteLength() : item.length());
+                : (item.isNumeric()
+                    ? (item.effectiveUsage() == Usage.DISPLAY
+                        ? item.storageByteLength()
+                        : item.length())
+                    : item.length());
         lenExprs.add(Integer.toString(Math.max(1, itemWidth)));
       }
     }
@@ -153,14 +164,18 @@ final class StringTableEmitter {
             indent + 1);
       } else {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        String parseExpr =
+            (targetItem.effectiveUsage() == Usage.DISPLAY
+                    && targetItem.ast().sign() != null
+                    && targetItem.ast().sign().separate())
+                ? "CblData.parseSeparateSignDec("
+                    + valExpr
+                    + ", "
+                    + (targetItem.ast().sign().position() == SignPosition.LEADING)
+                    + ")"
+                : "CblData.parseDec(" + valExpr + ")";
         em.moveArithEmitter.assignFromBigDecimal(
-            t.target(),
-            targetItem,
-            "CblData.parseDec(" + valExpr + ")",
-            false,
-            null,
-            false,
-            indent + 1);
+            t.target(), targetItem, parseExpr, false, null, false, indent + 1);
       }
       if (t.delimiterIn() != null) {
         ResolvedDataItem dItem = em.resolve(t.delimiterIn());
@@ -356,11 +371,127 @@ final class StringTableEmitter {
     }
   }
 
+  private record SnapReplaceRule(
+      String modeConst, String patExpr, String replExpr, String beforeExpr, String afterExpr) {}
+
+  private record SnapConverting(
+      String fromExpr, String toExpr, boolean figurativeTo, String beforeExpr, String afterExpr) {}
+
   void emitInspect(InspectStmt stmt, int indent) {
     em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
+    IdentifierRef targetRef = stmt.target();
+    ResolvedDataItem targetItem = em.resolve(targetRef);
+    String offExpr =
+        targetItem.isBufferBacked() ? em.emitOffsetExpr(targetItem, targetRef.subscripts()) : "0";
+    if (targetItem.isBufferBacked() && !targetRef.subscripts().isEmpty()) {
+      String offVar = em.nextTemp();
+      em.line(indent, "int " + offVar + " = " + offExpr + ";");
+      offExpr = offVar;
+    }
+    String rmStartVar = null;
+    String rmLenVar = null;
+    if (targetRef.hasRefMod()) {
+      rmStartVar = em.nextTemp();
+      em.line(
+          indent,
+          "long "
+              + rmStartVar
+              + " = "
+              + em.emitSubscriptLongExpr(targetRef.refMod().start())
+              + ";");
+      if (targetRef.refMod().length() != null) {
+        rmLenVar = em.nextTemp();
+        em.line(
+            indent,
+            "long "
+                + rmLenVar
+                + " = "
+                + em.emitSubscriptLongExpr(targetRef.refMod().length())
+                + ";");
+      }
+    }
+    String readExpr;
+    if (targetRef.hasRefMod()) {
+      String lenArg = rmLenVar != null ? ", " + rmLenVar : "";
+      if (!targetItem.isBufferBacked()) {
+        readExpr =
+            "CblStringOps.refModGet("
+                + targetItem.javaFieldName()
+                + ", "
+                + rmStartVar
+                + lenArg
+                + ")";
+      } else {
+        readExpr =
+            "CblStringOps.refModGet("
+                + targetItem.recordBuffer().javaFieldName()
+                + ", "
+                + offExpr
+                + ", "
+                + em.emitGroupEffectiveByteLengthExpr(targetItem, false)
+                + ", "
+                + rmStartVar
+                + lenArg
+                + ")";
+      }
+    } else {
+      readExpr = em.emitReadAtOffset(targetItem, offExpr);
+    }
     String sVar = em.nextTemp();
-    em.line(indent, "String " + sVar + " = " + em.emitRead(stmt.target()) + ";");
-    if (!stmt.tallies().isEmpty()) {
+    em.line(indent, "String " + sVar + " = " + readExpr + ";");
+
+    boolean hasTallies = !stmt.tallies().isEmpty();
+    List<SnapReplaceRule> snapRepls = null;
+    SnapConverting snapConv = null;
+    if (hasTallies && !stmt.replacements().isEmpty()) {
+      snapRepls = new ArrayList<>(stmt.replacements().size());
+      for (InspectStmt.ReplaceRule rule : stmt.replacements()) {
+        String patExpr = "null";
+        if (rule.pattern() != null) {
+          String patVar = em.nextTemp();
+          em.line(indent, "String " + patVar + " = " + emitStringOperand(rule.pattern()) + ";");
+          patExpr = patVar;
+        }
+        String replVar = em.nextTemp();
+        em.line(
+            indent,
+            "String " + replVar + " = " + emitInspectReplacement(rule, patExpr, indent) + ";");
+        String beforeExpr =
+            snapshotInspectBound(rule.bounds(), InspectStmt.BoundKind.BEFORE, indent);
+        String afterExpr = snapshotInspectBound(rule.bounds(), InspectStmt.BoundKind.AFTER, indent);
+        snapRepls.add(
+            new SnapReplaceRule(
+                replaceModeConst(rule.mode()), patExpr, replVar, beforeExpr, afterExpr));
+      }
+    }
+    if (hasTallies && stmt.converting() != null) {
+      InspectStmt.ConvertingClause conv = stmt.converting();
+      String fromVar = em.nextTemp();
+      em.line(indent, "String " + fromVar + " = " + emitStringOperand(conv.from()) + ";");
+      String toExpr;
+      if (conv.to() instanceof FigurativeLiteral fig
+          && fig.kind() == FigurativeKind.ALL
+          && fig.allLiteral().length() > 1) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        toExpr =
+            "CblData.repeatToLength("
+                + CodegenHelpers.escapeJavaString(fig.allLiteral())
+                + ", "
+                + fromVar
+                + ".length())";
+      } else {
+        toExpr = emitStringOperand(conv.to());
+      }
+      String toVar = em.nextTemp();
+      em.line(indent, "String " + toVar + " = " + toExpr + ";");
+      String beforeExpr = snapshotInspectBound(conv.bounds(), InspectStmt.BoundKind.BEFORE, indent);
+      String afterExpr = snapshotInspectBound(conv.bounds(), InspectStmt.BoundKind.AFTER, indent);
+      snapConv =
+          new SnapConverting(
+              fromVar, toVar, conv.to() instanceof FigurativeLiteral, beforeExpr, afterExpr);
+    }
+
+    if (hasTallies) {
       record FlatTally(IdentifierRef counter, ResolvedDataItem item, InspectStmt.TallyRule rule) {}
       List<FlatTally> flatTallies = new ArrayList<>();
       for (InspectStmt.TallyClause clause : stmt.tallies()) {
@@ -424,7 +555,56 @@ final class StringTableEmitter {
       }
     }
     if (!stmt.replacements().isEmpty()) {
-      if (stmt.replacements().size() == 1) {
+      if (snapRepls != null) {
+        if (snapRepls.size() == 1) {
+          SnapReplaceRule sr = snapRepls.getFirst();
+          em.line(
+              indent,
+              sVar
+                  + " = CblStringOps.inspectReplace("
+                  + sVar
+                  + ", "
+                  + sr.modeConst()
+                  + ", "
+                  + sr.patExpr()
+                  + ", "
+                  + sr.replExpr()
+                  + ", "
+                  + sr.beforeExpr()
+                  + ", "
+                  + sr.afterExpr()
+                  + ");");
+        } else {
+          List<String> modes = new ArrayList<>(snapRepls.size());
+          List<String> pats = new ArrayList<>(snapRepls.size());
+          List<String> repls = new ArrayList<>(snapRepls.size());
+          List<String> befores = new ArrayList<>(snapRepls.size());
+          List<String> afters = new ArrayList<>(snapRepls.size());
+          for (SnapReplaceRule sr : snapRepls) {
+            modes.add(sr.modeConst());
+            pats.add(sr.patExpr());
+            repls.add(sr.replExpr());
+            befores.add(sr.beforeExpr());
+            afters.add(sr.afterExpr());
+          }
+          em.line(
+              indent,
+              sVar
+                  + " = CblStringOps.inspectReplace("
+                  + sVar
+                  + ", new int[]{"
+                  + String.join(", ", modes)
+                  + "}, new String[]{"
+                  + String.join(", ", pats)
+                  + "}, new String[]{"
+                  + String.join(", ", repls)
+                  + "}, new String[]{"
+                  + String.join(", ", befores)
+                  + "}, new String[]{"
+                  + String.join(", ", afters)
+                  + "});");
+        }
+      } else if (stmt.replacements().size() == 1) {
         InspectStmt.ReplaceRule rule = stmt.replacements().getFirst();
         String modeConst = replaceModeConst(rule.mode());
         String patExpr = rule.pattern() == null ? "null" : emitStringOperand(rule.pattern());
@@ -495,30 +675,43 @@ final class StringTableEmitter {
                 + String.join(", ", afters)
                 + "});");
       }
-      em.line(indent, em.emitWriteStmt(stmt.target(), sVar));
+      emitInspectWriteBack(targetRef, targetItem, offExpr, rmStartVar, rmLenVar, sVar, indent);
     }
     if (stmt.converting() != null) {
-      InspectStmt.ConvertingClause conv = stmt.converting();
-      String fromExpr = emitStringOperand(conv.from());
+      String fromExpr;
       String toExpr;
-      if (conv.to() instanceof FigurativeLiteral fig
-          && fig.kind() == FigurativeKind.ALL
-          && fig.allLiteral().length() > 1) {
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-        String fromVar = em.nextTemp();
-        em.line(indent, "String " + fromVar + " = " + fromExpr + ";");
-        fromExpr = fromVar;
-        toExpr =
-            "CblData.repeatToLength("
-                + CodegenHelpers.escapeJavaString(fig.allLiteral())
-                + ", "
-                + fromVar
-                + ".length())";
+      boolean figTo;
+      String beforeExpr;
+      String afterExpr;
+      if (snapConv != null) {
+        fromExpr = snapConv.fromExpr();
+        toExpr = snapConv.toExpr();
+        figTo = snapConv.figurativeTo();
+        beforeExpr = snapConv.beforeExpr();
+        afterExpr = snapConv.afterExpr();
       } else {
-        toExpr = emitStringOperand(conv.to());
+        InspectStmt.ConvertingClause conv = stmt.converting();
+        fromExpr = emitStringOperand(conv.from());
+        if (conv.to() instanceof FigurativeLiteral fig
+            && fig.kind() == FigurativeKind.ALL
+            && fig.allLiteral().length() > 1) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          String fromVar = em.nextTemp();
+          em.line(indent, "String " + fromVar + " = " + fromExpr + ";");
+          fromExpr = fromVar;
+          toExpr =
+              "CblData.repeatToLength("
+                  + CodegenHelpers.escapeJavaString(fig.allLiteral())
+                  + ", "
+                  + fromVar
+                  + ".length())";
+        } else {
+          toExpr = emitStringOperand(conv.to());
+        }
+        figTo = conv.to() instanceof FigurativeLiteral;
+        beforeExpr = emitInspectBound(conv.bounds(), InspectStmt.BoundKind.BEFORE);
+        afterExpr = emitInspectBound(conv.bounds(), InspectStmt.BoundKind.AFTER);
       }
-      String beforeExpr = emitInspectBound(conv.bounds(), InspectStmt.BoundKind.BEFORE);
-      String afterExpr = emitInspectBound(conv.bounds(), InspectStmt.BoundKind.AFTER);
       em.line(
           indent,
           sVar
@@ -529,14 +722,69 @@ final class StringTableEmitter {
               + ", "
               + toExpr
               + ", "
-              + (conv.to() instanceof FigurativeLiteral)
+              + figTo
               + ", "
               + beforeExpr
               + ", "
               + afterExpr
               + ");");
-      em.line(indent, em.emitWriteStmt(stmt.target(), sVar));
+      emitInspectWriteBack(targetRef, targetItem, offExpr, rmStartVar, rmLenVar, sVar, indent);
     }
+  }
+
+  private void emitInspectWriteBack(
+      IdentifierRef targetRef,
+      ResolvedDataItem targetItem,
+      String offExpr,
+      String rmStartVar,
+      String rmLenVar,
+      String sVar,
+      int indent) {
+    if (targetRef.hasRefMod()) {
+      String lenArg = rmLenVar != null ? ", " + rmLenVar : "";
+      if (!targetItem.isBufferBacked()) {
+        em.line(
+            indent,
+            targetItem.javaFieldName()
+                + " = CblStringOps.refModSet("
+                + targetItem.javaFieldName()
+                + ", "
+                + rmStartVar
+                + lenArg
+                + ", "
+                + sVar
+                + ");");
+      } else {
+        em.line(
+            indent,
+            "CblStringOps.refModSet("
+                + targetItem.recordBuffer().javaFieldName()
+                + ", "
+                + offExpr
+                + ", "
+                + em.emitGroupEffectiveByteLengthExpr(targetItem, true)
+                + ", "
+                + rmStartVar
+                + lenArg
+                + ", "
+                + sVar
+                + ");");
+      }
+      return;
+    }
+    em.line(indent, em.emitWriteStmtAtOffset(targetItem, offExpr, sVar));
+  }
+
+  private String snapshotInspectBound(
+      List<InspectStmt.BoundClause> bounds, InspectStmt.BoundKind kind, int indent) {
+    for (InspectStmt.BoundClause b : bounds) {
+      if (b.kind() == kind) {
+        String var = em.nextTemp();
+        em.line(indent, "String " + var + " = " + emitStringOperand(b.delimiter()) + ";");
+        return var;
+      }
+    }
+    return "null";
   }
 
   private static String tallyModeConst(InspectStmt.TallyMode mode) {
@@ -589,6 +837,27 @@ final class StringTableEmitter {
     em.line(indent, "boolean " + foundVar + " = false;");
 
     String idxField = rs.primaryIndex().javaFieldName();
+    List<Expr> outerSubs = stmt.table().subscripts();
+    List<String> snapOuterIdxVars = stmt.all() ? new ArrayList<>(outerSubs.size()) : List.of();
+    if (!outerSubs.isEmpty()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      List<OccursDimension> tableDims = rs.tableItem().dimensions();
+      for (int i = 0; i < outerSubs.size(); i++) {
+        String checkExpr =
+            "CblData.idxCheck("
+                + em.emitSubscriptLongExpr(outerSubs.get(i))
+                + ", "
+                + em.emitOccursLimitExpr(tableDims.get(i))
+                + ");";
+        if (stmt.all()) {
+          String subVar = em.nextTemp();
+          em.line(indent, "int " + subVar + " = " + checkExpr);
+          snapOuterIdxVars.add(subVar);
+        } else {
+          em.line(indent, checkExpr);
+        }
+      }
+    }
     if (!stmt.all()) {
       // Linear SEARCH
       boolean varyingIsSameTableIndex = false;
@@ -630,25 +899,6 @@ final class StringTableEmitter {
       em.line(indent, "}");
     } else {
       // Binary SEARCH ALL
-      List<Expr> outerSubs = stmt.table().subscripts();
-      List<String> snapOuterIdxVars = new ArrayList<>(outerSubs.size());
-      if (!outerSubs.isEmpty()) {
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-        List<OccursDimension> tableDims = rs.tableItem().dimensions();
-        for (int i = 0; i < outerSubs.size(); i++) {
-          String subVar = em.nextTemp();
-          em.line(
-              indent,
-              "int "
-                  + subVar
-                  + " = CblData.idxCheck("
-                  + em.emitSubscriptLongExpr(outerSubs.get(i))
-                  + ", "
-                  + em.emitOccursLimitExpr(tableDims.get(i))
-                  + ");");
-          snapOuterIdxVars.add(subVar);
-        }
-      }
       String loVar = em.nextTemp();
       String hiVar = em.nextTemp();
       em.line(indent, "int " + loVar + " = 1;");

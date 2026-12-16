@@ -18,6 +18,18 @@ Module and package layout:
 - `src/test/` — JUnit Jupiter 6.1.3 unit tests per package plus focused fixture tests (`./gradlew test` / `./gradlew check`)
 - `src/e2eTest/` — isolated opaque-box CLI E2E test suite (`./gradlew e2eTest`, runs `installDist` automatically)
 
+## Commands & Tooling
+
+All build, test, formatting, and analysis tasks run through the bundled Gradle wrapper (`./gradlew`, JDK 21 toolchain):
+
+- **Full CI verification:** `./gradlew check e2eTest` — matches `.github/workflows/ci.yml` (Spotless formatting check, all unit/fixture tests across root and `:cblang-runtime`, and the opaque-box CLI E2E suite).
+- **Format check + unit tests:** `./gradlew check` — runs `spotlessCheck` and unit/fixture tests for both modules (does not run `e2eTest`).
+- **Unit & fixture tests:** `./gradlew test` (or `./gradlew :cblang-runtime:test` for runtime only; filter with `--tests <pattern>`).
+- **E2E CLI tests:** `./gradlew e2eTest` — runs `installDist` automatically and tests `build/install/cblang/bin/cblang` as an opaque box (supports `-De2e.tags=<tag1,tag2>` and `-Dcblang.bin=<path>`).
+- **Build CLI distribution:** `./gradlew installDist` — builds the executable CLI at `build/install/cblang/bin/cblang` alongside `cblang-runtime.jar`.
+- **Code formatting (Spotless):** `./gradlew spotlessApply` formats all Java sources with Google Java Format (`2.0.0`, 2-space indent, 100-char line length); `./gradlew spotlessCheck` verifies formatting without modifying files.
+- **Static analysis (Qodana):** `./gradlew qodanaScan` — runs JetBrains Qodana JVM Community per `qodana.yaml` (requires Docker; writes results to `build/qodana/results`).
+
 ## Implementation style
 
 Prefer the simplest change that is correct and maintainable. Extend existing types, flows, and helpers before inventing parallel abstractions or new layers.

@@ -1,7 +1,10 @@
 package dev.cblang.runtime.io;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Immutable descriptor for a COBOL {@code SELECT} / {@code FD} file, pre-shaped for {@code LINE
@@ -50,7 +53,27 @@ public record CblFileSpec(
     if (recordLength <= 0) {
       throw new IllegalArgumentException("recordLength must be positive: " + recordLength);
     }
+    boolean fixed = minRecordLength == 0 && maxRecordLength == 0;
+    boolean validVar =
+        minRecordLength >= 0 && maxRecordLength > 0 && minRecordLength <= maxRecordLength;
+    if (!fixed && !validVar) {
+      throw new IllegalArgumentException(
+          "Invalid variable-length bounds: minRecordLength="
+              + minRecordLength
+              + ", maxRecordLength="
+              + maxRecordLength);
+    }
     alternateKeys = alternateKeys != null ? List.copyOf(alternateKeys) : List.of();
+    Set<String> seenKeys = new HashSet<>();
+    if (primaryKey != null) {
+      seenKeys.add(primaryKey.name().trim().toUpperCase(Locale.ROOT));
+    }
+    for (KeySpec alt : alternateKeys) {
+      String norm = alt.name().trim().toUpperCase(Locale.ROOT);
+      if (!seenKeys.add(norm)) {
+        throw new IllegalArgumentException("Duplicate key name: " + alt.name());
+      }
+    }
   }
 
   public boolean isLineSequential() {

@@ -116,5 +116,22 @@ class CblFunctionsTest {
     assertTrue(Double.isNaN(CblFunctions.max(5.0d, Double.NaN)));
     assertTrue(Double.isNaN(CblFunctions.min(Double.NaN, 5.0d)));
     assertTrue(Double.isNaN(CblFunctions.min(5.0d, Double.NaN)));
+
+    // Extreme fractional and positive exponents complete in O(1) without materializing 10^scale.
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("1E-999999999")));
+    assertEquals(BigDecimal.ONE.negate(), CblFunctions.integerDec(new BigDecimal("-1E-999999999")));
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("0E-999999999")));
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("0E+999999999")));
+    assertEquals(0, CblFunctions.integerDec(new BigDecimal("1E+25")).scale());
+    assertEquals(
+        0,
+        new BigDecimal("1E+500000000")
+            .compareTo(CblFunctions.integerDec(new BigDecimal("1E+500000000"))));
+    assertEquals(
+        0,
+        new BigDecimal("1E+999999999")
+            .compareTo(CblFunctions.integerDec(new BigDecimal("1E+999999999"))));
+    assertThrows(
+        ArithmeticException.class, () -> CblFunctions.integer(new BigDecimal("1E+500000000")));
   }
 }

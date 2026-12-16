@@ -63,4 +63,61 @@ class CblCodecTest {
     CblCodec.putComp3Long(buf, 0, 18, true, Long.MIN_VALUE);
     assertEquals(-223_372_036_854_775_808L, CblCodec.getComp3Long(buf, 0, 18, true));
   }
+
+  @Test
+  void handlesUnsigned8ByteBinaryAndTruncatedZeroSignCanonicalization() {
+    byte[] buf = new byte[16];
+
+    // Unsigned 8-byte getBinLong masks bit 63 consistently with decToComp5Long.
+    CblCodec.putBinLong(buf, 0, 8, Long.MAX_VALUE);
+    assertEquals(Long.MAX_VALUE, CblCodec.getBinLong(buf, 0, 8, false));
+    assertEquals(Long.MAX_VALUE, CblCodec.getBinLong(buf, 0, 8, true));
+
+    CblCodec.putBinLong(buf, 0, 8, Long.MIN_VALUE);
+    assertEquals(0L, CblCodec.getBinLong(buf, 0, 8, false));
+    assertEquals(Long.MIN_VALUE, CblCodec.getBinLong(buf, 0, 8, true));
+
+    CblCodec.putBinLong(buf, 0, 8, -1L);
+    assertEquals(Long.MAX_VALUE, CblCodec.getBinLong(buf, 0, 8, false));
+    assertEquals(-1L, CblCodec.getBinLong(buf, 0, 8, true));
+
+    // High-order truncation of negative values to all zeros emits positive zero ({, +, 0x0C).
+    CblCodec.putZonedLong(buf, 0, 3, 1, -1000L);
+    assertEquals("00{", CblCodec.getAlpha(buf, 0, 3));
+    CblCodec.putZonedLong(buf, 0, 3, 2, -1000L);
+    assertEquals("{00", CblCodec.getAlpha(buf, 0, 3));
+    CblCodec.putZonedLong(buf, 0, 3, 3, -1000L);
+    assertEquals("000+", CblCodec.getAlpha(buf, 0, 4));
+    CblCodec.putZonedLong(buf, 0, 3, 4, -1000L);
+    assertEquals("+000", CblCodec.getAlpha(buf, 0, 4));
+
+    CblCodec.putZonedDec(buf, 0, 2, 1, 1, new BigDecimal("-100.0"));
+    assertEquals("00{", CblCodec.getAlpha(buf, 0, 3));
+    CblCodec.putZonedDec(buf, 0, 2, 1, 2, new BigDecimal("-100.0"));
+    assertEquals("{00", CblCodec.getAlpha(buf, 0, 3));
+    CblCodec.putZonedDec(buf, 0, 2, 1, 3, new BigDecimal("-100.0"));
+    assertEquals("000+", CblCodec.getAlpha(buf, 0, 4));
+    CblCodec.putZonedDec(buf, 0, 2, 1, 4, new BigDecimal("-100.0"));
+    assertEquals("+000", CblCodec.getAlpha(buf, 0, 4));
+
+    // Fractional truncation to zero also yields positive zero.
+    CblCodec.putZonedDec(buf, 0, 2, 2, 1, new BigDecimal("-0.001"));
+    assertEquals("000{", CblCodec.getAlpha(buf, 0, 4));
+
+    CblCodec.putComp3Long(buf, 0, 3, true, -1000L);
+    assertEquals(0x00, buf[0] & 0xFF);
+    assertEquals(0x0C, buf[1] & 0xFF);
+    assertEquals(0L, CblCodec.getComp3Long(buf, 0, 3, true));
+
+    CblCodec.putComp3Dec(buf, 0, 2, 1, true, new BigDecimal("-100.0"));
+    assertEquals(0x00, buf[0] & 0xFF);
+    assertEquals(0x0C, buf[1] & 0xFF);
+    assertEquals(0, BigDecimal.ZERO.compareTo(CblCodec.getComp3Dec(buf, 0, 2, 1, true)));
+
+    // Non-zero truncated negative keeps negative sign.
+    CblCodec.putZonedLong(buf, 0, 3, 1, -1001L);
+    assertEquals("00J", CblCodec.getAlpha(buf, 0, 3));
+    CblCodec.putComp3Long(buf, 0, 3, true, -1001L);
+    assertEquals(0x1D, buf[1] & 0xFF);
+  }
 }

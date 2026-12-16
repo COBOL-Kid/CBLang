@@ -188,6 +188,34 @@ class CliTest {
     assertEquals(1, dup.exitCode());
     assertTrue(dup.stderr().contains("duplicate generated Java class"), dup.stderr());
     assertFalse(Files.exists(dupOut), "Must not create outputDir on FQCN collision");
+
+    // Case-only FQCN collisions (PayRoll vs Payroll) must also be rejected atomically.
+    Path srcPayRoll =
+        writeCobol(
+            "pay_roll_camel.cbl",
+            """
+                   IDENTIFICATION DIVISION.
+                   PROGRAM-ID. PAY-ROLL.
+                   PROCEDURE DIVISION.
+                       DISPLAY "PR1".
+                       STOP RUN.
+            """);
+    Path srcPayroll =
+        writeCobol(
+            "payroll_flat.cbl",
+            """
+                   IDENTIFICATION DIVISION.
+                   PROGRAM-ID. PAYROLL.
+                   PROCEDURE DIVISION.
+                       DISPLAY "PR2".
+                       STOP RUN.
+            """);
+    Path caseDupOut = tempDir.resolve("case-dup-out");
+    CliResult caseDup =
+        runCli("build", srcPayRoll.toString(), srcPayroll.toString(), "-o", caseDupOut.toString());
+    assertEquals(1, caseDup.exitCode());
+    assertTrue(caseDup.stderr().contains("duplicate generated Java class"), caseDup.stderr());
+    assertFalse(Files.exists(caseDupOut), "Must not create outputDir on case-only FQCN collision");
   }
 
   @Test
@@ -822,6 +850,18 @@ class CliTest {
     assertThrows(
         CliOptions.ParseException.class,
         () -> CliOptions.parse(new String[] {"build", "--profile= qa ", "hello.cbl"}));
+    assertThrows(
+        CliOptions.ParseException.class,
+        () -> CliOptions.parse(new String[] {"build", "--profile", "qa\0bad", "hello.cbl"}));
+    assertThrows(
+        CliOptions.ParseException.class,
+        () -> CliOptions.parse(new String[] {"build", "--profile", "qa\u0007bad", "hello.cbl"}));
+    assertThrows(
+        CliOptions.ParseException.class,
+        () -> CliOptions.parse(new String[] {"build", "--profile=qa\u001Fbad", "hello.cbl"}));
+    CliResult ctrlProfileRes = runCli("build", "--profile", "qa\0bad", "hello.cbl");
+    assertCleanCliError(ctrlProfileRes, "NUL in --profile");
+    assertTrue(ctrlProfileRes.stderr().contains("Usage:"), ctrlProfileRes.stderr());
 
     assertEquals(
         CliOptions.Command.HELP, CliOptions.parse(new String[] {"classpath", "--help"}).command());

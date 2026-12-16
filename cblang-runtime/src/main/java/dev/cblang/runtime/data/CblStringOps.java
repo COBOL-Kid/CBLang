@@ -414,13 +414,16 @@ public final class CblStringOps {
       boolean figurativeTo,
       String beforeDelim,
       String afterDelim) {
-    if (from == null || to == null || from.isEmpty()) {
+    if (from == null || to == null) {
       return target;
     }
     boolean singleTo = figurativeTo && to.length() == 1;
     if (!singleTo && from.length() != to.length()) {
       throw new IllegalArgumentException(
           "INSPECT CONVERTING FROM and TO must have equal length (or 1-char figurative TO)");
+    }
+    if (from.isEmpty()) {
+      return target;
     }
     int[] bounds = resolveInspectWindow(target, beforeDelim, afterDelim);
     int start = bounds[0];

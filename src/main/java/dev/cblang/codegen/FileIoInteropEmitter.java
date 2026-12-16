@@ -128,6 +128,12 @@ final class FileIoInteropEmitter {
           String offVar = em.nextTemp();
           em.line(
               indent, "int " + offVar + " = " + em.emitOffsetExpr(item, idRef.subscripts()) + ";");
+          String lenExpr = em.emitGroupEffectiveByteLengthExpr(item, true);
+          if (em.isDynamicOdoGroup(item)) {
+            String lenVar = em.nextTemp();
+            em.line(indent, "int " + lenVar + " = " + lenExpr + ";");
+            lenExpr = lenVar;
+          }
           em.line(
               indent,
               "byte[] "
@@ -137,7 +143,7 @@ final class FileIoInteropEmitter {
                   + ", "
                   + offVar
                   + ", "
-                  + item.byteLength()
+                  + lenExpr
                   + ");");
           copyBackStmts.add(
               "CblInterop.copyBackBytes("
@@ -147,7 +153,7 @@ final class FileIoInteropEmitter {
                   + ", "
                   + offVar
                   + ", "
-                  + item.byteLength()
+                  + lenExpr
                   + ");");
         } else {
           em.line(
@@ -172,21 +178,32 @@ final class FileIoInteropEmitter {
     String joinedArgs;
     if (resolved.varArgs() && resolved.varArgComponentJavaTypeName() != null) {
       int fixed = resolved.fixedParamCount();
-      List<String> finalArgs = new ArrayList<>(fixed + 1);
-      for (int i = 0; i < fixed; i++) {
-        finalArgs.add(argExprs.get(i));
-      }
-      StringBuilder varArgArr = new StringBuilder();
-      varArgArr.append("new ").append(resolved.varArgComponentJavaTypeName()).append("[] {");
-      for (int i = fixed; i < argExprs.size(); i++) {
-        if (i > fixed) {
-          varArgArr.append(", ");
+      int varArgCount = argExprs.size() - fixed;
+      boolean packVarArgs =
+          !resolved.directVarArgs()
+              || (varArgCount == 1
+                  && (resolved.args().get(fixed).marshalKind() == ResolvedInvoke.MarshalKind.NULL
+                      || isArrayTypedInvokeArg(resolved.args().get(fixed))));
+      if (packVarArgs) {
+        List<String> finalArgs = new ArrayList<>(fixed + 1);
+        for (int i = 0; i < fixed; i++) {
+          finalArgs.add(argExprs.get(i));
         }
-        varArgArr.append(argExprs.get(i));
+        String packCompType = resolveVarArgPackComponentType(resolved, fixed, varArgCount);
+        StringBuilder varArgArr = new StringBuilder();
+        varArgArr.append("new ").append(packCompType).append("[] {");
+        for (int i = fixed; i < argExprs.size(); i++) {
+          if (i > fixed) {
+            varArgArr.append(", ");
+          }
+          varArgArr.append(argExprs.get(i));
+        }
+        varArgArr.append('}');
+        finalArgs.add(varArgArr.toString());
+        joinedArgs = String.join(", ", finalArgs);
+      } else {
+        joinedArgs = String.join(", ", argExprs);
       }
-      varArgArr.append('}');
-      finalArgs.add(varArgArr.toString());
-      joinedArgs = String.join(", ", finalArgs);
     } else {
       joinedArgs = String.join(", ", argExprs);
     }
@@ -232,7 +249,7 @@ final class FileIoInteropEmitter {
                   + ", "
                   + em.emitOffsetExpr(item, idRef.subscripts())
                   + ", "
-                  + item.byteLength()
+                  + em.emitGroupEffectiveByteLengthExpr(item, false)
                   + ")";
             }
             yield "CblInterop.stringToBytes(" + em.emitRead(idRef) + ")";
@@ -265,6 +282,39 @@ final class FileIoInteropEmitter {
               : expr;
       default -> expr;
     };
+  }
+
+  private String resolveVarArgPackComponentType(
+      ResolvedInvoke resolved, int fixed, int varArgCount) {
+    if (varArgCount == 1) {
+      ResolvedInvoke.ResolvedInvokeArg single = resolved.args().get(fixed);
+      if (single.marshalKind() == ResolvedInvoke.MarshalKind.BYTES_FROM_GROUP
+          || single.marshalKind() == ResolvedInvoke.MarshalKind.BYTES_FROM_ALPHA) {
+        return "byte[]";
+      }
+      if (single.marshalKind() == ResolvedInvoke.MarshalKind.OBJECT_REF
+          && single.astArg().operand() instanceof IdentifierRef idRef) {
+        ResolvedDataItem item = em.resolve(idRef);
+        if (item.objectClassTypeName() != null && item.objectClassTypeName().endsWith("[]")) {
+          return item.objectClassTypeName();
+        }
+      }
+    }
+    return resolved.varArgComponentJavaTypeName();
+  }
+
+  private boolean isArrayTypedInvokeArg(ResolvedInvoke.ResolvedInvokeArg rArg) {
+    if (rArg.marshalKind() == ResolvedInvoke.MarshalKind.BYTES_FROM_GROUP
+        || rArg.marshalKind() == ResolvedInvoke.MarshalKind.BYTES_FROM_ALPHA
+        || rArg.targetJavaTypeName().endsWith("[]")) {
+      return true;
+    }
+    if (rArg.marshalKind() == ResolvedInvoke.MarshalKind.OBJECT_REF
+        && rArg.astArg().operand() instanceof IdentifierRef idRef) {
+      ResolvedDataItem item = em.resolve(idRef);
+      return item.objectClassTypeName() != null && item.objectClassTypeName().endsWith("[]");
+    }
+    return false;
   }
 
   private static boolean isBoxedWrapperType(String javaTypeName) {
@@ -354,7 +404,7 @@ final class FileIoInteropEmitter {
                 + ", "
                 + em.emitOffsetExpr(target, targetRef.subscripts())
                 + ", "
-                + target.byteLength()
+                + em.emitGroupEffectiveByteLengthExpr(target, true)
                 + ");");
         return;
       }
@@ -780,6 +830,22 @@ final class FileIoInteropEmitter {
     }
     String tmp = em.nextTemp();
     em.line(indent, "String " + tmp + " = " + call + ";");
+    if (syncRelKey) {
+      String maxKeyExpr = emitRelativeKeyMaxExpr(file.relativeKey());
+      if (maxKeyExpr != null) {
+        em.line(
+            indent,
+            "if ("
+                + tmp
+                + ".startsWith(\"0\") && "
+                + file.javaFieldName()
+                + ".lastRelativeKey() > "
+                + maxKeyExpr
+                + ") {");
+        em.line(indent + 1, tmp + " = \"14\";");
+        em.line(indent, "}");
+      }
+    }
     emitSetFileStatus(file, tmp, indent);
 
     boolean hasAtEnd = !stmt.atEnd().isEmpty();
@@ -811,7 +877,7 @@ final class FileIoInteropEmitter {
     }
 
     if (hasAtEnd && (hasNotAtEnd || hasSuccessActions)) {
-      em.line(indent, "if (\"10\".equals(" + tmp + ")) {");
+      em.line(indent, "if (" + tmp + ".startsWith(\"1\")) {");
       em.emitStatements(stmt.atEnd(), indent + 1);
       em.line(indent, "} else if (" + tmp + ".startsWith(\"0\")) {");
       emitReadSuccessActions(file, syncVarying, syncRelKey, intoRef, indent + 1);
@@ -822,7 +888,7 @@ final class FileIoInteropEmitter {
       return false;
     }
     if (hasAtEnd) {
-      em.line(indent, "if (\"10\".equals(" + tmp + ")) {");
+      em.line(indent, "if (" + tmp + ".startsWith(\"1\")) {");
       em.emitStatements(stmt.atEnd(), indent + 1);
       em.line(indent, "}");
       return false;
@@ -979,6 +1045,7 @@ final class FileIoInteropEmitter {
         em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
         String decExpr;
         if (pScale > 0) {
+          em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
           decExpr =
               "("
                   + dVar
@@ -990,7 +1057,7 @@ final class FileIoInteropEmitter {
                   + signMode
                   + ").movePointRight("
                   + pScale
-                  + "))";
+                  + ").setScale(0, RoundingMode.UNNECESSARY))";
         } else if (pScale < 0) {
           decExpr =
               "("
@@ -1071,9 +1138,11 @@ final class FileIoInteropEmitter {
                       + ", 0, "
                       + firstRec.signed()
                       + ")";
-              yield pScale > 0
-                  ? raw + ".movePointRight(" + pScale + ")"
-                  : raw + ".movePointLeft(" + (storageDigits - pScale) + ")";
+              if (pScale > 0) {
+                em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
+                yield raw + ".movePointRight(" + pScale + ").setScale(0, RoundingMode.UNNECESSARY)";
+              }
+              yield raw + ".movePointLeft(" + (storageDigits - pScale) + ")";
             }
             yield "CblCodec.getComp3Dec("
                 + tmpBuf
@@ -1101,13 +1170,19 @@ final class FileIoInteropEmitter {
             }
             em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
             if (pScale != 0) {
-              yield pScale > 0
-                  ? "BigDecimal.valueOf(" + binCall + ").movePointRight(" + pScale + ")"
-                  : "BigDecimal.valueOf("
-                      + binCall
-                      + ").movePointLeft("
-                      + (storageDigits - pScale)
-                      + ")";
+              if (pScale > 0) {
+                em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
+                yield "BigDecimal.valueOf("
+                    + binCall
+                    + ").movePointRight("
+                    + pScale
+                    + ").setScale(0, RoundingMode.UNNECESSARY)";
+              }
+              yield "BigDecimal.valueOf("
+                  + binCall
+                  + ").movePointLeft("
+                  + (storageDigits - pScale)
+                  + ")";
             }
             yield "BigDecimal.valueOf(" + binCall + ", " + firstRec.fractionalDigits() + ")";
           }
@@ -1127,10 +1202,28 @@ final class FileIoInteropEmitter {
     }
   }
 
+  private static String emitRelativeKeyMaxExpr(ResolvedDataItem relKey) {
+    if (relKey == null) {
+      return null;
+    }
+    if (relKey.isComp5()) {
+      return switch (relKey.comp5ByteWidth()) {
+        case 2 -> "65535L";
+        case 4 -> "4294967295L";
+        default -> null;
+      };
+    }
+    int digits = relKey.integerDigits();
+    if (digits >= 1 && digits <= 18) {
+      return (CodegenHelpers.pow10Long(digits) - 1L) + "L";
+    }
+    return null;
+  }
+
   private String emitWriteRecordLengthExpr(ResolvedFile file, ResolvedDataItem rec) {
     ResolvedDataItem dep = file.varyingDependingOn();
     if (dep == null) {
-      return String.valueOf(rec.byteLength());
+      return em.emitGroupEffectiveByteLengthExpr(rec, false);
     }
     if (dep.javaType() == JavaTypeKind.BIG_DECIMAL) {
       em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
@@ -1246,7 +1339,22 @@ final class FileIoInteropEmitter {
       return false;
     }
     String tmp = em.nextTemp();
-    em.line(indent, "String " + tmp + " = " + call + ";");
+    String maxKeyExpr = syncSeqRelKey ? emitRelativeKeyMaxExpr(file.relativeKey()) : null;
+    if (maxKeyExpr != null) {
+      em.line(
+          indent,
+          "String "
+              + tmp
+              + " = ("
+              + file.javaFieldName()
+              + ".lastRelativeKey() >= "
+              + maxKeyExpr
+              + ") ? \"24\" : "
+              + call
+              + ";");
+    } else {
+      em.line(indent, "String " + tmp + " = " + call + ";");
+    }
     emitSetFileStatus(file, tmp, indent);
     if (syncSeqRelKey) {
       em.line(indent, "if (" + tmp + ".startsWith(\"0\")) {");

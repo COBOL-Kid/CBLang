@@ -102,9 +102,7 @@ public final class JarPackager {
     if (classPath != null && !classPath.isBlank()) {
       attrs.put(Attributes.Name.CLASS_PATH, classPath);
     }
-    if (writeDefaultProfile
-        && normalizedProfile.indexOf('\r') < 0
-        && normalizedProfile.indexOf('\n') < 0) {
+    if (writeDefaultProfile && !containsControlChars(normalizedProfile)) {
       attrs.putValue(MANIFEST_DEFAULT_PROFILE_ATTR, normalizedProfile);
     }
 
@@ -131,5 +129,14 @@ public final class JarPackager {
         jarOut.closeEntry();
       }
     }
+  }
+
+  private static boolean containsControlChars(String value) {
+    for (int i = 0; i < value.length(); i++) {
+      if (value.charAt(i) < 0x20) {
+        return true;
+      }
+    }
+    return false;
   }
 }

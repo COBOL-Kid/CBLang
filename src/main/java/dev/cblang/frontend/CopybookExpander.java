@@ -54,7 +54,7 @@ public final class CopybookExpander {
       return rootPreprocessed;
     }
 
-    List<ExpandedPiece> rootPieces = scanSource(rootPreprocessed, null);
+    List<ExpandedPiece> rootPieces = scanSource(rootPreprocessed, null, false, false);
     if (!containsCopyOrReplace(rootPieces)) {
       return rootPreprocessed;
     }
@@ -136,24 +136,46 @@ public final class CopybookExpander {
     WORD
   }
 
-  private record TextToken(TextTokenKind kind, int start, int end, String text) {
+  private record TextToken(
+      TextTokenKind kind,
+      int start,
+      int end,
+      String text,
+      boolean inIdDivision,
+      boolean inIdCommentEntry) {
+    TextToken(TextTokenKind kind, int start, int end, String text) {
+      this(kind, start, end, text, false, false);
+    }
+
     boolean isTrivia() {
       return kind == TextTokenKind.WHITESPACE || kind == TextTokenKind.SEPARATOR;
     }
   }
 
   private static List<ExpandedPiece> scanSource(
-      PreprocessedSource src, SourcePosition includedFrom) {
-    List<TextToken> raw = scanText(src.text(), src);
+      PreprocessedSource src,
+      SourcePosition includedFrom,
+      boolean initialInIdDivision,
+      boolean initialInIdCommentEntry) {
+    List<TextToken> raw = scanText(src.text(), src, initialInIdDivision, initialInIdCommentEntry);
     List<ExpandedPiece> pieces = new ArrayList<>(raw.size());
     for (TextToken tok : raw) {
-      pieces.add(new SlicePiece(src, tok.start(), tok.end(), includedFrom, tok.kind(), tok.text()));
+      pieces.add(
+          new SlicePiece(
+              src,
+              tok.start(),
+              tok.end(),
+              includedFrom,
+              tok.kind(),
+              tok.text(),
+              tok.inIdDivision(),
+              tok.inIdCommentEntry()));
     }
     return pieces;
   }
 
   private static List<TextToken> scanString(String text) {
-    return scanText(text, null);
+    return scanText(text, null, false, false);
   }
 
   private static boolean isIdMetadataParagraphWord(String upper) {
@@ -184,18 +206,76 @@ public final class CopybookExpander {
     while (j < len && (text.charAt(j) == ' ' || text.charAt(j) == '\t')) {
       j++;
     }
-    return j < len && text.charAt(j) == '.';
+    return j < len && text.charAt(j) == '.' && !isAsciiDigitAt(text, j + 1);
   }
 
-  private static List<TextToken> scanText(String text, PreprocessedSource src) {
+  private static boolean hasFreeEndProgramPeriodAfterOffset(String text, int idx) {
+    int len = text.length();
+    int scan = idx;
+    while (scan < len && (text.charAt(scan) == ' ' || text.charAt(scan) == '\t')) {
+      scan++;
+    }
+    if (scan == idx || scan >= len) {
+      return false;
+    }
+    char ch = text.charAt(scan);
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+      while (scan < len) {
+        char c = text.charAt(scan);
+        if ((c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-') {
+          scan++;
+        } else {
+          break;
+        }
+      }
+      if (text.charAt(scan - 1) == '-') {
+        return false;
+      }
+    } else if (ch == '"' || ch == '\'') {
+      char quote = ch;
+      scan++;
+      boolean closed = false;
+      while (scan < len) {
+        char c = text.charAt(scan);
+        if (c == '\n' || c == '\r') {
+          return false;
+        }
+        scan++;
+        if (c == quote) {
+          if (scan < len && text.charAt(scan) == quote) {
+            scan++;
+          } else {
+            closed = true;
+            break;
+          }
+        }
+      }
+      if (!closed) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+    return hasHorizontalPeriodAfterOffset(text, scan);
+  }
+
+  private static List<TextToken> scanText(
+      String text,
+      PreprocessedSource src,
+      boolean initialInIdDivision,
+      boolean initialInIdCommentEntry) {
     int len = text.length();
     List<TextToken> tokens = new ArrayList<>();
     int i = 0;
     int parenDepth = 0;
-    boolean inIdDivision = false;
-    boolean inIdCommentEntry = false;
+    boolean inIdDivision = src != null && initialInIdDivision;
+    boolean inIdCommentEntry = src != null && initialInIdCommentEntry;
     boolean idDirectiveUntilPeriod = false;
     String prevWordUpper = null;
+    int prevWordStart = -1;
     while (i < len) {
       char ch = text.charAt(i);
       if (isWhitespaceChar(ch)) {
@@ -230,6 +310,7 @@ public final class CopybookExpander {
               new TextToken(TextTokenKind.STRING_LITERAL, start, i, text.substring(start, i)));
         }
         prevWordUpper = null;
+        prevWordStart = -1;
       } else if ((ch == ',' || ch == ';') && isSeparatorEnd(text, i + 1)) {
         tokens.add(new TextToken(TextTokenKind.SEPARATOR, i, i + 1, text.substring(i, i + 1)));
         i++;
@@ -262,12 +343,14 @@ public final class CopybookExpander {
           i = start + 1;
         }
         prevWordUpper = null;
+        prevWordStart = -1;
       } else if (ch == '.' && isPeriodAt(text, i, tokens)) {
         parenDepth = 0;
         tokens.add(new TextToken(TextTokenKind.PERIOD, i, i + 1, "."));
         i++;
         idDirectiveUntilPeriod = false;
         prevWordUpper = null;
+        prevWordStart = -1;
       } else if ((ch == '<' || ch == '>') && i + 1 < len && text.charAt(i + 1) == '=') {
         // Emit '<='/'>=' only for an isolated '='; leave >=2 '='s separate for contextual ==.
         if (countEquals(text, i + 1) == 1) {
@@ -278,10 +361,12 @@ public final class CopybookExpander {
           i++;
         }
         prevWordUpper = null;
+        prevWordStart = -1;
       } else if (ch == '*' && i + 1 < len && text.charAt(i + 1) == '*') {
         tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 2, "**"));
         i += 2;
         prevWordUpper = null;
+        prevWordStart = -1;
       } else if (ch == ':') {
         boolean isRefModColon =
             parenDepth > 0
@@ -297,6 +382,7 @@ public final class CopybookExpander {
           i++;
         }
         prevWordUpper = null;
+        prevWordStart = -1;
       } else if (ch == '-' || isSinglePunctChar(ch)) {
         if (ch == '(') {
           parenDepth++;
@@ -306,6 +392,7 @@ public final class CopybookExpander {
         tokens.add(new TextToken(TextTokenKind.PUNCT, i, i + 1, text.substring(i, i + 1)));
         i++;
         prevWordUpper = null;
+        prevWordStart = -1;
       } else {
         int start = i;
         boolean allowDecimal;
@@ -317,28 +404,58 @@ public final class CopybookExpander {
         }
         i = continueWordScan(text, i, parenDepth > 0, allowDecimal);
         String word = text.substring(start, i);
-        tokens.add(new TextToken(TextTokenKind.WORD, start, i, word));
+        tokens.add(
+            new TextToken(TextTokenKind.WORD, start, i, word, inIdDivision, inIdCommentEntry));
         if (src != null) {
           String upper = word.toUpperCase(Locale.ROOT);
           if (upper.equals("DIVISION") && prevWordUpper != null) {
+            boolean isDivBoundary =
+                prevWordStart >= 0
+                    && (src.isFreeFormatAt(prevWordStart)
+                        ? hasHorizontalPeriodAfterOffset(text, i)
+                        : (isAtLineStartOffset(text, prevWordStart)
+                            && src.columnAt(prevWordStart) >= SourcePreprocessor.AREA_A_START
+                            && src.columnAt(prevWordStart) <= SourcePreprocessor.AREA_A_END));
             if (prevWordUpper.equals("IDENTIFICATION") || prevWordUpper.equals("ID")) {
-              inIdDivision = true;
-              inIdCommentEntry = false;
-              idDirectiveUntilPeriod = false;
+              if (!inIdCommentEntry || isDivBoundary) {
+                inIdDivision = true;
+                inIdCommentEntry = false;
+                idDirectiveUntilPeriod = false;
+              }
             } else if (prevWordUpper.equals("ENVIRONMENT")
                 || prevWordUpper.equals("DATA")
                 || prevWordUpper.equals("PROCEDURE")) {
+              if (isDivBoundary) {
+                inIdDivision = false;
+                inIdCommentEntry = false;
+                idDirectiveUntilPeriod = false;
+              }
+            }
+          } else if (upper.equals("PROGRAM") && "END".equals(prevWordUpper)) {
+            boolean isEndProgBoundary =
+                !inIdCommentEntry
+                    || (prevWordStart >= 0
+                        && (src.isFreeFormatAt(prevWordStart)
+                            ? hasFreeEndProgramPeriodAfterOffset(text, i)
+                            : (isAtLineStartOffset(text, prevWordStart)
+                                && src.columnAt(prevWordStart) >= SourcePreprocessor.AREA_A_START
+                                && src.columnAt(prevWordStart) <= SourcePreprocessor.AREA_A_END)));
+            if (isEndProgBoundary) {
               inIdDivision = false;
               inIdCommentEntry = false;
               idDirectiveUntilPeriod = false;
             }
-          } else if (upper.equals("PROGRAM") && "END".equals(prevWordUpper)) {
-            inIdDivision = false;
-            inIdCommentEntry = false;
-            idDirectiveUntilPeriod = false;
           } else if (inIdDivision) {
             if (upper.equals("COPY") || upper.equals("REPLACE")) {
               idDirectiveUntilPeriod = true;
+            } else if (upper.equals("PROGRAM-ID")
+                && inIdCommentEntry
+                && (src.isFreeFormatAt(start)
+                    ? hasHorizontalPeriodAfterOffset(text, i)
+                    : (isAtLineStartOffset(text, start)
+                        && src.columnAt(start) >= SourcePreprocessor.AREA_A_START
+                        && src.columnAt(start) <= SourcePreprocessor.AREA_A_END))) {
+              inIdCommentEntry = false;
             } else if (!idDirectiveUntilPeriod
                 && isIdMetadataParagraphWord(upper)
                 && isAtLineStartOffset(text, start)
@@ -350,6 +467,7 @@ public final class CopybookExpander {
             }
           }
           prevWordUpper = upper;
+          prevWordStart = start;
         }
       }
     }
@@ -445,30 +563,120 @@ public final class CopybookExpander {
         return false;
       }
     }
-    if ((countRemainingColonsInContiguousSegment(text, colonIdx) & 1) == 0) {
-      return false;
+    int segStart = findContiguousSegmentStart(text, colonIdx);
+    int segEnd = findContiguousSegmentEnd(text, colonIdx);
+    return findRefModColonInSegment(text, segStart, segEnd) == colonIdx;
+  }
+
+  private static int findRefModColonInSegment(String text, int segStart, int segEnd) {
+    int colons = 0;
+    int firstColon = -1;
+    for (int j = segStart; j < segEnd; j++) {
+      if (text.charAt(j) == ':') {
+        if (firstColon < 0) {
+          firstColon = j;
+        }
+        colons++;
+      }
     }
+    if ((colons & 1) == 0) {
+      return -1;
+    }
+    if (firstColon > segStart
+        && isAllAsciiDigits(text.substring(segStart, firstColon))
+        && allColonsFormValidTags(text, firstColon + 1, segEnd)) {
+      return firstColon;
+    }
+    int p = segStart;
+    while (p < segEnd) {
+      if (text.charAt(p) == ':') {
+        int tagEnd = matchValidColonTagEnd(text, p, segEnd);
+        if (tagEnd > p) {
+          p = tagEnd;
+          continue;
+        }
+        return p;
+      }
+      p++;
+    }
+    return -1;
+  }
+
+  private static boolean allColonsFormValidTags(String text, int start, int end) {
+    int p = start;
+    while (p < end) {
+      if (text.charAt(p) == ':') {
+        int tagEnd = matchValidColonTagEnd(text, p, end);
+        if (tagEnd <= p) {
+          return false;
+        }
+        p = tagEnd;
+        continue;
+      }
+      p++;
+    }
+    return true;
+  }
+
+  private static int matchValidColonTagEnd(String text, int colonIdx, int limit) {
     int tagEnd = matchColonTagEnd(text, colonIdx);
-    if (tagEnd < 0) {
-      return true;
-    }
-    if (tagEnd < text.length() && text.charAt(tagEnd) == ':') {
-      return false;
+    if (tagEnd <= colonIdx || tagEnd > limit) {
+      return -1;
     }
     char firstBody = text.charAt(colonIdx + 1);
     char lastBody = text.charAt(tagEnd - 2);
     if (firstBody == '-' || firstBody == '_' || lastBody == '-' || lastBody == '_') {
-      return true;
+      return -1;
     }
-    // Odd remaining colons with a balanced :TAG: starting at tagEnd - 1 (e.g. 1:WS:TAG:) means
-    // colonIdx is the reference-modification colon and (tagEnd - 1) opens :TAG:.
-    int nextTagEnd = matchColonTagEnd(text, tagEnd - 1);
-    if (nextTagEnd > tagEnd - 1) {
-      char nextFirst = text.charAt(tagEnd);
-      char nextLast = text.charAt(nextTagEnd - 2);
-      return nextFirst != '-' && nextFirst != '_' && nextLast != '-' && nextLast != '_';
+    return tagEnd;
+  }
+
+  private static int findContiguousSegmentStart(String text, int idx) {
+    int j = idx - 1;
+    while (j >= 0) {
+      char c = text.charAt(j);
+      if (isWhitespaceChar(c) || c == '"' || c == '\'') {
+        break;
+      }
+      if ((c == ',' || c == ';') && isSeparatorEnd(text, j + 1)) {
+        break;
+      }
+      if (c == '.'
+          && (!isAsciiDigitAt(text, j + 1)
+              || (j > 0
+                  && !isAsciiDigitAt(text, j - 1)
+                  && !isWhitespaceChar(text.charAt(j - 1))
+                  && !isSinglePunctChar(text.charAt(j - 1))))) {
+        break;
+      }
+      if (isSinglePunctChar(c)) {
+        break;
+      }
+      j--;
     }
-    return false;
+    return j + 1;
+  }
+
+  private static int findContiguousSegmentEnd(String text, int start) {
+    int len = text.length();
+    int j = start;
+    while (j < len) {
+      char c = text.charAt(j);
+      if (isWhitespaceChar(c) || c == '"' || c == '\'') {
+        break;
+      }
+      if ((c == ',' || c == ';') && isSeparatorEnd(text, j + 1)) {
+        break;
+      }
+      if (c == '.' && !isAsciiDigitAt(text, j + 1)) {
+        break;
+      }
+      if (isSinglePunctChar(c)) {
+        break;
+      }
+      j++;
+    }
+    return j;
   }
 
   private static boolean isPeriodAt(String text, int index, List<TextToken> tokens) {
@@ -495,30 +703,6 @@ public final class CopybookExpander {
       }
     }
     return true;
-  }
-
-  private static int countRemainingColonsInContiguousSegment(String text, int start) {
-    int len = text.length();
-    int colons = 0;
-    for (int j = start; j < len; j++) {
-      char c = text.charAt(j);
-      if (isWhitespaceChar(c) || c == '"' || c == '\'') {
-        break;
-      }
-      if ((c == ',' || c == ';') && isSeparatorEnd(text, j + 1)) {
-        break;
-      }
-      if (c == '.' && !isAsciiDigitAt(text, j + 1)) {
-        break;
-      }
-      if (isSinglePunctChar(c)) {
-        break;
-      }
-      if (c == ':') {
-        colons++;
-      }
-    }
-    return colons;
   }
 
   private static int countEquals(String text, int index) {
@@ -562,7 +746,10 @@ public final class CopybookExpander {
   }
 
   private static boolean isSeparatorEnd(String text, int nextIndex) {
-    return nextIndex >= text.length() || isWhitespaceChar(text.charAt(nextIndex));
+    if (nextIndex >= text.length() || isWhitespaceChar(text.charAt(nextIndex))) {
+      return true;
+    }
+    return text.charAt(nextIndex) == '=' && countEquals(text, nextIndex) >= 2;
   }
 
   private static boolean isAsciiDigitAt(String text, int index) {
@@ -591,6 +778,14 @@ public final class CopybookExpander {
 
     boolean startFreeFormat();
 
+    default boolean inIdDivision() {
+      return false;
+    }
+
+    default boolean inIdCommentEntry() {
+      return false;
+    }
+
     default boolean isTrivia() {
       return kind() == TextTokenKind.WHITESPACE || kind() == TextTokenKind.SEPARATOR;
     }
@@ -602,7 +797,9 @@ public final class CopybookExpander {
       int endOffset,
       SourcePosition includedFrom,
       TextTokenKind kind,
-      String text)
+      String text,
+      boolean inIdDivision,
+      boolean inIdCommentEntry)
       implements ExpandedPiece {
     @Override
     public SourcePosition startPosition() {
@@ -659,7 +856,8 @@ public final class CopybookExpander {
       List<MatchToken> oldTokens,
       String newRawText,
       String partialWord,
-      Integer firstTokenFixedCol) {}
+      Integer firstTokenFixedCol,
+      boolean freeFormat) {}
 
   // -------------------------------------------------------------------------
   // Pass 1: Recursive COPY expansion (over ExpandedPiece list)
@@ -743,7 +941,9 @@ public final class CopybookExpander {
                   d.severity(), d.position().withIncludedFrom(copySitePos), d.message()));
         }
 
-        List<ExpandedPiece> copyPieces = scanSource(copyPreprocessed, copySitePos);
+        List<ExpandedPiece> copyPieces =
+            scanSource(
+                copyPreprocessed, copySitePos, piece.inIdDivision(), piece.inIdCommentEntry());
         List<ExpandedPiece> childPieces;
         activeStack.addLast(new StackFrame(resolved.canonicalKey(), resolved.sourceName()));
         try {
@@ -760,8 +960,10 @@ public final class CopybookExpander {
           activeStack.removeLast();
         }
 
+        childPieces = coalescePicMasks(childPieces);
         if (!parsed.rules().isEmpty()) {
           childPieces = applyRules(childPieces, parsed.rules());
+          childPieces = coalescePicMasks(childPieces);
         }
 
         // Prevent gluing adjacent non-whitespace tokens across the COPY splice boundary.
@@ -1478,25 +1680,32 @@ public final class CopybookExpander {
 
     return new RuleParseResult(
         true,
-        new ReplaceRule(mode, pseudoText, oldTokens, newRawText, partialWord, firstTokenFixedCol),
+        new ReplaceRule(
+            mode,
+            pseudoText,
+            oldTokens,
+            newRawText,
+            partialWord,
+            firstTokenFixedCol,
+            firstNew.startFreeFormat()),
         idx);
   }
 
   private static Integer findMultilineFixedStartColumn(
       List<ExpandedPiece> pieces, int start, int endExclusive) {
-    boolean hasNewline = false;
-    ExpandedPiece firstContent = null;
+    boolean sawNewlineBeforeContent = false;
     for (int i = start; i < endExclusive; i++) {
       ExpandedPiece p = pieces.get(i);
-      if (p.text().indexOf('\n') >= 0 || p.text().indexOf('\r') >= 0) {
-        hasNewline = true;
+      if (p.isTrivia()) {
+        if (p.text().indexOf('\n') >= 0 || p.text().indexOf('\r') >= 0) {
+          sawNewlineBeforeContent = true;
+        }
+        continue;
       }
-      if (firstContent == null && !p.isTrivia()) {
-        firstContent = p;
+      if (sawNewlineBeforeContent && !p.startFreeFormat()) {
+        return p.startPosition().column();
       }
-    }
-    if (hasNewline && firstContent != null && !firstContent.startFreeFormat()) {
-      return firstContent.startPosition().column();
+      return null;
     }
     return null;
   }
@@ -1578,6 +1787,7 @@ public final class CopybookExpander {
 
   private static List<MatchToken> extractMatchTokensFromPieces(
       List<ExpandedPiece> pieces, int start, int endExclusive) {
+    List<ExpandedPiece> window = pieces.subList(0, endExclusive);
     List<MatchToken> result = new ArrayList<>();
     boolean prevCanLeadSign = false;
     boolean prevWasValueEnding = false;
@@ -1590,7 +1800,11 @@ public final class CopybookExpander {
       }
       TextTokenKind kind = p.kind();
       String text = p.text();
-      if (kind == TextTokenKind.PUNCT
+      if (kind == TextTokenKind.STRING_LITERAL) {
+        StringLitScan lit = consumeStringLiteralPieces(window, i);
+        text = lit.quoted();
+        i = lit.nextIndex() - 1;
+      } else if (kind == TextTokenKind.PUNCT
           && (text.equals("<") || text.equals(">"))
           && i + 1 < endExclusive
           && isSingleEq(pieces.get(i + 1).kind(), pieces.get(i + 1).text())) {
@@ -1637,11 +1851,8 @@ public final class CopybookExpander {
   // Shared replacement matching engine (COPY ... REPLACING & REPLACE)
   // -------------------------------------------------------------------------
 
-  private record MatchOutcome(String replacementText, int nextIndex, Integer firstTokenFixedCol) {
-    MatchOutcome(String replacementText, int nextIndex) {
-      this(replacementText, nextIndex, null);
-    }
-  }
+  private record MatchOutcome(
+      String replacementText, int nextIndex, Integer firstTokenFixedCol, Boolean freeFormat) {}
 
   private static final class ReplacementStreamState {
     final List<ExpandedPiece> out;
@@ -1857,7 +2068,11 @@ public final class CopybookExpander {
       }
       if (word.length() >= oldWord.length()
           && word.regionMatches(true, 0, oldWord, 0, oldWord.length())) {
-        return new MatchOutcome(rule.newRawText() + word.substring(oldWord.length()), index + 1);
+        return new MatchOutcome(
+            rule.newRawText() + word.substring(oldWord.length()),
+            index + 1,
+            null,
+            rule.freeFormat());
       }
       return null;
     }
@@ -1875,7 +2090,10 @@ public final class CopybookExpander {
           && word.regionMatches(
               true, word.length() - oldWord.length(), oldWord, 0, oldWord.length())) {
         return new MatchOutcome(
-            word.substring(0, word.length() - oldWord.length()) + rule.newRawText(), index + 1);
+            word.substring(0, word.length() - oldWord.length()) + rule.newRawText(),
+            index + 1,
+            null,
+            rule.freeFormat());
       }
       return null;
     }
@@ -1947,7 +2165,8 @@ public final class CopybookExpander {
       }
     }
     if (matched) {
-      return new MatchOutcome(rule.newRawText(), lastMatchedIdx + 1, rule.firstTokenFixedCol());
+      return new MatchOutcome(
+          rule.newRawText(), lastMatchedIdx + 1, rule.firstTokenFixedCol(), rule.freeFormat());
     }
 
     // Pseudo-text partial-word fallback (e.g. ==:TAG:-== BY ==WS-==, ==-IN== BY ==-OUT==).
@@ -1956,7 +2175,7 @@ public final class CopybookExpander {
       if (isPartialWordEligible(oldWord)) {
         String replaced = replacePartialWord(first.text(), oldWord, rule.newRawText());
         if (replaced != null) {
-          return new MatchOutcome(replaced, index + 1);
+          return new MatchOutcome(replaced, index + 1, null, rule.freeFormat());
         }
       }
     }
@@ -2052,24 +2271,26 @@ public final class CopybookExpander {
       return;
     }
     SourcePosition anchorPos = anchorPiece.startPosition();
-    boolean freeFmt = anchorPiece.startFreeFormat();
+    boolean anchorFreeFmt = anchorPiece.startFreeFormat();
+    boolean lineFreeFmt = outcome.freeFormat() != null ? outcome.freeFormat() : anchorFreeFmt;
     // Always re-scan synthesized text so downstream REPLACE sees tokens (even from
     // LEADING/TRAILING).
     List<TextToken> scanned = scanString(text);
-    int curLine = anchorPos.line();
+    int fixedLine = anchorPos.line();
+    boolean curFreeFmt = anchorFreeFmt;
     int curCol =
-        (!freeFmt && outcome.firstTokenFixedCol() != null)
+        (!anchorFreeFmt && outcome.firstTokenFixedCol() != null)
             ? outcome.firstTokenFixedCol()
             : anchorPos.column();
     for (TextToken tok : scanned) {
       String tokText = tok.text();
       SourcePosition tokPos =
-          new SourcePosition(anchorPos.sourceName(), curLine, curCol, anchorPos.includedFrom());
-      out.add(new SynthPiece(tokText, tokPos, freeFmt, tok.kind()));
+          new SourcePosition(anchorPos.sourceName(), fixedLine, curCol, anchorPos.includedFrom());
+      out.add(new SynthPiece(tokText, tokPos, curFreeFmt, tok.kind()));
       for (int k = 0; k < tokText.length(); k++) {
         if (tokText.charAt(k) == '\n') {
-          curLine++;
-          curCol = freeFmt ? 1 : SourcePreprocessor.AREA_A_START;
+          curFreeFmt = lineFreeFmt;
+          curCol = curFreeFmt ? 1 : SourcePreprocessor.AREA_A_START;
         } else {
           curCol++;
         }

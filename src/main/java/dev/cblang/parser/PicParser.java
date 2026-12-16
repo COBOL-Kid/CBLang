@@ -451,6 +451,15 @@ public final class PicParser {
           return null;
         }
         case V -> decimalCount++;
+        case COMMA -> {
+          if (idx == tokens.size() - 1) {
+            diagnostics.error(
+                span,
+                "Invalid PIC '" + rawPic + "': ',' cannot be the last symbol in a PIC clause");
+            return null;
+          }
+          displayLen += tok.count;
+        }
         case DOT -> {
           if (idx == tokens.size() - 1) {
             diagnostics.error(
@@ -583,11 +592,19 @@ public final class PicParser {
         continue;
       }
       if (tok.kind == Kind.DOLLAR && !floatingDollar) {
+        if (floatingPlus || floatingMinus) {
+          diagnostics.error(
+              span,
+              "Invalid PIC '"
+                  + rawPic
+                  + "': cannot combine fixed '$' with floating '"
+                  + (floatingPlus ? "+" : "-")
+                  + "'");
+          return null;
+        }
         boolean validFixedDollar =
             isFirst
                 || (idx == 1
-                    && !floatingPlus
-                    && !floatingMinus
                     && (tokens.get(0).kind == Kind.PLUS || tokens.get(0).kind == Kind.MINUS));
         if (!validFixedDollar) {
           diagnostics.error(

@@ -133,7 +133,9 @@ final class DataLayoutCalculator {
 
     for (BuildNode root : roots) {
       if (root.ast.redefinesTarget() != null) {
-        if (validateRedefinesTarget(root, currentBase, currentRedefKeys)) {
+        if (!root.valid) {
+          markInvalidSubtree(root);
+        } else if (validateRedefinesTarget(root, currentBase, currentRedefKeys)) {
           root.redefinesTarget = currentBase;
           markInsideRedefines(root);
           currentCluster.add(root);
@@ -402,11 +404,24 @@ final class DataLayoutCalculator {
 
   private int layoutSiblings(List<BuildNode> siblings, int startOffset) {
     BuildNode lastBase = null;
+    BuildNode odoSibling = null;
     Set<String> clusterRedefKeys = new HashSet<>();
     int clusterStart = startOffset;
     int clusterMaxEnd = startOffset;
 
     for (BuildNode child : siblings) {
+      if (odoSibling != null) {
+        diagnostics.error(
+            child.ast.span(),
+            "Complex OCCURS DEPENDING ON (Complex ODO) is deferred to Phase 4: item '"
+                + child.ast.displayName()
+                + "' cannot follow OCCURS DEPENDING ON item '"
+                + odoSibling.ast.displayName()
+                + "' in the same group");
+        child.valid = false;
+        markInvalidSubtree(child);
+        continue;
+      }
       if (!child.valid) {
         if (child.ast.redefinesTarget() == null) {
           lastBase = child;
@@ -463,6 +478,9 @@ final class DataLayoutCalculator {
           } else {
             clusterMaxEnd = (int) end;
           }
+          if (child.valid && containsOdo(child)) {
+            odoSibling = child;
+          }
         }
       }
     }
@@ -471,6 +489,12 @@ final class DataLayoutCalculator {
 
   private boolean validateRedefinesTarget(
       BuildNode node, BuildNode lastBase, Set<String> clusterRedefKeys) {
+    if (node.ast.level() == 77) {
+      diagnostics.error(
+          node.ast.span(),
+          "REDEFINES clause is not allowed on level 77 data item '" + node.ast.displayName() + "'");
+      return false;
+    }
     String target = node.ast.redefinesTarget();
     String targetKey = NamingUtil.canonicalCobolKey(target);
     if (lastBase == null) {
@@ -492,6 +516,15 @@ final class DataLayoutCalculator {
               + "', not '"
               + target
               + "'");
+      return false;
+    }
+    if (lastBase.ast.level() == 77
+        && !lastBase.ast.filler()
+        && lastBase.ast.name() != null
+        && NamingUtil.canonicalCobolKey(lastBase.ast.name()).equals(targetKey)) {
+      diagnostics.error(
+          node.ast.redefinesTargetSpan() != null ? node.ast.redefinesTargetSpan() : node.ast.span(),
+          "Cannot REDEFINES level 77 data item '" + lastBase.ast.displayName() + "'");
       return false;
     }
     if (lastBase.ast.level() != node.ast.level()

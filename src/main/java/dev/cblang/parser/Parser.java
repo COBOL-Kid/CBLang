@@ -90,6 +90,7 @@ public final class Parser {
   final Set<String> declaredFileNames = new HashSet<>();
   AbbrevContext abbrevContext;
   boolean inFileSection;
+  boolean inStringOperandList;
   boolean unterminatedBlockAtProcedureEnd;
 
   private boolean seenProgramId;
@@ -1119,13 +1120,18 @@ public final class Parser {
         if (match(TokenType.TO) && at(TokenType.NUMBER)) {
           advance();
         }
-        if (isIdentAt(0, "RECORDS") || isIdentAt(0, "CHARACTERS")) {
+        if (isIdentAt(0, "RECORD")
+            || isIdentAt(0, "RECORDS")
+            || isIdentAt(0, "CHARACTER")
+            || isIdentAt(0, "CHARACTERS")) {
           advance();
         }
       } else if (isIdentAt(0, "RECORD")) {
         Token recTok = advance();
-        if (isIdentAt(0, "CONTAINS")) {
-          advance();
+        if (isIdentAt(0, "CONTAINS") || at(TokenType.NUMBER)) {
+          if (isIdentAt(0, "CONTAINS")) {
+            advance();
+          }
           Integer firstLen = null;
           Integer secondLen = null;
           if (at(TokenType.NUMBER)) {
@@ -1146,7 +1152,7 @@ public final class Parser {
                       + describeFound(peek()));
             }
           }
-          if (isIdentAt(0, "CHARACTERS")) {
+          if (isIdentAt(0, "CHARACTERS") || isIdentAt(0, "CHARACTER")) {
             advance();
           }
           if (firstLen != null && secondLen != null) {
@@ -1180,6 +1186,11 @@ public final class Parser {
                   "Expected integer after 'FROM' in RECORD VARYING clause, found "
                       + describeFound(peek()));
             }
+          } else if (at(TokenType.NUMBER)
+              && !(startsNewLine(pos)
+                  && isCobolLevelLexeme(peek().lexeme())
+                  && canFollowDataLevelAt(1))) {
+            minLen = parseNonNegativeIntToken(advance(), "RECORD VARYING FROM length");
           }
           if (match(TokenType.TO)) {
             if (at(TokenType.NUMBER)) {
@@ -1191,7 +1202,7 @@ public final class Parser {
                       + describeFound(peek()));
             }
           }
-          if (isIdentAt(0, "CHARACTERS")) {
+          if (isIdentAt(0, "CHARACTERS") || isIdentAt(0, "CHARACTER")) {
             advance();
           }
           if (isIdentAt(0, "DEPENDING")) {
@@ -1731,6 +1742,9 @@ public final class Parser {
     match(TokenType.TIMES);
     IdentifierRef dependingOn = null;
     if (isIdentAt(0, "DEPENDING")) {
+      if (!hasToRange) {
+        minTimes = 1;
+      }
       advance();
       if (isIdentAt(0, "ON")) {
         advance();
@@ -1757,7 +1771,9 @@ public final class Parser {
         if (isIdentAt(0, "KEY")) {
           advance();
         }
-        match(TokenType.IS);
+        if (!match(TokenType.IS) && isIdentAt(0, "ARE")) {
+          advance();
+        }
         List<String> keyNames = new ArrayList<>();
         while (at(TokenType.IDENT)
             && !isDataSectionStart()
@@ -1793,6 +1809,7 @@ public final class Parser {
             && !isIdentAt(0, "ASCENDING")
             && !isIdentAt(0, "DESCENDING")
             && !isIdentAt(0, "INDEXED")
+            && !isIdentAt(0, "INDEX")
             && !isIdentAt(0, "JUSTIFIED")
             && !isIdentAt(0, "JUST")
             && !isIdentAt(0, "BLANK")
@@ -1867,6 +1884,19 @@ public final class Parser {
     };
   }
 
+  private boolean canFollowDataLevelAt(int offset) {
+    Token next = peekAt(offset);
+    TokenType nextType = next.type();
+    if (nextType == TokenType.FILLER
+        || isDataClauseStart(nextType)
+        || isContextualDataClauseStartAt(offset)) {
+      return true;
+    }
+    return nextType == TokenType.IDENT
+        && !next.lexeme().equalsIgnoreCase("THRU")
+        && !next.lexeme().equalsIgnoreCase("THROUGH");
+  }
+
   private boolean isMissingDataItemPeriodBoundary() {
     if (at(TokenType.EOF)
         || isDivisionStart()
@@ -1877,13 +1907,10 @@ public final class Parser {
     }
     if (at(TokenType.NUMBER)) {
       String lex = peek().lexeme();
-      if (startsNewLine(pos) && isCobolLevelLexeme(lex)) {
+      if (startsNewLine(pos) && isCobolLevelLexeme(lex) && canFollowDataLevelAt(1)) {
         return true;
       }
-      if ((lex.equals("01") || lex.equals("77"))
-          && (atOffset(1, TokenType.IDENT)
-              || atOffset(1, TokenType.FILLER)
-              || isDataClauseStart(peekAt(1).type()))) {
+      if ((lex.equals("01") || lex.equals("77")) && canFollowDataLevelAt(1)) {
         return true;
       }
     }
@@ -1894,12 +1921,21 @@ public final class Parser {
     Token tok = peek();
     return switch (tok.type()) {
       case NUMBER -> {
-        // Do not swallow the next line's data item level number after a truncated VALUE clause.
+        String lex = tok.lexeme();
+        // Do not swallow the next line's data item level number after a truncated VALUE clause,
+        // while allowing a newline VALUE literal followed by another clause of the same item.
         if (startsNewLine(pos)
-            && isCobolLevelLexeme(tok.lexeme())
-            && (atOffset(1, TokenType.IDENT)
+            && isCobolLevelLexeme(lex)
+            && canFollowDataLevelAt(1)
+            && (lex.equals("01")
+                || lex.equals("77")
+                || lex.equals("66")
+                || lex.equals("88")
+                || (atOffset(1, TokenType.IDENT) && !isContextualDataClauseStartAt(1))
                 || atOffset(1, TokenType.FILLER)
-                || isDataClauseStart(peekAt(1).type()))) {
+                || atOffset(1, TokenType.PIC)
+                || atOffset(1, TokenType.PICTURE)
+                || atOffset(1, TokenType.REDEFINES))) {
           diagnostics.error(
               tok.span(),
               "Expected literal or figurative constant in VALUE clause, found "
@@ -2078,35 +2114,53 @@ public final class Parser {
     if (fromTok != null) {
       return fromTok;
     }
-    if (isIdentAt(0, "COMP-5") || isIdentAt(0, "COMPUTATIONAL-5")) {
-      return Usage.COMP_5;
+    if (!at(TokenType.IDENT)) {
+      return null;
     }
-    if (isIdentAt(0, "INDEX")) {
-      return Usage.INDEX;
-    }
-    return null;
+    return switch (peek().lexeme().toUpperCase(Locale.ROOT)) {
+      case "COMPUTATIONAL" -> Usage.COMP;
+      case "COMPUTATIONAL-1" -> Usage.COMP_1;
+      case "COMPUTATIONAL-2" -> Usage.COMP_2;
+      case "COMPUTATIONAL-3" -> Usage.COMP_3;
+      case "COMPUTATIONAL-4" -> Usage.COMP_4;
+      case "COMP-5", "COMPUTATIONAL-5" -> Usage.COMP_5;
+      case "INDEX" -> Usage.INDEX;
+      default -> null;
+    };
   }
 
   private boolean isContextualDataClauseStart() {
-    if (!at(TokenType.IDENT)) {
+    return isContextualDataClauseStartAt(0);
+  }
+
+  private boolean isContextualDataClauseStartAt(int offset) {
+    if (!atOffset(offset, TokenType.IDENT)) {
       return false;
     }
-    String u = peek().lexeme().toUpperCase(Locale.ROOT);
+    String u = peekAt(offset).lexeme().toUpperCase(Locale.ROOT);
     if (u.equals("OBJECT")) {
-      return isIdentAt(1, "REFERENCE");
+      return isIdentAt(offset + 1, "REFERENCE");
     }
     if (u.equals("JUSTIFIED") || u.equals("JUST")) {
-      return isIdentAt(1, "RIGHT");
+      return isIdentAt(offset + 1, "RIGHT");
     }
     if (u.equals("BLANK")) {
-      return atOffset(1, TokenType.WHEN)
-          || atOffset(1, TokenType.ZERO)
-          || atOffset(1, TokenType.ZEROS)
-          || atOffset(1, TokenType.ZEROES);
+      return atOffset(offset + 1, TokenType.WHEN)
+          || atOffset(offset + 1, TokenType.ZERO)
+          || atOffset(offset + 1, TokenType.ZEROS)
+          || atOffset(offset + 1, TokenType.ZEROES);
     }
-    return u.equals("COMP-5")
-        || u.equals("COMPUTATIONAL-5")
-        || UNSUPPORTED_DATA_CLAUSES.contains(u);
+    return switch (u) {
+      case "COMPUTATIONAL",
+          "COMPUTATIONAL-1",
+          "COMPUTATIONAL-2",
+          "COMPUTATIONAL-3",
+          "COMPUTATIONAL-4",
+          "COMP-5",
+          "COMPUTATIONAL-5" ->
+          true;
+      default -> UNSUPPORTED_DATA_CLAUSES.contains(u);
+    };
   }
 
   private boolean isObjectRefAliasToken() {
@@ -2372,10 +2426,12 @@ public final class Parser {
       return true;
     }
     if (ownEndToken != TokenType.END_EVALUATE
-        && ownEndToken != TokenType.END_SEARCH
         && at(TokenType.WHEN)
-        && (activeTerminators.contains(TokenType.END_EVALUATE)
-            || activeTerminators.contains(TokenType.END_SEARCH))) {
+        && (ownEndToken != TokenType.END_SEARCH
+            ? (activeTerminators.contains(TokenType.END_EVALUATE)
+                || activeTerminators.contains(TokenType.END_SEARCH))
+            : (atOffset(1, TokenType.OTHER)
+                && activeTerminators.contains(TokenType.END_EVALUATE)))) {
       return true;
     }
     if (!ownIsAtEnd && isNotAtEndStart() && openAtEndAwaitingNot > 0) {
@@ -2666,20 +2722,33 @@ public final class Parser {
     return startTok;
   }
 
+  boolean isOnExceptionStartAt(int offset) {
+    return (isIdentAt(offset, "ON") && isIdentAt(offset + 1, "EXCEPTION"))
+        || (isIdentAt(offset, "EXCEPTION") && isUnprefixedHandlerBodyStartAt(offset + 1));
+  }
+
   boolean isOnExceptionStart() {
-    return (isIdentAt(0, "ON") && isIdentAt(1, "EXCEPTION"))
-        || (isIdentAt(0, "EXCEPTION") && isUnprefixedHandlerBodyStartAt(1));
+    return isOnExceptionStartAt(0);
+  }
+
+  boolean isNotOnExceptionStartAt(int offset) {
+    if (!atOffset(offset, TokenType.NOT)) {
+      return false;
+    }
+    return (isIdentAt(offset + 1, "ON") && isIdentAt(offset + 2, "EXCEPTION"))
+        || isIdentAt(offset + 1, "EXCEPTION");
   }
 
   boolean isNotOnExceptionStart() {
-    if (!at(TokenType.NOT)) {
-      return false;
-    }
-    return (isIdentAt(1, "ON") && isIdentAt(2, "EXCEPTION")) || isIdentAt(1, "EXCEPTION");
+    return isNotOnExceptionStartAt(0);
+  }
+
+  boolean isExceptionStartAt(int offset) {
+    return isOnExceptionStartAt(offset) || isNotOnExceptionStartAt(offset);
   }
 
   boolean isExceptionStart() {
-    return isOnExceptionStart() || isNotOnExceptionStart();
+    return isExceptionStartAt(0);
   }
 
   Token consumeExceptionHeader() {
@@ -2839,6 +2908,9 @@ public final class Parser {
   }
 
   private boolean isStringStatementStartAt(int offset) {
+    if (inStringOperandList) {
+      return false;
+    }
     // Look ahead on the same sentence for DELIMITED (bounded scan) so a variable named STRING
     // is never misclassified as a STRING statement. Stop at another STRING token or any
     // statement-starting verb / scope terminator so e.g. DISPLAY STRING followed by STRING ...
@@ -3019,13 +3091,7 @@ public final class Parser {
     if (tokenIndex <= 0) {
       return true;
     }
-    SourceSpan prev = tokens.get(tokenIndex - 1).span();
-    SourceSpan curr = tokens.get(tokenIndex).span();
-    if (!curr.sourceName().equals(prev.sourceName())
-        || !Objects.equals(curr.includedFrom(), prev.includedFrom())) {
-      return true;
-    }
-    return curr.startLine() > prev.endLine();
+    return tokens.get(tokenIndex).precededByNewline();
   }
 
   Token consumeAreaB() {

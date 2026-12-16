@@ -28,15 +28,17 @@ final class LocalSequentialHandle implements CblFileHandle {
   @Override
   public String read(byte[] buf) {
     if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      lastReadPos = -1L;
       return "47";
     }
     if (atEof) {
+      lastReadPos = -1L;
       return "46";
     }
+    lastReadPos = -1L;
     if (buf == null) {
       return "30";
     }
-    lastReadPos = -1L;
     try {
       long pos = raf.getFilePointer();
       if (variableLength) {
@@ -109,6 +111,12 @@ final class LocalSequentialHandle implements CblFileHandle {
     }
   }
 
+  @Override
+  public String readPrevious(byte[] buf) {
+    lastReadPos = -1L;
+    return "30";
+  }
+
   private void writeFixedPadded(byte[] buf, int writeLen) throws IOException {
     int copyLen = Math.min(Math.max(0, writeLen), Math.min(recLen, buf.length));
     if (copyLen > 0) {
@@ -132,13 +140,13 @@ final class LocalSequentialHandle implements CblFileHandle {
   }
 
   private String writeBinary(byte[] buf, int writeLen) {
+    lastReadPos = -1L;
     if (mode != CblOpenMode.OUTPUT && mode != CblOpenMode.EXTEND) {
       return "48";
     }
     if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {
       return "44";
     }
-    lastReadPos = -1L;
     long posBefore = -1L;
     long lenBefore = -1L;
     try {

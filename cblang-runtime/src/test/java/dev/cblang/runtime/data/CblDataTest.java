@@ -223,4 +223,52 @@ class CblDataTest {
         new BigDecimal("0.0099"),
         CblData.checkFixScaledDec(new BigDecimal("0.00999"), 2, -2, false, false));
   }
+
+  @Test
+  void clampsExtremeExponentsParsesSeparateSignsAndCachesExitSections() {
+    BigDecimal huge = new BigDecimal("1E+999999999");
+    BigDecimal negHuge = new BigDecimal("-1E+999999999");
+    BigDecimal tiny = new BigDecimal("1E-999999999");
+    BigDecimal negTiny = new BigDecimal("-1E-999999999");
+
+    assertEquals(Long.MAX_VALUE, CblData.clampToLong(huge));
+    assertEquals(Long.MIN_VALUE, CblData.clampToLong(negHuge));
+    assertEquals(0L, CblData.clampToLong(tiny));
+    assertEquals(0L, CblData.clampToLong(negTiny));
+    assertEquals(0L, CblData.clampToLong(null));
+
+    assertEquals("0000", CblData.decIntToAlpha(huge, 4, 4));
+    assertEquals("0000  ", CblData.decIntToAlpha(negHuge, 4, 6));
+    assertEquals("0000", CblData.decIntToAlpha(tiny, 4, 4));
+    assertEquals("0000", CblData.decIntToAlpha(new BigDecimal("12E+5"), 4, 4));
+    assertEquals("3456", CblData.decIntToAlpha(new BigDecimal("123456"), 4, 4));
+
+    assertEquals(new BigDecimal("42"), CblData.parseSeparateSignDec("+042", true));
+    assertEquals(new BigDecimal("-42"), CblData.parseSeparateSignDec("-042", true));
+    assertEquals(new BigDecimal("-42.5"), CblData.parseSeparateSignDec("  - 042.5 ", true));
+    assertEquals(new BigDecimal("42"), CblData.parseSeparateSignDec("042", true));
+    assertEquals(BigDecimal.ZERO, CblData.parseSeparateSignDec("+", true));
+    assertEquals(BigDecimal.ZERO, CblData.parseSeparateSignDec("   ", true));
+    assertEquals(BigDecimal.ZERO, CblData.parseSeparateSignDec(null, true));
+    assertEquals(BigDecimal.ZERO, CblData.parseSeparateSignDec("-abc", true));
+
+    assertEquals(new BigDecimal("42"), CblData.parseSeparateSignDec("042+", false));
+    assertEquals(new BigDecimal("-42"), CblData.parseSeparateSignDec("042-", false));
+    assertEquals(new BigDecimal("-42.5"), CblData.parseSeparateSignDec(" 042.5 - ", false));
+    assertEquals(new BigDecimal("42"), CblData.parseSeparateSignDec("042", false));
+    assertEquals(BigDecimal.ZERO, CblData.parseSeparateSignDec(" - ", false));
+    assertEquals(BigDecimal.ZERO, CblData.parseSeparateSignDec("abc-", false));
+
+    assertEquals(-1, CblExitSection.INSTANCE.sectionIndex());
+    assertSame(CblExitSection.INSTANCE, CblExitSection.forSection(-1));
+    for (int i = 0; i < 64; i++) {
+      CblExitSection sec = CblExitSection.forSection(i);
+      assertSame(sec, CblExitSection.forSection(i));
+      assertEquals(i, sec.sectionIndex());
+      assertEquals(0, sec.getStackTrace().length);
+    }
+    CblExitSection uncached = CblExitSection.forSection(64);
+    assertEquals(64, uncached.sectionIndex());
+    assertEquals(0, uncached.getStackTrace().length);
+  }
 }

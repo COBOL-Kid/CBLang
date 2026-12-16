@@ -81,7 +81,7 @@ public final class TomlParser {
         skipHorizontalWhitespace();
         List<String> fullPath = appendPath(currentTablePath, keyPath);
         Object value = parseValue(stmtLine, fullPath, lines);
-        expectEndOfLine(stmtLine);
+        expectEndOfLine(this.line);
 
         Map<String, Object> target = currentTable;
         if (keyPath.size() > 1) {

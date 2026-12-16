@@ -330,9 +330,12 @@ public record CliOptions(
         if (arg.equals("--profile")) {
           i++;
         }
-        if (val.isBlank() || !val.equals(val.trim())) {
+        if (val.isBlank() || !val.equals(val.trim()) || containsControlChars(val)) {
           throw new ParseException(
-              "Profile name must not be blank or have leading/trailing whitespace: '" + val + "'.");
+              "Profile name must not be blank, have leading/trailing whitespace, or contain control"
+                  + " characters: '"
+                  + val
+                  + "'.");
         }
         profile = val;
       } else if (arg.equals("--compile")) {
@@ -448,6 +451,15 @@ public record CliOptions(
           throw new ParseException(
               "Invalid source format '" + value + "'. Expected 'fixed' or 'free'.");
     };
+  }
+
+  private static boolean containsControlChars(String s) {
+    for (int i = 0; i < s.length(); i++) {
+      if (s.charAt(i) < 0x20) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public static String usage() {

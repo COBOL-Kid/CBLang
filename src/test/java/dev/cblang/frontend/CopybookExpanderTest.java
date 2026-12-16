@@ -1394,4 +1394,118 @@ class CopybookExpanderTest {
     assertFalse(fixedDiag.hasErrors(), () -> "Errors: " + fixedDiag.all());
     assertFalse(fixedDiag.hasWarnings(), () -> "Unexpected Area warnings: " + fixedDiag.warnings());
   }
+
+  @Test
+  void preservesNestedPicAtomicityConcatPseudoTrailingSepFreeMultiLineRefModTagAndIdCopy(
+      @TempDir Path tempDir) throws Exception {
+    Path incDir = Files.createDirectories(tempDir.resolve("m2-stab-inc"));
+    writeFile(
+        incDir.resolve("INNER_PIC.cpy"),
+        """
+        01 :T:-ITEM PIC X(5).
+        01 X PIC 9 VALUE 1.
+        """);
+    writeFile(
+        incDir.resolve("OUTER_PIC.cpy"),
+        """
+        COPY INNER_PIC REPLACING ==:T:== BY ==WS==.
+        """);
+    writeFile(
+        incDir.resolve("REFMOD_TAG.cpy"),
+        """
+        01 WS-STR PIC X(10) VALUE "ABCDEFGHIJ".
+        01 WS-SUB-1 PIC 9 VALUE 2.
+        PROCEDURE DIVISION.
+            DISPLAY WS-STR(WS:TAG:1:4).
+        """);
+    writeFile(
+        incDir.resolve("ID_PROSE.cpy"),
+        String.join(
+            "\n",
+            "000100     Area B prose mentioning DATA DIVISION",
+            "000200     still inside comment entry."));
+
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(incDir), Map.of(), List.of(), k -> null, List.of());
+
+    // 1. Nested COPY PIC atomicity, pseudo-text "FOO" & "BAR", trailing ,/; before ==, and
+    //    :TAG: inside ref-mod parens WS-STR(WS:TAG:1:4).
+    String freeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M2-STAB-FREE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        COPY OUTER_PIC REPLACING ==X== BY ==ALT-NAME==.
+        01 WS-A PIC X(4) VALUE "A".
+        01 WS-B PIC X(4) VALUE "B".
+        01 TAGC PIC X(4) VALUE "C".
+        01 TAGS PIC X(4) VALUE "D".
+        COPY REFMOD_TAG REPLACING ==:TAG:== BY ==-SUB-==.
+            REPLACE =="FOO" & "BAR"== BY =="CONCAT-OK"==
+                    =="BAZQUX"== BY =="SPLIT-OK"==
+                    ==TAGC,== BY ==WS-A==
+                    ==TAGS;== BY ==WS-B==.
+            DISPLAY "FOOBAR" "|" "FOO" & "BAR" "|" "BAZ" & "QUX".
+            DISPLAY TAGC, TAGS ; .
+            DISPLAY ALT-NAME WS-ITEM.
+            REPLACE OFF.
+            STOP RUN.
+        """;
+    DiagnosticBag freeDiag = new DiagnosticBag();
+    PreprocessedSource freeExpanded =
+        CopybookExpander.expand(
+            "m2_stab.cbl", freeSrc, SourceFormat.FREE, null, resolver, freeDiag);
+    assertFalse(freeDiag.hasErrors(), () -> "Errors: " + freeDiag.all());
+    String freeText = freeExpanded.text();
+    assertTrue(freeText.contains("01 WS-ITEM PIC X(5)."), freeText);
+    assertTrue(freeText.contains("01 ALT-NAME PIC 9 VALUE 1."), freeText);
+    assertTrue(freeText.contains("DISPLAY WS-STR(WS-SUB-1:4)."), freeText);
+    assertTrue(
+        freeText.contains("DISPLAY \"CONCAT-OK\" \"|\" \"CONCAT-OK\" \"|\" \"SPLIT-OK\"."),
+        freeText);
+    assertTrue(freeText.contains("DISPLAY WS-A, WS-B ; ."), freeText);
+    var freeTokens = Lexer.tokenize(freeExpanded, freeDiag);
+    var freeAst = Parser.parse(freeTokens, freeDiag);
+    SemanticAnalyzer.analyze(freeAst, freeDiag);
+    assertFalse(freeDiag.hasErrors(), () -> "Parse/semantic errors: " + freeDiag.all());
+
+    // 2. Fixed-format ID DIVISION comment-entry across COPY, free-format multi-line REPLACE
+    //    into fixed format without spurious Area warnings or line drift, and opening-line BY ==.
+    String fixedSrc =
+        String.join(
+            "\n",
+            "000100 IDENTIFICATION DIVISION.",
+            "000200 PROGRAM-ID. M2-STAB-FIX.",
+            "000300 AUTHOR. Alice prose",
+            "000400     COPY ID_PROSE.",
+            "000500 DATA DIVISION.",
+            "000600 PROCEDURE DIVISION.",
+            "      >>SOURCE FORMAT FREE",
+            "REPLACE ==FREE-MULTI== BY ==",
+            "DISPLAY \"FM1\"",
+            "DISPLAY \"FM2\"==.",
+            "      >>SOURCE FORMAT FIXED",
+            "001100     FREE-MULTI.",
+            "001200     REPLACE ==OPEN-LINE== BY ==DISPLAY \"OL1\"",
+            "001300     DISPLAY \"OL2\"==.",
+            "001400     OPEN-LINE.",
+            "001500     STOP RUN.");
+    DiagnosticBag fixedDiag = new DiagnosticBag();
+    PreprocessedSource fixedExpanded =
+        CopybookExpander.expand(
+            "m2_stab_fix.cbl", fixedSrc, SourceFormat.FIXED, null, resolver, fixedDiag);
+    assertFalse(fixedDiag.hasErrors(), () -> "Fixed errors: " + fixedDiag.all());
+    String fixedText = fixedExpanded.text();
+    int stopIdx = fixedText.indexOf("STOP RUN.");
+    assertTrue(stopIdx >= 0, fixedText);
+    assertEquals(16, fixedExpanded.positionAt(stopIdx).line());
+    int fm2Idx = fixedText.indexOf("DISPLAY \"FM2\"");
+    assertTrue(fm2Idx >= 0 && fixedExpanded.isFreeFormatAt(fm2Idx), fixedText);
+    var fixedTokens = Lexer.tokenize(fixedExpanded, fixedDiag);
+    var fixedAst = Parser.parse(fixedTokens, fixedDiag);
+    SemanticAnalyzer.analyze(fixedAst, fixedDiag);
+    assertFalse(fixedDiag.hasErrors(), () -> "Fixed parse/semantic errors: " + fixedDiag.all());
+    assertFalse(fixedDiag.hasWarnings(), () -> "Unexpected Area warnings: " + fixedDiag.warnings());
+  }
 }

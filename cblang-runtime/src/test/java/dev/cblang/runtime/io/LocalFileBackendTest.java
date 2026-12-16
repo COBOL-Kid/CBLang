@@ -3,20 +3,24 @@ package dev.cblang.runtime.io;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
 import dev.cblang.runtime.data.CblCodec;
+import java.io.BufferedWriter;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -2394,13 +2398,470 @@ class LocalFileBackendTest {
             new java.net.URL[] {spiDir.toUri().toURL()}, CblFile.class.getClassLoader());
     try {
       Thread.currentThread().setContextClassLoader(child);
-      assertEquals("ephemeral-gc", CblFile.resolveBackend("ephemeral-gc").name());
-      // Second lookup exercises cached Class<?> path without creating strong loader retention.
-      assertEquals("ephemeral-gc", CblFile.resolveBackend("ephemeral-gc").name());
+      CblFileBackend first = CblFile.resolveBackend("ephemeral-gc");
+      assertEquals("ephemeral-gc", first.name());
+      // Second lookup exercises cached ClassValue singleton without creating strong loader
+      // retention.
+      assertSame(first, CblFile.resolveBackend("ephemeral-gc"));
     } finally {
       Thread.currentThread().setContextClassLoader(prev);
       child.close();
     }
     return new java.lang.ref.WeakReference<>(child);
+  }
+
+  @Test
+  void stabilizationIoRegressionsFileSpecStateHygieneSymlinkAndMalformedOpen() throws Exception {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+
+    // 1. CblFileSpec bounds and case-insensitive key uniqueness validation.
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("REC-ID", 0, 4, false);
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new CblFileSpec(
+                CblFileSpec.Organization.SEQUENTIAL,
+                CblFileSpec.AccessMode.SEQUENTIAL,
+                false,
+                0,
+                0,
+                0,
+                null,
+                List.of()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new CblFileSpec(
+                CblFileSpec.Organization.SEQUENTIAL,
+                CblFileSpec.AccessMode.SEQUENTIAL,
+                false,
+                10,
+                -1,
+                10,
+                null,
+                List.of()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new CblFileSpec(
+                CblFileSpec.Organization.SEQUENTIAL,
+                CblFileSpec.AccessMode.SEQUENTIAL,
+                false,
+                10,
+                8,
+                4,
+                null,
+                List.of()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new CblFileSpec(
+                CblFileSpec.Organization.SEQUENTIAL,
+                CblFileSpec.AccessMode.SEQUENTIAL,
+                false,
+                10,
+                4,
+                0,
+                null,
+                List.of()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new CblFileSpec(
+                CblFileSpec.Organization.INDEXED,
+                CblFileSpec.AccessMode.DYNAMIC,
+                false,
+                10,
+                0,
+                0,
+                pk,
+                List.of(new CblFileSpec.KeySpec("rec-id", 4, 2, false))));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new CblFileSpec(
+                CblFileSpec.Organization.INDEXED,
+                CblFileSpec.AccessMode.DYNAMIC,
+                false,
+                10,
+                0,
+                0,
+                pk,
+                List.of(
+                    new CblFileSpec.KeySpec("ALT-A", 4, 2, false),
+                    new CblFileSpec.KeySpec(" alt-a ", 6, 2, false))));
+
+    // 2. LocalFileBackend.openIndexed releases ACTIVE_WRITERS if open fails mid-open.
+    Path failedIdx = tempDir.resolve("mid-open-fail.idx");
+    Files.writeString(failedIdx, "NOT-A-VALID-INDEXED-FILE", StandardCharsets.ISO_8859_1);
+    CblFileSpec dynIdxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            10,
+            0,
+            0,
+            pk,
+            List.of());
+    byte[] idxBuf = new byte[10];
+    assertEquals(
+        "39",
+        new CblFile(ctx, dynIdxSpec, idxBuf).open(CblOpenMode.IO, failedIdx.toString(), false));
+    CblFile recoveredOut = new CblFile(ctx, dynIdxSpec, idxBuf);
+    assertEquals("00", recoveredOut.open(CblOpenMode.OUTPUT, failedIdx.toString(), false));
+    CblCodec.putAlpha(idxBuf, 0, 10, "0001ALPHA ");
+    assertEquals("00", recoveredOut.write(10));
+    assertEquals("00", recoveredOut.close());
+
+    // 3. LocalLineSequentialHandle: read() caps width by maxAllowed, close() closes FD on error.
+    Path lsCapPath = tempDir.resolve("ls-cap.txt");
+    Files.writeString(lsCapPath, "ABCDEFGH\n", StandardCharsets.ISO_8859_1);
+    byte[] wideBuf = new byte[10];
+    Arrays.fill(wideBuf, (byte) 'Z');
+    CblFileSpec varLsSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.LINE_SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            8,
+            2,
+            6,
+            null,
+            List.of());
+    CblFile varLs = new CblFile(ctx, varLsSpec, wideBuf);
+    assertEquals("00", varLs.open(CblOpenMode.INPUT, lsCapPath.toString(), false));
+    assertEquals("04", varLs.read());
+    assertEquals(6, varLs.lastReadLength());
+    assertEquals("ABCDEFZZZZ", CblCodec.getAlpha(wideBuf, 0, 10));
+    assertEquals("00", varLs.close());
+
+    Arrays.fill(wideBuf, (byte) 'Z');
+    CblFile fixedLs = new CblFile(ctx, CblFileSpec.lineSequential(6), wideBuf);
+    assertEquals("00", fixedLs.open(CblOpenMode.INPUT, lsCapPath.toString(), false));
+    assertEquals("00", fixedLs.read());
+    assertEquals(6, fixedLs.lastReadLength());
+    assertEquals("ABCDEFZZZZ", CblCodec.getAlpha(wideBuf, 0, 10));
+    assertEquals("00", fixedLs.close());
+
+    AtomicBoolean underlyingClosed = new AtomicBoolean(false);
+    Writer failingWriter =
+        new Writer() {
+          @Override
+          public void write(char[] cbuf, int off, int len) throws IOException {
+            throw new IOException("simulated write failure");
+          }
+
+          @Override
+          public void flush() throws IOException {
+            throw new IOException("simulated flush failure");
+          }
+
+          @Override
+          public void close() {
+            underlyingClosed.set(true);
+          }
+        };
+    LocalLineSequentialHandle lsErrHandle =
+        new LocalLineSequentialHandle(
+            CblFileSpec.lineSequential(8),
+            CblOpenMode.OUTPUT,
+            null,
+            new BufferedWriter(failingWriter),
+            LocalLineSequentialHandle.CarriageState.AFTER_RECORD);
+    assertEquals("30", lsErrHandle.close());
+    assertTrue(
+        underlyingClosed.get(), "Underlying writer must be closed even on flush/write error");
+
+    // 4. LocalIndexedHandle symlink compact() via toRealPath() and read-only parent close().
+    Path realIdxDir = Files.createDirectory(tempDir.resolve("sym-comp-real"));
+    Path realIdxFile = realIdxDir.resolve("real.idx");
+    Path symIdxFile = tempDir.resolve("link.idx");
+    boolean symlinkCreated = false;
+    try {
+      Files.createSymbolicLink(symIdxFile, realIdxFile);
+      symlinkCreated = Files.isSymbolicLink(symIdxFile);
+    } catch (UnsupportedOperationException | IOException ignored) {
+    }
+    if (symlinkCreated) {
+      CblFile symSeed = new CblFile(ctx, dynIdxSpec, idxBuf);
+      assertEquals("00", symSeed.open(CblOpenMode.OUTPUT, realIdxFile.toString(), false));
+      CblCodec.putAlpha(idxBuf, 0, 10, "0001FIRST ");
+      assertEquals("00", symSeed.write(10));
+      CblCodec.putAlpha(idxBuf, 0, 10, "0002SECOND");
+      assertEquals("00", symSeed.write(10));
+      assertEquals("00", symSeed.close());
+
+      CblFile symIo = new CblFile(ctx, dynIdxSpec, idxBuf);
+      assertEquals("00", symIo.open(CblOpenMode.IO, symIdxFile.toString(), false));
+      CblCodec.putAlpha(idxBuf, 0, 4, "0001");
+      assertEquals("00", symIo.delete());
+      assertEquals("00", symIo.close());
+      assertTrue(Files.isSymbolicLink(symIdxFile), "compact() must follow symlink, not unlink it");
+      assertIndexedRecord(ctx, dynIdxSpec, realIdxFile, "0002", "0002SECOND");
+    }
+
+    Path roParent = Files.createDirectory(tempDir.resolve("ro-parent-idx"));
+    Path v2InRoParent = roParent.resolve("v2.idx");
+    CblFile v2Init = new CblFile(ctx, dynIdxSpec, idxBuf);
+    assertEquals("00", v2Init.open(CblOpenMode.OUTPUT, v2InRoParent.toString(), false));
+    CblCodec.putAlpha(idxBuf, 0, 10, "0001ONE   ");
+    assertEquals("00", v2Init.write(10));
+    assertEquals("00", v2Init.close());
+
+    CblFile v2Journal = new CblFile(ctx, dynIdxSpec, idxBuf);
+    assertEquals("00", v2Journal.open(CblOpenMode.IO, v2InRoParent.toString(), false));
+    CblCodec.putAlpha(idxBuf, 0, 10, "0002TWO   ");
+    assertEquals("00", v2Journal.write(10));
+    try {
+      try {
+        Files.setPosixFilePermissions(roParent, PosixFilePermissions.fromString("r-xr-xr-x"));
+      } catch (UnsupportedOperationException ignored) {
+        roParent.toFile().setWritable(false, false);
+      }
+      Assumptions.assumeFalse(Files.isWritable(roParent));
+      assertEquals("00", v2Journal.close());
+    } finally {
+      try {
+        Files.setPosixFilePermissions(roParent, PosixFilePermissions.fromString("rwxr-xr-x"));
+      } catch (UnsupportedOperationException | IOException ignored) {
+        roParent.toFile().setWritable(true, false);
+      }
+    }
+    assertIndexedRecord(ctx, dynIdxSpec, v2InRoParent, "0002", "0002TWO   ");
+
+    // 5. "43"/"46"/"39"/"30" state hygiene and OptionalEmptyHandle short key buffer.
+    Path seqStatePath = tempDir.resolve("seq-state.dat");
+    byte[] seqBuf = new byte[6];
+    CblFile seqSeed = new CblFile(ctx, CblFileSpec.sequential(6), seqBuf);
+    assertEquals("00", seqSeed.open(CblOpenMode.OUTPUT, seqStatePath.toString(), false));
+    CblCodec.putAlpha(seqBuf, 0, 6, "SEQ001");
+    assertEquals("00", seqSeed.write(6));
+    assertEquals("00", seqSeed.close());
+
+    CblFile seqIo = new CblFile(ctx, CblFileSpec.sequential(6), seqBuf);
+    assertEquals("00", seqIo.open(CblOpenMode.IO, seqStatePath.toString(), false));
+    assertEquals("00", seqIo.read());
+    assertEquals("48", seqIo.write(6));
+    assertEquals("43", seqIo.rewrite());
+    assertEquals("00", seqIo.close());
+
+    Path relStatePath = tempDir.resolve("rel-state.dat");
+    CblFileSpec relFixedSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            4,
+            0,
+            0,
+            null,
+            List.of());
+    byte[] relBuf = new byte[4];
+    CblFile relSeed = new CblFile(ctx, relFixedSpec, relBuf);
+    assertEquals("00", relSeed.open(CblOpenMode.OUTPUT, relStatePath.toString(), false));
+    CblCodec.putAlpha(relBuf, 0, 4, "R001");
+    assertEquals("00", relSeed.writeRelative(4, 1L));
+    assertEquals("00", relSeed.close());
+
+    LocalFileBackend backend = new LocalFileBackend();
+    CblFileBackend.OpenResult relOpen =
+        backend.open(relFixedSpec, CblOpenMode.IO, relStatePath.toString(), ctx);
+    assertEquals("00", relOpen.status());
+    CblFileHandle relHandle = relOpen.handle();
+    try {
+      assertEquals("00", relHandle.read(relBuf));
+      assertEquals("48", relHandle.write(relBuf, 4, 0, 1));
+      assertEquals("43", relHandle.rewrite(relBuf));
+      assertEquals("00", relHandle.readRelative(relBuf, 1L));
+      assertEquals("44", relHandle.writeRelative(relBuf, 0, 1L));
+      assertEquals("43", relHandle.delete(relBuf));
+      assertEquals("00", relHandle.readRelative(relBuf, 1L));
+      assertEquals("30", relHandle.read(null));
+      assertEquals("43", relHandle.rewrite(relBuf));
+    } finally {
+      assertEquals("00", relHandle.close());
+    }
+
+    // Bad slot occupancy (2) and fixed-width actualLen != slotRecLen both return "39".
+    byte[] relBytes = Files.readAllBytes(relStatePath);
+    byte[] badOcc = relBytes.clone();
+    badOcc[16] = 2;
+    Path badOccPath = tempDir.resolve("rel-bad-occ.dat");
+    Files.write(badOccPath, badOcc);
+    CblFile badOccFile = new CblFile(ctx, relFixedSpec, relBuf);
+    assertEquals("00", badOccFile.open(CblOpenMode.IO, badOccPath.toString(), false));
+    assertEquals("39", badOccFile.readRelative(1L));
+    assertEquals("39", badOccFile.read());
+    assertEquals("39", badOccFile.startRelative(1L, CblStartOp.EQUAL));
+    assertEquals("39", badOccFile.deleteRelative(1L));
+    assertEquals("00", badOccFile.close());
+
+    byte[] badWidth = relBytes.clone();
+    badWidth[20] = 2; // actualLen = 2 != slotRecLen 4
+    Path badWidthPath = tempDir.resolve("rel-bad-width.dat");
+    Files.write(badWidthPath, badWidth);
+    CblFile badWidthFile = new CblFile(ctx, relFixedSpec, relBuf);
+    assertEquals("00", badWidthFile.open(CblOpenMode.INPUT, badWidthPath.toString(), false));
+    assertEquals("39", badWidthFile.readRelative(1L));
+    assertEquals("00", badWidthFile.close());
+
+    // LocalIndexedHandle SEQUENTIAL read(null) and write() clear lastReadRecordId ("43");
+    // failed startIndexed invalidates scan cursor ("46").
+    CblFileSpec seqIdxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            10,
+            0,
+            0,
+            pk,
+            List.of());
+    CblFile seqIdxFile = new CblFile(ctx, seqIdxSpec, idxBuf);
+    assertEquals("00", seqIdxFile.open(CblOpenMode.IO, failedIdx.toString(), false));
+    assertEquals("00", seqIdxFile.read());
+    assertEquals("48", seqIdxFile.write(10));
+    assertEquals("43", seqIdxFile.rewrite());
+    assertEquals("00", seqIdxFile.close());
+
+    CblFileBackend.OpenResult seqIdxOpen =
+        backend.open(seqIdxSpec, CblOpenMode.IO, failedIdx.toString(), ctx);
+    assertEquals("00", seqIdxOpen.status());
+    try {
+      assertEquals("00", seqIdxOpen.handle().read(idxBuf));
+      assertEquals("30", seqIdxOpen.handle().read(null));
+      assertEquals("43", seqIdxOpen.handle().rewrite(idxBuf));
+      assertEquals("43", seqIdxOpen.handle().delete(idxBuf));
+    } finally {
+      assertEquals("00", seqIdxOpen.handle().close());
+    }
+
+    CblFile dynIdxState = new CblFile(ctx, dynIdxSpec, idxBuf);
+    assertEquals("00", dynIdxState.open(CblOpenMode.INPUT, failedIdx.toString(), false));
+    assertEquals("00", dynIdxState.read());
+    CblCodec.putAlpha(idxBuf, 0, 4, "9999");
+    assertEquals("23", dynIdxState.startIndexed(null, CblStartOp.EQUAL));
+    assertEquals("46", dynIdxState.read());
+    assertEquals("46", dynIdxState.readPrevious());
+    assertEquals("00", dynIdxState.close());
+
+    // OptionalEmptyHandle short key buffer returns "30" without mutating atEof.
+    CblFileSpec optIdxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            true,
+            10,
+            0,
+            0,
+            pk,
+            List.of());
+    CblFileBackend.OpenResult optIdxOpen =
+        backend.open(optIdxSpec, CblOpenMode.INPUT, tempDir.resolve("no-such.idx").toString(), ctx);
+    assertEquals("05", optIdxOpen.status());
+    assertEquals("30", optIdxOpen.handle().readByKey(new byte[1], null));
+    assertEquals("30", optIdxOpen.handle().startIndexed(new byte[1], null, CblStartOp.EQUAL));
+    assertEquals("10", optIdxOpen.handle().read(new byte[10]));
+    assertEquals("00", optIdxOpen.handle().close());
+
+    // 6. CblFile.open() rejects malformed OpenResult and closes leaked handles.
+    Path malDir = Files.createDirectory(tempDir.resolve("malformed-spi"));
+    Path malSrc = malDir.resolve("MalformedResultBackend.java");
+    Files.writeString(
+        malSrc,
+        """
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import dev.cblang.runtime.io.CblFileBackend;
+        import dev.cblang.runtime.io.CblFileHandle;
+        import dev.cblang.runtime.io.CblFileSpec;
+        import dev.cblang.runtime.io.CblOpenMode;
+        public final class MalformedResultBackend implements CblFileBackend {
+          public static int closedCount = 0;
+          @Override
+          public String name() { return "malformed-spi"; }
+          @Override
+          public OpenResult open(
+              CblFileSpec spec, CblOpenMode openMode, String resolvedTarget, CblRuntimeContext ctx) {
+            CblFileHandle spy = new CblFileHandle() {
+              @Override public String read(byte[] buf) { return "10"; }
+              @Override public String write(byte[] buf, int len, int b, int a) { return "00"; }
+              @Override public String rewrite(byte[] buf) { return "00"; }
+              @Override public String close() { return "00"; }
+              @Override public void closeQuietly() { closedCount++; }
+            };
+            if ("NULL_RES".equals(resolvedTarget)) return null;
+            if ("NULL_STATUS".equals(resolvedTarget)) return new OpenResult(null, spy);
+            if ("NULL_HANDLE".equals(resolvedTarget)) return new OpenResult("00", null);
+            return new OpenResult("35", spy);
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    var compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+    assertEquals(
+        0,
+        compiler.run(
+            null,
+            null,
+            null,
+            "-cp",
+            System.getProperty("java.class.path"),
+            "-d",
+            malDir.toString(),
+            malSrc.toString()));
+    Path svcFile = malDir.resolve("META-INF/services/dev.cblang.runtime.io.CblFileBackend");
+    Files.createDirectories(svcFile.getParent());
+    Files.writeString(svcFile, "MalformedResultBackend\n", StandardCharsets.UTF_8);
+
+    ClassLoader prevLoader = Thread.currentThread().getContextClassLoader();
+    try (java.net.URLClassLoader cl =
+        new java.net.URLClassLoader(
+            new java.net.URL[] {malDir.toUri().toURL()}, CblFile.class.getClassLoader())) {
+      Thread.currentThread().setContextClassLoader(cl);
+      CblRuntimeContext malCtx = CblRuntimeContext.builder().fileBackend("malformed-spi").build();
+      CblFile mf = new CblFile(malCtx, false, new byte[8], 8);
+      assertEquals("30", mf.open(CblOpenMode.INPUT, "NULL_RES", false));
+      assertEquals("47", mf.read());
+      assertEquals("30", mf.open(CblOpenMode.INPUT, "NULL_STATUS", false));
+      assertEquals("30", mf.open(CblOpenMode.INPUT, "NULL_HANDLE", false));
+      assertEquals("35", mf.open(CblOpenMode.INPUT, "ERR_WITH_HANDLE", false));
+      assertEquals("42", mf.close());
+      Class<?> malCls = Class.forName("MalformedResultBackend", false, cl);
+      assertEquals(2, malCls.getField("closedCount").getInt(null));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevLoader);
+    }
+
+    // 7. Indexed key lookup accepts canonical trimmed name matching whitespace-padded KeySpec.
+    CblFileSpec paddedSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            10,
+            0,
+            0,
+            new CblFileSpec.KeySpec(" REC-ID ", 0, 4, false),
+            List.of(new CblFileSpec.KeySpec(" ALT-ID ", 4, 4, true)));
+    Path paddedFile = tempDir.resolve("padded-key-spec.idx");
+    byte[] padBuf = new byte[10];
+    CblFile padWriter = new CblFile(ctx, paddedSpec, padBuf);
+    assertEquals("00", padWriter.open(CblOpenMode.OUTPUT, paddedFile.toString(), false));
+    CblCodec.putAlpha(padBuf, 0, 10, "0001ALT1XX");
+    assertEquals("00", padWriter.write(10));
+    assertEquals("00", padWriter.close());
+
+    CblFile padReader = new CblFile(ctx, paddedSpec, padBuf);
+    assertEquals("00", padReader.open(CblOpenMode.INPUT, paddedFile.toString(), false));
+    CblCodec.putAlpha(padBuf, 0, 10, "0000ALT1  ");
+    assertEquals("00", padReader.readByKey("ALT-ID"));
+    assertEquals("0001ALT1XX", CblCodec.getAlpha(padBuf, 0, 10));
+    CblCodec.putAlpha(padBuf, 0, 10, "0000ALT1  ");
+    assertEquals("00", padReader.startIndexed("ALT-ID", CblStartOp.EQUAL));
+    CblCodec.putAlpha(padBuf, 0, 10, "00010000  ");
+    assertEquals("00", padReader.readByKey(" REC-ID "));
+    assertEquals("0001ALT1XX", CblCodec.getAlpha(padBuf, 0, 10));
+    assertEquals("00", padReader.close());
   }
 }

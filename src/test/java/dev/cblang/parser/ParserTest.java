@@ -20,6 +20,7 @@ import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
 import dev.cblang.ast.ComputeStmt;
 import dev.cblang.ast.Condition;
+import dev.cblang.ast.ConditionValue;
 import dev.cblang.ast.ContinueStmt;
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
@@ -36,6 +37,7 @@ import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.IfStmt;
+import dev.cblang.ast.InspectStmt;
 import dev.cblang.ast.InvokeStmt;
 import dev.cblang.ast.LogicalCondition;
 import dev.cblang.ast.LogicalOp;
@@ -68,6 +70,7 @@ import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.Severity;
 import dev.cblang.diagnostic.SourcePosition;
 import dev.cblang.diagnostic.SourceSpan;
+import dev.cblang.frontend.CopybookExpander;
 import dev.cblang.frontend.FixedFormatPreprocessor;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
@@ -4189,5 +4192,318 @@ class ParserTest {
     InvokeStmt inv2 = assertInstanceOf(InvokeStmt.class, invProg.statements().get(1));
     assertEquals(1, inv2.arguments().size());
     assertEquals(InvokeStmt.PassingMode.BY_VALUE, inv2.arguments().get(0).mode());
+  }
+
+  @Test
+  void handlesStabilizationConditionBoundariesMultiLineValuesFdOccursAndInspectAll() {
+    // 1. startsNewLine decoupled from synthetic REPLACING span line numbers.
+    String repSrc =
+        String.join(
+            "\n",
+            "000100 IDENTIFICATION DIVISION.",
+            "000200 PROGRAM-ID. SYN-NL-PARSER.",
+            "000300 DATA DIVISION.",
+            "000400 WORKING-STORAGE SECTION.",
+            "000500     REPLACE ==TWO-ITEMS== BY ==01 WS-R1 PIC 9.",
+            "000600 01 WS-R2 PIC 9.==.",
+            "000700     TWO-ITEMS",
+            "000800     REPLACE OFF.",
+            "000900 PROCEDURE DIVISION.",
+            "001000     STOP RUN.");
+    DiagnosticBag repBag = new DiagnosticBag();
+    PreprocessedSource repExp =
+        CopybookExpander.expand("syn_nl.cbl", repSrc, SourceFormat.FIXED, null, null, repBag);
+    Program repProg = Parser.parse(Lexer.tokenize(repExp, repBag), repBag);
+    assertFalse(repBag.hasErrors(), () -> "Errors: " + repBag.errors());
+    assertEquals(2, repProg.workingStorage().size());
+    assertEquals("WS-R1", repProg.workingStorage().get(0).name());
+    assertEquals("WS-R2", repProg.workingStorage().get(1).name());
+
+    // 2. Multi-line VALUE, Level-88 VALUES, COMPUTATIONAL[-1..4], OCCURS KEY ARE / bare INDEX /
+    //    default minTimes = 1, and singular/short FD clauses.
+    String dataSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M3-DATA.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat"
+                ORGANIZATION IS SEQUENTIAL.
+            SELECT F2 ASSIGN TO "f2.dat"
+                ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1
+            BLOCK CONTAINS 10 RECORD
+            RECORD 80 CHARACTER.
+        01 F1-REC PIC X(80).
+        FD F2
+            RECORD VARYING 10 TO 80 CHARACTER.
+        01 F2-REC PIC X(80).
+        WORKING-STORAGE SECTION.
+        01 WS-V PIC 9(2) VALUE
+            10
+            COMP-3.
+        01 WS-FLAG PIC 9(2) VALUE 10.
+           88 V-RNG VALUES 10
+              THRU 20,
+              30, 40.
+        01 WS-C0 COMPUTATIONAL PIC S9(4).
+        01 WS-C1 COMPUTATIONAL-1.
+        01 WS-C2 COMPUTATIONAL-2.
+        01 WS-C3 COMPUTATIONAL-3 PIC S9(3).
+        01 WS-C4 COMPUTATIONAL-4 PIC S9(4).
+        01 WS-CNT PIC 9(2) VALUE 2.
+        01 WS-TBL-GRP.
+           05 WS-ROW OCCURS 5 TIMES DEPENDING ON WS-CNT
+              ASCENDING KEY ARE K1 K2
+              INDEXED BY IX
+              INDEX.
+              10 K1 PIC X(2).
+              10 K2 PIC X(2).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag dataBag = new DiagnosticBag();
+    Program dataProg = parseFree("m3_data.cbl", dataSrc, dataBag);
+    assertFalse(dataBag.hasErrors(), () -> "Errors: " + dataBag.errors());
+    assertEquals(Usage.COMP_3, dataProg.workingStorage().get(0).usage());
+    assertEquals(
+        "10",
+        assertInstanceOf(NumericLiteral.class, dataProg.workingStorage().get(0).initialValue())
+            .raw());
+    DataItem lvl88 = dataProg.workingStorage().get(2);
+    assertEquals(88, lvl88.level());
+    List<ConditionValue> cvs = lvl88.conditionValues();
+    assertEquals(3, cvs.size());
+    assertTrue(cvs.get(0).isRange());
+    assertEquals(Usage.COMP, dataProg.workingStorage().get(3).usage());
+    assertEquals(Usage.COMP_1, dataProg.workingStorage().get(4).usage());
+    assertEquals(Usage.COMP_2, dataProg.workingStorage().get(5).usage());
+    assertEquals(Usage.COMP_3, dataProg.workingStorage().get(6).usage());
+    assertEquals(Usage.COMP_4, dataProg.workingStorage().get(7).usage());
+    DataItem row = dataProg.workingStorage().get(10);
+    assertEquals(1, row.occurs().minTimes());
+    assertEquals(5, row.occurs().maxTimes());
+    assertEquals(List.of("K1", "K2"), row.occurs().keys().get(0).keyNames());
+    assertEquals(List.of("IX"), row.occurs().indexedBy());
+    assertEquals(Usage.INDEX, row.usage());
+
+    // 3. ExpressionConditionParser: NOT AT END/INVALID KEY/SIZE ERROR/OVERFLOW/EXCEPTION,
+    //    parenthesized NOT abbrevContext, and comma-separated paren exprs in FUNCTION/subscripts.
+    String exprProcSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M3-EXPR.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-SEQ ASSIGN TO "fs.dat".
+            SELECT F-REL ASSIGN TO "fr.dat"
+                ORGANIZATION IS RELATIVE
+                ACCESS MODE IS DYNAMIC
+                RELATIVE KEY IS REL-K.
+            SELECT F-IDX ASSIGN TO "fi.dat"
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS IDX-K.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-SEQ.
+        01 F-SEQ-REC PIC X(4).
+        FD F-REL.
+        01 F-REL-REC PIC X(4).
+        FD F-IDX.
+        01 F-IDX-REC.
+           05 IDX-K PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 REL-K PIC 9(4) VALUE 1.
+        01 WS-A  PIC 9(4) VALUE 1.
+           88 COND-A VALUE 1.
+        01 WS-B  PIC 9(4) VALUE 2.
+        01 WS-N  PIC 9(4) VALUE 0.
+        01 WS-S  PIC X(10) VALUE "ABC".
+        01 OBJ   OBJECT REFERENCE J-STR.
+        01 GRID-TBL.
+           05 GRID-R OCCURS 3 TIMES.
+              10 GRID PIC 9(2) OCCURS 3 TIMES.
+        01 STRING PIC X(4) VALUE "WORD".
+        01 OUT-S  PIC X(10).
+        01 CONTENT PIC X(4) VALUE "CONT".
+        01 TBL-S.
+           05 TBL-E PIC X(2) OCCURS 3 TIMES INDEXED BY TI.
+        PROCEDURE DIVISION.
+        MAIN-P.
+            IF (NOT WS-A = 2)
+                CONTINUE
+            END-IF.
+            IF (NOT WS-B = 2) OR 3
+                CONTINUE
+            END-IF.
+            DISPLAY FUNCTION MAX(WS-A, (WS-B + 1)).
+            DISPLAY GRID(WS-A, (WS-B + 1)).
+            PERFORM FUNCTION LENGTH(WS-S) TIMES
+                ADD 1 TO WS-N
+            END-PERFORM.
+            PERFORM FUNCTION TRIM(WS-S)(1:2) TIMES
+                CONTINUE
+            END-PERFORM.
+            READ F-SEQ AT END PERFORM P-SUB UNTIL COND-A NOT AT END DISPLAY "OK" END-READ.
+            WRITE F-REL-REC INVALID KEY PERFORM P-SUB UNTIL COND-A NOT INVALID KEY DISPLAY "OK" END-WRITE.
+            ADD 1 TO WS-N ON SIZE ERROR PERFORM P-SUB UNTIL COND-A NOT ON SIZE ERROR DISPLAY "OK" END-ADD.
+            STRING "A" DELIMITED BY SIZE INTO OUT-S ON OVERFLOW PERFORM P-SUB UNTIL COND-A NOT ON OVERFLOW DISPLAY "OK" END-STRING.
+            INVOKE OBJ "concat" USING CONTENT ON EXCEPTION PERFORM P-SUB UNTIL COND-A NOT ON EXCEPTION DISPLAY "OK" END-INVOKE.
+            READ F-IDX INVALID KEY READ F-IDX NEXT NOT INVALID KEY DISPLAY "OUTER-NIK" END-READ.
+            WRITE F-REL-REC INVALID KEY WRITE F-REL-REC AFTER ADVANCING 1 LINE NOT INVALID KEY DISPLAY "OUTER-W" END-WRITE.
+            READ F-IDX AT END READ F-IDX KEY IS IDX-K NOT AT END DISPLAY "OUTER-NAE" END-READ.
+            READ F-IDX KEY IS IDX-K AT END DISPLAY "BAD-AE" END-READ.
+            DISPLAY STRING.
+            STRING STRING DELIMITED BY SIZE INTO OUT-S.
+            DISPLAY "HI" NO ADVANCING.
+            INSPECT WS-S TALLYING WS-N FOR ALL ALL "A" REPLACING ALL ALL "B" BY ALL "C".
+            IF WS-A = 1 OR (NOT 2)
+                CONTINUE
+            END-IF.
+            INVOKE OBJ "concat" USING CONTENT EXCEPTION DISPLAY "OK" END-INVOKE.
+            STOP RUN.
+        P-SUB.
+            CONTINUE.
+        """;
+    DiagnosticBag exprBag = new DiagnosticBag();
+    Program exprProg = parseFree("m3_expr.cbl", exprProcSrc, exprBag);
+    assertFalse(exprBag.hasErrors(), () -> "Errors: " + exprBag.errors());
+
+    List<Statement> stmts = exprProg.paragraphs().get(0).statements();
+    // IF (NOT WS-A = 2)
+    IfStmt ifNot2 = assertInstanceOf(IfStmt.class, stmts.get(0));
+    NotCondition innerNot2 = assertInstanceOf(NotCondition.class, ifNot2.condition());
+    ComparisonCondition cmpA2 = assertInstanceOf(ComparisonCondition.class, innerNot2.inner());
+    assertId(cmpA2.left(), "WS-A");
+    assertNum(cmpA2.right(), "2");
+
+    // IF (NOT WS-B = 2) OR 3
+    IfStmt ifOr3 = assertInstanceOf(IfStmt.class, stmts.get(1));
+    LogicalCondition orCond = assertInstanceOf(LogicalCondition.class, ifOr3.condition());
+    assertEquals(LogicalOp.OR, orCond.op());
+    ComparisonCondition abbrev3 = assertInstanceOf(ComparisonCondition.class, orCond.right());
+    assertFalse(abbrev3.negated());
+    assertTrue(abbrev3.abbreviatedObject());
+    assertId(abbrev3.left(), "WS-B");
+    assertNum(abbrev3.right(), "3");
+
+    // FUNCTION MAX(WS-A, (WS-B + 1)) -> 2 args
+    DisplayStmt fnMaxDisp = assertInstanceOf(DisplayStmt.class, stmts.get(2));
+    FunctionCall fnMax = assertInstanceOf(FunctionCall.class, fnMaxDisp.operands().get(0));
+    assertEquals(2, fnMax.arguments().size());
+
+    // GRID(WS-A, (WS-B + 1)) -> 2 subscripts
+    DisplayStmt gridDisp = assertInstanceOf(DisplayStmt.class, stmts.get(3));
+    IdentifierRef gridRef = assertInstanceOf(IdentifierRef.class, gridDisp.operands().get(0));
+    assertEquals(2, gridRef.subscripts().size());
+
+    // PERFORM FUNCTION ... TIMES
+    PerformStmt perfLen = assertInstanceOf(PerformStmt.class, stmts.get(4));
+    assertInstanceOf(
+        FunctionCall.class,
+        assertInstanceOf(PerformStmt.PerformLoop.Times.class, perfLen.loop()).count());
+    PerformStmt perfTrimRefMod = assertInstanceOf(PerformStmt.class, stmts.get(5));
+    assertInstanceOf(
+        FunctionCall.class,
+        assertInstanceOf(PerformStmt.PerformLoop.Times.class, perfTrimRefMod.loop()).count());
+
+    // INVOKE USING CONTENT ON EXCEPTION / EXCEPTION -> BY_VALUE identifier CONTENT
+    InvokeStmt invContent = assertInstanceOf(InvokeStmt.class, stmts.get(10));
+    assertEquals(1, invContent.arguments().size());
+    assertEquals(InvokeStmt.PassingMode.BY_VALUE, invContent.arguments().get(0).mode());
+    assertEquals(
+        "CONTENT",
+        assertInstanceOf(IdentifierRef.class, invContent.arguments().get(0).operand()).name());
+    assertEquals(1, invContent.onException().size());
+
+    // READ NEXT / WRITE ADVANCING / READ KEY IS outer NOT deferral + READ KEY IS AT END parse
+    ReadStmt outerReadNik = assertInstanceOf(ReadStmt.class, stmts.get(11));
+    assertEquals(1, outerReadNik.notInvalidKey().size());
+    assertTrue(
+        assertInstanceOf(ReadStmt.class, outerReadNik.invalidKey().get(0))
+            .notInvalidKey()
+            .isEmpty());
+
+    WriteStmt outerWriteNik = assertInstanceOf(WriteStmt.class, stmts.get(12));
+    assertEquals(1, outerWriteNik.notInvalidKey().size());
+    assertTrue(
+        assertInstanceOf(WriteStmt.class, outerWriteNik.invalidKey().get(0))
+            .notInvalidKey()
+            .isEmpty());
+
+    ReadStmt outerReadNae = assertInstanceOf(ReadStmt.class, stmts.get(13));
+    assertEquals(1, outerReadNae.notAtEnd().size());
+    assertTrue(assertInstanceOf(ReadStmt.class, outerReadNae.atEnd().get(0)).notAtEnd().isEmpty());
+
+    ReadStmt readKeyAtEnd = assertInstanceOf(ReadStmt.class, stmts.get(14));
+    assertEquals(1, readKeyAtEnd.atEnd().size());
+
+    assertInstanceOf(DisplayStmt.class, stmts.get(15));
+    assertInstanceOf(StringStmt.class, stmts.get(16));
+    assertTrue(assertInstanceOf(DisplayStmt.class, stmts.get(17)).noAdvancing());
+
+    InspectStmt inspectAll = assertInstanceOf(InspectStmt.class, stmts.get(18));
+    assertEquals(
+        FigurativeKind.ALL,
+        assertInstanceOf(
+                FigurativeLiteral.class, inspectAll.tallies().get(0).rules().get(0).pattern())
+            .kind());
+    assertEquals(
+        FigurativeKind.ALL,
+        assertInstanceOf(FigurativeLiteral.class, inspectAll.replacements().get(0).pattern())
+            .kind());
+
+    IfStmt ifParenNot2 = assertInstanceOf(IfStmt.class, stmts.get(19));
+    LogicalCondition orNot2 = assertInstanceOf(LogicalCondition.class, ifParenNot2.condition());
+    ComparisonCondition cmpParenNot2 = assertInstanceOf(ComparisonCondition.class, orNot2.right());
+    assertTrue(cmpParenNot2.negated());
+    assertTrue(cmpParenNot2.abbreviatedObject());
+    assertTrue(cmpParenNot2.abbreviatedExplicitNot());
+    assertId(cmpParenNot2.left(), "WS-A");
+    assertNum(cmpParenNot2.right(), "2");
+
+    InvokeStmt invBareEx = assertInstanceOf(InvokeStmt.class, stmts.get(20));
+    assertEquals(1, invBareEx.arguments().size());
+    assertEquals(InvokeStmt.PassingMode.BY_VALUE, invBareEx.arguments().get(0).mode());
+    assertEquals(
+        "CONTENT",
+        assertInstanceOf(IdentifierRef.class, invBareEx.arguments().get(0).operand()).name());
+    assertEquals(1, invBareEx.onException().size());
+
+    // 4. WHEN OTHER terminates SEARCH cleanly inside EVALUATE.
+    String evalSearchSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EVAL-SEARCH-BOUND.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC 9 VALUE 1.
+        01 WS-TBL.
+           05 WS-E PIC 9 OCCURS 3 TIMES INDEXED BY IX.
+        PROCEDURE DIVISION.
+            EVALUATE WS-X
+                WHEN 1
+                    SEARCH WS-E
+                        WHEN WS-E(IX) = 1 CONTINUE
+                WHEN OTHER
+                    DISPLAY "OTHER"
+            END-EVALUATE.
+            STOP RUN.
+        """;
+    DiagnosticBag evalSearchBag = new DiagnosticBag();
+    Program evalSearchProg = parseFree("eval_search.cbl", evalSearchSrc, evalSearchBag);
+    assertFalse(evalSearchBag.hasErrors(), () -> "Errors: " + evalSearchBag.errors());
+    EvaluateStmt ev = assertInstanceOf(EvaluateStmt.class, evalSearchProg.statements().get(0));
+    assertEquals(1, ev.whenBranches().size());
+    assertInstanceOf(SearchStmt.class, ev.whenBranches().get(0).body().get(0));
+    assertEquals(1, ev.whenOther().size());
   }
 }

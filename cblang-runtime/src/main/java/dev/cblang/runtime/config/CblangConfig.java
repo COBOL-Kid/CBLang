@@ -49,6 +49,12 @@ public record CblangConfig(
                   + key
                   + "'");
         }
+        if (containsAsciiControlChar(key)) {
+          throw new IllegalArgumentException(
+              "Profile name in cblang.toml must not contain ASCII control characters: '"
+                  + key
+                  + "'");
+        }
         Objects.requireNonNull(
             entry.getValue(), "Profile value for '" + key + "' must not be null");
       }
@@ -492,10 +498,11 @@ public record CblangConfig(
     if (raw == null || raw.isBlank() || isCrossPlatformAbsolutePath(raw)) {
       return raw;
     }
+    String trimmed = raw.trim();
     try {
-      Path p = Path.of(raw);
+      Path p = Path.of(trimmed);
       if (p.isAbsolute()) {
-        return raw;
+        return trimmed;
       }
       String normalized = baseDir.resolve(p).normalize().toString();
       if (!baseDir.isAbsolute() && java.io.File.separatorChar != '/') {
@@ -744,6 +751,13 @@ public record CblangConfig(
                 + profileName
                 + "'");
       }
+      if (containsAsciiControlChar(profileName)) {
+        throw new TomlParseException(
+            lineOf(lines, profPath),
+            "Profile name in cblang.toml must not contain ASCII control characters: '"
+                + profileName
+                + "'");
+      }
       String profSection = "profile." + profileName;
       Map<String, Object> pt = asTable(entry.getValue(), profSection, profPath, lines);
       validateAllowedKeys(pt, PROFILE_SUBSECTIONS, profPath, lines, "profile section");
@@ -811,6 +825,15 @@ public record CblangConfig(
               projName, projEntry, projSources, comp, cbPaths, cbLibs, libCp, libDirs, rt));
     }
     return result;
+  }
+
+  private static boolean containsAsciiControlChar(String s) {
+    for (int i = 0; i < s.length(); i++) {
+      if (s.charAt(i) < 0x20) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void validateAllowedKeys(

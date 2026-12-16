@@ -102,7 +102,8 @@ final class LocalLineSequentialHandle implements CblFileHandle {
         atEof = true;
         return "10";
       }
-      int targetWidth = Math.min(recLen, buf.length);
+      int maxAllowed = spec.isVariableLength() ? spec.maxRecordLength() : recLen;
+      int targetWidth = Math.min(maxAllowed, buf.length);
       int n = Math.min(line.length(), targetWidth);
       for (int i = 0; i < n; i++) {
         buf[i] = (byte) line.charAt(i);
@@ -111,7 +112,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
         Arrays.fill(buf, n, targetWidth, (byte) 0x20);
       }
       int rawLen = line.length();
-      lastReadLength = Math.min(rawLen, recLen);
+      lastReadLength = Math.min(rawLen, maxAllowed);
       if (spec.isVariableLength()
           && (rawLen < spec.minRecordLength() || rawLen > spec.maxRecordLength())) {
         return "04";
@@ -284,11 +285,14 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       if (writer != null) {
         BufferedWriter w = writer;
         writer = null;
-        if (carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.AFTER_CR) {
-          carriage = CarriageState.AT_NEW_LINE;
-          w.write('\n');
+        try {
+          if (carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.AFTER_CR) {
+            carriage = CarriageState.AT_NEW_LINE;
+            w.write('\n');
+          }
+        } finally {
+          w.close();
         }
-        w.close();
       }
       return "00";
     } catch (IOException e) {

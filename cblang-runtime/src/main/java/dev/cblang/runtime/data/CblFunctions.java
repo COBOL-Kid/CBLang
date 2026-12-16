@@ -196,10 +196,22 @@ public final class CblFunctions {
   }
 
   public static BigDecimal integerDec(BigDecimal value) {
+    if (value.signum() == 0) {
+      return BigDecimal.ZERO;
+    }
+    if ((long) value.precision() - value.scale() <= 0L) {
+      return value.signum() < 0 ? BigDecimal.ONE.negate() : BigDecimal.ZERO;
+    }
+    if (value.scale() < -1000) {
+      return value;
+    }
     return value.setScale(0, RoundingMode.FLOOR);
   }
 
   public static long integer(BigDecimal v) {
+    if (v.signum() != 0 && (long) v.precision() - v.scale() > 19L) {
+      throw new ArithmeticException("Overflow");
+    }
     return integerDec(v).longValueExact();
   }
 

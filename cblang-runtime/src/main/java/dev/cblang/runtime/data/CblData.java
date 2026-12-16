@@ -130,8 +130,15 @@ public final class CblData {
   private static final BigDecimal BIG_LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
 
   public static long clampToLong(BigDecimal v) {
-    if (v == null) {
+    if (v == null || v.signum() == 0) {
       return 0L;
+    }
+    long intDigits = (long) v.precision() - v.scale();
+    if (intDigits <= 0L) {
+      return 0L;
+    }
+    if (intDigits > 19L) {
+      return v.signum() > 0 ? Long.MAX_VALUE : Long.MIN_VALUE;
     }
     BigDecimal t = v.setScale(0, RoundingMode.DOWN);
     if (t.compareTo(BIG_LONG_MAX) >= 0) {
@@ -164,7 +171,21 @@ public final class CblData {
   }
 
   public static String decIntToAlpha(BigDecimal v, int m, int n) {
-    String d = v.setScale(0, RoundingMode.DOWN).abs().toPlainString();
+    String d;
+    if (v == null || v.signum() == 0) {
+      d = "0";
+    } else {
+      long intDigits = (long) v.precision() - v.scale();
+      if (intDigits <= 0L) {
+        d = "0";
+      } else if (m <= 0) {
+        d = "";
+      } else if (v.scale() <= -m) {
+        d = "0".repeat(m);
+      } else {
+        d = v.setScale(0, RoundingMode.DOWN).abs().toPlainString();
+      }
+    }
     if (d.length() < m) {
       d = "0".repeat(m - d.length()) + d;
     } else if (d.length() > m) {
@@ -332,6 +353,36 @@ public final class CblData {
     } catch (NumberFormatException e) {
       return BigDecimal.ZERO;
     }
+  }
+
+  public static BigDecimal parseSeparateSignDec(String s, boolean leading) {
+    if (s == null) {
+      return BigDecimal.ZERO;
+    }
+    String t = s.trim();
+    if (t.isEmpty()) {
+      return BigDecimal.ZERO;
+    }
+    if (leading) {
+      char first = t.charAt(0);
+      if (first == '+' || first == '-') {
+        String body = t.substring(1).trim();
+        if (body.isEmpty()) {
+          return BigDecimal.ZERO;
+        }
+        return parseDec(first + body);
+      }
+      return parseDec(t);
+    }
+    char last = t.charAt(t.length() - 1);
+    if (last == '+' || last == '-') {
+      String body = t.substring(0, t.length() - 1).trim();
+      if (body.isEmpty()) {
+        return BigDecimal.ZERO;
+      }
+      return parseDec(last + body);
+    }
+    return parseDec(t);
   }
 
   public static int idxCheck(long idx, int max) {

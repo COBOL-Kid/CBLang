@@ -879,7 +879,7 @@ public final class SemanticAnalyzer {
             + programSimpleClassName
             + "'";
       }
-      if (pkgRoot.equals("_cblCtx") || pkgRoot.equals("_NEXT")) {
+      if (isGeneratedFieldOrLocalName(pkgRoot)) {
         return "package prefix '" + pkgRoot + "' is shadowed by generated field '" + pkgRoot + "'";
       }
       if (NamingUtil.isShadowedTypeName(pkgRoot)) {
@@ -899,8 +899,7 @@ public final class SemanticAnalyzer {
       }
     } else if (!topSimpleName.isEmpty()
         && (NamingUtil.isShadowedTypeName(topSimpleName)
-            || topSimpleName.equals("_cblCtx")
-            || topSimpleName.equals("_NEXT"))) {
+            || isGeneratedFieldOrLocalName(topSimpleName))) {
       return "unnamed-package type '"
           + topSimpleName
           + "' is shadowed by "
@@ -909,6 +908,26 @@ public final class SemanticAnalyzer {
           + "'";
     }
     return null;
+  }
+
+  private static boolean isGeneratedFieldOrLocalName(String name) {
+    if (name.equals("_cblCtx")
+        || name.equals("_NEXT")
+        || name.equals("_STOP")
+        || name.equals("_EXIT_SEC")
+        || name.equals("_cblExceptionObject")) {
+      return true;
+    }
+    if (name.startsWith("_tmp") && name.length() > 4) {
+      for (int i = 4; i < name.length(); i++) {
+        char ch = name.charAt(i);
+        if (ch < '0' || ch > '9') {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
   }
 
   private static String formatQualifiedName(IdentifierRef ref) {

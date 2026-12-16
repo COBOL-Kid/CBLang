@@ -3669,4 +3669,577 @@ class JavaCodeGeneratorTest {
     assertThrows(
         IllegalArgumentException.class, () -> JavaCodeGenerator.generate(invAnalyzed, "com.ret"));
   }
+
+  @Test
+  void moveToReturnCodeInitializeAndCorrespondingSnapshotAliasedOdoAndSubscripts()
+      throws Exception {
+    String retSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-GRP.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RC-GRP.
+           05 WS-RC-VAL PIC S9(9) COMP-5 VALUE 7.
+        PROCEDURE DIVISION.
+            MOVE WS-RC-GRP TO RETURN-CODE.
+            STOP RUN.
+        """;
+    DiagnosticBag retBag = new DiagnosticBag();
+    AnalyzedProgram retAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("ret_grp.cbl", retSrc, SourceFormat.FREE, retBag),
+                    retBag),
+                retBag),
+            retBag);
+    assertFalse(retBag.hasErrors(), () -> "Errors: " + retBag.errors());
+    GeneratedJava retGen = JavaCodeGenerator.generate(retAnalyzed);
+    assertTrue(retGen.sourceCode().contains("_cblCtx.setReturnCode("), retGen.sourceCode());
+    Path retOut = Files.createTempDirectory(tempDir, "ret-out-");
+    CompileResult retCompiled = JavaSourceCompiler.compile(retGen, retOut);
+    assertTrue(retCompiled.success(), () -> "Compile failed: " + retCompiled.diagnostics());
+    RunResult retRun = ProgramRunner.runCapturing(retOut, retGen.className());
+    assertEquals(7, retRun.exitCode());
+
+    String snapSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SNAP-ALIASES.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-EXT-CNT PIC 9 VALUE 3.
+        01 WS-EXT-ALIAS REDEFINES WS-EXT-CNT PIC 9.
+        01 WS-EXT-ARR.
+           05 WS-EXT-EL PIC X(2) OCCURS 1 TO 4 TIMES
+              DEPENDING ON WS-EXT-ALIAS.
+        01 WS-INIT-BLK.
+           05 WS-INIT-CNT PIC 9 VALUE 3.
+           05 WS-INIT-ALIAS REDEFINES WS-INIT-CNT PIC 9.
+           05 WS-INIT-ARR.
+              10 WS-INIT-EL PIC X(2) OCCURS 1 TO 4 TIMES
+                 DEPENDING ON WS-INIT-ALIAS.
+        01 WS-SUB-BLK.
+           05 WS-SUB PIC 9 VALUE 2.
+        01 WS-CELL-TBL.
+           05 WS-CELL OCCURS 3 TIMES.
+              10 WS-CELL-A PIC X(2).
+              10 WS-CELL-B PIC 9 VALUE 9.
+        01 WS-CORR-SRC-TBL.
+           05 WS-SRC-ROW OCCURS 2 TIMES.
+              10 WS-SUB PIC 9.
+              10 WS-VAL PIC 9.
+        01 WS-CORR-DST-TBL.
+           05 WS-DST-ROW OCCURS 2 TIMES.
+              10 WS-SUB PIC 9.
+              10 WS-VAL PIC 9.
+        PROCEDURE DIVISION.
+            MOVE 4 TO WS-EXT-CNT.
+            MOVE "AABBCCDD" TO WS-EXT-ARR.
+            MOVE 3 TO WS-EXT-CNT.
+            INITIALIZE WS-EXT-ARR.
+            MOVE 4 TO WS-EXT-CNT.
+            MOVE 4 TO WS-INIT-CNT.
+            MOVE "AABBCCDD" TO WS-INIT-ARR.
+            MOVE 3 TO WS-INIT-CNT.
+            INITIALIZE WS-INIT-BLK.
+            DISPLAY "IC:" WS-INIT-CNT.
+            MOVE 4 TO WS-INIT-CNT.
+            DISPLAY "E:" WS-EXT-ARR ":I:" WS-INIT-ARR.
+            MOVE "AA" TO WS-CELL-A(2).
+            MOVE 9 TO WS-CELL-B(2).
+            MOVE "XX" TO WS-CELL-A(1).
+            MOVE 4 TO WS-CELL-B(1).
+            INITIALIZE WS-CELL(WS-SUB OF WS-SUB-BLK) REPLACING NUMERIC DATA BY 1.
+            DISPLAY "IS:" WS-CELL-A(1) WS-CELL-B(1) ":" WS-CELL-A(2) WS-CELL-B(2).
+            MOVE 2 TO WS-SUB OF WS-SUB-BLK.
+            MOVE 1 TO WS-SUB OF WS-SRC-ROW(1) WS-SUB OF WS-SRC-ROW(2).
+            MOVE 1 TO WS-VAL OF WS-SRC-ROW(1).
+            MOVE 8 TO WS-VAL OF WS-SRC-ROW(2).
+            MOVE 9 TO WS-SUB OF WS-DST-ROW(1) WS-SUB OF WS-DST-ROW(2).
+            MOVE 0 TO WS-VAL OF WS-DST-ROW(1) WS-VAL OF WS-DST-ROW(2).
+            MOVE CORRESPONDING WS-SRC-ROW(WS-SUB OF WS-SUB-BLK)
+              TO WS-DST-ROW(WS-SUB OF WS-SUB-BLK).
+            ADD CORRESPONDING WS-SRC-ROW(1) TO WS-DST-ROW(2).
+            SUBTRACT CORRESPONDING WS-SRC-ROW(1) FROM WS-DST-ROW(2).
+            DISPLAY "C:" WS-SUB OF WS-DST-ROW(2) ":" WS-VAL OF WS-DST-ROW(2).
+            STOP RUN.
+        """;
+    DiagnosticBag snapBag = new DiagnosticBag();
+    AnalyzedProgram snapAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "snap_aliases.cbl", snapSrc, SourceFormat.FREE, snapBag),
+                    snapBag),
+                snapBag),
+            snapBag);
+    assertFalse(snapBag.hasErrors(), () -> "Errors: " + snapBag.errors());
+    GeneratedJava snapGen = JavaCodeGenerator.generate(snapAnalyzed);
+    String snapOut = compileAndRun(snapGen);
+    assertEquals("IC:0\nE:      DD:I:        \nIS:XX4:  1\nC:1:8\n", snapOut.replace("\r\n", "\n"));
+  }
+
+  @Test
+  void exitSectionStructuredAndDispatcherSimpleOdoLengthsAndEvaluateWhenAnySideEffects()
+      throws Exception {
+    // 1. STRUCTURED vs DISPATCHER EXIT SECTION across inner PERFORM paragraph/section.
+    String structExitSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXIT-STRUCT.
+        PROCEDURE DIVISION.
+        MAIN-SEC SECTION.
+            PERFORM WORK-SEC
+            PERFORM IN-LAST
+            DISPLAY "AFTER-WORK"
+            STOP RUN.
+        WORK-SEC SECTION.
+        W-1.
+            DISPLAY "W1"
+            PERFORM INNER-SEC
+            DISPLAY "BACK-W1"
+            PERFORM SUB-PARA
+            DISPLAY "SHOULD-NOT-RUN-W1".
+        W-2.
+            DISPLAY "SHOULD-NOT-RUN-W2".
+        SUB-PARA.
+            DISPLAY "SUB"
+            EXIT SECTION.
+        INNER-SEC SECTION.
+        IN-1.
+            DISPLAY "IN"
+            EXIT SECTION
+            DISPLAY "SHOULD-NOT-RUN-IN".
+        IN-LAST.
+            DISPLAY "IN-LAST"
+            EXIT SECTION
+            DISPLAY "SHOULD-NOT-RUN-IN-LAST".
+        SEC-AFTER SECTION.
+        SA-1.
+            DISPLAY "SHOULD-NOT-ENTER-SEC-AFTER".
+        """;
+    DiagnosticBag structBag = new DiagnosticBag();
+    AnalyzedProgram structAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "exit_struct.cbl", structExitSrc, SourceFormat.FREE, structBag),
+                    structBag),
+                structBag),
+            structBag);
+    assertFalse(structBag.hasErrors(), () -> "Errors: " + structBag.errors());
+    GeneratedJava structGen = JavaCodeGenerator.generate(structAnalyzed);
+    assertFalse(structGen.sourceCode().contains("_cblExec("), structGen.sourceCode());
+    assertTrue(
+        structGen.sourceCode().contains("CblExitSection.forSection("), structGen.sourceCode());
+    assertEquals(
+        "W1\nIN\nBACK-W1\nSUB\nIN-LAST\nAFTER-WORK\n",
+        compileAndRun(structGen).replace("\r\n", "\n"));
+
+    String dispExitSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXIT-DISP.
+        PROCEDURE DIVISION.
+        MAIN-SEC SECTION.
+            PERFORM WORK-SEC
+            PERFORM IN-LAST
+            DISPLAY "AFTER-WORK"
+            STOP RUN.
+        WORK-SEC SECTION.
+        W-1.
+            DISPLAY "W1"
+            PERFORM INNER-SEC
+            DISPLAY "BACK-W1"
+            PERFORM SUB-PARA
+            DISPLAY "SHOULD-NOT-RUN-W1".
+        W-JUMP.
+            GO TO W-2.
+        W-2.
+            DISPLAY "SHOULD-NOT-RUN-W2".
+        SUB-PARA.
+            DISPLAY "SUB"
+            EXIT SECTION.
+        INNER-SEC SECTION.
+        IN-1.
+            DISPLAY "IN"
+            EXIT SECTION
+            DISPLAY "SHOULD-NOT-RUN-IN".
+        IN-LAST.
+            DISPLAY "IN-LAST"
+            EXIT SECTION
+            DISPLAY "SHOULD-NOT-RUN-IN-LAST".
+        SEC-AFTER SECTION.
+        SA-1.
+            DISPLAY "SHOULD-NOT-ENTER-SEC-AFTER".
+        """;
+    DiagnosticBag dispBag = new DiagnosticBag();
+    AnalyzedProgram dispAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "exit_disp.cbl", dispExitSrc, SourceFormat.FREE, dispBag),
+                    dispBag),
+                dispBag),
+            dispBag);
+    assertFalse(dispBag.hasErrors(), () -> "Errors: " + dispBag.errors());
+    GeneratedJava dispGen = JavaCodeGenerator.generate(dispAnalyzed);
+    assertTrue(dispGen.sourceCode().contains("_cblExec("), dispGen.sourceCode());
+    assertTrue(dispGen.sourceCode().contains("res <= -10"), dispGen.sourceCode());
+    assertEquals(
+        "W1\nIN\nBACK-W1\nSUB\nIN-LAST\nAFTER-WORK\n",
+        compileAndRun(dispGen).replace("\r\n", "\n"));
+
+    // 2. Simple ODO dynamic byte lengths (FUNCTION LENGTH, sending read, external-ODO vs self-ODO,
+    // WRITE).
+    Path odoOutFile = tempDir.resolve("odo-out.dat");
+    String odoSrc =
+        String.format(
+            Locale.ROOT,
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. ODO-LEN.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT F-ODO ASSIGN TO "%s"
+                    ORGANIZATION IS LINE SEQUENTIAL.
+            DATA DIVISION.
+            FILE SECTION.
+            FD F-ODO.
+            01 F-REC.
+               05 F-HDR PIC X(2).
+               05 F-ITEM PIC X(3) OCCURS 1 TO 4 TIMES DEPENDING ON WS-EXT-N.
+            WORKING-STORAGE SECTION.
+            01 WS-EXT-N PIC 9 VALUE 2.
+            01 WS-EXT-GRP.
+               05 WS-EG-HDR PIC X(2) VALUE "HH".
+               05 WS-EG-IT PIC X(3) OCCURS 1 TO 4 TIMES DEPENDING ON WS-EXT-N.
+            01 WS-SELF-GRP.
+               05 WS-SG-N PIC 9 VALUE 1.
+               05 WS-SG-IT PIC X(3) OCCURS 1 TO 4 TIMES DEPENDING ON WS-SG-N.
+            01 WS-DEST PIC X(14) VALUE ALL ".".
+            01 WS-L1 PIC 9(3).
+            01 WS-L2 PIC 9(3).
+            PROCEDURE DIVISION.
+                MOVE 4 TO WS-EXT-N.
+                MOVE "HHAAABBBCCCDDD" TO WS-EXT-GRP.
+                MOVE "1111222333444" TO WS-SELF-GRP.
+                MOVE 2 TO WS-EXT-N.
+                MOVE 2 TO WS-SG-N.
+                MOVE FUNCTION LENGTH(WS-EXT-GRP) TO WS-L1.
+                MOVE WS-EXT-GRP TO WS-DEST.
+                MOVE "ZZ" TO WS-EXT-GRP.
+                MOVE 4 TO WS-EXT-N.
+                MOVE FUNCTION LENGTH(WS-EXT-GRP) TO WS-L2.
+                DISPLAY "L:" WS-L1 ":" WS-L2 ":" WS-DEST ":" WS-EXT-GRP.
+                MOVE "1222333444555" TO WS-SELF-GRP.
+                MOVE 1 TO WS-SG-N.
+                MOVE "2AAAABBBBCCCC" TO WS-SELF-GRP.
+                DISPLAY "S:" WS-SG-N ":" WS-SELF-GRP.
+                OPEN OUTPUT F-ODO.
+                MOVE 2 TO WS-EXT-N.
+                MOVE "PQ" TO F-HDR.
+                MOVE "XYZ" TO F-ITEM(1).
+                MOVE "123" TO F-ITEM(2).
+                WRITE F-REC.
+                CLOSE F-ODO.
+                STOP RUN.
+            """,
+            odoOutFile.toAbsolutePath().toString().replace("\\", "/"));
+    DiagnosticBag odoBag = new DiagnosticBag();
+    AnalyzedProgram odoAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("odo_len.cbl", odoSrc, SourceFormat.FREE, odoBag),
+                    odoBag),
+                odoBag),
+            odoBag);
+    assertFalse(odoBag.hasErrors(), () -> "Errors: " + odoBag.errors());
+    String odoOut = compileAndRun(JavaCodeGenerator.generate(odoAnalyzed)).replace("\r\n", "\n");
+    // WS-EXT-N=2 -> ext-grp length = 2 + 2*3 = 8 bytes.
+    // Moving "ZZ" to WS-EXT-GRP (receiving, external ODO=2) pads 8 bytes and leaves bytes 8..13
+    // untouched!
+    assertTrue(odoOut.startsWith("L:008:014:HHAAABBB      :ZZ      CCCDDD\n"), odoOut);
+    // Moving "2AAAABBBBCCCC" to self-ODO group updates WS-SG-N to 2!
+    assertTrue(odoOut.contains("S:2:2AAAABB\n"), odoOut);
+    assertEquals("PQXYZ123\n", Files.readString(odoOutFile).replace("\r\n", "\n"));
+
+    // 3. EVALUATE ... WHEN ANY still evaluates side-effecting subject (bounds check throws).
+    String evalAnySrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EVAL-ANY.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-IDX PIC 99 VALUE 99.
+        01 WS-TBL.
+           05 WS-E PIC X OCCURS 3 TIMES VALUE "A".
+        PROCEDURE DIVISION.
+            EVALUATE WS-E(WS-IDX)
+                WHEN ANY
+                    DISPLAY "UNREACHABLE"
+            END-EVALUATE.
+            STOP RUN.
+        """;
+    DiagnosticBag evalBag = new DiagnosticBag();
+    AnalyzedProgram evalAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "eval_any.cbl", evalAnySrc, SourceFormat.FREE, evalBag),
+                    evalBag),
+                evalBag),
+            evalBag);
+    assertFalse(evalBag.hasErrors(), () -> "Errors: " + evalBag.errors());
+    GeneratedJava evalGen = JavaCodeGenerator.generate(evalAnalyzed);
+    InvocationTargetException ex =
+        assertThrows(InvocationTargetException.class, () -> compileAndRun(evalGen));
+    assertInstanceOf(IndexOutOfBoundsException.class, ex.getCause());
+  }
+
+  @Test
+  void relativeOverflowStatusesReadIntoPScaleAndInspectUnstringSearchSnapshots() throws Exception {
+    Path relPath = tempDir.resolve("rel-overflow.dat");
+    String seedRelSrc =
+        String.format(
+            Locale.ROOT,
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. REL-SEED.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT F-REL ASSIGN TO "%s"
+                    ORGANIZATION IS RELATIVE
+                    ACCESS MODE IS SEQUENTIAL
+                    RELATIVE KEY IS WS-KEY2
+                    FILE STATUS IS WS-ST.
+            DATA DIVISION.
+            FILE SECTION.
+            FD F-REL.
+            01 F-REC PIC X(4).
+            WORKING-STORAGE SECTION.
+            01 WS-KEY2 PIC 99 VALUE 0.
+            01 WS-ST PIC XX.
+            01 WS-I PIC 99.
+            PROCEDURE DIVISION.
+                OPEN OUTPUT F-REL.
+                PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 10
+                    MOVE "R000" TO F-REC
+                    WRITE F-REC
+                END-PERFORM.
+                CLOSE F-REL.
+                STOP RUN.
+            """,
+            relPath.toAbsolutePath().toString().replace("\\", "/"));
+    DiagnosticBag seedBag = new DiagnosticBag();
+    AnalyzedProgram seedAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "rel_seed.cbl", seedRelSrc, SourceFormat.FREE, seedBag),
+                    seedBag),
+                seedBag),
+            seedBag);
+    assertFalse(seedBag.hasErrors(), () -> "Errors: " + seedBag.errors());
+    compileAndRun(JavaCodeGenerator.generate(seedAnalyzed));
+
+    Path relWritePath = tempDir.resolve("rel-write-over.dat");
+    String relFlowSrc =
+        String.format(
+            Locale.ROOT,
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. REL-FLOW.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT F-W ASSIGN TO "%s"
+                    ORGANIZATION IS RELATIVE
+                    ACCESS MODE IS SEQUENTIAL
+                    RELATIVE KEY IS WS-WKEY
+                    FILE STATUS IS WS-WST.
+                SELECT F-R ASSIGN TO "%s"
+                    ORGANIZATION IS RELATIVE
+                    ACCESS MODE IS SEQUENTIAL
+                    RELATIVE KEY IS WS-RKEY
+                    FILE STATUS IS WS-RST.
+            DATA DIVISION.
+            FILE SECTION.
+            FD F-W.
+            01 F-WREC PIC X(4).
+            FD F-R.
+            01 F-RREC PIC X(4).
+            WORKING-STORAGE SECTION.
+            01 WS-WKEY PIC 9 VALUE 0.
+            01 WS-WST PIC XX.
+            01 WS-WST-CAP PIC XX VALUE "??".
+            01 WS-RKEY PIC 9 VALUE 0.
+            01 WS-RST PIC XX.
+            01 WS-RST-CAP PIC XX VALUE "??".
+            01 WS-I PIC 99.
+            01 WS-W-IK PIC X VALUE "N".
+            01 WS-R-AE PIC X VALUE "N".
+            PROCEDURE DIVISION.
+                OPEN OUTPUT F-W.
+                PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 10
+                    MOVE "ABCD" TO F-WREC
+                    WRITE F-WREC
+                        INVALID KEY
+                            MOVE "Y" TO WS-W-IK
+                            MOVE WS-WST TO WS-WST-CAP
+                    END-WRITE
+                END-PERFORM.
+                CLOSE F-W.
+                OPEN INPUT F-R.
+                PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 10
+                    READ F-R
+                        AT END
+                            MOVE "Y" TO WS-R-AE
+                            MOVE WS-RST TO WS-RST-CAP
+                    END-READ
+                END-PERFORM.
+                CLOSE F-R.
+                DISPLAY "W:" WS-WST-CAP ":" WS-W-IK ":R:" WS-RST-CAP ":" WS-R-AE.
+                STOP RUN.
+            """,
+            relWritePath.toAbsolutePath().toString().replace("\\", "/"),
+            relPath.toAbsolutePath().toString().replace("\\", "/"));
+    DiagnosticBag relBag = new DiagnosticBag();
+    AnalyzedProgram relAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "rel_flow.cbl", relFlowSrc, SourceFormat.FREE, relBag),
+                    relBag),
+                relBag),
+            relBag);
+    assertFalse(relBag.hasErrors(), () -> "Errors: " + relBag.errors());
+    assertEquals(
+        "W:24:Y:R:14:Y\n",
+        compileAndRun(JavaCodeGenerator.generate(relAnalyzed)).replace("\r\n", "\n"));
+
+    // READ ... INTO trailing-P RoundingMode.UNNECESSARY + UNSTRING SEPARATE + INSPECT snapshot +
+    // SEARCH idxCheck
+    Path pReadPath = tempDir.resolve("p-read.dat");
+    String pAndStrSrc =
+        String.format(
+            Locale.ROOT,
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. READ-STR.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT F-P ASSIGN TO "%s"
+                    ORGANIZATION IS SEQUENTIAL.
+            DATA DIVISION.
+            FILE SECTION.
+            FD F-P
+                RECORD IS VARYING IN SIZE FROM 1 TO 19 CHARACTERS.
+            01 F-P-NUM PIC 9(19)PP.
+            WORKING-STORAGE SECTION.
+            01 WS-POUT PIC 9(21) VALUE 0.
+            01 WS-UN-SRC PIC X(12) VALUE "-1234ABCD".
+            01 WS-SEP-NUM PIC S9(4) SIGN IS LEADING SEPARATE VALUE 0.
+            01 WS-INSP-STR PIC X(6) VALUE "ABAAAB".
+            01 WS-INSP-CNT PIC 9 VALUE 2.
+            01 WS-UN-ODO-N PIC 9 VALUE 1.
+            01 WS-UN-ODO-GRP.
+               05 WS-UO-HDR PIC X(2) VALUE SPACES.
+               05 WS-UO-EL PIC X(3) OCCURS 1 TO 4 TIMES DEPENDING ON WS-UN-ODO-N.
+            01 WS-UN-CNT1 PIC 9(2) VALUE 0.
+            01 WS-UN-REST PIC X(6) VALUE SPACES.
+            01 WS-UN-RM-GRP.
+               05 WS-UR-HDR PIC X(2) VALUE "XY".
+               05 WS-UR-EL PIC X(3) OCCURS 1 TO 4 TIMES DEPENDING ON WS-UN-ODO-N.
+            01 WS-UN-DIGITS PIC X(10) VALUE "1234567890".
+            01 WS-UN-ALPHA PIC X(8) VALUE "ABCDEFGH".
+            PROCEDURE DIVISION.
+                OPEN OUTPUT F-P.
+                MOVE 1200 TO F-P-NUM.
+                WRITE F-P-NUM.
+                CLOSE F-P.
+                OPEN INPUT F-P.
+                READ F-P INTO WS-POUT.
+                CLOSE F-P.
+                UNSTRING WS-UN-SRC INTO WS-SEP-NUM.
+                UNSTRING WS-UN-DIGITS INTO WS-UN-ODO-GRP COUNT IN WS-UN-CNT1 WS-UN-REST.
+                UNSTRING WS-UN-ALPHA INTO WS-UN-RM-GRP(3:).
+                INSPECT WS-INSP-STR(WS-INSP-CNT:4)
+                    TALLYING WS-INSP-CNT FOR ALL "A"
+                    REPLACING ALL "A" BY "Z".
+                DISPLAY "P:" WS-POUT ":U:" WS-SEP-NUM ":UO:" WS-UN-CNT1 ":" WS-UN-ODO-GRP ":"
+                    WS-UN-REST ":URM:" WS-UN-RM-GRP ":I:" WS-INSP-CNT ":" WS-INSP-STR.
+                STOP RUN.
+            """,
+            pReadPath.toAbsolutePath().toString().replace("\\", "/"));
+    DiagnosticBag pBag = new DiagnosticBag();
+    AnalyzedProgram pAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "read_str.cbl", pAndStrSrc, SourceFormat.FREE, pBag),
+                    pBag),
+                pBag),
+            pBag);
+    assertFalse(pBag.hasErrors(), () -> "Errors: " + pBag.errors());
+    GeneratedJava pGen = JavaCodeGenerator.generate(pAnalyzed);
+    assertTrue(
+        pGen.sourceCode().contains("RoundingMode.UNNECESSARY"),
+        "Expected trailing-P setScale(0, RoundingMode.UNNECESSARY):\n" + pGen.sourceCode());
+    assertTrue(
+        pGen.sourceCode().contains("CblData.parseSeparateSignDec("),
+        "Expected parseSeparateSignDec for UNSTRING:\n" + pGen.sourceCode());
+    assertEquals(
+        "P:000000000000000001200:U:-1234:UO:05:12345:67890 :URM:XYABC:I:5:ABZZZB\n",
+        compileAndRun(pGen).replace("\r\n", "\n"));
+
+    String searchOuterSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEARCH-OUTER.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TBL.
+           05 WS-ROW OCCURS 2 TIMES.
+              10 WS-EL PIC 9 OCCURS 2 TIMES INDEXED BY IX.
+        01 WS-BAD-ROW PIC 99 VALUE 5.
+        PROCEDURE DIVISION.
+            SET IX TO 1.
+            SEARCH WS-EL(WS-BAD-ROW)
+                WHEN WS-EL(WS-BAD-ROW, IX) = 1 CONTINUE
+            END-SEARCH.
+            STOP RUN.
+        """;
+    DiagnosticBag searchBag = new DiagnosticBag();
+    AnalyzedProgram searchAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "search_outer.cbl", searchOuterSrc, SourceFormat.FREE, searchBag),
+                    searchBag),
+                searchBag),
+            searchBag);
+    assertFalse(searchBag.hasErrors(), () -> "Errors: " + searchBag.errors());
+    GeneratedJava searchGen = JavaCodeGenerator.generate(searchAnalyzed);
+    assertTrue(
+        searchGen.sourceCode().contains("CblData.idxCheck("),
+        "Expected idxCheck on linear SEARCH outer dimension:\n" + searchGen.sourceCode());
+    InvocationTargetException searchEx =
+        assertThrows(InvocationTargetException.class, () -> compileAndRun(searchGen));
+    assertInstanceOf(IndexOutOfBoundsException.class, searchEx.getCause());
+  }
 }

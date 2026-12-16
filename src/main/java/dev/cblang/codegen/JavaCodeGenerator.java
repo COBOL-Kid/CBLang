@@ -154,6 +154,8 @@ public final class JavaCodeGenerator {
 
     boolean emittedExitSection = false;
 
+    int currentSectionIndex = -1;
+
     boolean usesRawTypes = false;
 
     final StringBuilder fieldsBuf = new StringBuilder();
@@ -367,9 +369,11 @@ public final class JavaCodeGenerator {
       for (ProcedureTable.ProcedureUnit unit : procedures.units()) {
         methodsBuf.append('\n');
         line(1, "private void " + unit.javaMethodName() + "() {");
+        currentSectionIndex = unit.sectionIndex();
         emitStatements(unit.statements(), 2);
         line(1, "}");
       }
+      currentSectionIndex = -1;
       currentBuf = bodyBuf;
 
       emitRunTryWrapper(
@@ -387,14 +391,23 @@ public final class JavaCodeGenerator {
       while (pc <= endPc) {
         ProcedureTable.ProcedureUnit unit = units.get(pc);
         int secIdx = unit.sectionIndex();
-        if (wrapSections && secIdx >= 0) {
+        ProcedureTable.ResolvedSection sec =
+            (wrapSections && secIdx >= 0) ? procedures.sections().get(secIdx) : null;
+        if (sec != null
+            && (secIdx != currentSectionIndex
+                || (startPc <= sec.startPc() && endPc >= sec.endPc()))) {
           useImport(IMPORT_CBL_EXIT_SECTION);
           line(indent, "try {");
           while (pc <= endPc && units.get(pc).sectionIndex() == secIdx) {
             line(indent + 1, units.get(pc).javaMethodName() + "();");
             pc++;
           }
-          line(indent, "} catch (CblExitSection _ex) {}");
+          line(indent, "} catch (CblExitSection _ex) {");
+          line(
+              indent + 1, "if (_ex.sectionIndex() >= 0 && _ex.sectionIndex() != " + secIdx + ") {");
+          line(indent + 2, "throw _ex;");
+          line(indent + 1, "}");
+          line(indent, "}");
         } else {
           line(indent, unit.javaMethodName() + "();");
           pc++;
@@ -408,12 +421,14 @@ public final class JavaCodeGenerator {
       for (ProcedureTable.ProcedureUnit unit : units) {
         methodsBuf.append('\n');
         line(1, "private int " + unit.javaMethodName() + "() {");
+        currentSectionIndex = unit.sectionIndex();
         boolean terminated = emitStatements(unit.statements(), 2);
         if (!terminated) {
           line(2, "return _NEXT;");
         }
         line(1, "}");
       }
+      currentSectionIndex = -1;
 
       methodsBuf.append('\n');
       line(1, "private int _cblExec(int startPc, int endPc) {");
@@ -430,9 +445,17 @@ public final class JavaCodeGenerator {
       line(4, "return _STOP;");
       line(3, "}");
       if (procedures.hasExitSection()) {
-        line(3, "if (res == _EXIT_SEC) {");
-        line(4, "int secEnd = _cblSecEnd(cur);");
-        line(4, "if (secEnd < 0 || secEnd >= endPc) {");
+        line(3, "if (res == _EXIT_SEC || res <= -10) {");
+        line(4, "int secIdx = res == _EXIT_SEC ? _cblSecIdx(cur) : (-res - 10);");
+        line(4, "int secStart = _cblSecStart(secIdx);");
+        line(4, "int secEnd = _cblSecEnd(secIdx);");
+        line(4, "if (secStart < 0 || secEnd < 0) {");
+        line(5, "return _NEXT;");
+        line(4, "}");
+        line(4, "if (secStart < startPc || secEnd > endPc) {");
+        line(5, "return -(secIdx + 10);");
+        line(4, "}");
+        line(4, "if (secEnd == endPc) {");
         line(5, "return _NEXT;");
         line(4, "}");
         line(4, "pc = secEnd + 1;");
@@ -453,7 +476,7 @@ public final class JavaCodeGenerator {
 
       if (procedures.hasExitSection()) {
         methodsBuf.append('\n');
-        line(1, "private static int _cblSecEnd(int pc) {");
+        line(1, "private static int _cblSecIdx(int pc) {");
         line(2, "return switch (pc) {");
         for (ProcedureTable.ResolvedSection sec : procedures.sections()) {
           StringBuilder cases = new StringBuilder();
@@ -463,7 +486,27 @@ public final class JavaCodeGenerator {
             }
             cases.append(p);
           }
-          line(3, "case " + cases + " -> " + sec.endPc() + ";");
+          line(3, "case " + cases + " -> " + sec.sectionIndex() + ";");
+        }
+        line(3, "default -> -1;");
+        line(2, "};");
+        line(1, "}");
+
+        methodsBuf.append('\n');
+        line(1, "private static int _cblSecStart(int secIdx) {");
+        line(2, "return switch (secIdx) {");
+        for (ProcedureTable.ResolvedSection sec : procedures.sections()) {
+          line(3, "case " + sec.sectionIndex() + " -> " + sec.startPc() + ";");
+        }
+        line(3, "default -> -1;");
+        line(2, "};");
+        line(1, "}");
+
+        methodsBuf.append('\n');
+        line(1, "private static int _cblSecEnd(int secIdx) {");
+        line(2, "return switch (secIdx) {");
+        for (ProcedureTable.ResolvedSection sec : procedures.sections()) {
+          line(3, "case " + sec.sectionIndex() + " -> " + sec.endPc() + ";");
         }
         line(3, "default -> -1;");
         line(2, "};");
@@ -647,6 +690,109 @@ public final class JavaCodeGenerator {
       };
     }
 
+    static boolean isAncestorOrSelf(ResolvedDataItem ancestor, ResolvedDataItem node) {
+      ResolvedDataItem curr = node;
+      while (curr != null) {
+        if (curr == ancestor) {
+          return true;
+        }
+        curr = curr.parent();
+      }
+      return false;
+    }
+
+    static boolean containsOdo(ResolvedDataItem node) {
+      if (node.ast().occurs() != null && node.ast().occurs().isVariable()) {
+        return true;
+      }
+      return hasChildOdo(node);
+    }
+
+    static boolean hasChildOdo(ResolvedDataItem node) {
+      for (ResolvedDataItem child : node.children()) {
+        if (!child.isRedefines() && containsOdo(child)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    static boolean containsOwnOdoObject(ResolvedDataItem rootGroup, ResolvedDataItem node) {
+      if (node.ast().occurs() != null && node.ast().occurs().isVariable()) {
+        OccursDimension dim = node.dimensions().getLast();
+        if (dim.dependingOnItem() != null && isAncestorOrSelf(rootGroup, dim.dependingOnItem())) {
+          return true;
+        }
+      }
+      for (ResolvedDataItem child : node.children()) {
+        if (!child.isRedefines() && containsOwnOdoObject(rootGroup, child)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    boolean isDynamicOdoGroup(ResolvedDataItem item) {
+      return item.isGroup() && item.isBufferBacked() && containsOdo(item);
+    }
+
+    String emitGroupEffectiveByteLengthExpr(ResolvedDataItem group, boolean receiving) {
+      if (!group.isGroup() || !group.isBufferBacked()) {
+        return String.valueOf(group.storageByteLength());
+      }
+      if (receiving && containsOwnOdoObject(group, group)) {
+        return String.valueOf(group.byteLength());
+      }
+      return emitGroupEffectiveBodyLengthExpr(group);
+    }
+
+    private String emitGroupEffectiveBodyLengthExpr(ResolvedDataItem group) {
+      ResolvedDataItem lastChild = null;
+      for (ResolvedDataItem child : group.children()) {
+        if (!child.isRedefines()) {
+          lastChild = child;
+        }
+      }
+      if (lastChild == null || !containsOdo(lastChild)) {
+        return String.valueOf(group.byteLength());
+      }
+      int fixedPrefix = lastChild.byteOffset() - group.byteOffset();
+      String tailExpr;
+      if (lastChild.ast().occurs() != null) {
+        OccursDimension dim = lastChild.dimensions().getLast();
+        int stride = dim.elementStride();
+        boolean childHasNestedOdo = lastChild.isGroup() && hasChildOdo(lastChild);
+        if (dim.isVariable()) {
+          String countExpr = emitOccursLimitExpr(dim);
+          if (!childHasNestedOdo) {
+            tailExpr = stride == 1 ? countExpr : "(" + countExpr + " * " + stride + ")";
+          } else {
+            String elemLen = emitGroupEffectiveBodyLengthExpr(lastChild);
+            tailExpr =
+                "(("
+                    + countExpr
+                    + ") <= 0 ? 0 : (((("
+                    + countExpr
+                    + ") - 1) * "
+                    + stride
+                    + ") + ("
+                    + elemLen
+                    + ")))";
+          }
+        } else {
+          String elemLen = emitGroupEffectiveBodyLengthExpr(lastChild);
+          int prefixElementsBytes = (dim.maxTimes() - 1) * stride;
+          tailExpr =
+              prefixElementsBytes == 0
+                  ? elemLen
+                  : "(" + prefixElementsBytes + " + (" + elemLen + "))";
+        }
+      } else {
+        tailExpr = emitGroupEffectiveBodyLengthExpr(lastChild);
+      }
+      return fixedPrefix == 0 ? tailExpr : "(" + fixedPrefix + " + " + tailExpr + ")";
+    }
+
     String emitRead(IdentifierRef ref) {
       ResolvedDataItem item = resolve(ref);
       if (ref.hasRefMod()) {
@@ -664,7 +810,7 @@ public final class JavaCodeGenerator {
             + ", "
             + emitOffsetExpr(item, ref.subscripts())
             + ", "
-            + item.byteLength()
+            + emitGroupEffectiveByteLengthExpr(item, false)
             + ", "
             + startExpr
             + lenArg
@@ -689,7 +835,13 @@ public final class JavaCodeGenerator {
     String emitBufferReadExpr(ResolvedDataItem item, String buf, String offExpr) {
       if (item.isGroup() || item.isString()) {
         useImport(IMPORT_CBL_CODEC);
-        return "CblCodec.getAlpha(" + buf + ", " + offExpr + ", " + item.storageByteLength() + ")";
+        return "CblCodec.getAlpha("
+            + buf
+            + ", "
+            + offExpr
+            + ", "
+            + emitGroupEffectiveByteLengthExpr(item, false)
+            + ")";
       }
       int pScale = item.scalingPositions();
       int storageDigits = item.storageDigits();
@@ -863,7 +1015,7 @@ public final class JavaCodeGenerator {
             + ", "
             + emitOffsetExpr(item, ref.subscripts())
             + ", "
-            + item.byteLength()
+            + emitGroupEffectiveByteLengthExpr(item, true)
             + ", "
             + startExpr
             + lenArg
@@ -892,7 +1044,7 @@ public final class JavaCodeGenerator {
             + ", "
             + offExpr
             + ", "
-            + item.byteLength()
+            + emitGroupEffectiveByteLengthExpr(item, true)
             + ", "
             + valExpr
             + ");";

@@ -104,6 +104,7 @@ class ClasspathResolverTest {
       ClasspathResolver.ResolveResult.Found pathFound =
           (ClasspathResolver.ResolveResult.Found) pathOf;
       assertTrue(pathFound.usedVarArgs());
+      assertTrue(pathFound.directVarArgs());
       assertEquals(1, pathFound.fixedParamCount());
 
       Class<?> filesCls = resolver.resolveClass("java.nio.file.Files").orElseThrow();
@@ -111,8 +112,17 @@ class ClasspathResolverTest {
           resolver.resolveMethod(
               filesCls, "exists", true, List.of(ClasspathResolver.CobolArg.objectRef(pathCls)));
       assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, exists);
-      Method existsMethod = (Method) ((ClasspathResolver.ResolveResult.Found) exists).executable();
+      ClasspathResolver.ResolveResult.Found existsFound =
+          (ClasspathResolver.ResolveResult.Found) exists;
+      assertTrue(existsFound.directVarArgs());
+      Method existsMethod = (Method) existsFound.executable();
       assertEquals(boolean.class, existsMethod.getReturnType());
+
+      ClasspathResolver.ResolveResult fileSize =
+          resolver.resolveMethod(
+              filesCls, "size", true, List.of(ClasspathResolver.CobolArg.objectRef(pathCls)));
+      assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, fileSize);
+      assertFalse(((ClasspathResolver.ResolveResult.Found) fileSize).directVarArgs());
     }
   }
 
@@ -365,6 +375,7 @@ class ClasspathResolverTest {
       ClasspathResolver.ResolveResult.Found makeVar0Found =
           (ClasspathResolver.ResolveResult.Found) makeVar0;
       assertTrue(makeVar0Found.usedVarArgs());
+      assertFalse(makeVar0Found.directVarArgs());
       assertEquals(0, makeVar0Found.fixedParamCount());
       assertEquals(pubItem, ((Method) makeVar0Found.executable()).getReturnType());
 
@@ -374,6 +385,7 @@ class ClasspathResolverTest {
       ClasspathResolver.ResolveResult.Found makeVar2Found =
           (ClasspathResolver.ResolveResult.Found) makeVar2;
       assertTrue(makeVar2Found.usedVarArgs());
+      assertFalse(makeVar2Found.directVarArgs());
       assertEquals(0, makeVar2Found.fixedParamCount());
       assertEquals(pubItem, ((Method) makeVar2Found.executable()).getReturnType());
 
@@ -754,6 +766,149 @@ class ClasspathResolverTest {
       ClasspathResolver.ResolveResult.NotFound nf =
           assertInstanceOf(ClasspathResolver.ResolveResult.NotFound.class, ctorRes);
       assertTrue(nf.reason().contains("missing dependency"), nf.reason());
+    }
+  }
+
+  @Test
+  void resolvesTwoStepGenericBridgesErasedAmbiguityVarargsAndSelfReferentialBounds(
+      @TempDir Path tempDir) throws Exception {
+    Path cpDir = Files.createDirectories(tempDir.resolve("step2-cp"));
+    String pkgBaseSrc =
+        """
+        package com.acme.step2;
+        class PkgBase {
+          public String accept(Object x) { return "pkg:" + x; }
+        }
+        """;
+    String pubSubSrc =
+        """
+        package com.acme.step2;
+        public class PubSub extends PkgBase {}
+        """;
+    String apiSrc =
+        """
+        package com.acme.step2;
+        public class Step2Api {
+          public static class Dual<T> {
+            public String pick(T a, String b) { return "TS"; }
+            public String pick(String a, T b) { return "ST"; }
+          }
+          public static class CharSeqDual extends Dual<CharSequence> {}
+          public static <U extends CharSequence & Comparable<U>> U firstMulti(U... xs) {
+            return xs[0];
+          }
+          public static <T extends Comparable<T>> T pickMax(T a, T b) {
+            return a.compareTo(b) >= 0 ? a : b;
+          }
+          public static <T> T pairSame(T a, T b) {
+            return a;
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava("com.acme.step2", "PkgBase", pkgBaseSrc),
+                new GeneratedJava("com.acme.step2", "PubSub", pubSubSrc),
+                new GeneratedJava("com.acme.step2", "Step2Api", apiSrc)),
+            cpDir,
+            List.of());
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(cpDir))) {
+      ClasspathResolver.CobolArg alphaArg =
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      ClasspathResolver.CobolArg intArg =
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+      ClasspathResolver.CobolArg nullArg =
+          ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.NULL_LITERAL);
+
+      // 1. Inherited superclass parameter bridge filtered (MappedByteBuffer.compareTo(Object)),
+      //    while ByteBuffer.compareTo(ByteBuffer) resolves cleanly.
+      Class<?> mbbCls = resolver.resolveClass("java.nio.MappedByteBuffer").orElseThrow();
+      Class<?> bbCls = resolver.resolveClass("java.nio.ByteBuffer").orElseThrow();
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(mbbCls, "compareTo", false, List.of(alphaArg)));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(
+              mbbCls,
+              "compareTo",
+              false,
+              List.of(ClasspathResolver.CobolArg.objectRef(Object.class))));
+      ClasspathResolver.ResolveResult mbbOk =
+          resolver.resolveMethod(
+              mbbCls, "compareTo", false, List.of(ClasspathResolver.CobolArg.objectRef(bbCls)));
+      ClasspathResolver.ResolveResult.Found mbbFound =
+          assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, mbbOk);
+      assertEquals(bbCls, mbbFound.resolvedParamTypes()[0]);
+
+      // 2. Visibility bridge preserved (PubSub.accept(Object)).
+      Class<?> pubSub = resolver.resolveClass("com.acme.step2.PubSub").orElseThrow();
+      assertTrue(pubSub.getMethod("accept", Object.class).isBridge());
+      ClasspathResolver.ResolveResult acceptRes =
+          resolver.resolveMethod(pubSub, "accept", false, List.of(alphaArg));
+      ClasspathResolver.ResolveResult.Found acceptFound =
+          assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, acceptRes);
+      assertEquals(Object.class, acceptFound.resolvedParamTypes()[0]);
+
+      // 3. Erased-overload ambiguity detected after Step 2 substitution
+      //    (CharSeqDual.pick("hi", "lo")).
+      Class<?> charSeqDual =
+          resolver.resolveClass("com.acme.step2.Step2Api.CharSeqDual").orElseThrow();
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Ambiguous.class,
+          resolver.resolveMethod(charSeqDual, "pick", false, List.of(alphaArg, alphaArg)));
+
+      // 4. Multi-bound <U extends CharSequence & Comparable<U>> U... rejects 0 args & single NULL,
+      //    accepts non-empty args with directVarArgs = true.
+      Class<?> api = resolver.resolveClass("com.acme.step2.Step2Api").orElseThrow();
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "firstMulti", true, List.of()));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "firstMulti", true, List.of(nullArg)));
+      ClasspathResolver.ResolveResult multiOk =
+          resolver.resolveMethod(api, "firstMulti", true, List.of(alphaArg, alphaArg));
+      ClasspathResolver.ResolveResult.Found multiFound =
+          assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, multiOk);
+      assertTrue(multiFound.usedVarArgs());
+      assertTrue(multiFound.directVarArgs());
+
+      // 5. Repeated <T> unification & self-referential <T extends Comparable<T>> checks.
+      ClasspathResolver.CobolArg strObjArg = ClasspathResolver.CobolArg.objectRef(String.class);
+      ClasspathResolver.CobolArg intObjArg = ClasspathResolver.CobolArg.objectRef(Integer.class);
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Found.class,
+          resolver.resolveMethod(api, "pickMax", true, List.of(strObjArg, strObjArg)));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "pickMax", true, List.of(strObjArg, intObjArg)));
+      Class<?> tsCls = resolver.resolveClass("java.sql.Timestamp").orElseThrow();
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(
+              api,
+              "pickMax",
+              true,
+              List.of(
+                  ClasspathResolver.CobolArg.objectRef(tsCls),
+                  ClasspathResolver.CobolArg.objectRef(tsCls))));
+      Class<?> dateCls = resolver.resolveClass("java.util.Date").orElseThrow();
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Found.class,
+          resolver.resolveMethod(
+              api,
+              "pickMax",
+              true,
+              List.of(
+                  ClasspathResolver.CobolArg.objectRef(dateCls),
+                  ClasspathResolver.CobolArg.objectRef(dateCls))));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Found.class,
+          resolver.resolveMethod(api, "pairSame", true, List.of(alphaArg, intArg)));
     }
   }
 }

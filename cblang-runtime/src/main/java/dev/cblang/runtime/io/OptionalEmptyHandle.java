@@ -11,21 +11,21 @@ final class OptionalEmptyHandle implements CblFileHandle {
     this.spec = spec;
   }
 
-  private boolean hasIndexedKey(String keyName) {
+  private CblFileSpec.KeySpec resolveIndexedKey(String keyName) {
     if (keyName == null || keyName.isBlank()) {
-      return spec.primaryKey() != null;
+      return spec.primaryKey();
     }
     String upper = keyName.trim().toUpperCase(Locale.ROOT);
     if (spec.primaryKey() != null
-        && upper.equals(spec.primaryKey().name().toUpperCase(Locale.ROOT))) {
-      return true;
+        && upper.equals(spec.primaryKey().name().trim().toUpperCase(Locale.ROOT))) {
+      return spec.primaryKey();
     }
     for (CblFileSpec.KeySpec alt : spec.alternateKeys()) {
-      if (upper.equals(alt.name().toUpperCase(Locale.ROOT))) {
-        return true;
+      if (upper.equals(alt.name().trim().toUpperCase(Locale.ROOT))) {
+        return alt;
       }
     }
-    return false;
+    return null;
   }
 
   @Override
@@ -60,9 +60,11 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   @Override
   public String readByKey(byte[] buf, String keyName) {
+    CblFileSpec.KeySpec ks = resolveIndexedKey(keyName);
     if (spec.organization() != CblFileSpec.Organization.INDEXED
         || buf == null
-        || !hasIndexedKey(keyName)) {
+        || ks == null
+        || buf.length < ks.endOffset()) {
       return "30";
     }
     atEof = true;
@@ -122,11 +124,13 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   @Override
   public String startIndexed(byte[] buf, String keyName, CblStartOp op) {
+    CblFileSpec.KeySpec ks = resolveIndexedKey(keyName);
     if (spec.organization() != CblFileSpec.Organization.INDEXED
         || spec.accessMode() == CblFileSpec.AccessMode.RANDOM
         || buf == null
         || op == null
-        || !hasIndexedKey(keyName)) {
+        || ks == null
+        || buf.length < ks.endOffset()) {
       return "30";
     }
     atEof = true;

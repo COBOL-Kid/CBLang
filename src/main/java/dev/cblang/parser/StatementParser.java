@@ -218,6 +218,14 @@ final class StatementParser {
         p.diagnostics.error(p.peek().span(), "Expected 'NO' after 'WITH' in DISPLAY statement");
         valid = false;
       }
+    } else if (p.matchAreaBClause(TokenType.NO)) {
+      if (p.match(TokenType.ADVANCING)) {
+        noAdvancing = true;
+      } else {
+        p.diagnostics.error(
+            p.peek().span(), "Expected 'ADVANCING' after 'NO' in DISPLAY statement");
+        valid = false;
+      }
     }
     p.matchAreaBClause(TokenType.END_DISPLAY);
     return valid
@@ -875,48 +883,54 @@ final class StatementParser {
     List<StringStmt.SourceGroup> groups = new ArrayList<>();
     boolean valid = true;
 
-    while (!p.at(TokenType.INTO)
-        && !p.at(TokenType.PERIOD)
-        && !p.at(TokenType.END_STRING)
-        && !p.isAtProcedureEnd()) {
-      Token groupStart = p.peek();
-      List<Operand> groupOps = new ArrayList<>();
-      while (p.exprParser.isOperandStart(true, false)
-          && !p.isIdentAt(0, "DELIMITED")
-          && !p.isOverflowStart()) {
-        Operand op = p.exprParser.parseOperand();
-        if (op != null) {
-          groupOps.add(op);
+    boolean prevInStringOperandList = p.inStringOperandList;
+    p.inStringOperandList = true;
+    try {
+      while (!p.at(TokenType.INTO)
+          && !p.at(TokenType.PERIOD)
+          && !p.at(TokenType.END_STRING)
+          && !p.isAtProcedureEnd()) {
+        Token groupStart = p.peek();
+        List<Operand> groupOps = new ArrayList<>();
+        while (p.exprParser.isOperandStart(true, false)
+            && !p.isIdentAt(0, "DELIMITED")
+            && !p.isOverflowStart()) {
+          Operand op = p.exprParser.parseOperand();
+          if (op != null) {
+            groupOps.add(op);
+          }
         }
-      }
-      if (groupOps.isEmpty()) {
-        p.diagnostics.error(p.peek().span(), "Expected source operand in STRING statement");
-        valid = false;
-        break;
-      }
-      if (!p.isIdentAt(0, "DELIMITED")) {
-        p.diagnostics.error(p.peek().span(), "Expected 'DELIMITED' in STRING statement");
-        valid = false;
-        break;
-      }
-      p.advance(); // DELIMITED
-      p.match(TokenType.BY);
-      Operand delim = null;
-      if (p.isIdentAt(0, "SIZE")) {
-        p.advance();
-      } else if (p.exprParser.isOperandStart(true, false) && !p.isOverflowStart()) {
-        delim = p.exprParser.parseOperand();
-        if (delim == null) {
+        if (groupOps.isEmpty()) {
+          p.diagnostics.error(p.peek().span(), "Expected source operand in STRING statement");
           valid = false;
+          break;
         }
-      } else {
-        p.diagnostics.error(
-            p.peek().span(), "Expected 'SIZE' or delimiter operand after DELIMITED BY in STRING");
-        valid = false;
-        break;
+        if (!p.isIdentAt(0, "DELIMITED")) {
+          p.diagnostics.error(p.peek().span(), "Expected 'DELIMITED' in STRING statement");
+          valid = false;
+          break;
+        }
+        p.advance(); // DELIMITED
+        p.match(TokenType.BY);
+        Operand delim = null;
+        if (p.isIdentAt(0, "SIZE")) {
+          p.advance();
+        } else if (p.exprParser.isOperandStart(true, false) && !p.isOverflowStart()) {
+          delim = p.exprParser.parseOperand();
+          if (delim == null) {
+            valid = false;
+          }
+        } else {
+          p.diagnostics.error(
+              p.peek().span(), "Expected 'SIZE' or delimiter operand after DELIMITED BY in STRING");
+          valid = false;
+          break;
+        }
+        groups.add(
+            new StringStmt.SourceGroup(groupOps, delim, Parser.span(groupStart, p.lastConsumed())));
       }
-      groups.add(
-          new StringStmt.SourceGroup(groupOps, delim, Parser.span(groupStart, p.lastConsumed())));
+    } finally {
+      p.inStringOperandList = prevInStringOperandList;
     }
 
     if (groups.isEmpty()) {
@@ -1224,7 +1238,7 @@ final class StatementParser {
             while (p.exprParser.isOperandStart(true, p.activeSizeErrorDepth > 0)
                 && !p.isIdentAt(0, "CHARACTERS")
                 && !p.isIdentAt(0, "LEADING")
-                && !p.at(TokenType.ALL)
+                && (!parsedPat || !p.at(TokenType.ALL))
                 && !isTallyCounterAhead()) {
               Operand pat = p.exprParser.parseOperand();
               if (pat == null) {
@@ -1304,7 +1318,7 @@ final class StatementParser {
               && !p.isIdentAt(0, "CHARACTERS")
               && !p.isIdentAt(0, "LEADING")
               && !p.isIdentAt(0, "FIRST")
-              && !p.at(TokenType.ALL)) {
+              && (!parsedPair || !p.at(TokenType.ALL))) {
             Operand pat = p.exprParser.parseOperand();
             if (pat == null) {
               break;

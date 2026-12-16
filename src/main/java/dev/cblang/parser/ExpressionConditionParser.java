@@ -264,7 +264,7 @@ final class ExpressionConditionParser {
               "Expected qualifier name after OF/IN, found " + Parser.describeFound(p.peek()));
           break;
         }
-      } else if (p.at(TokenType.LPAREN)) {
+      } else if (p.at(TokenType.LPAREN) && !p.peek().precededByComma()) {
         if (hasTopLevelColonInParens()) {
           if (refMod != null) {
             p.diagnostics.error(
@@ -1009,10 +1009,10 @@ final class ExpressionConditionParser {
         inner = full == null ? null : new JustCondition(full);
       } else if (p.at(TokenType.NOT)) {
         // Arithmetic expressions can never start with NOT, so this is deterministically a
-        // condition.
-        Condition cond = parseOrCondition();
+        // condition; preserve and propagate abbrevContext across the parenthesized condition.
+        Condition cond = parseOrTail(parseAndCondition());
         inner = cond == null ? null : new JustCondition(cond);
-      } else if (p.at(TokenType.LPAREN)) {
+      } else if (p.at(TokenType.LPAREN) && !p.peek().precededByComma()) {
         ExprOrCondition sub = parseParenExprOrCondition();
         if (sub instanceof JustCondition(Condition subCond)) {
           Condition full = parseOrTail(parseAndTail(subCond));
@@ -1282,7 +1282,13 @@ final class ExpressionConditionParser {
 
   boolean isRelOpStart() {
     return switch (p.peek().type()) {
-      case EQ, GT, LT, GE, LE, IS, NOT, EQUAL, GREATER, LESS -> true;
+      case EQ, GT, LT, GE, LE, IS, EQUAL, GREATER, LESS -> true;
+      case NOT ->
+          !p.isNotAtEndStart()
+              && !p.isNotInvalidKeyStart()
+              && !p.isNotOnSizeErrorStart()
+              && !p.isNotOnOverflowStart()
+              && !p.isNotOnExceptionStart();
       default -> false;
     };
   }
