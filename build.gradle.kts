@@ -59,7 +59,15 @@ tasks.jar {
     }
 }
 
+// Keep compilation on 21 while exercising reflection and the installed CLI on another host JVM.
+val testLauncher = javaToolchains.launcherFor {
+    languageVersion = providers.gradleProperty("testJdk")
+        .map { JavaLanguageVersion.of(it) }
+        .orElse(java.toolchain.languageVersion)
+}
+
 tasks.test {
+    javaLauncher = testLauncher
     useJUnitPlatform()
 }
 
@@ -71,10 +79,9 @@ tasks.register<Test>("e2eTest") {
     classpath = e2eTest.runtimeClasspath
     maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
 
-    val toolchainLauncher = javaToolchains.launcherFor(java.toolchain)
-    javaLauncher = toolchainLauncher
+    javaLauncher = testLauncher
     doFirst {
-        environment("JAVA_HOME", toolchainLauncher.get().metadata.installationPath.asFile.absolutePath)
+        environment("JAVA_HOME", javaLauncher.get().metadata.installationPath.asFile.absolutePath)
     }
 
     dependsOn("installDist")

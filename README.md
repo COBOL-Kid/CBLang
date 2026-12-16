@@ -108,6 +108,10 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
 
 # Full opaque-box CLI E2E test suite (runs installDist automatically)
 ./gradlew e2eTest
+
+# Interop compatibility on a JDK 25 host (requires both JDKs; compilation stays on 21)
+./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*Milestone34Test' \
+    e2eTest --tests '*Phase3Milestone4E2eTest'
 ```
 
 ### Formatting & Static Analysis

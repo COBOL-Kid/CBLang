@@ -25,14 +25,21 @@ jobs:
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
-      - name: Set up JDK 21
+      - name: Set up JDKs 25 and 21
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: |
+            25
+            21
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       - name: Run formatting check, unit tests, and E2E tests
         run: ./gradlew check e2eTest
+
+      - name: Verify Java interop on JDK 25
+        run: >-
+          ./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*Milestone34Test'
+          e2eTest --tests '*Phase3Milestone4E2eTest'
