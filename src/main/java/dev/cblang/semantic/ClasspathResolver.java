@@ -626,7 +626,7 @@ public final class ClasspathResolver implements AutoCloseable {
         varArgCompType = arrCls.getComponentType();
       }
       if (varArgCompType instanceof TypeVariable<?> tv
-          && tv.getGenericDeclaration() == exec
+          && exec.equals(tv.getGenericDeclaration())
           && tv.getBounds().length > 1) {
         if (args.size() == fixedParamCount) {
           return false;
@@ -654,7 +654,7 @@ public final class ClasspathResolver implements AutoCloseable {
         }
         genParam = genericParams[i];
       }
-      if (!(genParam instanceof TypeVariable<?> tv) || tv.getGenericDeclaration() != exec) {
+      if (!(genParam instanceof TypeVariable<?> tv) || !exec.equals(tv.getGenericDeclaration())) {
         continue;
       }
       Type[] bounds = tv.getBounds();
@@ -692,7 +692,6 @@ public final class ClasspathResolver implements AutoCloseable {
     }
 
     Map<TypeVariable<?>, Class<?>> unifiedTypeMap = new HashMap<>();
-    Map<TypeVariable<?>, List<Class<?>>> combinedByTv = new HashMap<>();
     Map<TypeVariable<?>, Set<Class<?>>> commonSupertypesByTv = new HashMap<>();
     for (Map.Entry<TypeVariable<?>, List<Class<?>>> entry : tvNonNullArgs.entrySet()) {
       TypeVariable<?> tv = entry.getKey();
@@ -701,7 +700,6 @@ public final class ClasspathResolver implements AutoCloseable {
       if (nullCasts != null) {
         combined.addAll(nullCasts);
       }
-      combinedByTv.put(tv, combined);
       Set<Class<?>> common = computeCommonSupertypes(combined);
       commonSupertypesByTv.put(tv, common);
       Class<?> representative = pickMostSpecificCommonSupertype(combined, common);
@@ -710,36 +708,22 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
 
-    for (Map.Entry<TypeVariable<?>, List<Class<?>>> entry : combinedByTv.entrySet()) {
+    for (var entry : commonSupertypesByTv.entrySet()) {
       TypeVariable<?> tv = entry.getKey();
       Type[] bounds = tv.getBounds();
       if (!hasParameterizedBound(bounds)) {
         continue;
       }
-      List<Class<?>> combined = entry.getValue();
-      boolean allSame = true;
-      Class<?> first = combined.get(0);
-      for (int i = 1; i < combined.size(); i++) {
-        if (!combined.get(i).equals(first)) {
-          allSame = false;
+      // Even two Timestamps require T = Date to satisfy Comparable<T>.
+      boolean anyCommonSatisfies = false;
+      for (Class<?> commonCls : entry.getValue()) {
+        if (satisfiesAllBounds(commonCls, bounds, tv, commonCls, unifiedTypeMap, superTypeMap)) {
+          anyCommonSatisfies = true;
           break;
         }
       }
-      if (allSame) {
-        if (!satisfiesAllBounds(first, bounds, tv, first, unifiedTypeMap, superTypeMap)) {
-          return false;
-        }
-      } else {
-        boolean anyCommonSatisfies = false;
-        for (Class<?> commonCls : commonSupertypesByTv.get(tv)) {
-          if (satisfiesAllBounds(commonCls, bounds, tv, commonCls, unifiedTypeMap, superTypeMap)) {
-            anyCommonSatisfies = true;
-            break;
-          }
-        }
-        if (!anyCommonSatisfies) {
-          return false;
-        }
+      if (!anyCommonSatisfies) {
+        return false;
       }
     }
     return true;
@@ -881,7 +865,7 @@ public final class ClasspathResolver implements AutoCloseable {
       if (lower.length == 0 && !hasNonObjectUpper) {
         return true;
       }
-      if (actualArg == null) {
+      if (actualArg == null || actualArg instanceof TypeVariable<?>) {
         return false;
       }
       Class<?> actualCls = eraseType(actualArg, candSuperMap, Object.class, new HashSet<>());
@@ -902,7 +886,7 @@ public final class ClasspathResolver implements AutoCloseable {
       }
       return true;
     }
-    if (actualArg == null) {
+    if (actualArg == null || actualArg instanceof TypeVariable<?>) {
       return false;
     }
     if (expectedArg instanceof ParameterizedType ePt
@@ -936,7 +920,7 @@ public final class ClasspathResolver implements AutoCloseable {
       Class<?> selfActual,
       Map<TypeVariable<?>, Class<?>> unifiedTypeMap,
       Map<TypeVariable<?>, Type> superTypeMap) {
-    if (type == selfTv) {
+    if (selfTv.equals(type)) {
       return selfActual;
     }
     if (type instanceof TypeVariable<?> tv) {

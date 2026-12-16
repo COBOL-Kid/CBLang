@@ -800,6 +800,10 @@ class ClasspathResolverTest {
           public static <T extends Comparable<T>> T pickMax(T a, T b) {
             return a.compareTo(b) >= 0 ? a : b;
           }
+          public static <T extends java.util.List<? extends Number>> int size(T x) {
+            return x.size();
+          }
+          public static class Numbers extends java.util.ArrayList<Integer> {}
           public static <T> T pairSame(T a, T b) {
             return a;
           }
@@ -886,26 +890,26 @@ class ClasspathResolverTest {
       assertInstanceOf(
           ClasspathResolver.ResolveResult.NotFound.class,
           resolver.resolveMethod(api, "pickMax", true, List.of(strObjArg, intObjArg)));
-      Class<?> tsCls = resolver.resolveClass("java.sql.Timestamp").orElseThrow();
+      // The inferred T can be Date or ChronoLocalDate, even for identical argument types.
+      for (Class<?> type :
+          List.of(java.sql.Timestamp.class, java.time.LocalDate.class, java.util.Date.class)) {
+        var arg = ClasspathResolver.CobolArg.objectRef(type);
+        assertInstanceOf(
+            ClasspathResolver.ResolveResult.Found.class,
+            resolver.resolveMethod(api, "pickMax", true, List.of(arg, arg)));
+      }
+      Class<?> numbers = resolver.resolveClass("com.acme.step2.Step2Api.Numbers").orElseThrow();
       assertInstanceOf(
           ClasspathResolver.ResolveResult.NotFound.class,
           resolver.resolveMethod(
               api,
-              "pickMax",
+              "size",
               true,
-              List.of(
-                  ClasspathResolver.CobolArg.objectRef(tsCls),
-                  ClasspathResolver.CobolArg.objectRef(tsCls))));
-      Class<?> dateCls = resolver.resolveClass("java.util.Date").orElseThrow();
+              List.of(ClasspathResolver.CobolArg.objectRef(java.util.ArrayList.class))));
       assertInstanceOf(
           ClasspathResolver.ResolveResult.Found.class,
           resolver.resolveMethod(
-              api,
-              "pickMax",
-              true,
-              List.of(
-                  ClasspathResolver.CobolArg.objectRef(dateCls),
-                  ClasspathResolver.CobolArg.objectRef(dateCls))));
+              api, "size", true, List.of(ClasspathResolver.CobolArg.objectRef(numbers))));
       assertInstanceOf(
           ClasspathResolver.ResolveResult.Found.class,
           resolver.resolveMethod(api, "pairSame", true, List.of(alphaArg, intArg)));

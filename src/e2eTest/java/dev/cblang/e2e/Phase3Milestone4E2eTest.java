@@ -494,6 +494,62 @@ class Phase3Milestone4E2eTest {
   }
 
   @Test
+  void invokeChecksSelfBoundsOnTheCliJvm(@TempDir Path tempDir) throws IOException {
+    Path jar =
+        buildHelperJar(
+            tempDir,
+            "bounds.jar",
+            Map.of(
+                "api/Bounds.java",
+                """
+                package api;
+                public class Bounds {
+                  public static <T extends Comparable<T>> T max2(T a, T b) { return a; }
+                  public static int host() { return Runtime.version().feature(); }
+                }
+                """));
+    String program =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SELF-BOUND.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS API IS "api.Bounds"
+            CLASS TS IS "java.sql.Timestamp"
+            CLASS LD IS "java.time.LocalDate"
+            CLASS STR IS "java.lang.String"
+            CLASS NUM IS "java.lang.Integer".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-T OBJECT REFERENCE TS.
+        01 WS-L OBJECT REFERENCE LD.
+        01 WS-S OBJECT REFERENCE STR.
+        01 WS-N OBJECT REFERENCE NUM.
+        01 WS-R OBJECT REFERENCE.
+        01 WS-JDK PIC 99.
+        PROCEDURE DIVISION.
+            INVOKE API "max2" USING WS-T WS-T RETURNING WS-R.
+            INVOKE API "max2" USING WS-L WS-L RETURNING WS-R.
+            INVOKE API "host" RETURNING WS-JDK.
+            DISPLAY WS-JDK.
+            STOP RUN.
+        """;
+    Path src = Files.writeString(tempDir.resolve("bounds.cbl"), program);
+    var run =
+        CblangCliHarness.runRawCli(tempDir, "run", "--free", "-cp", jar.toString(), src.toString());
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals(Integer.toString(Runtime.version().feature()), run.stdout().trim());
+
+    Files.writeString(src, program.replace("WS-T WS-T", "WS-S WS-N"));
+    var invalid =
+        CblangCliHarness.runRawCli(
+            tempDir, "build", "--free", "-cp", jar.toString(), src.toString());
+    assertEquals(1, invalid.exitCode(), invalid.stderr());
+    assertTrue(invalid.stderr().contains("No compatible overload"), invalid.stderr());
+  }
+
+  @Test
   void invokeVarargsBridgeAndProgramIdShadowingGuards(@TempDir Path tempDir) throws IOException {
     Path guardJar =
         buildHelperJar(
