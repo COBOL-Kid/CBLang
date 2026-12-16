@@ -325,7 +325,7 @@ public final class ClasspathResolver implements AutoCloseable {
       // bridges by erased parameter signature.
       Map<List<Class<?>>, ErasedCandidate> byErasedParams = new LinkedHashMap<>();
       for (Method m : matchingNameMethods) {
-        if (!staticCall && isGenericOverrideParameterBridge(m)) {
+        if (!staticCall && isGenericOverrideParameterBridge(m, matchingNameMethods)) {
           continue;
         }
         List<Class<?>> erasedKey = List.of(m.getParameterTypes());
@@ -566,18 +566,15 @@ public final class ClasspathResolver implements AutoCloseable {
     return eraseType(method.getGenericReturnType(), superTypeMap, raw, new HashSet<>());
   }
 
-  private static boolean isGenericOverrideParameterBridge(Method candidate) {
+  private static boolean isGenericOverrideParameterBridge(
+      Method candidate, List<Method> publicMethods) {
     if (!candidate.isBridge()) {
       return false;
     }
-    Class<?> declaringClass = candidate.getDeclaringClass();
-    String name = candidate.getName();
     Class<?>[] candParams = candidate.getParameterTypes();
-    for (Method other : declaringClass.getDeclaredMethods()) {
-      if (other == candidate || other.isBridge() || other.isSynthetic()) {
-        continue;
-      }
-      if (!other.getName().equals(name)) {
+    // The implementation may be inherited. Avoid resolving unrelated private signatures.
+    for (Method other : publicMethods) {
+      if (other.isBridge() || other.isSynthetic()) {
         continue;
       }
       Class<?>[] otherParams = other.getParameterTypes();

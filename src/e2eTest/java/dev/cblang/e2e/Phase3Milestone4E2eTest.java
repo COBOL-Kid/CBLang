@@ -18,7 +18,7 @@ import org.junit.jupiter.api.io.TempDir;
 @Tag("phase3")
 class Phase3Milestone4E2eTest {
 
-  private static Path buildHelperJar(Path workDir, String jarName, Map<String, String> sources)
+  private static Path compileHelpers(Path workDir, String jarName, Map<String, String> sources)
       throws IOException {
     Path srcDir = workDir.resolve("helper-src-" + jarName);
     Path clsDir = workDir.resolve("helper-cls-" + jarName);
@@ -39,7 +39,12 @@ class Phase3Milestone4E2eTest {
     CblangCliHarness.ProcessResult jc =
         CblangCliHarness.exec(javacCmd, workDir, Map.of(), true, CblangCliHarness.DEFAULT_TIMEOUT);
     assertEquals(0, jc.exitCode(), () -> "Helper javac failed:\n" + jc.stderr());
+    return clsDir;
+  }
 
+  private static Path buildHelperJar(Path workDir, String jarName, Map<String, String> sources)
+      throws IOException {
+    Path clsDir = compileHelpers(workDir, jarName, sources);
     Path jarPath = workDir.resolve(jarName);
     Files.createDirectories(jarPath.getParent());
     try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(jarPath))) {
@@ -547,6 +552,73 @@ class Phase3Milestone4E2eTest {
             tempDir, "build", "--free", "-cp", jar.toString(), src.toString());
     assertEquals(1, invalid.exitCode(), invalid.stderr());
     assertTrue(invalid.stderr().contains("No compatible overload"), invalid.stderr());
+  }
+
+  @Test
+  void invokeOnlyUsesPublicSourceVisibleBridgeTargets(@TempDir Path tempDir) throws IOException {
+    Path cp =
+        compileHelpers(
+            tempDir,
+            "bridges",
+            Map.of(
+                "api/Impl.java",
+                    """
+                    package api;
+                    public class Impl {
+                      public void accept(String s) { System.out.println(s); }
+                    }
+                    """,
+                "api/Sub.java",
+                    """
+                    package api;
+                    public class Sub extends Impl implements java.util.function.Consumer<String> {}
+                    """,
+                "api/Holder.java",
+                    """
+                    package api;
+                    public class Holder implements Comparable<Holder> {
+                      private void helper(Missing dependency) {}
+                      public int compareTo(Holder other) { return 7; }
+                    }
+                    class Missing {}
+                    """));
+    Files.delete(cp.resolve("api/Missing.class"));
+    String program =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BRIDGE-TEST.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSUB IS "api.Sub"
+            CLASS JH IS "api.Holder"
+            CLASS JINT IS "java.lang.Integer".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-S OBJECT REFERENCE JSUB.
+        01 WS-H OBJECT REFERENCE JH.
+        01 WS-I OBJECT REFERENCE JINT.
+        01 WS-N PIC 9.
+        PROCEDURE DIVISION.
+            INVOKE JSUB "NEW" RETURNING WS-S.
+            INVOKE WS-S "accept" USING "OK".
+            INVOKE JH "NEW" RETURNING WS-H.
+            INVOKE WS-H "compareTo" USING WS-H RETURNING WS-N.
+            DISPLAY WS-N.
+            STOP RUN.
+        """;
+    Path src = Files.writeString(tempDir.resolve("bridge.cbl"), program);
+    var run =
+        CblangCliHarness.runRawCli(tempDir, "run", "--free", "-cp", cp.toString(), src.toString());
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals("OK\n7\n", run.normalizedStdout());
+    Files.writeString(src, program.replace("USING \"OK\"", "USING WS-I"));
+    var invalid =
+        CblangCliHarness.runRawCli(
+            tempDir, "build", "--free", "-cp", cp.toString(), src.toString());
+    assertEquals(1, invalid.exitCode(), invalid.stderr());
+    assertTrue(
+        invalid.stderr().contains("No compatible overload of method 'accept'"), invalid.stderr());
   }
 
   @Test
