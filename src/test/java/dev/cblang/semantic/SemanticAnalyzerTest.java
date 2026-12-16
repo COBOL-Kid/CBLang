@@ -3620,7 +3620,7 @@ class SemanticAnalyzerTest {
   @Test
   void enforcesLevel77RedefinesSimpleVsComplexOdoIndexedKeysVaryingBoundsAndShadowing(
       @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
-    // 1. Reject REDEFINES on level 77 items (both redefining item and target).
+    // 1. A level-01 item cannot redefine a level-77 item.
     String lvl77RedefSrc =
         """
         IDENTIFICATION DIVISION.
@@ -3628,7 +3628,6 @@ class SemanticAnalyzerTest {
         DATA DIVISION.
         WORKING-STORAGE SECTION.
         77 WS-A PIC X(4).
-        77 WS-B REDEFINES WS-A PIC X(4).
         01 WS-C REDEFINES WS-A PIC X(4).
         PROCEDURE DIVISION.
             STOP RUN.
@@ -3642,10 +3641,8 @@ class SemanticAnalyzerTest {
             l77Bag),
         l77Bag);
     assertTrue(
-        hasErrorContaining(l77Bag, "REDEFINES clause is not allowed on level 77 data item 'WS-B'"),
-        () -> "Errors: " + l77Bag.errors());
-    assertTrue(
-        hasErrorContaining(l77Bag, "Cannot REDEFINES level 77 data item 'WS-A'"),
+        hasErrorContaining(
+            l77Bag, "REDEFINES target 'WS-A' must immediately precede 'WS-C' at level 01"),
         () -> "Errors: " + l77Bag.errors());
 
     // 2. Simple ODO (trailing & nested trailing ODO) succeeds cleanly.

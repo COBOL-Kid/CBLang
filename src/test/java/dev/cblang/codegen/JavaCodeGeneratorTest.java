@@ -4049,6 +4049,21 @@ class JavaCodeGeneratorTest {
   }
 
   @Test
+  void level77RedefinesSharesBytesInBothDirections() throws Exception {
+    String src =
+        programWithWs(
+            "OVERLAY",
+            fixedLines(
+                areaA("77 WS-NUM PIC 9(4) VALUE 1234."),
+                areaA("77 WS-TXT REDEFINES WS-NUM PIC X(4).")),
+            fixedLines(
+                areaB("DISPLAY WS-TXT"),
+                areaB("MOVE \"5678\" TO WS-TXT"),
+                areaB("DISPLAY WS-NUM STOP RUN.")));
+    assertEquals("1234\n5678\n", compileAndRun(transpile(src)).replace("\r\n", "\n"));
+  }
+
+  @Test
   void relativeOverflowStatusesReadIntoPScaleAndInspectUnstringSearchSnapshots() throws Exception {
     Path relPath = tempDir.resolve("rel-overflow.dat");
     String seedRelSrc =

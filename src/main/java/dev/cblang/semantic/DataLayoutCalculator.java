@@ -489,12 +489,6 @@ final class DataLayoutCalculator {
 
   private boolean validateRedefinesTarget(
       BuildNode node, BuildNode lastBase, Set<String> clusterRedefKeys) {
-    if (node.ast.level() == 77) {
-      diagnostics.error(
-          node.ast.span(),
-          "REDEFINES clause is not allowed on level 77 data item '" + node.ast.displayName() + "'");
-      return false;
-    }
     String target = node.ast.redefinesTarget();
     String targetKey = NamingUtil.canonicalCobolKey(target);
     if (lastBase == null) {
@@ -516,15 +510,6 @@ final class DataLayoutCalculator {
               + "', not '"
               + target
               + "'");
-      return false;
-    }
-    if (lastBase.ast.level() == 77
-        && !lastBase.ast.filler()
-        && lastBase.ast.name() != null
-        && NamingUtil.canonicalCobolKey(lastBase.ast.name()).equals(targetKey)) {
-      diagnostics.error(
-          node.ast.redefinesTargetSpan() != null ? node.ast.redefinesTargetSpan() : node.ast.span(),
-          "Cannot REDEFINES level 77 data item '" + lastBase.ast.displayName() + "'");
       return false;
     }
     if (lastBase.ast.level() != node.ast.level()
