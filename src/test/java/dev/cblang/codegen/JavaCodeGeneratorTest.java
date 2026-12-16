@@ -3783,6 +3783,34 @@ class JavaCodeGeneratorTest {
   }
 
   @Test
+  void exitSectionResumesInsideCrossSectionPerformRange() throws Exception {
+    for (String jump : List.of("", areaA("M-J. GO TO M-1."))) {
+      String src =
+          programWithWs(
+              "EXIT-RANGE",
+              "",
+              fixedLines(
+                  areaA("MAIN-SEC SECTION."),
+                  areaA("M-1. PERFORM A-2 THRU B-1"),
+                  areaB("DISPLAY \"DONE\" STOP RUN."),
+                  jump,
+                  areaA("A-SEC SECTION."),
+                  areaA("A-1. DISPLAY \"A1\"."),
+                  areaA("A-2. DISPLAY \"A2\" EXIT SECTION."),
+                  areaA("A-3. DISPLAY \"SKIP\"."),
+                  areaA("B-SEC SECTION."),
+                  areaA("B-1. DISPLAY \"B1\"."),
+                  areaA("B-2. DISPLAY \"OUTSIDE\".")));
+      GeneratedJava generated = transpile(src);
+      assertEquals(!jump.isEmpty(), generated.sourceCode().contains("_cblExec("));
+      assertEquals("A2\nB1\nDONE\n", compileAndRun(generated).replace("\r\n", "\n"));
+      assertEquals(
+          "A2\nB1\nDONE\n",
+          compileAndRun(transpile(src.replace(areaA("A-SEC SECTION."), ""))).replace("\r\n", "\n"));
+    }
+  }
+
+  @Test
   void exitSectionStructuredAndDispatcherSimpleOdoLengthsAndEvaluateWhenAnySideEffects()
       throws Exception {
     // 1. STRUCTURED vs DISPATCHER EXIT SECTION across inner PERFORM paragraph/section.

@@ -395,6 +395,7 @@ public final class JavaCodeGenerator {
             (wrapSections && secIdx >= 0) ? procedures.sections().get(secIdx) : null;
         if (sec != null
             && (secIdx != currentSectionIndex
+                || sec.endPc() < endPc
                 || (startPc <= sec.startPc() && endPc >= sec.endPc()))) {
           useImport(IMPORT_CBL_EXIT_SECTION);
           line(indent, "try {");
@@ -452,13 +453,15 @@ public final class JavaCodeGenerator {
         line(4, "if (secStart < 0 || secEnd < 0) {");
         line(5, "return _NEXT;");
         line(4, "}");
+        // A range starting partway through a section can still resume in the next one.
+        line(4, "if (secEnd >= startPc && secEnd < endPc) {");
+        line(5, "pc = secEnd + 1;");
+        line(5, "continue;");
+        line(4, "}");
         line(4, "if (secStart < startPc || secEnd > endPc) {");
         line(5, "return -(secIdx + 10);");
         line(4, "}");
-        line(4, "if (secEnd == endPc) {");
-        line(5, "return _NEXT;");
-        line(4, "}");
-        line(4, "pc = secEnd + 1;");
+        line(4, "return _NEXT;");
         line(3, "} else if (res == _NEXT) {");
       } else {
         line(3, "if (res == _NEXT) {");
