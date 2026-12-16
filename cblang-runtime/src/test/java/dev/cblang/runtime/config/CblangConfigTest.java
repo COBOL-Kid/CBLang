@@ -555,7 +555,7 @@ class CblangConfigTest {
     assertThrows(
         NullPointerException.class, () -> new CblangConfig.RuntimeConfig("local", nullKeyMap));
 
-    // resolveFsPath trims whitespace-padded relative paths before resolving.
+    // Quoted filesystem paths keep their spaces through rebasing and DD lookup.
     CblangConfig paddedPathCfg =
         CblangConfig.parse(
             """
@@ -564,10 +564,19 @@ class CblangConfigTest {
 
             [runtime.files]
             PADDED = "  data/padded.dat  "
+            ABS = "/data/padded.dat  "
+            REL = " /data/file"
+            DD = "dd:IN"
+            URI = "s3://bucket/key"
             """);
     CblangConfig rebasedPadded = paddedPathCfg.resolveRelativePaths(Path.of("sub"));
-    assertEquals(List.of("sub/copy/sub"), rebasedPadded.copybooks().paths());
-    assertEquals("sub/data/padded.dat", rebasedPadded.runtime().files().get("PADDED"));
+    assertEquals(List.of("sub/  copy/sub  "), rebasedPadded.copybooks().paths());
+    var context = CblRuntimeContext.builder().env(Map.of()).config(rebasedPadded).build();
+    assertEquals("sub/  data/padded.dat  ", context.resolveFileTarget("PADDED", true));
+    assertEquals("/data/padded.dat  ", context.resolveFileTarget("ABS", true));
+    assertEquals("sub/ /data/file", context.resolveFileTarget("REL", true));
+    assertEquals("dd:IN", context.resolveFileTarget("DD", true));
+    assertEquals("s3://bucket/key", context.resolveFileTarget("URI", true));
 
     // Profile names containing NUL or ASCII control chars < 0x20 are rejected.
     for (String ctrlToml :

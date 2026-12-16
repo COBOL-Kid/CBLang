@@ -646,9 +646,9 @@ public final class CblRuntimeContext {
       return envResolved;
     }
 
-    String configured = trimToNull(lookupBinding(configFiles, key));
-    if (configured != null) {
-      return configured;
+    String configured = lookupBinding(configFiles, key);
+    if (configured != null && !configured.isBlank()) {
+      return CblangConfig.isExternalFileTarget(configured) ? configured.trim() : configured;
     }
 
     return key;

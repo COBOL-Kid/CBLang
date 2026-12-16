@@ -471,13 +471,17 @@ public record CblangConfig(
     if (raw == null || raw.isBlank()) {
       return raw;
     }
-    String trimmed = raw.trim();
-    if (trimmed.startsWith("//")
-        || (trimmed.length() >= 3 && trimmed.substring(0, 3).equalsIgnoreCase("dd:"))
-        || hasUriScheme(trimmed)) {
+    if (isExternalFileTarget(raw)) {
       return raw;
     }
     return resolveFsPath(baseDir, raw);
+  }
+
+  static boolean isExternalFileTarget(String raw) {
+    String trimmed = raw.trim();
+    return trimmed.startsWith("//")
+        || trimmed.regionMatches(true, 0, "dd:", 0, 3)
+        || hasUriScheme(trimmed);
   }
 
   private static Map<String, String> copyNonNullStringMap(Map<String, String> source) {
@@ -498,11 +502,10 @@ public record CblangConfig(
     if (raw == null || raw.isBlank() || isCrossPlatformAbsolutePath(raw)) {
       return raw;
     }
-    String trimmed = raw.trim();
     try {
-      Path p = Path.of(trimmed);
+      Path p = Path.of(raw);
       if (p.isAbsolute()) {
-        return trimmed;
+        return raw;
       }
       String normalized = baseDir.resolve(p).normalize().toString();
       if (!baseDir.isAbsolute() && java.io.File.separatorChar != '/') {
@@ -514,8 +517,7 @@ public record CblangConfig(
     }
   }
 
-  private static boolean isCrossPlatformAbsolutePath(String raw) {
-    String s = raw.trim();
+  private static boolean isCrossPlatformAbsolutePath(String s) {
     if (s.isEmpty()) {
       return false;
     }
