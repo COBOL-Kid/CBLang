@@ -259,7 +259,7 @@ public final class Main {
     List<TranspiledUnit> transpiledUnits = new ArrayList<>(sourceFiles.size());
     List<GeneratedJava> generatedUnits = new ArrayList<>(sourceFiles.size());
     Map<Path, String> sourceToClass = new LinkedHashMap<>();
-    Map<String, String> seenClassLowerToSource = new LinkedHashMap<>();
+    Map<String, TranspiledUnit> seenClasses = new LinkedHashMap<>();
     for (String sourceFile : sourceFiles) {
       TranspiledUnit unit =
           transpileSource(
@@ -268,16 +268,18 @@ public final class Main {
         return EXIT_ERROR;
       }
       GeneratedJava generated = unit.generated();
-      String prevSource =
-          seenClassLowerToSource.putIfAbsent(generated.fqcn().toLowerCase(Locale.ROOT), sourceFile);
-      if (prevSource != null) {
+      TranspiledUnit previous =
+          seenClasses.putIfAbsent(generated.fqcn().toLowerCase(Locale.ROOT), unit);
+      if (previous != null) {
         err.println(
             "error: duplicate generated Java class '"
                 + generated.fqcn()
                 + "' produced by '"
-                + prevSource
-                + "' and '"
                 + sourceFile
+                + "' conflicts with '"
+                + previous.generated().fqcn()
+                + "' produced by '"
+                + previous.sourceFile()
                 + "'");
         return EXIT_ERROR;
       }

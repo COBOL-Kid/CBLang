@@ -215,6 +215,8 @@ class CliTest {
         runCli("build", srcPayRoll.toString(), srcPayroll.toString(), "-o", caseDupOut.toString());
     assertEquals(1, caseDup.exitCode());
     assertTrue(caseDup.stderr().contains("duplicate generated Java class"), caseDup.stderr());
+    assertTrue(caseDup.stderr().contains("'PayRoll'"), caseDup.stderr());
+    assertTrue(caseDup.stderr().contains("'Payroll'"), caseDup.stderr());
     assertFalse(Files.exists(caseDupOut), "Must not create outputDir on case-only FQCN collision");
   }
 
