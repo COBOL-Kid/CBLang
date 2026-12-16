@@ -41,6 +41,7 @@ public final class CblFile {
   private final CblFileSpec spec;
   private final byte[] buf;
   private CblFileHandle handle;
+  private CblOpenMode openMode;
   private boolean hasCompletedRelativeIo;
 
   public CblFile(CblRuntimeContext context, CblFileSpec spec, byte[] buf) {
@@ -180,6 +181,7 @@ public final class CblFile {
       return "30";
     }
     this.handle = result.handle();
+    this.openMode = openMode;
     this.hasCompletedRelativeIo = false;
     return status;
   }
@@ -223,6 +225,14 @@ public final class CblFile {
 
   public String write(int writeLen) {
     return write(writeLen, CblAdvancing.NONE, 1);
+  }
+
+  public String writeSequentialRelative(int writeLen, long maxKey) {
+    // Only OUTPUT advances a sequential write key. Otherwise let the handle report the mode error.
+    if (openMode == CblOpenMode.OUTPUT && lastRelativeKey() >= maxKey) {
+      return "24";
+    }
+    return write(writeLen);
   }
 
   public String write(int writeLen, CblAdvancing advancing, int lines) {
@@ -321,6 +331,7 @@ public final class CblFile {
     }
     CblFileHandle active = handle;
     handle = null;
+    openMode = null;
     hasCompletedRelativeIo = false;
     return active.close();
   }
@@ -331,6 +342,7 @@ public final class CblFile {
     }
     CblFileHandle active = handle;
     handle = null;
+    openMode = null;
     hasCompletedRelativeIo = false;
     active.closeQuietly();
   }

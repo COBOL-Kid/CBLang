@@ -4158,6 +4158,20 @@ class JavaCodeGeneratorTest {
                     END-WRITE
                 END-PERFORM.
                 CLOSE F-W.
+                WRITE F-WREC INVALID KEY DISPLAY "INVALID" END-WRITE.
+                DISPLAY "CLOSED:" WS-WST.
+                OPEN INPUT F-W.
+                PERFORM 9 TIMES READ F-W END-PERFORM.
+                WRITE F-WREC INVALID KEY DISPLAY "INVALID" END-WRITE.
+                DISPLAY "INPUT:" WS-WST.
+                READ F-W.
+                DISPLAY "EOF:" WS-WST.
+                CLOSE F-W.
+                OPEN I-O F-W.
+                PERFORM 9 TIMES READ F-W END-PERFORM.
+                WRITE F-WREC INVALID KEY DISPLAY "INVALID" END-WRITE.
+                DISPLAY "IO:" WS-WST.
+                CLOSE F-W.
                 OPEN INPUT F-R.
                 PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 10
                     READ F-R
@@ -4184,7 +4198,7 @@ class JavaCodeGeneratorTest {
             relBag);
     assertFalse(relBag.hasErrors(), () -> "Errors: " + relBag.errors());
     assertEquals(
-        "W:24:Y:R:14:Y\n",
+        "CLOSED:48\nINPUT:48\nEOF:10\nIO:48\nW:24:Y:R:14:Y\n",
         compileAndRun(JavaCodeGenerator.generate(relAnalyzed)).replace("\r\n", "\n"));
 
     // READ ... INTO trailing-P RoundingMode.UNNECESSARY + UNSTRING SEPARATE + INSPECT snapshot +

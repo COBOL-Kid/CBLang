@@ -1341,20 +1341,15 @@ final class FileIoInteropEmitter {
     String tmp = em.nextTemp();
     String maxKeyExpr = syncSeqRelKey ? emitRelativeKeyMaxExpr(file.relativeKey()) : null;
     if (maxKeyExpr != null) {
-      em.line(
-          indent,
-          "String "
-              + tmp
-              + " = ("
-              + file.javaFieldName()
-              + ".lastRelativeKey() >= "
+      call =
+          file.javaFieldName()
+              + ".writeSequentialRelative("
+              + writeLenExpr
+              + ", "
               + maxKeyExpr
-              + ") ? \"24\" : "
-              + call
-              + ";");
-    } else {
-      em.line(indent, "String " + tmp + " = " + call + ";");
+              + ")";
     }
+    em.line(indent, "String " + tmp + " = " + call + ";");
     emitSetFileStatus(file, tmp, indent);
     if (syncSeqRelKey) {
       em.line(indent, "if (" + tmp + ".startsWith(\"0\")) {");
