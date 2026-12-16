@@ -262,6 +262,57 @@ class LocalFileBackendTest {
   }
 
   @Test
+  void fixedRelativeZeroWidthWriteAndRewritePadOccupiedSlots() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path path = tempDir.resolve("fixed-zero.rrds");
+    byte[] buf = "ABZZ".getBytes(StandardCharsets.ISO_8859_1);
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            4,
+            0,
+            0,
+            null,
+            List.of());
+    CblFile file = new CblFile(ctx, spec, buf);
+
+    assertEquals("00", file.open(CblOpenMode.OUTPUT, path.toString(), false));
+    assertEquals("00", file.writeSequentialRelative(0, 9));
+    assertEquals(1L, file.lastRelativeKey());
+    assertEquals("00", file.writeSequentialRelative(2, 9));
+    assertEquals(2L, file.lastRelativeKey());
+    CblCodec.putAlpha(buf, 0, 4, "NEXT");
+    assertEquals("00", file.writeSequentialRelative(4, 9));
+    assertEquals("00", file.close());
+
+    assertEquals("00", file.open(CblOpenMode.IO, path.toString(), false));
+    assertEquals("00", file.read());
+    assertEquals(1L, file.lastRelativeKey());
+    assertEquals(4, file.lastReadLength());
+    assertEquals("    ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals("00", file.read());
+    assertEquals(2L, file.lastRelativeKey());
+    assertEquals("AB  ", CblCodec.getAlpha(buf, 0, 4));
+    Arrays.fill(buf, (byte) 'Z');
+    assertEquals("00", file.rewrite(0));
+    assertEquals("00", file.close());
+
+    assertEquals("00", file.open(CblOpenMode.INPUT, path.toString(), false));
+    assertEquals("00", file.startRelative(2, CblStartOp.EQUAL));
+    assertEquals("00", file.read());
+    assertEquals(2L, file.lastRelativeKey());
+    assertEquals(4, file.lastReadLength());
+    assertEquals("    ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals("00", file.read());
+    assertEquals(3L, file.lastRelativeKey());
+    assertEquals("NEXT", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals("10", file.read());
+    assertEquals("00", file.close());
+  }
+
+  @Test
   void legacyRelativeHeaderAllowsNonzeroMinimumWithoutRewriting() throws IOException {
     CblRuntimeContext ctx = CblRuntimeContext.builder().build();
     Path legacy = tempDir.resolve("legacy.rrds");
@@ -377,6 +428,7 @@ class LocalFileBackendTest {
     CblFile f = new CblFile(ctx, spec, buf);
     assertEquals("00", f.open(CblOpenMode.OUTPUT, idxFile.toString(), false));
     CblCodec.putAlpha(buf, 0, 16, "0100D1C001ALPHA ");
+    assertEquals("44", f.write(0));
     assertEquals("00", f.write(16));
     CblCodec.putAlpha(buf, 0, 16, "0200D2C002BETA  ");
     assertEquals("00", f.write(16));
@@ -412,6 +464,7 @@ class LocalFileBackendTest {
 
     // REWRITE 0300 changing dept to D9.
     CblCodec.putAlpha(buf, 0, 16, "0300D9C003GAMMA2");
+    assertEquals("44", f.rewrite(0));
     assertEquals("00", f.rewrite());
     CblCodec.putAlpha(buf, 4, 2, "D2");
     assertEquals("23", f.readByKey("REC-DEPT"));
@@ -882,7 +935,8 @@ class LocalFileBackendTest {
       assertEquals("24", f.writeRelative(15, key));
       assertEquals("24", f.writeRelative(0, key));
       assertEquals("23", f.rewriteRelative(15, key));
-      assertEquals("44", f.rewriteRelative(0, key));
+      assertEquals("23", f.rewriteRelative(0, key));
+      assertEquals("44", f.rewriteRelative(-1, key));
       assertEquals("23", f.deleteRelative(key));
       assertEquals("23", f.readRelative(key));
       assertEquals("46", f.read());
@@ -940,6 +994,8 @@ class LocalFileBackendTest {
     CblFile rel = new CblFile(ctx, relSpec, relBuf);
     assertEquals("00", rel.open(CblOpenMode.OUTPUT, relFile.toString(), false));
     CblCodec.putAlpha(relBuf, 0, 20, "SHORT1");
+    assertEquals("44", rel.writeRelative(0, 1L));
+    assertEquals("44", rel.writeRelative(17, 1L));
     assertEquals("00", rel.writeRelative(6, 1L));
     assertEquals("00", rel.close());
 
@@ -948,6 +1004,7 @@ class LocalFileBackendTest {
     assertEquals(6, rel.lastReadLength());
     Arrays.fill(relBuf, (byte) 'Z');
     CblCodec.putAlpha(relBuf, 0, 6, "UPD001");
+    assertEquals("44", rel.rewrite(0));
     assertEquals("00", rel.rewrite());
     assertEquals("00", rel.close());
 
@@ -2988,7 +3045,7 @@ class LocalFileBackendTest {
       assertEquals("48", relHandle.write(relBuf, 4, 0, 1));
       assertEquals("43", relHandle.rewrite(relBuf));
       assertEquals("00", relHandle.readRelative(relBuf, 1L));
-      assertEquals("44", relHandle.writeRelative(relBuf, 0, 1L));
+      assertEquals("44", relHandle.writeRelative(relBuf, 5, 1L));
       assertEquals("43", relHandle.delete(relBuf));
       assertEquals("00", relHandle.readRelative(relBuf, 1L));
       assertEquals("30", relHandle.read(null));

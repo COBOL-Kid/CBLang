@@ -2025,11 +2025,29 @@ final class ProcedureStatementAnalyzer {
     }
     if (op instanceof IdentifierRef ref && !ref.hasRefMod()) {
       ResolvedRef r = sem.resolvedRefs.get(ref);
-      if (r instanceof ResolvedRef.DataItemRef(ResolvedDataItem item) && item.isString()) {
+      if (r instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+          && item.isString()
+          && !hasVariableGroupWidth(item)) {
         return item.length();
       }
     }
     return null;
+  }
+
+  private static boolean hasVariableGroupWidth(ResolvedDataItem item) {
+    // A trailing ODO inside the group changes its width; subscripting the group
+    // itself selects a single element and does not change that element's width.
+    for (ResolvedDataItem child : item.children().reversed()) {
+      if (child.isRedefines()) {
+        continue;
+      }
+      if (child.ast().occurs() == null) {
+        return hasVariableGroupWidth(child);
+      }
+      OccursDimension dimension = child.dimensions().getLast();
+      return dimension.isVariable() && dimension.elementStride() > 0;
+    }
+    return false;
   }
 
   private void analyzeSearch(SearchStmt stmt) {

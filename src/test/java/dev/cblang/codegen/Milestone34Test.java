@@ -1582,4 +1582,102 @@ class Milestone34Test {
         "FB:ALPHA:2\nJT0:K:0:\nCN:1:true\nBL:0008\nCB:ZB111222\nMA:0001\n",
         run.stdout().replace("\r\n", "\n"));
   }
+
+  @Test
+  void invokesGenericArrayAndWildcardOverloadsWithTypedArguments(@TempDir Path tempDir)
+      throws Exception {
+    String helper =
+        """
+        package acme;
+        import java.util.ArrayList;
+        import java.util.LinkedList;
+        import java.util.List;
+        public class ProjectionApi {
+          public static class A extends ArrayList<Integer> {}
+          public static class B extends LinkedList<String> {}
+          public static class C extends ArrayList<String[]> {}
+          public static class D extends ArrayList<List<Integer>> {}
+          public static <E> int arrays(List<E[]> a) { return 7; }
+          public static <E> int forward(List<? extends E> a, List<E> b) { return 7; }
+          public static String forward(Object a, Object b) { return "abc"; }
+          public static <E> int reverse(List<E> b, List<? extends E> a) { return 7; }
+          public static String reverse(Object b, Object a) { return "abc"; }
+          public static int nested(List<? extends List<String>> a) { return 7; }
+          public static String nested(Object a) { return "abc"; }
+        }
+        """;
+    Path cpDir = Files.createDirectory(tempDir.resolve("helpers"));
+    CompileResult helperCompile =
+        JavaSourceCompiler.compile(new GeneratedJava("acme", "ProjectionApi", helper), cpDir);
+    assertTrue(
+        helperCompile.success(), () -> "Helper compile failed: " + helperCompile.diagnostics());
+    List<Path> extraCp = List.of(cpDir);
+
+    String prefix =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. TYPED-PROJECTIONS.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS API IS "acme.ProjectionApi"
+            CLASS AA IS "acme.ProjectionApi.A"
+            CLASS BB IS "acme.ProjectionApi.B"
+            CLASS CC IS "acme.ProjectionApi.C"
+            CLASS DD IS "acme.ProjectionApi.D".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A OBJECT REFERENCE AA.
+        01 WS-B OBJECT REFERENCE BB.
+        01 WS-C OBJECT REFERENCE CC.
+        01 WS-D OBJECT REFERENCE DD.
+        01 WS-N PIC 99.
+        01 WS-TXT PIC XXX.
+        PROCEDURE DIVISION.
+            INVOKE AA "NEW" RETURNING WS-A.
+            INVOKE BB "NEW" RETURNING WS-B.
+            INVOKE CC "NEW" RETURNING WS-C.
+            INVOKE DD "NEW" RETURNING WS-D.
+        """;
+    String good =
+        prefix
+            + """
+                INVOKE API "arrays" USING WS-C RETURNING WS-N.
+                DISPLAY WS-N.
+                INVOKE API "forward" USING WS-A WS-B RETURNING WS-TXT.
+                DISPLAY WS-TXT.
+                INVOKE API "reverse" USING WS-B WS-A RETURNING WS-TXT.
+                DISPLAY WS-TXT.
+                INVOKE API "nested" USING WS-D RETURNING WS-TXT.
+                DISPLAY WS-TXT.
+                STOP RUN.
+            """;
+    var diagnostics = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(good, extraCp, diagnostics);
+    assertFalse(diagnostics.hasErrors(), () -> diagnostics.all().toString());
+    GeneratedJava generated = JavaCodeGenerator.generate(analyzed);
+    Path classes = tempDir.resolve("classes");
+    CompileResult compiled = JavaSourceCompiler.compile(List.of(generated), classes, extraCp);
+    assertTrue(compiled.success(), () -> "Compile failed: " + compiled.diagnostics());
+    RunResult run =
+        ProgramRunner.runCapturing(
+            classes,
+            generated.fqcn(),
+            new ProgramRunner.RunOptions(extraCp, java.util.Map.of(), List.of()));
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals("07\nabc\nabc\nabc\n", run.stdout().replace("\r\n", "\n"));
+
+    for (String call : List.of("\"forward\" USING WS-A WS-B", "\"nested\" USING WS-D")) {
+      var badDiagnostics = new DiagnosticBag();
+      analyzeFree(
+          prefix + "INVOKE API " + call + " RETURNING WS-N.\nSTOP RUN.\n", extraCp, badDiagnostics);
+      assertTrue(
+          badDiagnostics.errors().stream()
+              .anyMatch(d ->
+                  d.message()
+                      .contains(
+                          "Cannot assign Java return type 'java.lang.String' to numeric target 'WS-N'")),
+          () -> call + ": " + badDiagnostics.all());
+    }
+  }
 }

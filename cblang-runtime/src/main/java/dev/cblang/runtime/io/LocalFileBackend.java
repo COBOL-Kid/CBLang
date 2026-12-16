@@ -378,8 +378,7 @@ public final class LocalFileBackend implements CblFileBackend {
     if (spec.isVariableLength()) {
       return len >= spec.minRecordLength() && len <= spec.maxRecordLength();
     }
-    boolean allowsEmpty =
-        spec.isLineSequential() || spec.organization() == CblFileSpec.Organization.SEQUENTIAL;
-    return (len > 0 || allowsEmpty) && len <= spec.recordLength();
+    return len <= spec.recordLength()
+        && (len > 0 || spec.organization() != CblFileSpec.Organization.INDEXED);
   }
 }

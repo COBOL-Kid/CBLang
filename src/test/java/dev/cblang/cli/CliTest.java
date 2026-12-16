@@ -8,7 +8,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.cblang.codegen.GeneratedJava;
+import dev.cblang.compiler.CompileResult;
 import dev.cblang.compiler.JarPackager;
+import dev.cblang.compiler.JavaSourceCompiler;
 import dev.cblang.compiler.RuntimeClasspath;
 import dev.cblang.runtime.config.CblangConfig;
 import java.io.ByteArrayOutputStream;
@@ -1132,6 +1135,145 @@ class CliTest {
     assertArrayEquals(originalBytes, Files.readAllBytes(isolatedRuntime));
   }
 
+  @Test
+  void rejectsRuntimeCopyOverCliClasspathDependencyBeforeCreatingJar() throws Exception {
+    Path source =
+        writeCobol(
+            "app.cbl",
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. APP.
+            ENVIRONMENT DIVISION.
+            CONFIGURATION SECTION.
+            REPOSITORY.
+                CLASS API IS "q.Api".
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 RESULT-NUMBER PIC 9.
+            PROCEDURE DIVISION.
+                INVOKE API "plain" RETURNING RESULT-NUMBER.
+                STOP RUN.
+            """);
+    Path dist = tempDir.resolve("dist");
+    Path dependency = writeJarDependency(dist);
+    byte[] originalBytes = Files.readAllBytes(dependency);
+
+    CliResult res =
+        runCli(
+            "build",
+            "--no-config",
+            "--free",
+            source.toString(),
+            "--jar",
+            dist.resolve("app.jar").toString(),
+            "--copy-runtime",
+            "-cp",
+            dist.resolve("unused/..").resolve(dependency.getFileName()).toString());
+
+    assertRuntimeClasspathCollision(res, "-cp/--classpath");
+    assertEquals(List.of(dependency), listEntries(dist));
+    assertArrayEquals(originalBytes, Files.readAllBytes(dependency));
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void rejectsRuntimeCopyOverConfigClasspathAliasesWithoutReplacingExistingJar() throws Exception {
+    Path source = writeJarBuildSource();
+    Path runtimeDir = tempDir.resolve("runtime");
+    Path dependency = writeJarDependency(runtimeDir);
+    byte[] originalBytes = Files.readAllBytes(dependency);
+    Path dirAlias = Files.createSymbolicLink(tempDir.resolve("runtime-alias"), runtimeDir);
+    Path symlink = Files.createSymbolicLink(tempDir.resolve("symlink.jar"), dependency);
+    Path hardlink = Files.createLink(tempDir.resolve("hardlink.jar"), dependency);
+    Path outJar = Files.writeString(tempDir.resolve("app.jar"), "keep original");
+    Path config = tempDir.resolve("cblang.toml");
+
+    for (Path alias : List.of(symlink, hardlink)) {
+      Files.writeString(
+          config,
+          """
+          [libraries]
+          classpath = ["%s"]
+          """
+              .formatted(alias.getFileName()));
+      CliResult res =
+          runCli(
+              "build",
+              "--config",
+              config.toString(),
+              "--free",
+              source.toString(),
+              "--jar",
+              outJar.toString(),
+              "--copy-runtime",
+              "-o",
+              dirAlias.toString());
+
+      assertRuntimeClasspathCollision(res, "libraries.classpath");
+      assertTrue(res.stderr().contains(alias.toString()), res.stderr());
+      assertEquals("keep original", Files.readString(outJar));
+      assertArrayEquals(originalBytes, Files.readAllBytes(dependency));
+      assertTrue(Files.isSameFile(alias, dependency));
+    }
+  }
+
+  @Test
+  void rejectsRuntimeCopyOverLibDirDependencyBeforeWritingSourceOrClasses() throws Exception {
+    Path source = writeJarBuildSource();
+    Path libs = tempDir.resolve("libs");
+    Path dependency = writeJarDependency(libs);
+    byte[] originalBytes = Files.readAllBytes(dependency);
+    Path config =
+        Files.writeString(
+            tempDir.resolve("cblang.toml"),
+            """
+            [compiler]
+            output-dir = "libs"
+
+            [libraries]
+            lib-dirs = ["libs"]
+            """);
+
+    for (boolean compile : List.of(false, true)) {
+      List<String> args =
+          new ArrayList<>(
+              List.of(
+                  "build",
+                  "--config",
+                  config.toString(),
+                  "--free",
+                  source.toString(),
+                  "--copy-runtime"));
+      if (compile) {
+        args.add("--compile");
+      }
+      assertRuntimeClasspathCollision(runCli(args.toArray(String[]::new)), "libraries.lib-dirs");
+      assertEquals(List.of(dependency), listEntries(libs));
+      assertArrayEquals(originalBytes, Files.readAllBytes(dependency));
+    }
+  }
+
+  private Path writeJarDependency(Path dir) throws IOException {
+    Path classes = tempDir.resolve("api-classes");
+    CompileResult compile =
+        JavaSourceCompiler.compile(
+            new GeneratedJava(
+                "q",
+                "Api",
+                "package q; public class Api { public static int plain() { return 7; } }"),
+            classes);
+    assertTrue(compile.success(), () -> "Helper compile failed: " + compile.diagnostics());
+    Path dependency = dir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+    JarPackager.packageJar(classes, dependency, null, (String) null);
+    return dependency;
+  }
+
+  private static void assertRuntimeClasspathCollision(CliResult res, String source) {
+    assertCleanCliError(res, "runtime classpath collision");
+    assertTrue(res.stderr().contains("--copy-runtime destination"), res.stderr());
+    assertTrue(res.stderr().contains(source), res.stderr());
+  }
+
   private Path writeJarBuildSource() throws IOException {
     return writeCobol(
         "app.cbl",
@@ -1269,17 +1411,17 @@ class CliTest {
         StandardCharsets.UTF_8);
 
     Path outJar = libsDir.resolve("app.jar");
+    Path runtimeCopy = libsDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
     for (int build = 1; build <= 2; build++) {
       CliResult res =
           spawnMainJvm(tempDir, null, "build", "--jar", outJar.toString(), "--copy-runtime");
       final int buildNum = build;
       assertEquals(0, res.exitCode(), () -> "Build " + buildNum + " failed: " + res.stderr());
-      try (java.util.jar.JarFile jf = new java.util.jar.JarFile(outJar.toFile())) {
-        String cp = jf.getManifest().getMainAttributes().getValue("Class-Path");
-        assertNotNull(cp);
-        assertFalse(
-            java.util.Arrays.asList(cp.split(" ")).contains("app.jar"),
-            () -> "Build " + buildNum + " Class-Path must not self-reference app.jar: " + cp);
+      assertEquals(-1, Files.mismatch(RuntimeClasspath.runtimeJar(), runtimeCopy));
+      try (JarFile jf = new JarFile(outJar.toFile())) {
+        assertEquals(
+            JarPackager.DEFAULT_RUNTIME_CLASS_PATH,
+            jf.getManifest().getMainAttributes().getValue(Attributes.Name.CLASS_PATH));
       }
     }
   }

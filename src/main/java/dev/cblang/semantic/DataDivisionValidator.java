@@ -1147,13 +1147,15 @@ final class DataDivisionValidator {
               "RECORD IS VARYING is only supported for ORGANIZATION IS SEQUENTIAL files");
         } else {
           int recordLen = fdLayout.buffer().byteLength();
-          int min01Len = recordLen;
-          for (ResolvedDataItem rec : fdLayout.records()) {
-            min01Len = Math.min(min01Len, rec.byteLength());
-          }
           int maxLen = varying.maxLength() != null ? varying.maxLength() : recordLen;
-          int minLen =
-              varying.minLength() != null ? varying.minLength() : Math.min(min01Len, maxLen);
+          int minLen = maxLen;
+          if (varying.minLength() != null) {
+            minLen = varying.minLength();
+          } else {
+            for (ResolvedDataItem rec : fdLayout.records()) {
+              minLen = Math.min(minLen, minimumItemByteLength(rec));
+            }
+          }
           boolean boundsValid = false;
           if (minLen < 0 || maxLen <= 0 || minLen > maxLen || maxLen > recordLen) {
             sem.diagnostics.error(
@@ -1277,6 +1279,20 @@ final class DataDivisionValidator {
               select.span()));
     }
     return resolvedFiles.isEmpty() ? FileTable.empty() : new FileTable(resolvedFiles);
+  }
+
+  private static int minimumItemByteLength(ResolvedDataItem item) {
+    if (item.ast().occurs() != null) {
+      OccursDimension dim = item.dimensions().getLast();
+      return dim.minTimes() * dim.elementStride();
+    }
+    // Simple ODO can only vary the trailing item; REDEFINES does not add a trailing item.
+    for (ResolvedDataItem child : item.children().reversed()) {
+      if (!child.isRedefines()) {
+        return child.byteOffset() - item.byteOffset() + minimumItemByteLength(child);
+      }
+    }
+    return item.byteLength();
   }
 
   private static boolean canHoldRecordLength(ResolvedDataItem item, int maxLength) {

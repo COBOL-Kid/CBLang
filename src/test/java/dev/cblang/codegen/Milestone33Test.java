@@ -354,6 +354,106 @@ class Milestone33Test {
   }
 
   @Test
+  void unstringSnapshotsSubscriptsAndFixedReferenceModifications() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNSTRING-RECEIVERS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 JJ PIC 9 VALUE 1.
+        01 SRC PIC X(4) VALUE "27AB".
+        01 NUMS.
+           05 ELEM PIC 9 OCCURS 2 TIMES.
+        01 FLAT PIC XX VALUE "..".
+        01 REST-ARG PIC XX.
+        PROCEDURE DIVISION.
+            UNSTRING SRC INTO JJ ELEM(JJ) REST-ARG.
+            DISPLAY NUMS "[" REST-ARG "]".
+
+            MOVE 1 TO JJ.
+            MOVE "2ZMR" TO SRC.
+            UNSTRING SRC INTO JJ FLAT(JJ:JJ) REST-ARG
+                ON OVERFLOW DISPLAY "overflow"
+            END-UNSTRING.
+            DISPLAY "[" FLAT "][" REST-ARG "]".
+
+            MOVE 1 TO JJ.
+            UNSTRING SRC INTO JJ FLAT(JJ:) REST-ARG
+                ON OVERFLOW DISPLAY "overflow"
+            END-UNSTRING.
+            DISPLAY "[" FLAT "][" REST-ARG "]".
+            STOP RUN.
+        """;
+    assertEquals("70[AB]\n[Z.][MR]\n[ZM][R ]\n", compileAndRun(cobol).stdout());
+  }
+
+  @Test
+  void unstringUsesOriginalOccursBoundForAnElement() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNSTRING-ODO-ELEM.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 CNT PIC 9 VALUE 2.
+        01 GR.
+           05 ELEM PIC X OCCURS 0 TO 2 DEPENDING ON CNT.
+        01 SRC PIC XX VALUE "1Z".
+        PROCEDURE DIVISION.
+            MOVE "AB" TO GR.
+            UNSTRING SRC INTO CNT ELEM(2).
+            DISPLAY CNT "[" GR "]".
+            MOVE 2 TO CNT.
+            DISPLAY "[" GR "]".
+            STOP RUN.
+        """;
+    assertEquals("1[A]\n[AZ]\n", compileAndRun(cobol).stdout());
+  }
+
+  @Test
+  void unstringSnapshotsDelimiterCountPointerAndTallyLocations() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNSTRING-COUNTERS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 JJ PIC 9 VALUE 1.
+        01 SRC PIC X(5) VALUE "2,HI:".
+        01 WORD-ARG PIC XX.
+        01 GR.
+           05 ROW-ARG OCCURS 2 TIMES.
+              10 SEP PIC XX JUSTIFIED RIGHT.
+              10 CT PIC 9.
+              10 POSN PIC 9.
+              10 TALL PIC 9(19).
+        PROCEDURE DIVISION.
+            MOVE ".." TO SEP(1) SEP(2).
+            MOVE 1 TO POSN(1).
+            MOVE 8 TO POSN(2).
+            MOVE 5 TO TALL(1).
+            MOVE 8 TO TALL(2).
+            UNSTRING SRC DELIMITED BY "," OR ":"
+                INTO JJ DELIMITER IN SEP(JJ) COUNT IN CT(JJ)
+                     WORD-ARG
+                WITH POINTER POSN(JJ)
+                TALLYING IN TALL(JJ)
+            END-UNSTRING.
+            DISPLAY JJ ":" WORD-ARG.
+            DISPLAY "[" SEP(1) "]" CT(1) POSN(1) ":" TALL(1).
+            DISPLAY "[" SEP(2) "]" CT(2) POSN(2) ":" TALL(2).
+            STOP RUN.
+        """;
+    assertEquals(
+        "2:HI\n[ ,]16:0000000000000000007\n[..]08:0000000000000000008\n",
+        compileAndRun(cobol).stdout());
+  }
+
+  @Test
   void intrinsicFunctionsClassSignAndAbbreviatedConditions() throws Exception {
     String cobol =
         """

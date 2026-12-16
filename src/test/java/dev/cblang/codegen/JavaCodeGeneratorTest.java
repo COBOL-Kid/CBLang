@@ -3636,7 +3636,7 @@ class JavaCodeGeneratorTest {
   void
       handlesSignSeparateStringUnstringInspectConvertingSearchAllFloatAndOverriddenPackageShadowing(
           @TempDir Path tempDir) throws Exception {
-    // 1. SIGN IS LEADING/TRAILING SEPARATE in STRING & non-delimited UNSTRING, INSPECT
+    // 1. SIGN IS LEADING/TRAILING SEPARATE in STRING & delimited UNSTRING, INSPECT
     //    CONVERTING figurative ALL vs dynamic non-figurative mismatch, and SEARCH ALL with float.
     String cobol =
         """
@@ -3647,7 +3647,7 @@ class JavaCodeGeneratorTest {
         01 WS-SL  PIC S9(3) SIGN IS LEADING SEPARATE VALUE 42.
         01 WS-ST  PIC S9(3) SIGN IS TRAILING SEPARATE VALUE -42.
         01 WS-OUT PIC X(12) VALUE SPACES.
-        01 WS-IN  PIC X(10) VALUE "+042-042OK".
+        01 WS-IN  PIC X(12) VALUE "+042,042-,OK".
         01 WS-U1  PIC S9(3) SIGN IS LEADING SEPARATE VALUE 0.
         01 WS-U2  PIC S9(3) SIGN IS TRAILING SEPARATE VALUE 0.
         01 WS-U3  PIC X(2) VALUE SPACES.
@@ -3663,7 +3663,7 @@ class JavaCodeGeneratorTest {
         01 WS-RES PIC X(6) VALUE SPACES.
         PROCEDURE DIVISION.
             STRING WS-SL "|" WS-ST DELIMITED BY SIZE INTO WS-OUT.
-            UNSTRING WS-IN INTO WS-U1 WS-U2 WS-U3.
+            UNSTRING WS-IN DELIMITED BY "," INTO WS-U1 WS-U2 WS-U3.
             INSPECT WS-CV CONVERTING WS-F1 TO ALL "*".
             MOVE 10 TO K-INT(1). MOVE "A1" TO V-INT(1).
             MOVE 20 TO K-INT(2). MOVE "B2" TO V-INT(2).
@@ -4066,6 +4066,26 @@ class JavaCodeGeneratorTest {
                 areaB("STOP RUN.")));
     assertEquals(
         "direct\n88\ndirect pattern\n88 pattern\nshort pattern\n", compileAndRun(transpile(src)));
+  }
+
+  @Test
+  void nonDelimitedUnstringConsumesOnlyIntegerDigitPositions() throws Exception {
+    String src =
+        programWithWs(
+            "UNSTRING-INTEGER-WIDTH",
+            fixedLines(
+                areaA("01 SRC PIC X(6) VALUE '123456'."),
+                areaA("01 SEP-NUM PIC S99 SIGN IS LEADING SEPARATE."),
+                areaA("01 DEC-NUM PIC 99V99."),
+                areaA("01 FRAC-ONLY PIC V99 VALUE 0.12."),
+                areaA("01 REST-ARG PIC XX VALUE 'ZZ'.")),
+            fixedLines(
+                areaB("UNSTRING SRC INTO SEP-NUM DEC-NUM FRAC-ONLY REST-ARG"),
+                areaB("    ON OVERFLOW DISPLAY 'overflow'"),
+                areaB("END-UNSTRING"),
+                areaB("DISPLAY SEP-NUM '|' DEC-NUM '|' FRAC-ONLY '[' REST-ARG ']'"),
+                areaB("STOP RUN.")));
+    assertEquals("12|34.00|.00[56]\n", compileAndRun(transpile(src)));
   }
 
   @Test
@@ -4489,7 +4509,7 @@ class JavaCodeGeneratorTest {
             01 F-P-NUM PIC 9(19)PP.
             WORKING-STORAGE SECTION.
             01 WS-POUT PIC 9(21) VALUE 0.
-            01 WS-UN-SRC PIC X(12) VALUE "-1234ABCD".
+            01 WS-UN-SRC PIC X(10) VALUE "-1234,ABCD".
             01 WS-SEP-NUM PIC S9(4) SIGN IS LEADING SEPARATE VALUE 0.
             01 WS-INSP-STR PIC X(6) VALUE "ABAAAB".
             01 WS-INSP-CNT PIC 9 VALUE 2.
@@ -4512,7 +4532,7 @@ class JavaCodeGeneratorTest {
                 OPEN INPUT F-P.
                 READ F-P INTO WS-POUT.
                 CLOSE F-P.
-                UNSTRING WS-UN-SRC INTO WS-SEP-NUM.
+                UNSTRING WS-UN-SRC DELIMITED BY "," INTO WS-SEP-NUM.
                 UNSTRING WS-UN-DIGITS INTO WS-UN-ODO-GRP COUNT IN WS-UN-CNT1 WS-UN-REST.
                 UNSTRING WS-UN-ALPHA INTO WS-UN-RM-GRP(3:).
                 INSPECT WS-INSP-STR(WS-INSP-CNT:4)

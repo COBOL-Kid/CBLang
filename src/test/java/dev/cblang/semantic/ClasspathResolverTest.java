@@ -1263,4 +1263,131 @@ class ClasspathResolverTest {
       assertEquals(api.getMethod("pair", List.class, List.class), pair.executable());
     }
   }
+
+  @Test
+  void checksGenericArrayComponentsAndWildcardProjections(@TempDir Path tempDir) throws Exception {
+    String source =
+        """
+        package com.acme.bounds;
+        import java.util.ArrayList;
+        import java.util.LinkedList;
+        import java.util.List;
+        public class Wildcards {
+          public static class Ints extends ArrayList<Integer> {}
+          public static class Strings extends LinkedList<String> {}
+          public static class StringArrays extends ArrayList<String[]> {}
+          public static class NestedInts extends ArrayList<List<Integer>> {}
+          public static class NestedStrings extends ArrayList<ArrayList<String>> {}
+          public static <E> int arrays(List<E[]> a, List<E> b) { return 7; }
+          public static <E> int forward(List<? extends E> a, List<E> b) { return 7; }
+          public static String forward(Object a, Object b) { return "abc"; }
+          public static <E> int reverse(List<E> b, List<? extends E> a) { return 7; }
+          public static String reverse(Object b, Object a) { return "abc"; }
+          public static <E> int lower(List<? super E> a, List<E> b) { return 7; }
+          public static String lower(Object a, Object b) { return "abc"; }
+          public static <E> int withDirect(List<? extends E> a, E b) { return 7; }
+          public static int nested(List<? extends List<String>> a) { return 7; }
+          public static String nested(Object a) { return "abc"; }
+          public static int nestedLower(List<? super ArrayList<String>> a) { return 7; }
+          public static String nestedLower(Object a) { return "abc"; }
+          public static <E> int nestedVariable(List<? super ArrayList<E>> a, List<E> b) { return 7; }
+          public static String nestedVariable(Object a, Object b) { return "abc"; }
+          public static int[] javacPicksTyped(StringArrays a, Strings b, NestedStrings c, Ints d) {
+            return new int[] { arrays(a, b), forward(b, b), reverse(b, b), lower(b, b),
+                               withDirect(d, "s"), nested(c), nestedLower(c), nestedVariable(c, b) };
+          }
+          public static String[] javacPicksFallback(Ints a, Strings b, NestedInts c) {
+            return new String[] { forward(a, b), reverse(b, a), lower(a, b),
+                                  nested(c), nestedLower(c), nestedVariable(c, b) };
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.bounds", "Wildcards", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.bounds.Wildcards").orElseThrow();
+      var ints =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.Ints").orElseThrow());
+      var strings =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.Strings").orElseThrow());
+      var arrays =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.StringArrays").orElseThrow());
+      var nestedInts =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.NestedInts").orElseThrow());
+      var nestedStrings =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.NestedStrings").orElseThrow());
+      assertAll(
+          "generic applicability",
+          () -> {
+            var arrayOverload =
+                assertInstanceOf(
+                    ClasspathResolver.ResolveResult.Found.class,
+                    resolver.resolveMethod(api, "arrays", true, List.of(arrays, strings)));
+            assertEquals(
+                api.getMethod("arrays", List.class, List.class), arrayOverload.executable());
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.NotFound.class,
+                resolver.resolveMethod(api, "arrays", true, List.of(arrays, ints)));
+          },
+          () -> {
+            for (String name : List.of("forward", "reverse", "lower")) {
+              var mismatch =
+                  name.equals("reverse") ? List.of(strings, ints) : List.of(ints, strings);
+              var fallback =
+                  assertInstanceOf(
+                      ClasspathResolver.ResolveResult.Found.class,
+                      resolver.resolveMethod(api, name, true, mismatch));
+              assertEquals(api.getMethod(name, Object.class, Object.class), fallback.executable());
+              var typed =
+                  assertInstanceOf(
+                      ClasspathResolver.ResolveResult.Found.class,
+                      resolver.resolveMethod(api, name, true, List.of(strings, strings)));
+              assertEquals(api.getMethod(name, List.class, List.class), typed.executable());
+            }
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.Found.class,
+                resolver.resolveMethod(
+                    api,
+                    "withDirect",
+                    true,
+                    List.of(ints, ClasspathResolver.CobolArg.objectRef(String.class))));
+          },
+          () -> {
+            for (String name : List.of("nested", "nestedLower")) {
+              var fallback =
+                  assertInstanceOf(
+                      ClasspathResolver.ResolveResult.Found.class,
+                      resolver.resolveMethod(api, name, true, List.of(nestedInts)));
+              assertEquals(api.getMethod(name, Object.class), fallback.executable());
+              var typed =
+                  assertInstanceOf(
+                      ClasspathResolver.ResolveResult.Found.class,
+                      resolver.resolveMethod(api, name, true, List.of(nestedStrings)));
+              assertEquals(api.getMethod(name, List.class), typed.executable());
+            }
+            var fallback =
+                assertInstanceOf(
+                    ClasspathResolver.ResolveResult.Found.class,
+                    resolver.resolveMethod(
+                        api, "nestedVariable", true, List.of(nestedInts, strings)));
+            assertEquals(
+                api.getMethod("nestedVariable", Object.class, Object.class), fallback.executable());
+            var typed =
+                assertInstanceOf(
+                    ClasspathResolver.ResolveResult.Found.class,
+                    resolver.resolveMethod(
+                        api, "nestedVariable", true, List.of(nestedStrings, strings)));
+            assertEquals(
+                api.getMethod("nestedVariable", List.class, List.class), typed.executable());
+          });
+    }
+  }
 }

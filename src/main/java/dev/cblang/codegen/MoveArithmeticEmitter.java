@@ -2540,7 +2540,7 @@ final class MoveArithmeticEmitter {
     return item.fractionalDigits();
   }
 
-  private String fitFromBigDecimal(
+  String fitFromBigDecimal(
       ResolvedDataItem target, String bdExpr, boolean rounded, boolean checkOverflow) {
     if (target.isNumericEdited()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
@@ -2734,7 +2734,7 @@ final class MoveArithmeticEmitter {
     emitTargetAssignment(em.emitWriteStmt(targetRef, fitted), seVar, wrapEach, indent);
   }
 
-  private String fitFromFloat(
+  String fitFromFloat(
       ResolvedDataItem target, String fltExpr, boolean rounded, boolean checkOverflow) {
     if (target.javaType() == JavaTypeKind.FLOAT) {
       if (checkOverflow) {
@@ -2754,7 +2754,7 @@ final class MoveArithmeticEmitter {
     return fitFromBigDecimal(target, "CblData.floatToDec(" + fltExpr + ")", rounded, checkOverflow);
   }
 
-  private String fitFromDouble(
+  String fitFromDouble(
       ResolvedDataItem target, String dblExpr, boolean rounded, boolean checkOverflow) {
     if (target.isNumericEdited()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);

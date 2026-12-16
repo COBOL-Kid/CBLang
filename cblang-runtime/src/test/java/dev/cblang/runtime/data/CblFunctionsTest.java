@@ -1,5 +1,6 @@
 package dev.cblang.runtime.data;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -31,6 +32,32 @@ class CblFunctionsTest {
     assertThrows(ArithmeticException.class, () -> CblFunctions.numval("+-12"));
     assertThrows(ArithmeticException.class, () -> CblFunctions.numval("--12"));
     assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("+$-12", "$"));
+  }
+
+  @Test
+  void numvalCAcceptsEmptyCurrencyAndMatchesExactPrefixes() {
+    assertAll(
+        () ->
+            assertEquals(
+                new BigDecimal("1234"), CblFunctions.numvalC("1,234", CblFunctions.trim("   "))),
+        () -> assertEquals(new BigDecimal("1234"), CblFunctions.numvalC("$1,234", null)),
+        () -> assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("$1,234", "")),
+        () -> assertEquals(new BigDecimal("123"), CblFunctions.numvalC("US $ 123", "US $")),
+        () ->
+            assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("US$ 123", "US $")),
+        () -> assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("DB 100", "db")),
+        () -> assertEquals(new BigDecimal("123"), CblFunctions.numvalC("CR 123", "CR")),
+        () -> assertEquals(new BigDecimal("-100"), CblFunctions.numvalC("CR 100 DB", "CR")));
+  }
+
+  @Test
+  void numvalCRejectsInvalidCurrency() {
+    for (String currency : new String[] {" USD", "USD ", "   ", "1", "+", "-", ".", ","}) {
+      assertThrows(
+          ArithmeticException.class,
+          () -> CblFunctions.numvalC("123", currency),
+          "currency: '" + currency + "'");
+    }
   }
 
   @Test
@@ -106,12 +133,7 @@ class CblFunctionsTest {
     assertThrows(ArithmeticException.class, () -> CblFunctions.integer(-1e20d));
     assertThrows(ArithmeticException.class, () -> CblFunctions.numval("1E5"));
     assertThrows(ArithmeticException.class, () -> CblFunctions.numval("1,23"));
-    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("$100", "1"));
     assertThrows(ArithmeticException.class, () -> CblFunctions.numval("\uFF11\uFF12\uFF13"));
-    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("1,234.56", "   "));
-    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("CR 100 CR", "CR"));
-    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("DB 100", "db"));
-    assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("A B 100", "A B"));
     assertTrue(Double.isNaN(CblFunctions.max(Double.NaN, 5.0d)));
     assertTrue(Double.isNaN(CblFunctions.max(5.0d, Double.NaN)));
     assertTrue(Double.isNaN(CblFunctions.min(Double.NaN, 5.0d)));

@@ -1,5 +1,6 @@
 package dev.cblang.semantic;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -26,6 +27,9 @@ import dev.cblang.ast.Program;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.Usage;
+import dev.cblang.codegen.JavaCodeGenerator;
+import dev.cblang.compiler.JavaSourceCompiler;
+import dev.cblang.compiler.ProgramRunner;
 import dev.cblang.diagnostic.Diagnostic;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourceSpan;
@@ -36,12 +40,16 @@ import dev.cblang.frontend.SourceFormat;
 import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -1533,6 +1541,97 @@ class SemanticAnalyzerTest {
   }
 
   @ParameterizedTest
+  @CsvSource({"'', 12, 9", "'', 8, 8", "FROM 10 TO 13 CHARACTERS, 12, 10"})
+  void recordVaryingMinimumUsesTheShortestOfFixedAndNestedOdoRecords(
+      String bounds, int fixedLength, int minimum) {
+    String source =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VARYING-NESTED.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-VARY ASSIGN TO "v.dat" ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-VARY RECORD IS VARYING IN SIZE %s.
+        01 FIXED-REC PIC X(%d).
+        01 NESTED-REC.
+           05 PREFIX-ITEM PIC XX.
+           05 PREFIX-VIEW REDEFINES PREFIX-ITEM PIC 99.
+           05 TAIL-GROUP.
+              10 FILLER PIC XXX.
+              10 TAB-ITEM PIC XX OCCURS 2 TO 4 DEPENDING ON TAB-COUNT.
+        WORKING-STORAGE SECTION.
+        01 TAB-COUNT PIC 9.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """
+            .formatted(bounds, fixedLength);
+    DiagnosticBag bag = new DiagnosticBag();
+    var preprocessed = SourcePreprocessor.preprocess("vary.cbl", source, SourceFormat.FREE, bag);
+    var analyzed =
+        SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(preprocessed, bag), bag), bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    ResolvedFile file = analyzed.files().lookupFile("F-VARY");
+    assertEquals(minimum, file.minRecordLength());
+    assertEquals(13, file.maxRecordLength());
+    assertEquals(13, file.recordLength());
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "''",
+    "FROM 1 TO 4 CHARACTERS",
+    "DEPENDING ON REC-LEN",
+    "TO 4 CHARACTERS DEPENDING ON REC-LEN",
+    "FROM 1 TO 4 CHARACTERS DEPENDING ON REC-LEN"
+  })
+  void recordVaryingWritesShortOdoRecords(String bounds, @TempDir Path tempDir) throws IOException {
+    Path dataFile = tempDir.resolve("v.dat");
+    String source =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VARYING-WRITE.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-VARY ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL FILE STATUS IS F-STATUS.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-VARY RECORD IS VARYING IN SIZE %s.
+        01 F-REC.
+           05 TAB-ITEM PIC X OCCURS 1 TO 4 DEPENDING ON TAB-COUNT.
+        WORKING-STORAGE SECTION.
+        01 TAB-COUNT PIC 9 VALUE 1.
+        01 REC-LEN PIC 9 VALUE 1.
+        01 F-STATUS PIC XX.
+        PROCEDURE DIVISION.
+            OPEN OUTPUT F-VARY
+            WRITE F-REC FROM "A"
+            DISPLAY F-STATUS
+            MOVE 2 TO TAB-COUNT REC-LEN
+            WRITE F-REC FROM "AB"
+            DISPLAY F-STATUS
+            CLOSE F-VARY.
+        """
+            .formatted(dataFile, bounds);
+    DiagnosticBag bag = new DiagnosticBag();
+    var preprocessed = SourcePreprocessor.preprocess("vary.cbl", source, SourceFormat.FREE, bag);
+    var analyzed =
+        SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(preprocessed, bag), bag), bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    var generated = JavaCodeGenerator.generate(analyzed);
+    var compiled = JavaSourceCompiler.compile(generated, tempDir);
+    assertTrue(compiled.success(), () -> "Compilation failed: " + compiled.diagnostics());
+    var run = ProgramRunner.runCapturing(tempDir, generated.className());
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals("00\n00\n", run.stdout().replace("\r\n", "\n"));
+    assertArrayEquals(
+        new byte[] {0, 0, 0, 1, 'A', 0, 0, 0, 2, 'A', 'B'}, Files.readAllBytes(dataFile));
+  }
+
+  @ParameterizedTest
   @CsvSource({
     "FROM 0 TO 20, 30, 9, 20",
     "FROM 0, 20, 9 COMP, 20",
@@ -2093,6 +2192,64 @@ class SemanticAnalyzerTest {
         SourcePreprocessor.preprocess("str-bad.cbl", badSrc, SourceFormat.FREE, badBag);
     SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(badPre, badBag), badBag), badBag);
     assertEquals(34, badBag.errors().size(), () -> badBag.all().toString());
+  }
+
+  @Test
+  void defersInspectLengthChecksForVariableWidthOdoGroups() {
+    String source =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INSPECT-DYNAMIC.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 TXT PIC X(4) VALUE "ABAB".
+        01 CNT PIC 9 VALUE 2.
+        01 PAT.
+           05 TAIL-GROUP.
+              10 TAIL-ITEM PIC X OCCURS 1 TO 4 DEPENDING ON CNT.
+        PROCEDURE DIVISION.
+            INSPECT TXT REPLACING ALL PAT BY "XY".
+            INSPECT TXT REPLACING ALL "AB" BY PAT.
+            INSPECT TXT CONVERTING PAT TO "XY".
+            INSPECT TXT CONVERTING "AB" TO PAT.
+            MOVE 1 TO CNT.
+            INSPECT TXT REPLACING CHARACTERS BY PAT.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    var preprocessed = SourcePreprocessor.preprocess("inspect.cbl", source, SourceFormat.FREE, bag);
+    SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(preprocessed, bag), bag), bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+  }
+
+  @Test
+  void rejectsInspectLengthMismatchesForFixedWidthTableOperands() {
+    String source =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INSPECT-FIXED.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 TXT PIC X(4) VALUE "ABAB".
+        01 CNT PIC 9 VALUE 2.
+        01 PAT.
+           05 PAT-ROW OCCURS 1 TO 4 DEPENDING ON CNT.
+              10 ROW-TEXT PIC XX.
+        01 FIXED-GROUP.
+           05 FIXED-ITEM PIC XX OCCURS 2 TIMES.
+        PROCEDURE DIVISION.
+            INSPECT TXT REPLACING ALL PAT-ROW(1) BY "X".
+            INSPECT TXT CONVERTING FIXED-GROUP TO "XY".
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    var preprocessed = SourcePreprocessor.preprocess("inspect.cbl", source, SourceFormat.FREE, bag);
+    SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(preprocessed, bag), bag), bag);
+    assertEquals(
+        List.of(
+            "INSPECT REPLACING pattern and replacement must have equal length (2 vs 1)",
+            "INSPECT CONVERTING FROM and TO must have equal length (4 vs 2)"),
+        bag.errors().stream().map(Diagnostic::message).toList());
   }
 
   @Test

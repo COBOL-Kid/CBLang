@@ -12,6 +12,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
  * Expands COBOL {@code COPY} (with {@code OF}/{@code IN}, {@code SUPPRESS}, {@code REPLACING}) and
@@ -856,6 +857,7 @@ public final class CopybookExpander {
       List<MatchToken> oldTokens,
       String newRawText,
       String partialWord,
+      String contiguousPseudoText,
       Integer firstTokenFixedCol,
       boolean freeFormat) {}
 
@@ -1543,6 +1545,7 @@ public final class CopybookExpander {
 
     boolean pseudoText = false;
     String partialWord = null;
+    String contiguousPseudoText = null;
     List<MatchToken> oldTokens;
     ExpandedPiece firstOld = pieces.get(idx);
     if (isPseudoDelimStartPieces(pieces, idx)) {
@@ -1561,9 +1564,8 @@ public final class CopybookExpander {
                 : "REPLACE source pseudo-text must not be empty");
         return new RuleParseResult(false, null, closeOld + 2);
       }
-      partialWord =
-          extractContiguousPseudoWord(
-              oldTokens, containsInternalTriviaPieces(pieces, idx + 2, closeOld));
+      boolean hasInternalTrivia = containsInternalTriviaPieces(pieces, idx + 2, closeOld);
+      partialWord = extractContiguousPseudoWord(oldTokens, hasInternalTrivia);
       if (mode != MatchMode.EXACT) {
         if (partialWord == null) {
           diagnostics.error(
@@ -1571,6 +1573,9 @@ public final class CopybookExpander {
           return new RuleParseResult(false, null, closeOld + 2);
         }
         oldTokens = List.of(new MatchToken(TextTokenKind.WORD, partialWord));
+      } else if (oldTokens.size() > 1 && !hasInternalTrivia) {
+        contiguousPseudoText =
+            oldTokens.stream().map(MatchToken::text).collect(Collectors.joining());
       }
       idx = skipTriviaPieces(pieces, closeOld + 2);
     } else if (!allowNonPseudo) {
@@ -1686,6 +1691,7 @@ public final class CopybookExpander {
             oldTokens,
             newRawText,
             partialWord,
+            contiguousPseudoText,
             firstTokenFixedCol,
             firstNew.startFreeFormat()),
         idx);
@@ -2042,6 +2048,25 @@ public final class CopybookExpander {
     return isSignPunct(prev.kind(), prev.text()) && !isBinarySignAt(pieces, numIdx - 1);
   }
 
+  private static boolean isPicMaskAt(List<ExpandedPiece> pieces, int index) {
+    boolean allowIs = true;
+    for (int i = index - 1; i >= 0; i--) {
+      ExpandedPiece piece = pieces.get(i);
+      if (piece.isTrivia()) {
+        continue;
+      }
+      if (piece.kind() != TextTokenKind.WORD) {
+        return false;
+      }
+      if (allowIs && piece.text().equalsIgnoreCase("IS")) {
+        allowIs = false;
+        continue;
+      }
+      return piece.text().equalsIgnoreCase("PIC") || piece.text().equalsIgnoreCase("PICTURE");
+    }
+    return false;
+  }
+
   private static MatchOutcome tryMatchRules(
       List<ExpandedPiece> pieces, int index, List<ReplaceRule> rules) {
     for (ReplaceRule rule : rules) {
@@ -2167,6 +2192,15 @@ public final class CopybookExpander {
     if (matched) {
       return new MatchOutcome(
           rule.newRawText(), lastMatchedIdx + 1, rule.firstTokenFixedCol(), rule.freeFormat());
+    }
+
+    // Bare pseudo-text can split a mask into tokens; a source PIC mask matches only as a whole.
+    if (rule.contiguousPseudoText() != null
+        && first.kind() == TextTokenKind.WORD
+        && first.text().equalsIgnoreCase(rule.contiguousPseudoText())
+        && isPicMaskAt(pieces, index)) {
+      return new MatchOutcome(
+          rule.newRawText(), index + 1, rule.firstTokenFixedCol(), rule.freeFormat());
     }
 
     // Pseudo-text partial-word fallback (e.g. ==:TAG:-== BY ==WS-==, ==-IN== BY ==-OUT==).

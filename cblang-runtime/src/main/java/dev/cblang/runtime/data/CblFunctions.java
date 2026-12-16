@@ -68,11 +68,18 @@ public final class CblFunctions {
     if (currency == null) {
       return parseNumval(s, "$");
     }
-    String trimmedCurrency = trim(currency);
-    if (trimmedCurrency.isEmpty()) {
-      throw new ArithmeticException("Invalid NUMVAL-C currency string: blank");
+    for (int i = 0; i < currency.length(); i++) {
+      char cc = currency.charAt(i);
+      if ((cc == ' ' && (i == 0 || i == currency.length() - 1))
+          || (cc >= '0' && cc <= '9')
+          || cc == '+'
+          || cc == '-'
+          || cc == '.'
+          || cc == ',') {
+        throw new ArithmeticException("Invalid NUMVAL-C currency string: '" + currency + "'");
+      }
     }
-    return parseNumval(s, trimmedCurrency);
+    return parseNumval(s, currency);
   }
 
   private static BigDecimal parseNumval(String raw, String currency) {
@@ -92,28 +99,12 @@ public final class CblFunctions {
       s = trim(s.substring(1));
     }
 
-    if (currency != null && !currency.isEmpty()) {
-      if (currency.equalsIgnoreCase("CR") || currency.equalsIgnoreCase("DB")) {
-        throw new ArithmeticException("Invalid NUMVAL-C currency string: '" + currency + "'");
-      }
-      for (int i = 0; i < currency.length(); i++) {
-        char cc = currency.charAt(i);
-        if (cc <= ' '
-            || (cc >= '0' && cc <= '9')
-            || cc == '+'
-            || cc == '-'
-            || cc == '.'
-            || cc == ',') {
-          throw new ArithmeticException("Invalid NUMVAL-C currency string: '" + currency + "'");
-        }
-      }
-      if (s.startsWith(currency)) {
-        s = trim(s.substring(currency.length()));
-        if (!hasSign && (s.startsWith("+") || s.startsWith("-"))) {
-          neg = s.charAt(0) == '-';
-          hasSign = true;
-          s = trim(s.substring(1));
-        }
+    if (currency != null && !currency.isEmpty() && s.startsWith(currency)) {
+      s = trim(s.substring(currency.length()));
+      if (!hasSign && (s.startsWith("+") || s.startsWith("-"))) {
+        neg = s.charAt(0) == '-';
+        hasSign = true;
+        s = trim(s.substring(1));
       }
     }
 

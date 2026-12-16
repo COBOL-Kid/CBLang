@@ -1269,7 +1269,10 @@ class CopybookExpanderTest {
         WORKING-STORAGE SECTION.
         COPY NUM1 REPLACING 1 BY 2 ==:LEN:== BY ==12==.
         REPLACE ==X== BY ==CUSTOMER-NAME==
+                ==4== BY ==2==
                 ==ZZ== BY ==WORK-CNT==
+                ==X(4)== BY ==X(8)==
+                ==S9 (4)== BY ==S9(6)==
                 ==PIC X(5)== BY ==PIC X(8)==.
         01 X PIC X(10).
         01 ZZ PIC 9.
@@ -1278,6 +1281,8 @@ class CopybookExpanderTest {
         01 WS-ED3 PIC ---.--.
         01 WS-ED4 PIC ***.**.
         01 WS-REPL PIC X(5).
+        01 WS-MASK PICTURE IS x(4).
+        01 WS-SPACED PIC S9(4).
         REPLACE OFF.
         01 B PIC S9(4)V9 VALUE 10.0.
         01 A1 PIC S9(4)V9 VALUE 0.
@@ -1305,6 +1310,8 @@ class CopybookExpanderTest {
     assertTrue(text.contains("01 WS-ED3 PIC ---.--."), text);
     assertTrue(text.contains("01 WS-ED4 PIC ***.**."), text);
     assertTrue(text.contains("01 WS-REPL PIC X(8)."), text);
+    assertTrue(text.contains("01 WS-MASK PICTURE IS X(8)."), text);
+    assertTrue(text.contains("01 WS-SPACED PIC S9(4)."), text);
     assertTrue(text.contains("FUNCTION MAX(B - 1 0)"), text);
     assertTrue(text.contains("FUNCTION MAX(B - .5 0)"), text);
 
@@ -1327,6 +1334,36 @@ class CopybookExpanderTest {
                 .operand());
     assertEquals(2, max2.arguments().size(), "Expected 2 args for MAX(B - .5, 0)");
     assertNotNull(analyzed);
+  }
+
+  @Test
+  void replacesCompletePicMasksAndStillMatchesOrdinarySubscriptsInNestedCopies(
+      @TempDir Path tempDir) throws Exception {
+    writeFile(
+        tempDir.resolve("FIELDS.cpy"),
+        """
+        01 FLD PIC X(4).
+        01 UNCHANGED PIC XX(4).
+        DISPLAY X ( 4 ).
+        """);
+    writeFile(tempDir.resolve("OUTER.cpy"), "COPY FIELDS REPLACING ==X(4)== BY ==X(8)==.\n");
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(tempDir), Map.of(), List.of(), k -> null, List.of());
+    String src =
+        """
+        COPY OUTER REPLACING ==X(8)== BY ==X(12)==.
+        COPY FIELDS REPLACING ==X(4)== BY ==X(8)==.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand("pic_copy.cbl", src, SourceFormat.FREE, null, resolver, diag);
+    assertFalse(diag.hasErrors(), () -> "Expand errors: " + diag.all());
+    String text = expanded.text();
+    assertTrue(text.contains("01 FLD PIC X(8)."), text);
+    assertTrue(text.contains("01 FLD PIC X(12)."), text);
+    assertTrue(text.contains("01 UNCHANGED PIC XX(4)."), text);
+    assertTrue(text.contains("DISPLAY X(8)."), text);
+    assertTrue(text.contains("DISPLAY X(12)."), text);
   }
 
   @Test
