@@ -628,17 +628,15 @@ final class ControlFlowExprEmitter {
   boolean emitEvaluate(EvaluateStmt stmt, int indent) {
     if (stmt.whenBranches().isEmpty()) {
       for (EvaluateStmt.EvaluateSubject subj : stmt.subjects()) {
-        emitEvaluateSubjectSnapshot(subj, true, indent);
+        emitEvaluateSubjectSnapshot(subj, indent);
       }
       return em.emitStatements(stmt.whenOther(), indent);
     }
 
     List<EvaluateStmt.EvaluateSubject> subjects = stmt.subjects();
     List<EvalSnap> snaps = new ArrayList<>(subjects.size());
-    for (int i = 0; i < subjects.size(); i++) {
-      EvaluateStmt.EvaluateSubject subj = subjects.get(i);
-      boolean allAny = isEvaluateColumnAllAny(stmt.whenBranches(), i);
-      snaps.add(emitEvaluateSubjectSnapshot(subj, allAny, indent));
+    for (EvaluateStmt.EvaluateSubject subj : subjects) {
+      snaps.add(emitEvaluateSubjectSnapshot(subj, indent));
     }
 
     boolean allWhenTerminated = true;
@@ -660,69 +658,16 @@ final class ControlFlowExprEmitter {
     return allWhenTerminated && whenOtherTerminated;
   }
 
-  private static boolean isEvaluateColumnAllAny(
-      List<EvaluateStmt.WhenBranch> branches, int colIndex) {
-    for (EvaluateStmt.WhenBranch branch : branches) {
-      for (List<EvaluateStmt.EvaluateObject> tuple : branch.tuples()) {
-        if (colIndex < tuple.size()
-            && !(tuple.get(colIndex) instanceof EvaluateStmt.EvaluateObject.Any)) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  private static boolean conditionMayHaveSideEffects(Condition cond) {
-    return switch (cond) {
-      case NotCondition not -> conditionMayHaveSideEffects(not.inner());
-      case LogicalCondition logical ->
-          conditionMayHaveSideEffects(logical.left())
-              || conditionMayHaveSideEffects(logical.right());
-      case ComparisonCondition cmp ->
-          exprMayHaveSideEffects(cmp.left()) || exprMayHaveSideEffects(cmp.right());
-      case ConditionNameCondition condName ->
-          !condName.conditionName().subscripts().isEmpty() || condName.conditionName().hasRefMod();
-      case ClassCondition classCond -> operandMayHaveSideEffects(classCond.operand());
-      case SignCondition signCond -> exprMayHaveSideEffects(signCond.operand());
-    };
-  }
-
-  private static boolean exprMayHaveSideEffects(Expr expr) {
-    return switch (expr) {
-      case BinaryExpr ignored -> true;
-      case UnaryExpr ignored -> true;
-      case OperandExpr opExpr -> operandMayHaveSideEffects(opExpr.operand());
-    };
-  }
-
-  private static boolean operandMayHaveSideEffects(Operand op) {
-    return switch (op) {
-      case IdentifierRef ref -> !ref.subscripts().isEmpty() || ref.hasRefMod();
-      case FunctionCall ignored -> true;
-      case NumericLiteral ignored -> false;
-      case StringLiteral ignored -> false;
-      case FigurativeLiteral ignored -> false;
-    };
-  }
-
-  private EvalSnap emitEvaluateSubjectSnapshot(
-      EvaluateStmt.EvaluateSubject subj, boolean allAny, int indent) {
+  private EvalSnap emitEvaluateSubjectSnapshot(EvaluateStmt.EvaluateSubject subj, int indent) {
     return switch (subj) {
       case EvaluateStmt.EvaluateSubject.True ignored -> new EvalSnap.ConstBool(true);
       case EvaluateStmt.EvaluateSubject.False ignored -> new EvalSnap.ConstBool(false);
       case EvaluateStmt.EvaluateSubject.ConditionSubject(Condition cond, var ignored) -> {
-        if (allAny && !conditionMayHaveSideEffects(cond)) {
-          yield new EvalSnap.ConstBool(true);
-        }
         String tmp = em.nextTemp();
         em.line(indent, "boolean " + tmp + " = " + emitCondition(cond) + ";");
-        yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.BoolVar(tmp);
+        yield new EvalSnap.BoolVar(tmp);
       }
       case EvaluateStmt.EvaluateSubject.ExprSubject(Expr expr, var ignored) -> {
-        if (allAny && !exprMayHaveSideEffects(expr)) {
-          yield new EvalSnap.ConstBool(true);
-        }
         if (expr instanceof OperandExpr(IdentifierRef ref, var ignored2)
             && em.resolveRef(ref) instanceof ResolvedRef.ConditionNameRef) {
           String tmp = em.nextTemp();
@@ -733,7 +678,7 @@ final class ControlFlowExprEmitter {
                   + " = "
                   + emitCondition(new ConditionNameCondition(ref, ref.span()))
                   + ";");
-          yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.BoolVar(tmp);
+          yield new EvalSnap.BoolVar(tmp);
         }
         if (expr
                 instanceof
@@ -752,26 +697,26 @@ final class ControlFlowExprEmitter {
             String tmp = em.nextTemp();
             if (!exprContainsDouble(expr)) {
               em.line(indent, "float " + tmp + " = " + emitFloatExpr(expr) + ";");
-              yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.FloatVar(tmp);
+              yield new EvalSnap.FloatVar(tmp);
             }
             em.line(indent, "double " + tmp + " = " + emitDoubleExpr(expr) + ";");
-            yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.DoubleVar(tmp);
+            yield new EvalSnap.DoubleVar(tmp);
           }
           String exactLong = tryEmitExactLong(expr);
           if (exactLong != null) {
             String tmp = em.nextTemp();
             em.line(indent, "long " + tmp + " = " + exactLong + ";");
-            yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.LongVar(tmp);
+            yield new EvalSnap.LongVar(tmp);
           }
           em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
           String tmp = em.nextTemp();
           em.line(indent, "BigDecimal " + tmp + " = " + emitBigDecimalExpr(expr) + ";");
-          yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.BigDecimalVar(tmp);
+          yield new EvalSnap.BigDecimalVar(tmp);
         }
         int width = inferAlphaSubjectWidth(expr);
         String tmp = em.nextTemp();
         em.line(indent, "String " + tmp + " = " + emitAlphaEvalOperand(expr, width) + ";");
-        yield allAny ? new EvalSnap.ConstBool(true) : new EvalSnap.StringVar(tmp, width);
+        yield new EvalSnap.StringVar(tmp, width);
       }
     };
   }

@@ -54,7 +54,10 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     return peekedChar;
   }
 
-  private String readNextRecord() throws IOException {
+  private record ReadLineResult(int cappedLength, boolean exceededMax) {}
+
+  private ReadLineResult readNextRecord(byte[] prefix, int targetWidth, int maxAllowed)
+      throws IOException {
     int c = nextChar();
     if (c < 0) {
       return null;
@@ -62,27 +65,35 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     if (c == '\f') {
       int next = peekChar();
       if (next < 0 || next == '\f') {
-        return "";
+        return new ReadLineResult(0, false);
       }
       if (next == '\n' || next == '\r') {
         int term = nextChar();
         if (term == '\r' && peekChar() == '\n') {
           nextChar();
         }
-        return "";
+        return new ReadLineResult(0, false);
       }
       // Leading form-feed from AFTER ADVANCING PAGE prefixes the next record.
       c = nextChar();
     }
-    StringBuilder sb = new StringBuilder(recLen);
+    int cappedLen = 0;
+    boolean exceededMax = false;
     while (c >= 0 && c != '\n' && c != '\r' && c != '\f') {
-      sb.append((char) c);
+      if (cappedLen < targetWidth) {
+        prefix[cappedLen] = (byte) c;
+      }
+      if (cappedLen < maxAllowed) {
+        cappedLen++;
+      } else {
+        exceededMax = true;
+      }
       c = nextChar();
     }
     if (c == '\r' && peekChar() == '\n') {
       nextChar();
     }
-    return sb.toString();
+    return new ReadLineResult(cappedLen, exceededMax);
   }
 
   @Override
@@ -97,24 +108,24 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       return "30";
     }
     try {
-      String line = readNextRecord();
+      int maxAllowed = spec.isVariableLength() ? spec.maxRecordLength() : recLen;
+      int targetWidth = Math.min(maxAllowed, buf.length);
+      byte[] prefix = targetWidth > 0 ? new byte[targetWidth] : null;
+      ReadLineResult line = readNextRecord(prefix, targetWidth, maxAllowed);
       if (line == null) {
         atEof = true;
         return "10";
       }
-      int maxAllowed = spec.isVariableLength() ? spec.maxRecordLength() : recLen;
-      int targetWidth = Math.min(maxAllowed, buf.length);
-      int n = Math.min(line.length(), targetWidth);
-      for (int i = 0; i < n; i++) {
-        buf[i] = (byte) line.charAt(i);
+      int n = Math.min(line.cappedLength(), targetWidth);
+      if (n > 0) {
+        System.arraycopy(prefix, 0, buf, 0, n);
       }
       if (n < targetWidth) {
         Arrays.fill(buf, n, targetWidth, (byte) 0x20);
       }
-      int rawLen = line.length();
-      lastReadLength = Math.min(rawLen, maxAllowed);
+      lastReadLength = line.cappedLength();
       if (spec.isVariableLength()
-          && (rawLen < spec.minRecordLength() || rawLen > spec.maxRecordLength())) {
+          && (line.cappedLength() < spec.minRecordLength() || line.exceededMax())) {
         return "04";
       }
       return "00";

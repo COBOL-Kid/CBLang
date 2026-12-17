@@ -1757,12 +1757,8 @@ final class ProcedureStatementAnalyzer {
       }
     }
     if (stmt.pointer() != null) {
-      ResolvedDataItem ptrItem = sem.resolveDataItemWrite(stmt.pointer(), "STRING POINTER");
-      if (ptrItem != null && !SemanticAnalyzer.isIntegerNumericRef(stmt.pointer(), ptrItem)) {
-        sem.diagnostics.error(
-            stmt.pointer().span(),
-            "STRING POINTER '" + ptrItem.cobolName() + "' must be an integer numeric item");
-      }
+      validateStringPointer(
+          stmt.pointer(), "STRING POINTER", stmt.intoTarget(), intoItem, "receiver length");
     }
     analyzeStatements(stmt.onOverflow());
     analyzeStatements(stmt.notOnOverflow());
@@ -1813,29 +1809,15 @@ final class ProcedureStatementAnalyzer {
         }
       }
       if (t.countIn() != null) {
-        ResolvedDataItem cItem = sem.resolveDataItemWrite(t.countIn(), "UNSTRING COUNT IN");
-        if (cItem != null && !SemanticAnalyzer.isIntegerNumericRef(t.countIn(), cItem)) {
-          sem.diagnostics.error(
-              t.countIn().span(),
-              "UNSTRING COUNT IN '" + cItem.cobolName() + "' must be an integer numeric item");
-        }
+        validateUnscaledIntegerWrite(t.countIn(), "UNSTRING COUNT IN");
       }
     }
     if (stmt.pointer() != null) {
-      ResolvedDataItem ptrItem = sem.resolveDataItemWrite(stmt.pointer(), "UNSTRING POINTER");
-      if (ptrItem != null && !SemanticAnalyzer.isIntegerNumericRef(stmt.pointer(), ptrItem)) {
-        sem.diagnostics.error(
-            stmt.pointer().span(),
-            "UNSTRING POINTER '" + ptrItem.cobolName() + "' must be an integer numeric item");
-      }
+      validateStringPointer(
+          stmt.pointer(), "UNSTRING POINTER", stmt.source(), srcItem, "source length");
     }
     if (stmt.tallying() != null) {
-      ResolvedDataItem talItem = sem.resolveDataItemWrite(stmt.tallying(), "UNSTRING TALLYING");
-      if (talItem != null && !SemanticAnalyzer.isIntegerNumericRef(stmt.tallying(), talItem)) {
-        sem.diagnostics.error(
-            stmt.tallying().span(),
-            "UNSTRING TALLYING '" + talItem.cobolName() + "' must be an integer numeric item");
-      }
+      validateUnscaledIntegerWrite(stmt.tallying(), "UNSTRING TALLYING");
     }
     analyzeStatements(stmt.onOverflow());
     analyzeStatements(stmt.notOnOverflow());
@@ -1857,10 +1839,16 @@ final class ProcedureStatementAnalyzer {
     }
     for (InspectStmt.TallyClause clause : stmt.tallies()) {
       ResolvedDataItem cnt = sem.resolveDataItemWrite(clause.counter(), "INSPECT TALLYING");
-      if (cnt != null && !SemanticAnalyzer.isNumericRef(clause.counter(), cnt)) {
-        sem.diagnostics.error(
-            clause.counter().span(),
-            "INSPECT TALLYING counter '" + cnt.cobolName() + "' must be numeric");
+      if (cnt != null) {
+        if (!SemanticAnalyzer.isNumericRef(clause.counter(), cnt)) {
+          sem.diagnostics.error(
+              clause.counter().span(),
+              "INSPECT TALLYING counter '" + cnt.cobolName() + "' must be numeric");
+        } else if (cnt.scalingPositions() != 0) {
+          sem.diagnostics.error(
+              clause.counter().span(),
+              "INSPECT TALLYING counter '" + cnt.cobolName() + "' cannot use 'P' scaling");
+        }
       }
       for (InspectStmt.TallyRule rule : clause.rules()) {
         if (rule.pattern() != null) {
@@ -2035,6 +2023,118 @@ final class ProcedureStatementAnalyzer {
       }
     }
     return null;
+  }
+
+  private ResolvedDataItem validateUnscaledIntegerWrite(IdentifierRef ref, String role) {
+    ResolvedDataItem item = sem.resolveDataItemWrite(ref, role);
+    if (item == null) {
+      return null;
+    }
+    if (!SemanticAnalyzer.isIntegerNumericRef(ref, item)) {
+      sem.diagnostics.error(
+          ref.span(), role + " '" + item.cobolName() + "' must be an integer numeric item");
+      return null;
+    }
+    if (item.scalingPositions() != 0) {
+      sem.diagnostics.error(
+          ref.span(), role + " '" + item.cobolName() + "' cannot use 'P' scaling");
+      return null;
+    }
+    return item;
+  }
+
+  private void validateStringPointer(
+      IdentifierRef ptrRef,
+      String role,
+      IdentifierRef areaRef,
+      ResolvedDataItem areaItem,
+      String areaKind) {
+    ResolvedDataItem ptrItem = validateUnscaledIntegerWrite(ptrRef, role);
+    if (ptrItem != null
+        && areaItem != null
+        && SemanticAnalyzer.isAlphanumericLikeRef(areaRef, areaItem)) {
+      long required = (long) maxPointerAreaLength(areaRef, areaItem) + 1L;
+      if (!DataDivisionValidator.canHoldRecordLength(ptrItem, required)) {
+        sem.diagnostics.error(
+            ptrRef.span(),
+            role
+                + " '"
+                + ptrItem.cobolName()
+                + "' cannot hold "
+                + areaKind
+                + " + 1 ("
+                + required
+                + ")");
+      }
+    }
+  }
+
+  private static int maxPointerAreaLength(IdentifierRef ref, ResolvedDataItem item) {
+    int baseLen = item.storageByteLength();
+    if (!ref.hasRefMod()) {
+      return baseLen;
+    }
+    Long staticStart = evalStaticLong(ref.refMod().start());
+    int maxFromStart =
+        (staticStart != null && staticStart >= 1)
+            ? (staticStart <= baseLen ? baseLen - (int) staticStart.longValue() + 1 : 0)
+            : baseLen;
+    if (ref.refMod().length() == null) {
+      return maxFromStart;
+    }
+    Long staticLen = evalStaticLong(ref.refMod().length());
+    if (staticLen != null) {
+      if (staticLen <= 0) {
+        return 0;
+      }
+      return (int) Math.min(staticLen, maxFromStart);
+    }
+    return maxFromStart;
+  }
+
+  private static Long evalStaticLong(Expr expr) {
+    return switch (expr) {
+      case OperandExpr(Operand op, SourceSpan ignored) ->
+          switch (op) {
+            case NumericLiteral num -> {
+              try {
+                yield num.value().longValueExact();
+              } catch (ArithmeticException ex) {
+                yield null;
+              }
+            }
+            case FigurativeLiteral fig when fig.kind() == FigurativeKind.ZERO -> 0L;
+            default -> null;
+          };
+      case UnaryExpr(UnaryOp op, Expr inner, SourceSpan ignored) -> {
+        Long val = evalStaticLong(inner);
+        if (val == null) {
+          yield null;
+        }
+        yield switch (op) {
+          case PLUS -> val;
+          case MINUS -> val == Long.MIN_VALUE ? null : -val;
+        };
+      }
+      case BinaryExpr(Expr left, BinaryOp op, Expr right, SourceSpan ignored) -> {
+        Long l = evalStaticLong(left);
+        Long r = evalStaticLong(right);
+        if (l == null || r == null) {
+          yield null;
+        }
+        try {
+          yield switch (op) {
+            case ADD -> Math.addExact(l, r);
+            case SUB -> Math.subtractExact(l, r);
+            case MUL -> Math.multiplyExact(l, r);
+            case DIV -> (r != 0 && l % r == 0) ? (l / r) : null;
+            case POW -> null;
+          };
+        } catch (ArithmeticException ex) {
+          yield null;
+        }
+      }
+    };
   }
 
   private static boolean hasVariableGroupWidth(ResolvedDataItem item) {

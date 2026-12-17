@@ -3629,4 +3629,191 @@ class LocalFileBackendTest {
     assertEquals("00", dyn.delete());
     assertEquals("00", dyn.close());
   }
+
+  @Test
+  void fixedSequentialRewriteRejectsTruncatedRecordAndPreservesPaddedShortSender()
+      throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec fixedSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            4,
+            0,
+            0,
+            null,
+            List.of());
+    Path shortFile = tempDir.resolve("fixed-short-tail.dat");
+    Files.writeString(shortFile, "AB", StandardCharsets.ISO_8859_1);
+
+    // High-level CblFile: 04 read -> 44 rewrite leaving file untouched -> 43 on immediate retry.
+    byte[] buf = new byte[4];
+    CblFile file = new CblFile(ctx, fixedSpec, buf);
+    assertEquals("00", file.open(CblOpenMode.IO, shortFile.toString(), false));
+    assertEquals("04", file.read());
+    assertEquals("AB  ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(2, file.lastReadLength());
+    CblCodec.putAlpha(buf, 0, 4, "WXYZ");
+    assertEquals("44", file.rewrite(4));
+    assertEquals("AB", Files.readString(shortFile, StandardCharsets.ISO_8859_1));
+    assertEquals("43", file.rewrite(4));
+    assertEquals("AB", Files.readString(shortFile, StandardCharsets.ISO_8859_1));
+    assertEquals("00", file.close());
+
+    // Low-level CblFileHandle retains retry semantics (44 stays 44 without clearing lastReadPos).
+    LocalFileBackend backend = new LocalFileBackend();
+    CblFileBackend.OpenResult open =
+        backend.open(fixedSpec, CblOpenMode.IO, shortFile.toString(), ctx);
+    assertEquals("00", open.status());
+    try {
+      assertEquals("04", open.handle().read(buf));
+      CblCodec.putAlpha(buf, 0, 4, "WXYZ");
+      assertEquals("44", open.handle().rewrite(buf, 4));
+      assertEquals("44", open.handle().rewrite(buf, 4));
+      assertEquals("AB", Files.readString(shortFile, StandardCharsets.ISO_8859_1));
+    } finally {
+      assertEquals("00", open.handle().close());
+    }
+
+    // Normal full-width fixed record still accepts short ODO sender and pads to recLen.
+    Path fullFile = tempDir.resolve("fixed-full-odo.dat");
+    Files.writeString(fullFile, "ABCD", StandardCharsets.ISO_8859_1);
+    assertEquals("00", file.open(CblOpenMode.IO, fullFile.toString(), false));
+    assertEquals("00", file.read());
+    assertEquals("ABCD", CblCodec.getAlpha(buf, 0, 4));
+    CblCodec.putAlpha(buf, 0, 4, "XYZZ");
+    assertEquals("00", file.rewrite(2));
+    assertEquals("00", file.close());
+    assertEquals("XY  ", Files.readString(fullFile, StandardCharsets.ISO_8859_1));
+  }
+
+  @Test
+  void lineSequentialReadBoundsPrefixAndDrainsOversizeLines() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+
+    // 1. Fixed LINE SEQUENTIAL: oversized line + CRLF, FF, CR, LF, and trailing EOF record.
+    Path fixedPath = tempDir.resolve("line-oversize-fixed.dat");
+    try (var out = Files.newOutputStream(fixedPath)) {
+      out.write("ABCD".getBytes(StandardCharsets.ISO_8859_1));
+      byte[] chunk = new byte[8192];
+      Arrays.fill(chunk, (byte) 'X');
+      for (int i = 0; i < 32; i++) {
+        out.write(chunk);
+      }
+      out.write("\r\nEF\fGH\rIJ\nKL".getBytes(StandardCharsets.ISO_8859_1));
+    }
+    CblFileSpec fixedSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.LINE_SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            4,
+            0,
+            0,
+            null,
+            List.of());
+    byte[] buf = new byte[4];
+    CblFile fixedFile = new CblFile(ctx, fixedSpec, buf);
+    assertEquals("00", fixedFile.open(CblOpenMode.INPUT, fixedPath.toString(), false));
+    assertEquals("00", fixedFile.read());
+    assertEquals("ABCD", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(4, fixedFile.lastReadLength());
+    assertEquals("00", fixedFile.read());
+    assertEquals("EF  ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(2, fixedFile.lastReadLength());
+    assertEquals("00", fixedFile.read());
+    assertEquals("GH  ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(2, fixedFile.lastReadLength());
+    assertEquals("00", fixedFile.read());
+    assertEquals("IJ  ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(2, fixedFile.lastReadLength());
+    assertEquals("00", fixedFile.read());
+    assertEquals("KL  ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(2, fixedFile.lastReadLength());
+    assertEquals("10", fixedFile.read());
+    assertEquals("46", fixedFile.read());
+    assertEquals("00", fixedFile.close());
+
+    // 2. Variable LINE SEQUENTIAL: short (< min), exact, oversized (> max), and leading FF empty.
+    Path varPath = tempDir.resolve("line-oversize-var.dat");
+    try (var out = Files.newOutputStream(varPath)) {
+      out.write("A\nABCD\nWXYZ".getBytes(StandardCharsets.ISO_8859_1));
+      byte[] chunk = new byte[8192];
+      Arrays.fill(chunk, (byte) 'Z');
+      for (int i = 0; i < 16; i++) {
+        out.write(chunk);
+      }
+      out.write("\n\f\n".getBytes(StandardCharsets.ISO_8859_1));
+    }
+    CblFileSpec varSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.LINE_SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            4,
+            2,
+            4,
+            null,
+            List.of());
+    CblFile varFile = new CblFile(ctx, varSpec, buf);
+    assertEquals("00", varFile.open(CblOpenMode.INPUT, varPath.toString(), false));
+    assertEquals("04", varFile.read());
+    assertEquals("A   ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(1, varFile.lastReadLength());
+    assertEquals("00", varFile.read());
+    assertEquals("ABCD", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(4, varFile.lastReadLength());
+    assertEquals("04", varFile.read());
+    assertEquals("WXYZ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(4, varFile.lastReadLength());
+    assertEquals("04", varFile.read());
+    assertEquals("    ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals(0, varFile.lastReadLength());
+    assertEquals("10", varFile.read());
+    assertEquals("00", varFile.close());
+
+    // 3. Short caller buffer preserves lastReadLength up to maxAllowed.
+    Path shortBufPath = tempDir.resolve("line-short-buf.dat");
+    Files.writeString(shortBufPath, "ABCDEFGH\nABCD\n", StandardCharsets.ISO_8859_1);
+    CblFileSpec wideSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.LINE_SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            5,
+            0,
+            0,
+            null,
+            List.of());
+    byte[] shortBuf = new byte[3];
+    CblFile shortBufFile = new CblFile(ctx, wideSpec, shortBuf);
+    assertEquals("00", shortBufFile.open(CblOpenMode.INPUT, shortBufPath.toString(), false));
+    assertEquals("00", shortBufFile.read());
+    assertEquals("ABC", CblCodec.getAlpha(shortBuf, 0, 3));
+    assertEquals(5, shortBufFile.lastReadLength());
+    assertEquals("00", shortBufFile.read());
+    assertEquals("ABC", CblCodec.getAlpha(shortBuf, 0, 3));
+    assertEquals(4, shortBufFile.lastReadLength());
+    assertEquals("10", shortBufFile.read());
+    assertEquals("00", shortBufFile.close());
+  }
+
+  @Test
+  void legacyDynamicOpenTrimsPaddedPathsAndOpenLiteralRejectsBlankOrReopen() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path dynFile = tempDir.resolve("legacy-dyn.dat");
+    Files.writeString(dynFile, "orig", StandardCharsets.ISO_8859_1);
+    byte[] buf = new byte[4];
+    CblFile file = new CblFile(ctx, false, buf, 4);
+    assertEquals("30", file.open(CblOpenMode.OUTPUT, "   ", false));
+    assertEquals("30", file.openLiteral(CblOpenMode.OUTPUT, "   "));
+    assertEquals("30", file.openLiteral(CblOpenMode.OUTPUT, null));
+    assertEquals("00", file.open(CblOpenMode.OUTPUT, "  " + dynFile + "  ", false));
+    assertEquals("41", file.openLiteral(CblOpenMode.OUTPUT, " other.dat"));
+    CblCodec.putAlpha(buf, 0, 4, "DYN2");
+    assertEquals("00", file.write(4));
+    assertEquals("00", file.close());
+    assertEquals("DYN2", Files.readString(dynFile, StandardCharsets.ISO_8859_1));
+  }
 }

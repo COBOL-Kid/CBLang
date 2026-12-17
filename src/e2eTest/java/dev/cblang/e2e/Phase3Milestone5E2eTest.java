@@ -1182,7 +1182,7 @@ class Phase3Milestone5E2eTest {
   }
 
   @Test
-  void readIntoGroupMulti01AndVaryingNumericDecode(@TempDir Path tmp) throws Exception {
+  void readIntoGroupMulti01AndVaryingRawTransfer(@TempDir Path tmp) throws Exception {
     Path grpFile = tmp.resolve("grp.dat");
     Path grp2File = tmp.resolve("grp2.dat");
     Path multiFile = tmp.resolve("multi01.dat");
@@ -1232,6 +1232,9 @@ class Phase3Milestone5E2eTest {
             01 WS-AE-OUT   PIC XX/XX.
             01 WS-NE-OUT   PIC $ZZ9.99.
             01 WS-VNUM-OUT PIC 9(6).
+            01 WS-PROBE6.
+               05 WS-PROBE6-X PIC X(6).
+            01 WS-IS-NUM   PIC X    VALUE SPACE.
             PROCEDURE DIVISION.
                 OPEN OUTPUT GRP-F.
                 MOVE "AB123" TO GRP-REC.
@@ -1270,9 +1273,12 @@ class Phase3Milestone5E2eTest {
                 CLOSE VNUM-F.
                 OPEN INPUT VNUM-F.
                 READ VNUM-F INTO WS-VNUM-OUT.
-                DISPLAY "VN1[" WS-VNUM-OUT "]".
+                IF WS-VNUM-OUT IS NUMERIC MOVE "Y" TO WS-IS-NUM ELSE MOVE "N" TO WS-IS-NUM END-IF.
+                MOVE WS-VNUM-OUT TO WS-PROBE6.
+                DISPLAY "VN1[" WS-PROBE6 "]" WS-IS-NUM.
                 READ VNUM-F INTO WS-VNUM-OUT.
-                DISPLAY "VN2[" WS-VNUM-OUT "]".
+                IF WS-VNUM-OUT IS NUMERIC MOVE "Y" TO WS-IS-NUM ELSE MOVE "N" TO WS-IS-NUM END-IF.
+                DISPLAY "VN2[" WS-VNUM-OUT "]" WS-IS-NUM.
                 CLOSE VNUM-F.
                 STOP RUN.
             """,
@@ -1292,8 +1298,8 @@ class Phase3Milestone5E2eTest {
                 "GRP-AE[AB123]",
                 "GRP-NE[$ 12.34]",
                 "MUL-AE[AB123]",
-                "VN1[000123]",
-                "VN2[123456]")
+                "VN1[123   ]N",
+                "VN2[123456]Y")
             + "\n";
     assertEquals(expected, res.normalizedStdout());
   }

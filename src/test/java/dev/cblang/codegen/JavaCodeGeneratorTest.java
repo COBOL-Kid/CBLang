@@ -65,6 +65,8 @@ import javax.tools.JavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 class JavaCodeGeneratorTest {
@@ -2578,6 +2580,11 @@ class JavaCodeGeneratorTest {
             "01 WS-S5     PIC S9(5).",
             "01 WS-DEC    PIC 9(3)V99.",
             "01 WS-P      PIC 99PPP.",
+            "01 WS-C3     PIC S9(5) COMP-3.",
+            "01 WS-P5.    05 WS-P5-X PIC X(5).",
+            "01 WS-P2.    05 WS-P2-X PIC X(2).",
+            "01 WS-P3.    05 WS-P3-X PIC X(3).",
+            "01 WS-NUM-FLG PIC X.",
             "PROCEDURE DIVISION.",
             "    OPEN OUTPUT F-GRP.",
             "    MOVE \"AB\" TO R-G1. MOVE \"12345\" TO R-G2. WRITE R-GRP.",
@@ -2613,23 +2620,35 @@ class JavaCodeGeneratorTest {
             "    MOVE 12345 TO R-VINT. MOVE 5 TO WS-VLEN. WRITE R-VINT.",
             "    CLOSE F-VINT.",
             "    OPEN INPUT F-VINT.",
-            "    READ F-VINT INTO WS-N5 END-READ. DISPLAY \"VI1=\" WS-N5.",
-            "    READ F-VINT INTO WS-N5 END-READ. DISPLAY \"VI2=\" WS-N5.",
-            "    READ F-VINT INTO WS-N5 END-READ. DISPLAY \"VI3=\" WS-N5.",
+            "    READ F-VINT INTO WS-N5 END-READ.",
+            "    IF WS-N5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-N5 TO WS-P5. DISPLAY \"VI1=[\" WS-P5 \"]\" WS-NUM-FLG.",
+            "    READ F-VINT INTO WS-N5 END-READ.",
+            "    IF WS-N5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-N5 TO WS-P5. DISPLAY \"VI2=[\" WS-P5 \"]\" WS-NUM-FLG.",
+            "    READ F-VINT INTO WS-N5 END-READ.",
+            "    IF WS-N5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-N5 TO WS-P5. DISPLAY \"VI3=[\" WS-P5 \"]\" WS-NUM-FLG \"=\" WS-N5.",
             "    CLOSE F-VINT.",
             "    OPEN OUTPUT F-VSLEAD.",
             "    MOVE \"-42\" TO R-VSLEAD(1:3). MOVE 3 TO WS-VLEN. WRITE R-VSLEAD.",
             "    MOVE \"-\" TO R-VSLEAD(1:1). MOVE 1 TO WS-VLEN. WRITE R-VSLEAD.",
             "    CLOSE F-VSLEAD.",
             "    OPEN INPUT F-VSLEAD.",
-            "    READ F-VSLEAD INTO WS-S5 END-READ. DISPLAY \"VSL1=\" WS-S5.",
-            "    READ F-VSLEAD INTO WS-S5 END-READ. DISPLAY \"VSL2=\" WS-S5.",
+            "    READ F-VSLEAD INTO WS-S5 END-READ.",
+            "    IF WS-S5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-S5 TO WS-P5. DISPLAY \"VSL1=[\" WS-P5 \"]\" WS-NUM-FLG.",
+            "    READ F-VSLEAD INTO WS-S5 END-READ.",
+            "    IF WS-S5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-S5 TO WS-P5. DISPLAY \"VSL2=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    CLOSE F-VSLEAD.",
             "    OPEN OUTPUT F-VSTRAIL.",
             "    MOVE \"42-\" TO R-VSTRAIL(1:3). MOVE 3 TO WS-VLEN. WRITE R-VSTRAIL.",
             "    CLOSE F-VSTRAIL.",
             "    OPEN INPUT F-VSTRAIL.",
-            "    READ F-VSTRAIL INTO WS-S5 END-READ. DISPLAY \"VST1=\" WS-S5.",
+            "    READ F-VSTRAIL INTO WS-S5 END-READ.",
+            "    IF WS-S5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-S5 TO WS-P5. DISPLAY \"VST1=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    CLOSE F-VSTRAIL.",
             "    OPEN OUTPUT F-VDEC.",
             "    MOVE \"42\" TO R-VDEC(1:2). MOVE 2 TO WS-VLEN. WRITE R-VDEC.",
@@ -2637,26 +2656,38 @@ class JavaCodeGeneratorTest {
             "    MOVE 0 TO WS-VLEN. WRITE R-VDEC.",
             "    CLOSE F-VDEC.",
             "    OPEN INPUT F-VDEC.",
-            "    READ F-VDEC INTO WS-DEC END-READ. DISPLAY \"VD1=\" WS-DEC.",
-            "    READ F-VDEC INTO WS-DEC END-READ. DISPLAY \"VD2=\" WS-DEC.",
-            "    READ F-VDEC INTO WS-DEC END-READ. DISPLAY \"VD3=\" WS-DEC.",
+            "    READ F-VDEC INTO WS-DEC END-READ.",
+            "    IF WS-DEC IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-DEC TO WS-P5. DISPLAY \"VD1=[\" WS-P5 \"]\" WS-NUM-FLG.",
+            "    READ F-VDEC INTO WS-DEC END-READ.",
+            "    IF WS-DEC IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-DEC TO WS-P5. DISPLAY \"VD2=[\" WS-P5 \"]\" WS-NUM-FLG.",
+            "    READ F-VDEC INTO WS-DEC END-READ.",
+            "    IF WS-DEC IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-DEC TO WS-P5. DISPLAY \"VD3=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    CLOSE F-VDEC.",
             "    OPEN INPUT F-VDEC.",
-            "    READ F-VDEC INTO WS-NE END-READ. DISPLAY \"VDE=\" WS-NE.",
+            "    READ F-VDEC INTO WS-NE END-READ. DISPLAY \"VDE=[\" WS-NE \"]\".",
             "    CLOSE F-VDEC.",
             "    OPEN OUTPUT F-VP.",
             "    MOVE \"5\" TO R-VP(1:1). MOVE 1 TO WS-VLEN. WRITE R-VP.",
             "    CLOSE F-VP.",
             "    OPEN INPUT F-VP.",
-            "    READ F-VP INTO WS-P END-READ. DISPLAY \"VP=\" WS-P.",
+            "    READ F-VP INTO WS-P END-READ.",
+            "    IF WS-P IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-P TO WS-P2. DISPLAY \"VP=[\" WS-P2 \"]\" WS-NUM-FLG.",
             "    CLOSE F-VP.",
             "    OPEN OUTPUT F-VC3.",
             "    MOVE 0 TO WS-VLEN. WRITE R-VC3.",
             "    MOVE -42 TO R-VC3. MOVE 3 TO WS-VLEN. WRITE R-VC3.",
             "    CLOSE F-VC3.",
             "    OPEN INPUT F-VC3.",
-            "    READ F-VC3 INTO WS-S5 END-READ. DISPLAY \"VC1=\" WS-S5.",
-            "    READ F-VC3 INTO WS-S5 END-READ. DISPLAY \"VC2=\" WS-S5.",
+            "    READ F-VC3 INTO WS-C3 END-READ.",
+            "    IF WS-C3 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    MOVE WS-C3 TO WS-P3. DISPLAY \"VC1=[\" WS-P3 \"]\" WS-NUM-FLG.",
+            "    READ F-VC3 INTO WS-C3 END-READ.",
+            "    IF WS-C3 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    DISPLAY \"VC2=\" WS-NUM-FLG \"=\" WS-C3.",
             "    CLOSE F-VC3.",
             "    STOP RUN.");
     DiagnosticBag bag = new DiagnosticBag();
@@ -2681,19 +2712,19 @@ class JavaCodeGeneratorTest {
             "GNE=[00123  ]",
             "GJR=[AB12345]|GBN=00000|GN=00123",
             "M=[AB123][00000  ]",
-            "VI1=00042",
-            "VI2=00000",
-            "VI3=12345",
-            "VSL1=-00042",
-            "VSL2=00000",
-            "VST1=-00042",
-            "VD1=042.00",
-            "VD2=123.40",
-            "VD3=000.00",
-            "VDE= $42.00",
-            "VP=05000",
-            "VC1=00000",
-            "VC2=-00042",
+            "VI1=[42   ]N",
+            "VI2=[     ]N",
+            "VI3=[12345]Y=12345",
+            "VSL1=[-42  ]N",
+            "VSL2=[-    ]N",
+            "VST1=[42-  ]N",
+            "VD1=[42   ]N",
+            "VD2=[1234 ]N",
+            "VD3=[     ]N",
+            "VDE=[42     ]",
+            "VP=[5 ]N",
+            "VC1=[   ]N",
+            "VC2=Y=-00042",
             "");
     assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
   }
@@ -3305,6 +3336,7 @@ class JavaCodeGeneratorTest {
             "01 WS-A20 PIC X(20) VALUE SPACES.",
             "01 WS-R8  PIC X(8) VALUE \"XXXXXXXX\".",
             "01 WS-R22 PIC X(22) VALUE ALL \"X\".",
+            "01 WS-C3  PIC S9(5) COMP-3 VALUE 0.",
             "PROCEDURE DIVISION.",
             "    OPEN OUTPUT FC-FILE FP-FILE FD-FILE FVL-FILE FVB-FILE FVP-FILE.",
             "    MOVE -42 TO FC-REC. WRITE FC-REC.",
@@ -3325,8 +3357,8 @@ class JavaCodeGeneratorTest {
             "    DISPLAY \"FVL=\" WS-A6.",
             "    READ FVB-FILE INTO WS-A20.",
             "    DISPLAY \"FVB=\" WS-A20.",
-            "    READ FVP-FILE INTO WS-A6.",
-            "    DISPLAY \"FVP=\" WS-A6.",
+            "    READ FVP-FILE INTO WS-C3.",
+            "    DISPLAY \"FVP=\" WS-C3.",
             "    CLOSE FC-FILE FP-FILE FD-FILE FVL-FILE FVB-FILE FVP-FILE.",
             "    OPEN INPUT FC-FILE FP-FILE FD-FILE FVL-FILE FVB-FILE FVP-FILE.",
             "    MOVE \"XXXXXXXX\" TO WS-R8. READ FC-FILE INTO WS-R8(3:4). DISPLAY \"RFC=\" WS-R8.",
@@ -3356,15 +3388,15 @@ class JavaCodeGeneratorTest {
                 "FC=0042",
                 "FP=0123",
                 "FD=0056",
-                "FVL=000078",
+                "FVL=00007Q",
                 "FVB=12345678901234567890",
-                "FVP=12345 ",
+                "FVP=-12345",
                 "RFC=XX0042XX",
                 "RFP=X0123XXX",
                 "RFD=XXXX0056",
-                "RFVL=X000078X",
+                "RFVL=X00007QX",
                 "RFVB=X12345678901234567890X",
-                "RFVP=X12345XX")
+                "RFVP=X\u00124]  XX")
             + "\n",
         compileAndRun(gen));
   }
@@ -4449,7 +4481,7 @@ class JavaCodeGeneratorTest {
     assertTrue(odoOut.contains("S:2:2AAAABB\n"), odoOut);
     assertEquals("PQXYZ123\n", Files.readString(odoOutFile).replace("\r\n", "\n"));
 
-    // 3. EVALUATE ... WHEN ANY still evaluates side-effecting subject (bounds check throws).
+    // 3. EVALUATE ... WHEN ANY / WHEN OTHER still evaluate potentially failing subjects once.
     String evalAnySrc =
         """
         IDENTIFICATION DIVISION.
@@ -4481,6 +4513,45 @@ class JavaCodeGeneratorTest {
     InvocationTargetException ex =
         assertThrows(InvocationTargetException.class, () -> compileAndRun(evalGen));
     assertInstanceOf(IndexOutOfBoundsException.class, ex.getCause());
+
+    for (String evalStmt :
+        List.of(
+            "EVALUATE WIDE-NUM WHEN ANY DISPLAY \"RAN\" END-EVALUATE.",
+            "EVALUATE WIDE-NUM = 0 WHEN ANY DISPLAY \"RAN\" END-EVALUATE.",
+            "EVALUATE IS-OK WHEN ANY DISPLAY \"RAN\" END-EVALUATE.",
+            "EVALUATE WIDE-NUM WHEN OTHER DISPLAY \"RAN\" END-EVALUATE.")) {
+      String wideEvalSrc =
+          """
+          IDENTIFICATION DIVISION.
+          PROGRAM-ID. EVAL-WIDE.
+          DATA DIVISION.
+          WORKING-STORAGE SECTION.
+          01 RAW-VAL PIC X(8).
+          01 WIDE-NUM REDEFINES RAW-VAL PIC 9(18) COMP-5.
+             88 IS-OK VALUE 1.
+          PROCEDURE DIVISION.
+              MOVE HIGH-VALUES TO RAW-VAL.
+              %s
+              STOP RUN.
+          """
+              .formatted(evalStmt);
+      DiagnosticBag wideBag = new DiagnosticBag();
+      AnalyzedProgram wideAnalyzed =
+          SemanticAnalyzer.analyze(
+              Parser.parse(
+                  Lexer.tokenize(
+                      SourcePreprocessor.preprocess(
+                          "eval_wide.cbl", wideEvalSrc, SourceFormat.FREE, wideBag),
+                      wideBag),
+                  wideBag),
+              wideBag);
+      assertFalse(wideBag.hasErrors(), () -> "Errors: " + wideBag.errors());
+      GeneratedJava wideGen = JavaCodeGenerator.generate(wideAnalyzed);
+      InvocationTargetException wideEx =
+          assertThrows(
+              InvocationTargetException.class, () -> compileAndRun(wideGen), () -> evalStmt);
+      assertInstanceOf(ArithmeticException.class, wideEx.getCause(), () -> evalStmt);
+    }
   }
 
   @Test
@@ -4652,8 +4723,7 @@ class JavaCodeGeneratorTest {
                     ORGANIZATION IS SEQUENTIAL.
             DATA DIVISION.
             FILE SECTION.
-            FD F-P
-                RECORD IS VARYING IN SIZE FROM 1 TO 19 CHARACTERS.
+            FD F-P.
             01 F-P-NUM PIC 9(19)PP.
             WORKING-STORAGE SECTION.
             01 WS-POUT PIC 9(21) VALUE 0.
@@ -4833,5 +4903,292 @@ class JavaCodeGeneratorTest {
             + "FT:[ABCDXABCDXA]\n"
             + "FO:[  KBBK]\n",
         compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void standaloneElementaryNumericReceiversPreserveRawBytesInGroupMoves() throws Exception {
+    String baseBody =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RAW-NUM-RECV.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 SRC-BAD.
+           05 SRC-BAD-X PIC X(3) VALUE "ABC".
+        01 SRC-BIN.
+           05 SRC-BIN-X PIC X(2) VALUE "AB".
+        01 SRC-VALID.
+           05 SRC-VALID-X PIC X(3) VALUE "12A".
+        01 PLAIN-U PIC 999.
+        01 PLAIN-S PIC S999.
+        01 PLAIN-D PIC 9V99.
+        01 PLAIN-P PIC 9(5) COMP-3.
+        01 PLAIN-B PIC 9(4) COMP-5.
+        01 UNRELATED-C5 PIC 9(4) COMP-5 VALUE 40000.
+        01 BUF-GRP.
+           05 BUF-U PIC 999.
+           05 BUF-S PIC S999.
+           05 BUF-D PIC 9V99.
+           05 BUF-P PIC 9(5) COMP-3.
+        01 PROBE3.
+           05 PROBE3-X PIC X(3).
+        01 PROBE2.
+           05 PROBE2-X PIC X(2).
+        PROCEDURE DIVISION.
+            MOVE SRC-BAD TO PLAIN-U PLAIN-S PLAIN-D PLAIN-P BUF-U BUF-S BUF-D BUF-P.
+            MOVE SRC-BIN TO PLAIN-B.
+            IF PLAIN-U IS NUMERIC DISPLAY "U:Y" ELSE DISPLAY "U:N" END-IF.
+            IF BUF-U IS NUMERIC DISPLAY "BU:Y" ELSE DISPLAY "BU:N" END-IF.
+            IF PLAIN-S IS NUMERIC DISPLAY "S:Y" ELSE DISPLAY "S:N" END-IF.
+            IF BUF-S IS NUMERIC DISPLAY "BS:Y" ELSE DISPLAY "BS:N" END-IF.
+            IF PLAIN-D IS NUMERIC DISPLAY "D:Y" ELSE DISPLAY "D:N" END-IF.
+            IF BUF-D IS NUMERIC DISPLAY "BD:Y" ELSE DISPLAY "BD:N" END-IF.
+            IF PLAIN-P IS NUMERIC DISPLAY "P:Y" ELSE DISPLAY "P:N" END-IF.
+            IF BUF-P IS NUMERIC DISPLAY "BP:Y" ELSE DISPLAY "BP:N" END-IF.
+            MOVE PLAIN-U TO PROBE3. DISPLAY "RU:[" PROBE3 "]".
+            MOVE PLAIN-S TO PROBE3. DISPLAY "RS:[" PROBE3 "]".
+            MOVE PLAIN-D TO PROBE3. DISPLAY "RD:[" PROBE3 "]".
+            MOVE PLAIN-P TO PROBE3. DISPLAY "RP:[" PROBE3 "]".
+            MOVE PLAIN-B TO PROBE2. DISPLAY "RB:[" PROBE2 "]".
+            MOVE SRC-VALID TO PLAIN-S.
+            IF PLAIN-S IS NUMERIC DISPLAY "SV:Y" ELSE DISPLAY "SV:N" END-IF.
+            MOVE PLAIN-S TO PROBE3. DISPLAY "RSV:[" PROBE3 "]".
+            DISPLAY "C5:" UNRELATED-C5.
+        """;
+    String withoutDeadRefMod = baseBody + "    STOP RUN.\n";
+    String withDeadRefMod = baseBody + "    IF 1 = 2 DISPLAY PLAIN-U(1:1) END-IF.\n    STOP RUN.\n";
+
+    String expected =
+        String.join(
+                "\n",
+                "U:N",
+                "BU:N",
+                "S:N",
+                "BS:N",
+                "D:N",
+                "BD:N",
+                "P:N",
+                "BP:N",
+                "RU:[ABC]",
+                "RS:[ABC]",
+                "RD:[ABC]",
+                "RP:[ABC]",
+                "RB:[AB]",
+                "SV:Y",
+                "RSV:[12A]",
+                "C5:40000")
+            + "\n";
+
+    for (String cobol : List.of(withoutDeadRefMod, withDeadRefMod)) {
+      DiagnosticBag bag = new DiagnosticBag();
+      AnalyzedProgram analyzed =
+          SemanticAnalyzer.analyze(
+              Parser.parse(
+                  Lexer.tokenize(
+                      SourcePreprocessor.preprocess("raw_num.cbl", cobol, SourceFormat.FREE, bag),
+                      bag),
+                  bag),
+              bag);
+      assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+      GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+      assertStandaloneInvariants(gen);
+      assertNoUnusedImports(gen);
+      assertTrue(
+          gen.sourceCode().contains("private long unrelatedC5 = 40000L;"),
+          "Unrelated COMP-5 scalar should remain plain long:\n" + gen.sourceCode());
+      assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+    }
+  }
+
+  @Test
+  void varyingSingleElementaryReadIntoUsesRawGroupTransfer() throws Exception {
+    Path signPath = tempDir.resolve("var_sign.dat");
+    Path intPath = tempDir.resolve("var_int2.dat");
+    Path txtPath = tempDir.resolve("var_txt.dat");
+    Path fracPath = tempDir.resolve("var_frac.dat");
+    String src =
+        String.format(
+            Locale.ROOT,
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. VAR-RAW-READ.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT F-SIGN ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.
+                SELECT F-INT ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.
+                SELECT F-TXT ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.
+                SELECT F-FRAC ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.
+            DATA DIVISION.
+            FILE SECTION.
+            FD F-SIGN RECORD IS VARYING FROM 0 TO 4 DEPENDING ON WS-LEN.
+            01 R-SIGN PIC S999 SIGN LEADING SEPARATE.
+            FD F-INT RECORD IS VARYING FROM 0 TO 4 DEPENDING ON WS-LEN.
+            01 R-INT PIC 9(4).
+            FD F-TXT RECORD IS VARYING FROM 0 TO 4 DEPENDING ON WS-LEN.
+            01 R-TXT PIC X(4).
+            FD F-FRAC RECORD IS VARYING FROM 0 TO 4 DEPENDING ON WS-LEN.
+            01 R-FRAC PIC 99V99.
+            WORKING-STORAGE SECTION.
+            01 WS-LEN PIC 9 VALUE 0.
+            01 WS-FS PIC XX.
+            01 WS-DST5 PIC X(5).
+            01 WS-ED PIC XX/XX.
+            01 WS-RM PIC X(6) VALUE "ZZZZZZ".
+            PROCEDURE DIVISION.
+                OPEN OUTPUT F-SIGN F-INT F-TXT F-FRAC.
+                MOVE -123 TO R-SIGN. MOVE 4 TO WS-LEN. WRITE R-SIGN.
+                MOVE "42" TO R-INT(1:2). MOVE 2 TO WS-LEN. WRITE R-INT.
+                MOVE 0 TO WS-LEN. WRITE R-INT.
+                MOVE "ABCD" TO R-TXT. MOVE 4 TO WS-LEN. WRITE R-TXT.
+                MOVE 12.34 TO R-FRAC. MOVE 4 TO WS-LEN. WRITE R-FRAC.
+                CLOSE F-SIGN F-INT F-TXT F-FRAC.
+                OPEN INPUT F-SIGN F-INT F-TXT F-FRAC.
+                READ F-SIGN INTO WS-DST5 END-READ.
+                DISPLAY "SIGN=" WS-FS ":" WS-LEN ":[" WS-DST5 "]".
+                READ F-INT INTO WS-DST5 END-READ.
+                DISPLAY "SHORT=" WS-FS ":" WS-LEN ":[" WS-DST5 "]".
+                READ F-INT INTO WS-DST5 END-READ.
+                DISPLAY "EMPTY=" WS-FS ":" WS-LEN ":[" WS-DST5 "]".
+                READ F-TXT INTO WS-ED END-READ.
+                DISPLAY "ED=" WS-FS ":" WS-LEN ":[" WS-ED "]".
+                READ F-FRAC INTO WS-DST5 END-READ.
+                DISPLAY "FRAC=" WS-FS ":" WS-LEN ":[" WS-DST5 "]".
+                CLOSE F-SIGN F-INT F-TXT F-FRAC.
+                OPEN INPUT F-SIGN F-INT.
+                MOVE "ZZZZZZ" TO WS-RM.
+                READ F-SIGN INTO WS-RM(2:4) END-READ.
+                DISPLAY "RMS=" WS-RM.
+                MOVE "ZZZZZZ" TO WS-RM.
+                READ F-INT INTO WS-RM(2:3) END-READ.
+                DISPLAY "RMI=" WS-RM.
+                CLOSE F-SIGN F-INT.
+                STOP RUN.
+            """,
+            signPath.toAbsolutePath().toString().replace("\\", "/"),
+            intPath.toAbsolutePath().toString().replace("\\", "/"),
+            txtPath.toAbsolutePath().toString().replace("\\", "/"),
+            fracPath.toAbsolutePath().toString().replace("\\", "/"));
+
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("var_raw_read.cbl", src, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    assertEquals(
+        String.join(
+                "\n",
+                "SIGN=00:4:[-123 ]",
+                "SHORT=00:2:[42   ]",
+                "EMPTY=00:0:[     ]",
+                "ED=00:4:[ABCD ]",
+                "FRAC=00:4:[1234 ]",
+                "RMS=Z-123Z",
+                "RMI=Z42 ZZ")
+            + "\n",
+        compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void literalAssignPreservesSurroundingSpacesWhileDynamicItemTrims() throws Exception {
+    Path leadSpaced = tempDir.resolve(" report.dat");
+    Path leadPlain = tempDir.resolve("report.dat");
+    Path trailSpaced = tempDir.resolve("trail.dat ");
+    Path trailPlain = tempDir.resolve("trail.dat");
+    Path dynFile = tempDir.resolve("dyn.dat");
+    Files.writeString(leadSpaced, "original", StandardCharsets.ISO_8859_1);
+    Files.writeString(leadPlain, "original", StandardCharsets.ISO_8859_1);
+    Files.writeString(trailSpaced, "original", StandardCharsets.ISO_8859_1);
+    Files.writeString(trailPlain, "original", StandardCharsets.ISO_8859_1);
+    Files.writeString(dynFile, "orig-dyn", StandardCharsets.ISO_8859_1);
+
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ASSIGN-SPACES.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-LEAD ASSIGN TO " report.dat"
+                ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.
+            SELECT F-TRAIL ASSIGN TO "trail.dat "
+                ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.
+            SELECT F-DYN ASSIGN TO WS-DYN-PATH
+                ORGANIZATION IS SEQUENTIAL FILE STATUS IS WS-FS.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-LEAD.
+        01 R-LEAD PIC X(4).
+        FD F-TRAIL.
+        01 R-TRAIL PIC X(4).
+        FD F-DYN.
+        01 R-DYN PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 WS-FS PIC XX.
+        01 WS-DYN-PATH PIC X(32) VALUE "  dyn.dat  ".
+        PROCEDURE DIVISION.
+            OPEN OUTPUT F-LEAD.
+            DISPLAY "LEAD:" WS-FS.
+            WRITE R-LEAD FROM "DATA".
+            CLOSE F-LEAD.
+            OPEN OUTPUT F-TRAIL.
+            DISPLAY "TRAIL:" WS-FS.
+            WRITE R-TRAIL FROM "TRL1".
+            CLOSE F-TRAIL.
+            OPEN OUTPUT F-DYN.
+            DISPLAY "DYN:" WS-FS.
+            WRITE R-DYN FROM "DYN1".
+            CLOSE F-DYN.
+            MOVE SPACES TO WS-DYN-PATH.
+            OPEN OUTPUT F-DYN.
+            DISPLAY "BLK:" WS-FS.
+            STOP RUN.
+        """;
+
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("assign_spaces.cbl", src, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertTrue(
+        gen.sourceCode().contains(".openLiteral(CblOpenMode.OUTPUT, \" report.dat\")"),
+        "Expected openLiteral for literal path:\n" + gen.sourceCode());
+    assertTrue(
+        gen.sourceCode().contains(".open(CblOpenMode.OUTPUT, wsDynPath, false)"),
+        "Expected legacy open(..., false) for dynamic item:\n" + gen.sourceCode());
+    Path compiledDir = compileIsolated(gen);
+    String cp =
+        compiledDir.toAbsolutePath()
+            + java.io.File.pathSeparator
+            + RuntimeClasspath.runtimeEntry().toAbsolutePath();
+    String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    Process proc =
+        new ProcessBuilder(javaBin, "-cp", cp, gen.className())
+            .directory(tempDir.toFile())
+            .redirectErrorStream(true)
+            .start();
+    String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertEquals(0, proc.waitFor(), "Process failed:\n" + output);
+    assertEquals("LEAD:00\nTRAIL:00\nDYN:00\nBLK:30\n", output.replace("\r\n", "\n"));
+    assertEquals("DATA", Files.readString(leadSpaced, StandardCharsets.ISO_8859_1));
+    assertEquals("original", Files.readString(leadPlain, StandardCharsets.ISO_8859_1));
+    assertEquals("TRL1", Files.readString(trailSpaced, StandardCharsets.ISO_8859_1));
+    assertEquals("original", Files.readString(trailPlain, StandardCharsets.ISO_8859_1));
+    assertEquals("DYN1", Files.readString(dynFile, StandardCharsets.ISO_8859_1));
   }
 }

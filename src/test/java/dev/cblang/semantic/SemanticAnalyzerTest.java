@@ -4407,4 +4407,109 @@ class SemanticAnalyzerTest {
         okBag);
     assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
   }
+
+  @Test
+  void validatesStringPointerCapacityAndRejectsPScaledStringCounters() {
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STR-PTR-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TXT9   PIC X(9) VALUE "123456789".
+        01 WS-TXT20  PIC X(20) VALUE SPACES.
+        01 WS-GRP9.
+           05 G-A    PIC X(4).
+           05 G-B    PIC X(5).
+        01 WS-DST    PIC X(9).
+        01 WS-PTR1   PIC 9 VALUE 1.
+        01 WS-START  PIC 99 VALUE 1.
+        01 WS-LEN    PIC 99 VALUE 4.
+        01 WS-P1     PIC 9P VALUE 0.
+        01 WS-P2     PIC P9 VALUE 0.
+        PROCEDURE DIVISION.
+            UNSTRING WS-TXT9 INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            STRING WS-TXT9 DELIMITED BY SIZE INTO WS-DST WITH POINTER WS-PTR1 END-STRING.
+            STRING WS-TXT9 DELIMITED BY SIZE INTO WS-GRP9 WITH POINTER WS-PTR1 END-STRING.
+            UNSTRING WS-TXT20(12:) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            UNSTRING WS-TXT20(WS-START:WS-LEN) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            STRING WS-TXT9 DELIMITED BY SIZE INTO WS-DST WITH POINTER WS-P1 END-STRING.
+            UNSTRING WS-TXT9 DELIMITED BY "," INTO WS-DST
+                COUNT IN WS-P1 WITH POINTER WS-P1 TALLYING IN WS-P1 END-UNSTRING.
+            INSPECT WS-TXT9 TALLYING WS-P1 FOR CHARACTERS.
+            INSPECT WS-TXT9 TALLYING WS-P2 FOR CHARACTERS.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("str_ptr_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    assertTrue(
+        hasErrorContaining(badBag, "UNSTRING POINTER 'WS-PTR1' cannot hold source length + 1 (10)"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "STRING POINTER 'WS-PTR1' cannot hold receiver length + 1 (10)"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "UNSTRING POINTER 'WS-PTR1' cannot hold source length + 1 (21)"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "STRING POINTER 'WS-P1' cannot use 'P' scaling"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "UNSTRING COUNT IN 'WS-P1' cannot use 'P' scaling"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "UNSTRING POINTER 'WS-P1' cannot use 'P' scaling"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "UNSTRING TALLYING 'WS-P1' cannot use 'P' scaling"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "INSPECT TALLYING counter 'WS-P1' cannot use 'P' scaling"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "INSPECT TALLYING counter 'WS-P2' cannot use 'P' scaling"),
+        () -> "Errors: " + badBag.errors());
+
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STR-PTR-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TXT9   PIC X(9) VALUE "123456789".
+        01 WS-TXT20  PIC X(20) VALUE SPACES.
+        01 WS-DST    PIC X(9).
+        01 WS-PTR1   PIC 9 VALUE 1.
+        01 WS-PTR2   PIC 99 VALUE 1.
+        01 WS-PTRC5  PIC 9 COMP-5 VALUE 1.
+        01 WS-START  PIC 99 VALUE 1.
+        01 WS-CT     PIC 99 VALUE 0.
+        01 WS-FRAC   PIC 9(5)V99 VALUE 0.
+        01 WS-FLT    USAGE COMP-2 VALUE 0.
+        PROCEDURE DIVISION.
+            UNSTRING WS-TXT9 INTO WS-DST COUNT IN WS-CT WITH POINTER WS-PTR2 END-UNSTRING.
+            STRING WS-TXT9 DELIMITED BY SIZE INTO WS-DST WITH POINTER WS-PTRC5 END-STRING.
+            UNSTRING WS-TXT20(1:8) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            UNSTRING WS-TXT20(13:) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            UNSTRING WS-TXT20(WS-START:8) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            STRING "AB" DELIMITED BY SIZE INTO WS-TXT20(1:8) WITH POINTER WS-PTR1 END-STRING.
+            INSPECT WS-TXT9 TALLYING WS-FRAC FOR ALL "1" WS-FLT FOR ALL "2".
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("str_ptr_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag);
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+  }
 }

@@ -58,6 +58,7 @@ final class DataLayoutCalculator {
   private final Set<String> invalidSymbols;
   private final Map<String, ResolvedClass> resolvedClasses;
   private final Set<String> refModTargetKeys;
+  private final Set<String> rawTransferTargetKeys;
   private final Set<String> reservedPackageRoots;
   private final DiagnosticBag diagnostics;
 
@@ -76,12 +77,14 @@ final class DataLayoutCalculator {
       Set<String> invalidSymbols,
       Map<String, ResolvedClass> resolvedClasses,
       Set<String> refModTargetKeys,
+      Set<String> rawTransferTargetKeys,
       Set<String> reservedPackageRoots,
       DiagnosticBag diagnostics) {
     this.usedJavaFieldNames = usedJavaFieldNames;
     this.invalidSymbols = invalidSymbols;
     this.resolvedClasses = resolvedClasses;
     this.refModTargetKeys = refModTargetKeys;
+    this.rawTransferTargetKeys = rawTransferTargetKeys;
     this.reservedPackageRoots = reservedPackageRoots;
     this.diagnostics = diagnostics;
   }
@@ -101,6 +104,7 @@ final class DataLayoutCalculator {
         resolvedClasses,
         Set.of(),
         Set.of(),
+        Set.of(),
         diagnostics);
   }
 
@@ -111,6 +115,7 @@ final class DataLayoutCalculator {
       Set<String> invalidSymbols,
       Map<String, ResolvedClass> resolvedClasses,
       Set<String> refModTargetKeys,
+      Set<String> rawTransferTargetKeys,
       Set<String> reservedPackageRoots,
       DiagnosticBag diagnostics) {
     return new DataLayoutCalculator(
@@ -118,6 +123,7 @@ final class DataLayoutCalculator {
             invalidSymbols,
             resolvedClasses,
             refModTargetKeys,
+            rawTransferTargetKeys,
             reservedPackageRoots,
             diagnostics)
         .computeAll(roots, fdGroups);
@@ -170,7 +176,8 @@ final class DataLayoutCalculator {
               && !base.isGroup()
               && base.ast.occurs() == null
               && base.ast.redefinesTarget() == null
-              && !isRefModDisplayNumeric(base);
+              && !isRefModDisplayNumeric(base)
+              && !isRawTransferNumeric(base);
       if (isPlain) {
         ResolvedDataItem plainItem = buildPlainItem(base);
         rootItems.add(plainItem);
@@ -203,6 +210,18 @@ final class DataLayoutCalculator {
         && !base.ast.filler()
         && base.ast.name() != null
         && refModTargetKeys.contains(NamingUtil.canonicalCobolKey(base.ast.name()));
+  }
+
+  private boolean isRawTransferNumeric(BuildNode base) {
+    if (base.ast.filler() || base.ast.name() == null) {
+      return false;
+    }
+    if (!rawTransferTargetKeys.contains(NamingUtil.canonicalCobolKey(base.ast.name()))) {
+      return false;
+    }
+    JavaTypeKind javaType =
+        resolveJavaType(base.effectiveUsage, base.ast.pic(), base.ast.blankWhenZero());
+    return javaType.isNumeric() && base.effectiveUsage != Usage.INDEX;
   }
 
   private void layoutAndBuildFdGroup(FdBuildGroup fdGroup) {

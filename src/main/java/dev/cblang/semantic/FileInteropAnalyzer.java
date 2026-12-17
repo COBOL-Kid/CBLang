@@ -703,6 +703,7 @@ final class FileInteropAnalyzer {
                 + "'");
       } else if (file != null
           && target != null
+          && !file.isVariableLength()
           && file.records().size() == 1
           && !file.records().getFirst().isGroup()
           && (stmt.intoTarget().hasRefMod() || !target.isGroup())) {

@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 public final class SemanticAnalyzer {
@@ -156,12 +157,22 @@ public final class SemanticAnalyzer {
 
   public static AnalyzedProgram analyze(
       Program program, DiagnosticBag diagnostics, List<Path> extraClasspath, String targetPackage) {
+    return analyze(program, diagnostics, extraClasspath, targetPackage, null);
+  }
+
+  public static AnalyzedProgram analyze(
+      Program program,
+      DiagnosticBag diagnostics,
+      List<Path> extraClasspath,
+      String targetPackage,
+      Consumer<Path> dependencyOriginListener) {
     Objects.requireNonNull(program, "program");
     Objects.requireNonNull(diagnostics, "diagnostics");
     Objects.requireNonNull(extraClasspath, "extraClasspath");
     String effectivePackage = targetPackage == null ? "" : targetPackage;
 
-    try (ClasspathResolver lazyResolver = ClasspathResolver.createLazy(extraClasspath)) {
+    ClasspathResolver lazyResolver = ClasspathResolver.createLazy(extraClasspath);
+    try (lazyResolver) {
       Supplier<ClasspathResolver> resolverSupplier = () -> lazyResolver;
       String javaClassName;
       if (program.programId().isBlank()) {
@@ -363,7 +374,8 @@ public final class SemanticAnalyzer {
       }
 
       // Stage 2: Hybrid storage classification, byte layout, REDEFINES, OCCURS, and INDEXED BY.
-      Set<String> refModTargetKeys = DataDivisionValidator.collectRefModTargetKeys(program);
+      DataDivisionValidator.BufferPromotionKeys promotionKeys =
+          DataDivisionValidator.collectBufferPromotionKeys(program, roots, fdGroups, fdsByKey);
       DataLayoutCalculator.LayoutResult layout =
           DataLayoutCalculator.compute(
               roots,
@@ -371,7 +383,8 @@ public final class SemanticAnalyzer {
               usedJavaFieldNames,
               invalidSymbols,
               resolvedClasses,
-              refModTargetKeys,
+              promotionKeys.refModTargetKeys(),
+              promotionKeys.rawTransferTargetKeys(),
               reservedPackageRoots,
               diagnostics);
 
@@ -453,6 +466,12 @@ public final class SemanticAnalyzer {
           effectivePackage,
           analyzer.longRangeIntegerCalls,
           List.copyOf(analyzer.referencedInteropTypes));
+    } finally {
+      if (dependencyOriginListener != null) {
+        for (Path origin : lazyResolver.loadedDependencyPaths()) {
+          dependencyOriginListener.accept(origin);
+        }
+      }
     }
   }
 

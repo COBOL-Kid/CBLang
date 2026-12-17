@@ -2338,4 +2338,300 @@ class CliTest {
             Main.prepareEmbeddedConfig(outsideCfgFile, CblangConfig.load(outsideCfgFile), workDir),
             StandardCharsets.UTF_8));
   }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void protectsManifestClasspathArchivesAndLoadedDirectoryClassesFromAllBuildOutputs(
+      @TempDir Path workDir) throws Exception {
+    Path libDir = Files.createDirectories(workDir.resolve("lib"));
+    CompileResult apiCompile =
+        JavaSourceCompiler.compile(
+            new GeneratedJava(
+                "q",
+                "Api",
+                "package q; public class Api { public static String text() { return \"OK\"; } }"),
+            libDir);
+    assertTrue(apiCompile.success(), () -> "Api compile failed: " + apiCompile.diagnostics());
+    Path apiClass = libDir.resolve("q/Api.class");
+    byte[] apiClassOriginal = Files.readAllBytes(apiClass);
+
+    // Transitive manifest chain through a symlinked intermediate archive:
+    // bundle.jar -> links/mid.jar (symlink to elsewhere/mid.jar) -> links/bridge.jar ->
+    // links/dep.jar
+    Path emptyDir = Files.createDirectories(workDir.resolve("empty"));
+    Path linksDir = Files.createDirectories(workDir.resolve("links"));
+    Path elsewhereDir = Files.createDirectories(workDir.resolve("elsewhere"));
+
+    Path depJar = linksDir.resolve("dep.jar");
+    JarPackager.packageJar(libDir, depJar, null, (String) null);
+    byte[] depOriginal = Files.readAllBytes(depJar);
+
+    Path bridgeJar = linksDir.resolve("bridge.jar");
+    JarPackager.packageJar(emptyDir, bridgeJar, null, "dep.jar");
+    byte[] bridgeOriginal = Files.readAllBytes(bridgeJar);
+
+    Path realMidJar = elsewhereDir.resolve("mid.jar");
+    JarPackager.packageJar(emptyDir, realMidJar, null, "bridge.jar");
+    Files.createSymbolicLink(linksDir.resolve("mid.jar"), realMidJar);
+
+    Path bundleJar = workDir.resolve("bundle.jar");
+    JarPackager.packageJar(emptyDir, bundleJar, null, "links/mid.jar");
+
+    Path progSrc =
+        Files.writeString(
+            workDir.resolve("prog.cbl"),
+            """
+            identification division.
+            program-id. prog.
+            environment division.
+            configuration section.
+            repository.
+             class api-cls is "q.Api".
+            data division.
+            working-storage section.
+            01 res pic xx.
+            procedure division.
+             invoke api-cls "text" returning res
+             display res.
+            """,
+            StandardCharsets.UTF_8);
+    Path secondSrc =
+        Files.writeString(
+            workDir.resolve("second.cbl"),
+            """
+            identification division.
+            program-id. second-prog.
+            procedure division.
+             display "SECOND".
+            """,
+            StandardCharsets.UTF_8);
+
+    // 1. Transitive manifest chain runs cleanly, and --jar collisions against intermediate
+    // (links/bridge.jar) or leaf (links/dep.jar) archives are rejected before publishing.
+    CliResult initialRun =
+        spawnMainJvm(workDir, null, "run", "--free", "-cp", "bundle.jar", "prog.cbl");
+    assertEquals(0, initialRun.exitCode(), initialRun.stderr());
+    assertEquals("OK", initialRun.stdout().trim());
+
+    CliResult bridgeJarBuild =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--free",
+            "-cp",
+            "bundle.jar",
+            "--jar",
+            "links/bridge.jar",
+            "prog.cbl");
+    assertCleanCliError(bridgeJarBuild, "classpath dependency");
+    assertArrayEquals(bridgeOriginal, Files.readAllBytes(bridgeJar));
+
+    CliResult depJarBuild =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--free",
+            "-cp",
+            "bundle.jar",
+            "--jar",
+            "links/dep.jar",
+            "prog.cbl");
+    assertCleanCliError(depJarBuild, "classpath dependency");
+    assertArrayEquals(depOriginal, Files.readAllBytes(depJar));
+
+    CliResult afterJarRun =
+        spawnMainJvm(workDir, null, "run", "--free", "-cp", "bundle.jar", "prog.cbl");
+    assertEquals(0, afterJarRun.exitCode(), afterJarRun.stderr());
+    assertEquals("OK", afterJarRun.stdout().trim());
+
+    // 2. Link collisions against transitive manifest archives across multi-unit --compile and
+    // --copy-runtime are rejected before writing the first unit.
+    Path clsOut = Files.createDirectories(workDir.resolve("manifest-cls-out"));
+    Files.createSymbolicLink(clsOut.resolve("SecondProg.class"), depJar);
+    CliResult clsRes =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            bundleJar.toString(),
+            "--compile",
+            "-o",
+            clsOut.toString(),
+            progSrc.toString(),
+            secondSrc.toString());
+    assertCleanCliError(clsRes, "classpath dependency");
+    assertFalse(Files.exists(clsOut.resolve("Prog.class")));
+    assertArrayEquals(depOriginal, Files.readAllBytes(depJar));
+
+    Path rtOut = Files.createDirectories(workDir.resolve("manifest-rt-out"));
+    Files.createLink(rtOut.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH), bridgeJar);
+    CliResult rtRes =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            bundleJar.toString(),
+            "-o",
+            rtOut.toString(),
+            "--copy-runtime",
+            progSrc.toString());
+    assertCleanCliError(rtRes, "classpath dependency");
+    assertFalse(Files.exists(rtOut.resolve("Prog.java")));
+    assertArrayEquals(bridgeOriginal, Files.readAllBytes(bridgeJar));
+
+    // 3. Directory-root loaded class file (lib/q/Api.class) is protected across .java, --compile,
+    // and --jar, leaving the class file intact for subsequent runs.
+    Path javaHardLink = Files.createLink(workDir.resolve("Prog.java"), apiClass);
+    CliResult dirJavaRes = spawnMainJvm(workDir, null, "build", "--free", "-cp", "lib", "prog.cbl");
+    assertCleanCliError(dirJavaRes, "classpath dependency");
+    assertArrayEquals(apiClassOriginal, Files.readAllBytes(apiClass));
+    Files.delete(javaHardLink);
+
+    Path dirClsOut = Files.createDirectories(workDir.resolve("dir-cls-out"));
+    Files.createLink(dirClsOut.resolve("SecondProg.class"), apiClass);
+    CliResult dirClsRes =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            libDir.toString(),
+            "--compile",
+            "-o",
+            dirClsOut.toString(),
+            progSrc.toString(),
+            secondSrc.toString());
+    assertCleanCliError(dirClsRes, "classpath dependency");
+    assertFalse(Files.exists(dirClsOut.resolve("Prog.class")));
+    assertArrayEquals(apiClassOriginal, Files.readAllBytes(apiClass));
+
+    Path dirJarLink = Files.createSymbolicLink(workDir.resolve("api-link.jar"), apiClass);
+    CliResult dirJarRes =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--free",
+            "-cp",
+            "lib",
+            "--jar",
+            dirJarLink.getFileName().toString(),
+            "prog.cbl");
+    assertCleanCliError(dirJarRes, "classpath dependency");
+    assertArrayEquals(apiClassOriginal, Files.readAllBytes(apiClass));
+
+    CliResult dirRunAfter = spawnMainJvm(workDir, null, "run", "--free", "-cp", "lib", "prog.cbl");
+    assertEquals(0, dirRunAfter.exitCode(), dirRunAfter.stderr());
+    assertEquals("OK", dirRunAfter.stdout().trim());
+
+    // 4. Control: -cp . and unrelated outputs under a classpath root remain allowed.
+    Path dotWork = Files.createDirectories(workDir.resolve("dot-cp"));
+    Files.createDirectories(dotWork.resolve("q"));
+    Files.copy(apiClass, dotWork.resolve("q/Api.class"));
+    Files.copy(progSrc, dotWork.resolve("prog.cbl"));
+    for (String[] extra : new String[][] {{}, {"--compile"}, {"--jar", "app.jar"}}) {
+      List<String> args = new ArrayList<>(List.of("build", "--free", "-cp", "."));
+      args.addAll(List.of(extra));
+      args.add("prog.cbl");
+      CliResult dotRes = spawnMainJvm(dotWork, null, args.toArray(String[]::new));
+      assertEquals(0, dotRes.exitCode(), dotRes.stderr());
+    }
+    assertTrue(Files.isRegularFile(dotWork.resolve("Prog.java")));
+    assertTrue(Files.isRegularFile(dotWork.resolve("Prog.class")));
+    assertTrue(Files.isRegularFile(dotWork.resolve("app.jar")));
+    assertArrayEquals(apiClassOriginal, Files.readAllBytes(dotWork.resolve("q/Api.class")));
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void prefersConfiguredEntrypointSpellingForDeduplicatedSourceAliases(@TempDir Path workDir)
+      throws Exception {
+    Path wantedDir = Files.createDirectories(workDir.resolve("wanted"));
+    Path otherDir = Files.createDirectories(workDir.resolve("other"));
+    Path symDir = Files.createDirectories(workDir.resolve("sym"));
+    Files.writeString(
+        wantedDir.resolve("fields.cpy"),
+        "01 result-txt pic x(6) value \"wanted\".\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        otherDir.resolve("fields.cpy"),
+        "01 result-txt pic x(6) value \"other\".\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        symDir.resolve("fields.cpy"),
+        "01 result-txt pic x(6) value \"sym\".\n",
+        StandardCharsets.UTF_8);
+
+    Path wantedSrc =
+        Files.writeString(
+            wantedDir.resolve("prog.cbl"),
+            """
+            identification division.
+            program-id. test-alias.
+            data division.
+            working-storage section.
+            copy fields.
+            procedure division.
+             display ":" result-txt.
+            """,
+            StandardCharsets.UTF_8);
+    Files.createLink(otherDir.resolve("prog.cbl"), wantedSrc);
+    Files.createSymbolicLink(symDir.resolve("prog.cbl"), Path.of("../other/prog.cbl"));
+
+    Files.writeString(
+        workDir.resolve("cblang.toml"),
+        """
+        [project]
+        sources = ["other/prog.cbl"]
+        entrypoint = "wanted/prog.cbl"
+
+        [compiler]
+        format = "free"
+        """,
+        StandardCharsets.UTF_8);
+
+    // Explicit source paths keep their own parent directory context.
+    CliResult explicitWanted = spawnMainJvm(workDir, null, "run", "wanted/prog.cbl");
+    assertEquals(0, explicitWanted.exitCode(), explicitWanted.stderr());
+    assertEquals(":wanted", explicitWanted.stdout().trim());
+
+    CliResult explicitOther = spawnMainJvm(workDir, null, "run", "other/prog.cbl");
+    assertEquals(0, explicitOther.exitCode(), explicitOther.stderr());
+    assertEquals(":other", explicitOther.stdout().trim());
+
+    // Zero-arg run and build --jar prefer the configured entrypoint spelling for the deduped alias.
+    CliResult configuredRun = spawnMainJvm(workDir, null, "run");
+    assertEquals(0, configuredRun.exitCode(), configuredRun.stderr());
+    assertEquals(":wanted", configuredRun.stdout().trim());
+
+    CliResult configuredJar =
+        spawnMainJvm(workDir, null, "build", "--jar", "app.jar", "--copy-runtime");
+    assertEquals(0, configuredJar.exitCode(), configuredJar.stderr());
+    CliResult jarRun = spawnJavaJar(workDir, workDir.resolve("app.jar"));
+    assertEquals(0, jarRun.exitCode(), jarRun.stderr());
+    assertEquals(":wanted", jarRun.stdout().trim());
+
+    // Symlinked configured entrypoint also picks its own sibling copybook.
+    Files.writeString(
+        workDir.resolve("cblang.toml"),
+        """
+        [project]
+        sources = ["other/prog.cbl"]
+        entrypoint = "sym/prog.cbl"
+
+        [compiler]
+        format = "free"
+        """,
+        StandardCharsets.UTF_8);
+    CliResult symRun = spawnMainJvm(workDir, null, "run");
+    assertEquals(0, symRun.exitCode(), symRun.stderr());
+    assertEquals(":sym", symRun.stdout().trim());
+
+    CliResult symJar = spawnMainJvm(workDir, null, "build", "--jar", "sym.jar", "--copy-runtime");
+    assertEquals(0, symJar.exitCode(), symJar.stderr());
+    CliResult symJarRun = spawnJavaJar(workDir, workDir.resolve("sym.jar"));
+    assertEquals(0, symJarRun.exitCode(), symJarRun.stderr());
+    assertEquals(":sym", symJarRun.stdout().trim());
+  }
 }

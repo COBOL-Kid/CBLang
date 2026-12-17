@@ -105,6 +105,7 @@ final class LocalSequentialHandle implements CblFileHandle {
       }
       lastReadPos = pos;
       lastReadLength = recordBytesRead;
+      lastPhysicalReadLength = recordBytesRead;
       if (recordBytesRead < recLen) {
         return "04";
       }
@@ -204,6 +205,9 @@ final class LocalSequentialHandle implements CblFileHandle {
           raf.write(buf, 0, writeLen);
         }
       } else {
+        if (recLen != lastPhysicalReadLength) {
+          return "44";
+        }
         raf.seek(lastReadPos);
         writeFixedPadded(buf, writeLen);
       }

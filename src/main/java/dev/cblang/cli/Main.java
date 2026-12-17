@@ -26,6 +26,7 @@ import dev.cblang.semantic.SemanticAnalyzer;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.PrintStream;
+import java.net.URI;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -33,8 +34,10 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -42,6 +45,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.jar.Attributes;
+import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 import java.util.stream.Stream;
 
 public final class Main {
@@ -323,6 +329,7 @@ public final class Main {
     List<TranspiledUnit> transpiledUnits = new ArrayList<>(sourceFiles.size());
     List<GeneratedJava> generatedUnits = new ArrayList<>(sourceFiles.size());
     Set<Path> consumedCopybooks = new LinkedHashSet<>();
+    Set<Path> consumedDependencies = new LinkedHashSet<>();
     Map<String, TranspiledUnit> seenClasses = new LinkedHashMap<>();
     for (String sourceFile : sourceFiles) {
       TranspiledUnit unit =
@@ -333,6 +340,7 @@ public final class Main {
               extraClasspath,
               effectivePackage,
               consumedCopybooks,
+              consumedDependencies,
               err);
       if (unit == null) {
         return EXIT_ERROR;
@@ -398,7 +406,13 @@ public final class Main {
       }
 
       List<BuildInput> buildInputs =
-          collectBuildInputs(transpiledUnits, consumedCopybooks, loadedConfigPath, extraClasspath);
+          collectBuildInputs(
+              transpiledUnits,
+              consumedCopybooks,
+              consumedDependencies,
+              loadedConfigPath,
+              extraClasspath,
+              runtimeCopy);
 
       return executeBuild(
           options,
@@ -434,21 +448,28 @@ public final class Main {
     return executeRun(generatedUnits, entryClassName, runOptions, out, err, inheritStdIo);
   }
 
+  private record ExistingSource(Path realPath, int outIndex) {}
+
   private static List<String> deduplicateSources(List<String> sources, String entrySource) {
     List<String> combined = new ArrayList<>(sources.size() + 1);
-    List<Path> seenExisting = new ArrayList<>(sources.size() + 1);
+    List<ExistingSource> seenExisting = new ArrayList<>(sources.size() + 1);
     Set<String> seenMissing = new LinkedHashSet<>();
     for (String src : sources) {
-      addUniqueSource(src, combined, seenExisting, seenMissing);
+      addUniqueSource(src, false, combined, seenExisting, seenMissing);
     }
     if (entrySource != null && !entrySource.isBlank()) {
-      addUniqueSource(entrySource, combined, seenExisting, seenMissing);
+      // Prefer the configured entrypoint spelling so sibling COPY resolution uses its parent dir.
+      addUniqueSource(entrySource, true, combined, seenExisting, seenMissing);
     }
     return combined;
   }
 
   private static void addUniqueSource(
-      String source, List<String> out, List<Path> seenExisting, Set<String> seenMissing) {
+      String source,
+      boolean preferRepresentative,
+      List<String> out,
+      List<ExistingSource> seenExisting,
+      Set<String> seenMissing) {
     Path path;
     try {
       path = Path.of(source);
@@ -467,12 +488,15 @@ public final class Main {
       }
       return;
     }
-    for (Path existing : seenExisting) {
-      if (isSamePath(existing, real)) {
+    for (ExistingSource existing : seenExisting) {
+      if (isSamePath(existing.realPath(), real)) {
+        if (preferRepresentative) {
+          out.set(existing.outIndex(), source);
+        }
         return;
       }
     }
-    seenExisting.add(real);
+    seenExisting.add(new ExistingSource(real, out.size()));
     out.add(source);
   }
 
@@ -720,14 +744,20 @@ public final class Main {
   private static List<BuildInput> collectBuildInputs(
       List<TranspiledUnit> transpiledUnits,
       Set<Path> consumedCopybooks,
+      Set<Path> consumedDependencies,
       Path loadedConfigPath,
-      List<Path> extraClasspath) {
+      List<Path> extraClasspath,
+      RuntimeCopy runtimeCopy) {
+    List<Path> manifestArchives = collectManifestClasspathArchives(extraClasspath, runtimeCopy);
+    Path runtimeJar = resolveBundledRuntimeJar(runtimeCopy);
     List<BuildInput> inputs =
         new ArrayList<>(
             transpiledUnits.size()
                 + consumedCopybooks.size()
                 + (loadedConfigPath != null ? 1 : 0)
-                + extraClasspath.size());
+                + extraClasspath.size()
+                + manifestArchives.size()
+                + consumedDependencies.size());
     for (TranspiledUnit unit : transpiledUnits) {
       inputs.add(new BuildInput("source file", unit.resolvedSourcePath()));
     }
@@ -740,7 +770,100 @@ public final class Main {
     for (Path entry : extraClasspath) {
       inputs.add(new BuildInput("classpath entry", toIdentityPath(entry)));
     }
+    for (Path archive : manifestArchives) {
+      if (runtimeJar != null && isSamePath(archive, runtimeJar)) {
+        continue;
+      }
+      inputs.add(new BuildInput("classpath dependency", archive));
+    }
+    for (Path dependency : consumedDependencies) {
+      Path depIdentity = toIdentityPath(dependency);
+      if (runtimeJar != null && isSamePath(depIdentity, runtimeJar)) {
+        continue;
+      }
+      inputs.add(new BuildInput("classpath dependency", depIdentity));
+    }
     return inputs;
+  }
+
+  private record ManifestVisitKey(Path parentIdentity, Path jarIdentity) {}
+
+  private static List<Path> collectManifestClasspathArchives(
+      List<Path> extraClasspath, RuntimeCopy runtimeCopy) {
+    Set<Path> discovered = new LinkedHashSet<>();
+    Set<ManifestVisitKey> visitedJars = new LinkedHashSet<>();
+    Deque<Path> queue = new ArrayDeque<>();
+    for (Path entry : extraClasspath) {
+      if (Files.isRegularFile(entry)) {
+        Path urlPath = entry.toAbsolutePath().normalize();
+        if (visitedJars.add(manifestVisitKey(urlPath, toIdentityPath(urlPath)))) {
+          queue.add(urlPath);
+        }
+      }
+    }
+    while (!queue.isEmpty()) {
+      Path jarPath = queue.removeFirst();
+      for (Path ref : readManifestClassPathEntries(jarPath)) {
+        if (!Files.isRegularFile(ref)) {
+          continue;
+        }
+        Path urlPath = ref.toAbsolutePath().normalize();
+        Path id = toIdentityPath(urlPath);
+        if (runtimeCopy != null && isRuntimeCopyTarget(runtimeCopy.target(), id)) {
+          // Allow rebuilding when another JAR's manifest points at a genuine runtime copy.
+          try {
+            if (Files.mismatch(runtimeCopy.source(), id) == -1) {
+              continue;
+            }
+          } catch (IOException ignored) {
+            // Treat unreadable targets conservatively as protected dependencies.
+          }
+        }
+        discovered.add(id);
+        // Preserve URL spelling for relative Class-Path resolution while keying cycles by
+        // (resolved parent directory, resolved archive) so symlink loops cannot diverge.
+        if (visitedJars.add(manifestVisitKey(urlPath, id))) {
+          queue.add(urlPath);
+        }
+      }
+    }
+    return new ArrayList<>(discovered);
+  }
+
+  private static ManifestVisitKey manifestVisitKey(Path urlPath, Path jarIdentity) {
+    Path parent = urlPath.getParent();
+    return new ManifestVisitKey(parent != null ? toIdentityPath(parent) : null, jarIdentity);
+  }
+
+  private static List<Path> readManifestClassPathEntries(Path jarPath) {
+    try (JarFile jarFile = new JarFile(jarPath.toFile())) {
+      Manifest manifest = jarFile.getManifest();
+      if (manifest == null) {
+        return List.of();
+      }
+      String classPath = manifest.getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
+      if (classPath == null || classPath.isBlank()) {
+        return List.of();
+      }
+      URI baseUri = jarPath.toUri();
+      List<Path> resolved = new ArrayList<>();
+      for (String token : classPath.trim().split("\\s+")) {
+        if (token.isEmpty()) {
+          continue;
+        }
+        try {
+          URI entryUri = baseUri.resolve(token);
+          if ("file".equalsIgnoreCase(entryUri.getScheme())) {
+            resolved.add(Path.of(entryUri));
+          }
+        } catch (IllegalArgumentException ignored) {
+          // Ignore malformed Class-Path URI tokens, matching URLClassLoader behavior.
+        }
+      }
+      return resolved;
+    } catch (IOException ignored) {
+      return List.of();
+    }
   }
 
   private static Path toIdentityPath(Path path) {
@@ -903,6 +1026,7 @@ public final class Main {
       List<Path> extraClasspath,
       String packageName,
       Set<Path> consumedCopybooks,
+      Set<Path> consumedDependencies,
       PrintStream err) {
     Path sourcePath;
     try {
@@ -959,7 +1083,9 @@ public final class Main {
 
     AnalyzedProgram analyzed = null;
     if (!diagnostics.hasErrors()) {
-      analyzed = SemanticAnalyzer.analyze(ast, diagnostics, extraClasspath, packageName);
+      analyzed =
+          SemanticAnalyzer.analyze(
+              ast, diagnostics, extraClasspath, packageName, consumedDependencies::add);
     }
 
     diagnostics.printTo(err);

@@ -1282,6 +1282,20 @@ class CblRuntimeContextTest {
         NullPointerException.class, () -> CblRuntimeContext.builder().bindFile(null, "x"));
   }
 
+  @Test
+  void resolveFileTargetTrimsNonDdTargetsAndResolvesDdNames() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().bindFile("INFILE", "bound.dat").build();
+    assertEquals("report.dat", ctx.resolveFileTarget(" report.dat", false));
+    assertEquals("report.dat", ctx.resolveFileTarget("report.dat ", false));
+    assertEquals("report.dat", ctx.resolveFileTarget("  report.dat  ", false));
+    assertEquals("", ctx.resolveFileTarget("   ", false));
+    assertEquals("", ctx.resolveFileTarget("", false));
+    assertNull(ctx.resolveFileTarget(null, false));
+    assertEquals("bound.dat", ctx.resolveFileTarget(" INFILE ", true));
+    assertEquals("UNBOUND", ctx.resolveFileTarget(" UNBOUND ", true));
+    assertEquals("", ctx.resolveFileTarget("   ", true));
+  }
+
   private static void writeClassFile(Path classesRoot, Class<?> ownerClass) throws IOException {
     String rel = ownerClass.getName().replace('.', '/') + ".class";
     Path target = classesRoot.resolve(rel);

@@ -153,6 +153,19 @@ public final class CblFile {
   }
 
   public String open(CblOpenMode openMode, String target, boolean ddName) {
+    return openTarget(openMode, target, ddName, false);
+  }
+
+  /**
+   * Opens a file using a COBOL literal {@code ASSIGN TO} path, preserving surrounding spaces on
+   * nonblank paths while rejecting blank targets and bypassing DD-name resolution.
+   */
+  public String openLiteral(CblOpenMode openMode, String target) {
+    return openTarget(openMode, target, false, true);
+  }
+
+  private String openTarget(
+      CblOpenMode openMode, String target, boolean ddName, boolean preserveLiteralSpaces) {
     if (handle != null) {
       sequentialReadAuthorized = false;
       return "41";
@@ -160,7 +173,8 @@ public final class CblFile {
     if (openMode == null || target == null || target.trim().isEmpty()) {
       return "30";
     }
-    String resolvedTarget = context.resolveFileTarget(target, ddName);
+    String resolvedTarget =
+        preserveLiteralSpaces ? target : context.resolveFileTarget(target, ddName);
     if (resolvedTarget == null || resolvedTarget.trim().isEmpty()) {
       return "30";
     }

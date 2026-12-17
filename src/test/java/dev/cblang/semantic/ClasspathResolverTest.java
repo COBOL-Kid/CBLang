@@ -2229,6 +2229,236 @@ class ClasspathResolverTest {
     }
   }
 
+  @Test
+  void reconcilesDependentUpperChainsCommonSupertypesArraysAndUpperOnlySelfBounds(
+      @TempDir Path tempDir) throws Exception {
+    String source =
+        """
+        package com.acme.bounds;
+        import java.util.ArrayList;
+        import java.util.Collection;
+        import java.util.List;
+        import java.util.Set;
+        public class UpperReconcile {
+          public static class Base<T> implements Comparable<Base<T>> {
+            public int compareTo(Base<T> o) { return 0; }
+          }
+          public static class SubInt extends Base<Integer> {}
+          @SuppressWarnings("rawtypes")
+          public static class RawComp implements Comparable {
+            public int compareTo(Object o) { return 0; }
+          }
+          public static class Ints extends ArrayList<Integer> {}
+          public static class Strs extends ArrayList<String> {}
+          public static class Nums extends ArrayList<Number> {}
+          public static class Objs extends ArrayList<Object> {}
+          public static class ArrInts extends ArrayList<ArrayList<Integer>> {}
+          public static class ListInts extends ArrayList<List<Integer>> {}
+          public static class ListStrs extends ArrayList<List<String>> {}
+          public static class CollStrs extends ArrayList<Collection<String>> {}
+          public static class SetInts extends ArrayList<Set<Integer>> {}
+          public static class ListExtStrs extends ArrayList<List<? extends String>> {}
+          public static class ArrExtInts extends ArrayList<ArrayList<? extends Integer>> {}
+          public static class CompStrs extends ArrayList<Comparable<String>> {}
+          public static class CompObjs extends ArrayList<Comparable<Object>> {}
+          public static class CompWild extends ArrayList<Comparable<?>> {}
+          public static class SubInts extends ArrayList<SubInt> {}
+          public static class RawComps extends ArrayList<RawComp> {}
+          public static class IntArrs extends ArrayList<Integer[]> {}
+          public static class NumArrs extends ArrayList<Number[]> {}
+          public static class ListIntArrs extends ArrayList<List<Integer>[]> {}
+          public static class ListStrArrs extends ArrayList<List<String>[]> {}
+          @SuppressWarnings("rawtypes")
+          public static class RawLists extends ArrayList<List> {}
+          @SuppressWarnings("rawtypes")
+          public static class RawArrLists extends ArrayList<ArrayList> {}
+
+          public static <E extends Number, F extends E> int depUpper(List<? super F> a) {
+            return 7;
+          }
+          public static String depUpper(Object a) { return "abc"; }
+          public static <D extends Number, E extends D, F extends E> int depChain(
+              List<? super F> a) {
+            return 7;
+          }
+          public static String depChain(Object a) { return "abc"; }
+          public static <E> int twoSupers(List<? super E> a, List<? super E> b) { return 7; }
+          public static String twoSupers(Object a, Object b) { return "abc"; }
+          public static <E, F extends List<E>> int depListUpper(List<E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String depListUpper(Object a, Object b) { return "abc"; }
+          public static <E extends Comparable<E>> int selfUpperOnly(List<? super E> a) {
+            return 7;
+          }
+          public static String selfUpperOnly(Object a) { return "abc"; }
+          public static <E extends Comparable<? super E>> int selfSuperUpperOnly(
+              List<? super E> a) {
+            return 7;
+          }
+          public static String selfSuperUpperOnly(Object a) { return "abc"; }
+
+          public static int[] javacPicksTyped(
+              Ints ints,
+              Nums nums,
+              Objs objs,
+              ArrInts arrInts,
+              ListInts listInts,
+              SetInts setInts,
+              ListExtStrs listExtStrs,
+              CompStrs compStrs,
+              CompObjs compObjs,
+              CompWild compWild,
+              SubInts subInts,
+              IntArrs intArrs,
+              NumArrs numArrs,
+              RawLists rawLists) {
+            return new int[] {
+              depUpper(nums),
+              depUpper(objs),
+              depChain(ints),
+              twoSupers(arrInts, listInts),
+              twoSupers(nums, compStrs),
+              twoSupers(setInts, listExtStrs),
+              twoSupers(numArrs, intArrs),
+              twoSupers(arrInts, rawLists),
+              depListUpper(ints, arrInts),
+              selfUpperOnly(ints),
+              selfUpperOnly(compStrs),
+              selfUpperOnly(nums),
+              selfUpperOnly(objs),
+              selfUpperOnly(compWild),
+              selfSuperUpperOnly(subInts),
+              selfSuperUpperOnly(compObjs),
+              selfSuperUpperOnly(nums)
+            };
+          }
+
+          public static String[] javacPicksFallback(
+              Ints ints,
+              Strs strs,
+              ArrInts arrInts,
+              ListInts listInts,
+              ListStrs listStrs,
+              CollStrs collStrs,
+              SetInts setInts,
+              ArrExtInts arrExtInts,
+              CompStrs compStrs,
+              SubInts subInts,
+              ListIntArrs listIntArrs,
+              ListStrArrs listStrArrs,
+              RawArrLists rawArrLists) {
+            return new String[] {
+              depUpper(strs),
+              depChain(strs),
+              twoSupers(arrInts, listStrs),
+              twoSupers(setInts, listStrs),
+              twoSupers(ints, compStrs),
+              twoSupers(listInts, arrExtInts),
+              twoSupers(listIntArrs, listStrArrs),
+              twoSupers(rawArrLists, listStrs),
+              depListUpper(ints, collStrs),
+              selfUpperOnly(subInts),
+              selfSuperUpperOnly(compStrs)
+            };
+          }
+
+          @SuppressWarnings("unchecked")
+          public static int[] javacPicksUnchecked(RawComps rawComps) {
+            return new int[] {selfUpperOnly(rawComps), selfSuperUpperOnly(rawComps)};
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.bounds", "UpperReconcile", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.bounds.UpperReconcile").orElseThrow();
+      var ints = nestedArg(resolver, "UpperReconcile.Ints");
+      var strs = nestedArg(resolver, "UpperReconcile.Strs");
+      var nums = nestedArg(resolver, "UpperReconcile.Nums");
+      var objs = nestedArg(resolver, "UpperReconcile.Objs");
+      var arrInts = nestedArg(resolver, "UpperReconcile.ArrInts");
+      var listInts = nestedArg(resolver, "UpperReconcile.ListInts");
+      var listStrs = nestedArg(resolver, "UpperReconcile.ListStrs");
+      var collStrs = nestedArg(resolver, "UpperReconcile.CollStrs");
+      var setInts = nestedArg(resolver, "UpperReconcile.SetInts");
+      var listExtStrs = nestedArg(resolver, "UpperReconcile.ListExtStrs");
+      var arrExtInts = nestedArg(resolver, "UpperReconcile.ArrExtInts");
+      var compStrs = nestedArg(resolver, "UpperReconcile.CompStrs");
+      var compObjs = nestedArg(resolver, "UpperReconcile.CompObjs");
+      var compWild = nestedArg(resolver, "UpperReconcile.CompWild");
+      var subInts = nestedArg(resolver, "UpperReconcile.SubInts");
+      var rawComps = nestedArg(resolver, "UpperReconcile.RawComps");
+      var intArrs = nestedArg(resolver, "UpperReconcile.IntArrs");
+      var numArrs = nestedArg(resolver, "UpperReconcile.NumArrs");
+      var listIntArrs = nestedArg(resolver, "UpperReconcile.ListIntArrs");
+      var listStrArrs = nestedArg(resolver, "UpperReconcile.ListStrArrs");
+      var rawLists = nestedArg(resolver, "UpperReconcile.RawLists");
+      var rawArrLists = nestedArg(resolver, "UpperReconcile.RawArrLists");
+
+      assertAll(
+          () -> {
+            assertStaticMethod(resolver, api, "depUpper", List.of(strs), Object.class);
+            assertStaticMethod(resolver, api, "depUpper", List.of(nums), List.class);
+            assertStaticMethod(resolver, api, "depUpper", List.of(objs), List.class);
+            assertStaticMethod(resolver, api, "depChain", List.of(strs), Object.class);
+            assertStaticMethod(resolver, api, "depChain", List.of(ints), List.class);
+          },
+          () -> {
+            for (var bad :
+                List.of(
+                    List.of(arrInts, listStrs),
+                    List.of(setInts, listStrs),
+                    List.of(ints, compStrs),
+                    List.of(listInts, arrExtInts),
+                    List.of(listIntArrs, listStrArrs),
+                    List.of(rawArrLists, listStrs))) {
+              assertStaticMethod(resolver, api, "twoSupers", bad, Object.class, Object.class);
+            }
+            for (var ok :
+                List.of(
+                    List.of(arrInts, listInts),
+                    List.of(nums, compStrs),
+                    List.of(setInts, listExtStrs),
+                    List.of(numArrs, intArrs),
+                    List.of(arrInts, rawLists))) {
+              assertStaticMethod(resolver, api, "twoSupers", ok, List.class, List.class);
+            }
+            assertStaticMethod(
+                resolver, api, "depListUpper", List.of(ints, collStrs), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "depListUpper", List.of(ints, arrInts), List.class, List.class);
+          },
+          () -> {
+            assertStaticMethod(resolver, api, "selfUpperOnly", List.of(subInts), Object.class);
+            for (var ok : List.of(ints, compStrs, nums, objs, compWild)) {
+              assertStaticMethod(resolver, api, "selfUpperOnly", List.of(ok), List.class);
+            }
+            assertStaticMethod(
+                resolver, api, "selfSuperUpperOnly", List.of(compStrs), Object.class);
+            for (var ok : List.of(subInts, compObjs, nums)) {
+              assertStaticMethod(resolver, api, "selfSuperUpperOnly", List.of(ok), List.class);
+            }
+            for (String name : List.of("selfUpperOnly", "selfSuperUpperOnly")) {
+              var shadow =
+                  assertInstanceOf(
+                      ClasspathResolver.ResolveResult.NotFound.class,
+                      resolver.resolveMethod(api, name, true, List.of(rawComps)));
+              assertTrue(shadow.reason().contains("shadowed in Java"), shadow.reason());
+            }
+          });
+    }
+  }
+
+  private static ClasspathResolver.CobolArg nestedArg(
+      ClasspathResolver resolver, String nestedName) {
+    return ClasspathResolver.CobolArg.objectRef(
+        resolver.resolveClass("com.acme.bounds." + nestedName).orElseThrow());
+  }
+
   private static void assertStaticMethod(
       ClasspathResolver resolver,
       Class<?> api,

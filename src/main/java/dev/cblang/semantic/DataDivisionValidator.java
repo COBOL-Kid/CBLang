@@ -12,16 +12,19 @@ import dev.cblang.ast.FileDescription;
 import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.Literal;
+import dev.cblang.ast.MoveStmt;
 import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.OccursKey;
 import dev.cblang.ast.PicClause;
 import dev.cblang.ast.Program;
+import dev.cblang.ast.ReadStmt;
 import dev.cblang.ast.RecordVaryingClause;
 import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.Usage;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.semantic.DataLayoutCalculator.BuildNode;
+import dev.cblang.semantic.DataLayoutCalculator.FdBuildGroup;
 import dev.cblang.semantic.DataLayoutCalculator.FdLayoutResult;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
@@ -111,31 +114,111 @@ final class DataDivisionValidator {
     roots.add(dot >= 0 ? pkg.substring(0, dot) : pkg);
   }
 
-  static Set<String> collectRefModTargetKeys(Program program) {
-    Set<String> keys = new HashSet<>();
-    collectRefModTargets(program.statements(), keys);
-    collectRefModTargets(program.paragraphs(), keys);
-    collectRefModTargets(program.sections(), keys);
-    return keys;
+  record BufferPromotionKeys(Set<String> refModTargetKeys, Set<String> rawTransferTargetKeys) {}
+
+  static BufferPromotionKeys collectBufferPromotionKeys(
+      Program program,
+      List<BuildNode> roots,
+      List<FdBuildGroup> fdGroups,
+      Map<String, FileDescription> fdsByKey) {
+    Set<String> groupKeys = new HashSet<>();
+    collectGroupKeys(roots, groupKeys);
+    Set<String> rawSendFileKeys = new HashSet<>();
+    for (FdBuildGroup fdGroup : fdGroups) {
+      collectGroupKeys(fdGroup.roots(), groupKeys);
+      String fileKey = NamingUtil.canonicalCobolKey(fdGroup.fileName());
+      FileDescription fd = fdsByKey.get(fileKey);
+      boolean isVariableLength = fd != null && fd.recordVarying() != null;
+      boolean multiOrGroupRecord =
+          fdGroup.roots().size() != 1
+              || (!fdGroup.roots().isEmpty() && fdGroup.roots().getFirst().isGroup());
+      if (isVariableLength || multiOrGroupRecord) {
+        rawSendFileKeys.add(fileKey);
+      }
+    }
+    Set<String> refModKeys = new HashSet<>();
+    Set<String> rawTransferKeys = new HashSet<>();
+    collectBufferPromotionTargets(
+        program.statements(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+    collectBufferPromotionTargets(
+        program.paragraphs(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+    collectBufferPromotionTargets(
+        program.sections(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+    return new BufferPromotionKeys(refModKeys, rawTransferKeys);
   }
 
-  private static void collectRefModTargets(Object node, Set<String> keys) {
+  private static void collectGroupKeys(List<BuildNode> nodes, Set<String> groupKeys) {
+    for (BuildNode node : nodes) {
+      if (node.isGroup()) {
+        if (!node.ast.filler() && node.ast.name() != null) {
+          groupKeys.add(NamingUtil.canonicalCobolKey(node.ast.name()));
+        }
+        collectGroupKeys(node.children, groupKeys);
+      }
+    }
+  }
+
+  private static void collectBufferPromotionTargets(
+      Object node,
+      Set<String> groupKeys,
+      Set<String> rawSendFileKeys,
+      Set<String> refModKeys,
+      Set<String> rawTransferKeys) {
     switch (node) {
       case null -> {}
       case SourceSpan ignored -> {}
+      case MoveStmt move -> {
+        if (!move.corresponding()
+            && move.source() instanceof IdentifierRef srcRef
+            && !srcRef.hasRefMod()
+            && groupKeys.contains(NamingUtil.canonicalCobolKey(srcRef.name()))) {
+          for (IdentifierRef target : move.targets()) {
+            if (!target.hasRefMod()) {
+              rawTransferKeys.add(NamingUtil.canonicalCobolKey(target.name()));
+            }
+          }
+        }
+        collectBufferPromotionTargets(
+            move.source(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+        collectBufferPromotionTargets(
+            move.targets(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+      }
+      case ReadStmt read -> {
+        if (read.intoTarget() != null
+            && !read.intoTarget().hasRefMod()
+            && rawSendFileKeys.contains(NamingUtil.canonicalCobolKey(read.fileName()))) {
+          rawTransferKeys.add(NamingUtil.canonicalCobolKey(read.intoTarget().name()));
+        }
+        collectBufferPromotionTargets(
+            read.intoTarget(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+        collectBufferPromotionTargets(
+            read.keyRef(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+        collectBufferPromotionTargets(
+            read.atEnd(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+        collectBufferPromotionTargets(
+            read.notAtEnd(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+        collectBufferPromotionTargets(
+            read.invalidKey(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+        collectBufferPromotionTargets(
+            read.notInvalidKey(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+      }
       case IdentifierRef ref -> {
         if (ref.hasRefMod()) {
-          keys.add(NamingUtil.canonicalCobolKey(ref.name()));
+          refModKeys.add(NamingUtil.canonicalCobolKey(ref.name()));
         }
-        collectRefModTargets(ref.subscripts(), keys);
+        collectBufferPromotionTargets(
+            ref.subscripts(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
         if (ref.refMod() != null) {
-          collectRefModTargets(ref.refMod().start(), keys);
-          collectRefModTargets(ref.refMod().length(), keys);
+          collectBufferPromotionTargets(
+              ref.refMod().start(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+          collectBufferPromotionTargets(
+              ref.refMod().length(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
         }
       }
       case Iterable<?> list -> {
         for (Object elem : list) {
-          collectRefModTargets(elem, keys);
+          collectBufferPromotionTargets(
+              elem, groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
         }
       }
       default -> {
@@ -143,7 +226,12 @@ final class DataDivisionValidator {
         if (cls.isRecord() && "dev.cblang.ast".equals(cls.getPackageName())) {
           for (RecordComponent comp : cls.getRecordComponents()) {
             try {
-              collectRefModTargets(comp.getAccessor().invoke(node), keys);
+              collectBufferPromotionTargets(
+                  comp.getAccessor().invoke(node),
+                  groupKeys,
+                  rawSendFileKeys,
+                  refModKeys,
+                  rawTransferKeys);
             } catch (ReflectiveOperationException e) {
               throw new IllegalStateException("Failed to traverse AST node " + cls.getName(), e);
             }
@@ -1296,12 +1384,12 @@ final class DataDivisionValidator {
     return 0;
   }
 
-  private static boolean canHoldRecordLength(ResolvedDataItem item, int maxLength) {
+  static boolean canHoldRecordLength(ResolvedDataItem item, long maxLength) {
     if (item.isComp5()) {
       int valueBits = Byte.SIZE * item.comp5ByteWidth() - (item.signed() ? 1 : 0);
-      return Integer.SIZE - Integer.numberOfLeadingZeros(maxLength) <= valueBits;
+      return Long.SIZE - Long.numberOfLeadingZeros(maxLength) <= valueBits;
     }
-    return Integer.toString(maxLength).length() <= item.integerDigits();
+    return Long.toString(maxLength).length() <= item.integerDigits();
   }
 
   private ResolvedFile.ResolvedFileKey validateIndexedKey(
