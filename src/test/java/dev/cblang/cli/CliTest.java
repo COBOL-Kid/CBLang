@@ -1027,6 +1027,37 @@ class CliTest {
         errBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
   }
 
+  private static CliResult spawnJavaJar(Path workingDir, Path jarFile, String... jvmArgs)
+      throws IOException, InterruptedException {
+    boolean isWindows =
+        System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("win");
+    Path javaBin = Path.of(System.getProperty("java.home"), "bin", isWindows ? "java.exe" : "java");
+    List<String> cmd = new ArrayList<>();
+    cmd.add(javaBin.toString());
+    cmd.add("-Dstdout.encoding=UTF-8");
+    cmd.add("-Dstderr.encoding=UTF-8");
+    cmd.addAll(List.of(jvmArgs));
+    cmd.add("-jar");
+    cmd.add(jarFile.toString());
+    ProcessBuilder pb = new ProcessBuilder(cmd);
+    pb.directory(workingDir.toFile());
+    Process process = pb.start();
+    process.getOutputStream().close();
+
+    ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+    Thread tOut = drainAsync(process.getInputStream(), outBuf);
+    Thread tErr = drainAsync(process.getErrorStream(), errBuf);
+
+    assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Packaged JAR JVM timed out");
+    tOut.join(5_000L);
+    tErr.join(5_000L);
+    return new CliResult(
+        process.exitValue(),
+        outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+        errBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
+  }
+
   private static Thread drainAsync(InputStream in, ByteArrayOutputStream out) {
     return Thread.ofPlatform()
         .daemon(true)
@@ -1762,5 +1793,549 @@ class CliTest {
     assertTrue(
         buildRes.stderr().contains("collides with generated program class"),
         () -> "Unexpected stderr: " + buildRes.stderr());
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void usesFilesystemIdentityForSourceSelectionEntrypointDeduplicationAndJarInputProtection(
+      @TempDir Path workDir) throws Exception {
+    Path projDir = Files.createDirectories(workDir.resolve("proj"));
+    Files.createDirectories(projDir.resolve("inc"));
+    Files.createSymbolicLink(workDir.resolve("link"), Path.of("proj/inc"));
+
+    Path unwantedSrc =
+        Files.writeString(
+            workDir.resolve("prog.cbl"),
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. UNWANTED.
+            PROCEDURE DIVISION.
+                DISPLAY "unwanted".
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+    Path wantedSrc =
+        Files.writeString(
+            projDir.resolve("prog.cbl"),
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. WANTED.
+            PROCEDURE DIVISION.
+                DISPLAY "wanted".
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+    byte[] wantedOriginalBytes = Files.readAllBytes(wantedSrc);
+
+    Files.writeString(
+        workDir.resolve("cblang.toml"),
+        """
+        [project]
+        sources = ["prog.cbl", "link/../prog.cbl"]
+        entrypoint = "link/../prog.cbl"
+
+        [compiler]
+        format = "free"
+        """,
+        StandardCharsets.UTF_8);
+
+    // 1. Project build --jar keeps both distinct files and selects Wanted as Main-Class.
+    CliResult goodJarRes = spawnMainJvm(workDir, null, "build", "--jar", "good.jar");
+    assertEquals(0, goodJarRes.exitCode(), () -> "stderr:\n" + goodJarRes.stderr());
+    try (JarFile jf = new JarFile(workDir.resolve("good.jar").toFile())) {
+      assertNotNull(jf.getJarEntry("Unwanted.class"));
+      assertNotNull(jf.getJarEntry("Wanted.class"));
+      assertEquals(
+          "Wanted", jf.getManifest().getMainAttributes().getValue(Attributes.Name.MAIN_CLASS));
+    }
+
+    // 2. Zero-arg run selects Wanted (not Unwanted).
+    CliResult runRes = spawnMainJvm(workDir, null, "run");
+    assertEquals(0, runRes.exitCode(), () -> "stderr:\n" + runRes.stderr());
+    assertEquals("wanted", runRes.stdout().trim());
+
+    // 3. Hard-linking app.jar to proj/prog.cbl is rejected and leaves the source untouched.
+    Files.createLink(workDir.resolve("app.jar"), wantedSrc);
+    CliResult protectedJarRes = spawnMainJvm(workDir, null, "build", "--jar", "app.jar");
+    assertCleanCliError(protectedJarRes, "source file");
+    assertTrue(protectedJarRes.stderr().contains("--jar output"), protectedJarRes.stderr());
+    assertArrayEquals(wantedOriginalBytes, Files.readAllBytes(wantedSrc));
+
+    // 3b. --jar link/../app.jar writes proj/app.jar (not lexically normalized ./app.jar) and
+    // protects proj/app.jar when aliased; unresolvable symlink loops fail without redirecting.
+    byte[] unwantedOriginalBytes = Files.readAllBytes(unwantedSrc);
+    Files.delete(workDir.resolve("app.jar"));
+    Files.createLink(workDir.resolve("app.jar"), unwantedSrc);
+    CliResult linkJarOk = spawnMainJvm(workDir, null, "build", "--jar", "link/../app.jar");
+    assertEquals(0, linkJarOk.exitCode(), () -> "stderr:\n" + linkJarOk.stderr());
+    assertTrue(Files.isRegularFile(projDir.resolve("app.jar")));
+    assertArrayEquals(unwantedOriginalBytes, Files.readAllBytes(unwantedSrc));
+    Files.delete(projDir.resolve("app.jar"));
+    Files.createLink(projDir.resolve("app.jar"), wantedSrc);
+    CliResult linkJarProtected = spawnMainJvm(workDir, null, "build", "--jar", "link/../app.jar");
+    assertCleanCliError(linkJarProtected, "source file");
+    assertTrue(linkJarProtected.stderr().contains("--jar output"), linkJarProtected.stderr());
+    assertArrayEquals(wantedOriginalBytes, Files.readAllBytes(wantedSrc));
+    Files.createSymbolicLink(workDir.resolve("loop"), Path.of("loop"));
+    CliResult loopJarRes = spawnMainJvm(workDir, null, "build", "--jar", "loop/../app.jar");
+    assertCleanCliError(loopJarRes, "invalid --jar output");
+    assertArrayEquals(unwantedOriginalBytes, Files.readAllBytes(unwantedSrc));
+
+    // 4. Explicit CLI build preserves both prog.cbl and link/../prog.cbl.
+    CliResult explicitRes =
+        spawnMainJvm(
+            workDir, null, "build", "--free", "-o", "explicit-out", "prog.cbl", "link/../prog.cbl");
+    assertEquals(0, explicitRes.exitCode(), () -> "stderr:\n" + explicitRes.stderr());
+    assertTrue(Files.isRegularFile(workDir.resolve("explicit-out/Unwanted.java")));
+    assertTrue(Files.isRegularFile(workDir.resolve("explicit-out/Wanted.java")));
+
+    // 5. Genuine aliases (symlink, hard link, link/../prog.cbl) still deduplicate cleanly.
+    Path symWanted = Files.createSymbolicLink(workDir.resolve("wanted-sym.cbl"), wantedSrc);
+    Path hardWanted = Files.createLink(workDir.resolve("wanted-hard.cbl"), wantedSrc);
+    CliResult aliasDedupRes =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--free",
+            "-o",
+            "alias-out",
+            "proj/prog.cbl",
+            "link/../prog.cbl",
+            symWanted.getFileName().toString(),
+            hardWanted.getFileName().toString());
+    assertEquals(0, aliasDedupRes.exitCode(), () -> "stderr:\n" + aliasDedupRes.stderr());
+    assertTrue(Files.isRegularFile(workDir.resolve("alias-out/Wanted.java")));
+
+    // 6. Missing path with '..' is never collapsed onto an existing file.
+    CliResult missingRes =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--free",
+            "-o",
+            "missing-out",
+            unwantedSrc.getFileName().toString(),
+            "nonexistent/../prog.cbl");
+    assertCleanCliError(missingRes, "source file not found");
+    assertTrue(missingRes.stderr().contains("nonexistent/../prog.cbl"), missingRes.stderr());
+    assertFalse(Files.exists(workDir.resolve("missing-out")));
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void protectsBuildInputsAndDependenciesFromGeneratedJavaAndClassWrites(@TempDir Path workDir)
+      throws Exception {
+    Path projectDir = Files.createDirectories(workDir.resolve("project"));
+    InputGuardProject proj = createInputGuardProject(projectDir);
+    Path secondSrc =
+        Files.writeString(
+            projectDir.resolve("second.cbl"),
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. SECOND-PROG.
+            PROCEDURE DIVISION.
+                DISPLAY "SECOND".
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+    byte[] secondOriginal = Files.readAllBytes(secondSrc);
+    Path depJar = writeJarDependency(projectDir.resolve("libs"));
+    byte[] depOriginal = Files.readAllBytes(depJar);
+
+    List<Map.Entry<Path, String>> protectedTargets =
+        List.of(
+            Map.entry(proj.source(), "source file"),
+            Map.entry(proj.innerCopy(), "copybook"),
+            Map.entry(proj.config(), "config file"),
+            Map.entry(depJar, "classpath entry"));
+
+    for (boolean compile : List.of(false, true)) {
+      String ext = compile ? ".class" : ".java";
+      String firstOutputName = "InputGuard" + ext;
+      String secondOutputName = "SecondProg" + ext;
+      for (boolean symlink : List.of(false, true)) {
+        for (int i = 0; i < protectedTargets.size(); i++) {
+          Map.Entry<Path, String> target = protectedTargets.get(i);
+          Path outDir =
+              Files.createDirectories(
+                  workDir.resolve(
+                      "out-" + (compile ? "cls" : "java") + "-" + (symlink ? "sym" : "hard") + i));
+          Path pkgDir = Files.createDirectories(outDir.resolve("com/guard"));
+          Path collidingOutput = pkgDir.resolve(secondOutputName);
+          if (symlink) {
+            Files.createSymbolicLink(collidingOutput, target.getKey());
+          } else {
+            Files.createLink(collidingOutput, target.getKey());
+          }
+
+          List<String> args = new ArrayList<>();
+          args.add("build");
+          args.add("--config");
+          args.add(proj.config().toString());
+          args.add("--package");
+          args.add("com.guard");
+          args.add("-cp");
+          args.add(depJar.toString());
+          args.add("-o");
+          args.add(outDir.toString());
+          if (compile) {
+            args.add("--compile");
+          }
+          args.add(proj.source().toString());
+          args.add(secondSrc.toString());
+
+          CliResult res = runCli(args.toArray(String[]::new));
+          assertCleanCliError(res, target.getValue());
+          assertTrue(res.stderr().contains("generated output"), res.stderr());
+          assertFalse(
+              Files.exists(pkgDir.resolve(firstOutputName)),
+              "Must check all units before writing first unit");
+          proj.assertBytesIntact();
+          assertArrayEquals(secondOriginal, Files.readAllBytes(secondSrc));
+          assertArrayEquals(depOriginal, Files.readAllBytes(depJar));
+        }
+      }
+    }
+
+    // Symlinked package directory pointing to a folder with a hard-linked class output.
+    Path aliasDir = Files.createDirectories(workDir.resolve("pkg-alias-target"));
+    Files.createLink(aliasDir.resolve("SecondProg.class"), proj.source());
+    Path symPkgOut = Files.createDirectories(workDir.resolve("sym-pkg-out"));
+    Files.createDirectories(symPkgOut.resolve("com"));
+    Files.createSymbolicLink(symPkgOut.resolve("com/guard"), aliasDir);
+    CliResult symPkgRes =
+        runCli(
+            "build",
+            "--config",
+            proj.config().toString(),
+            "--package",
+            "com.guard",
+            "--compile",
+            "-o",
+            symPkgOut.toString(),
+            proj.source().toString(),
+            secondSrc.toString());
+    assertCleanCliError(symPkgRes, "source file");
+    assertTrue(symPkgRes.stderr().contains("generated output"), symPkgRes.stderr());
+    assertFalse(Files.exists(aliasDir.resolve("InputGuard.class")));
+    proj.assertBytesIntact();
+
+    // Generated outputs aliasing each other (symlink or hard link) are rejected before first write.
+    for (boolean compile : List.of(false, true)) {
+      String ext = compile ? ".class" : ".java";
+      Path selfAliasOut =
+          Files.createDirectories(workDir.resolve("self-alias-" + (compile ? "cls" : "java")));
+      Path selfPkg = Files.createDirectories(selfAliasOut.resolve("com/guard"));
+      Files.createSymbolicLink(selfPkg.resolve("SecondProg" + ext), Path.of("InputGuard" + ext));
+      List<String> args = new ArrayList<>();
+      args.add("build");
+      args.add("--config");
+      args.add(proj.config().toString());
+      args.add("--package");
+      args.add("com.guard");
+      args.add("-o");
+      args.add(selfAliasOut.toString());
+      if (compile) {
+        args.add("--compile");
+      }
+      args.add(proj.source().toString());
+      args.add(secondSrc.toString());
+      CliResult selfRes = runCli(args.toArray(String[]::new));
+      assertCleanCliError(selfRes, "conflicts with generated output");
+      assertFalse(Files.exists(selfPkg.resolve("InputGuard" + ext)));
+    }
+
+    // Normal rebuild (including overwriting prior generated .java and .class) still succeeds.
+    Path cleanOut = workDir.resolve("clean-out");
+    for (int build = 1; build <= 2; build++) {
+      CliResult javaOk =
+          runCli(
+              "build",
+              "--config",
+              proj.config().toString(),
+              "--package",
+              "com.guard",
+              "-cp",
+              depJar.toString(),
+              "-o",
+              cleanOut.toString(),
+              proj.source().toString(),
+              secondSrc.toString());
+      assertEquals(0, javaOk.exitCode(), () -> "Java build failed: " + javaOk.stderr());
+      CliResult classOk =
+          runCli(
+              "build",
+              "--config",
+              proj.config().toString(),
+              "--package",
+              "com.guard",
+              "--compile",
+              "-cp",
+              depJar.toString(),
+              "-o",
+              cleanOut.toString(),
+              proj.source().toString(),
+              secondSrc.toString());
+      assertEquals(0, classOk.exitCode(), () -> "Class build failed: " + classOk.stderr());
+    }
+    assertTrue(Files.isRegularFile(cleanOut.resolve("com/guard/InputGuard.java")));
+    assertTrue(Files.isRegularFile(cleanOut.resolve("com/guard/SecondProg.class")));
+    proj.assertBytesIntact();
+    assertArrayEquals(secondOriginal, Files.readAllBytes(secondSrc));
+    assertArrayEquals(depOriginal, Files.readAllBytes(depJar));
+  }
+
+  @Test
+  void preservesSymlinkParentTraversalAcrossConfigRunPackagedJarAndCopybooks() throws Exception {
+    Path workDir = Files.createDirectory(tempDir.resolve("symlink-traversal"));
+    Path cfgDir = Files.createDirectory(workDir.resolve("cfg"));
+    Path projInc = Files.createDirectories(workDir.resolve("proj/inc"));
+    Path projDir = projInc.getParent();
+    try {
+      Files.createSymbolicLink(workDir.resolve("link"), Path.of("proj/inc"));
+      Files.createSymbolicLink(cfgDir.resolve("link"), Path.of("../proj/inc"));
+    } catch (UnsupportedOperationException | IOException | SecurityException e) {
+      org.junit.jupiter.api.Assumptions.assumeTrue(
+          false, "Symlinks unavailable: " + e.getMessage());
+    }
+
+    String reportProgram =
+        """
+        identification division.
+        program-id. report-demo.
+        environment division.
+        input-output section.
+        file-control.
+         select ff assign to RESULTFILE organization is line sequential file status is fs.
+        data division.
+        file section.
+        fd ff.
+        01 rr pic x(8).
+        working-storage section.
+        01 fs pic xx.
+        procedure division.
+         open output ff display fs write rr from "new" close ff.
+        """;
+    Files.writeString(workDir.resolve("prog.cbl"), reportProgram, StandardCharsets.UTF_8);
+
+    // 1. Subdirectory config with symlink/.. in base & profile [runtime.files] OUTPUT (run + JAR).
+    Files.writeString(
+        cfgDir.resolve("cfg.toml"),
+        """
+        [compiler]
+        format = "free"
+
+        [runtime.files]
+        RESULTFILE = "link/../report.txt"
+
+        [profile.qa.runtime.files]
+        RESULTFILE = "link/../qa-report.txt"
+        """,
+        StandardCharsets.UTF_8);
+    for (Path dir : List.of(projDir, cfgDir, workDir)) {
+      Files.writeString(dir.resolve("report.txt"), "KEEP", StandardCharsets.UTF_8);
+      Files.writeString(dir.resolve("qa-report.txt"), "KEEP", StandardCharsets.UTF_8);
+    }
+
+    CliResult subRun = spawnMainJvm(workDir, null, "run", "--config", "cfg/cfg.toml", "prog.cbl");
+    assertEquals(0, subRun.exitCode(), subRun.stderr());
+    assertEquals("00", subRun.stdout().trim());
+    assertEquals("new", Files.readString(projDir.resolve("report.txt")).trim());
+    assertEquals("KEEP", Files.readString(cfgDir.resolve("report.txt")));
+    assertEquals("KEEP", Files.readString(workDir.resolve("report.txt")));
+
+    Files.writeString(projDir.resolve("report.txt"), "KEEP", StandardCharsets.UTF_8);
+    CliResult jarBuild =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--config",
+            "cfg/cfg.toml",
+            "--profile",
+            "qa",
+            "--jar",
+            "report.jar",
+            "--copy-runtime",
+            "prog.cbl");
+    assertEquals(0, jarBuild.exitCode(), jarBuild.stderr());
+    try (JarFile jf = new JarFile(workDir.resolve("report.jar").toFile())) {
+      String embedded =
+          new String(
+              jf.getInputStream(jf.getEntry("META-INF/cblang/cblang.toml")).readAllBytes(),
+              StandardCharsets.UTF_8);
+      assertFalse(embedded.contains(workDir.toAbsolutePath().normalize().toString()), embedded);
+      assertTrue(embedded.contains("cfg/link/../report.txt"), embedded);
+      assertTrue(embedded.contains("cfg/link/../qa-report.txt"), embedded);
+    }
+    CliResult jarRun = spawnJavaJar(workDir, workDir.resolve("report.jar"));
+    assertEquals(0, jarRun.exitCode(), jarRun.stderr());
+    assertEquals("00", jarRun.stdout().trim());
+    assertEquals("new", Files.readString(projDir.resolve("qa-report.txt")).trim());
+    assertEquals("KEEP", Files.readString(cfgDir.resolve("qa-report.txt")));
+    assertEquals("KEEP", Files.readString(workDir.resolve("qa-report.txt")));
+
+    // 2. --config traversed through symlink/.. stays consistent across compiler, child JVM, and
+    // JAR.
+    Files.writeString(
+        projDir.resolve("cfg.toml"),
+        """
+        [compiler]
+        format = "free"
+
+        [runtime.files]
+        RESULTFILE = "ok.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        workDir.resolve("cfg.toml"),
+        """
+        [compiler]
+        format = "free"
+
+        [runtime.files]
+        RESULTFILE = "wrong.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(projDir.resolve("ok.txt"), "KEEP", StandardCharsets.UTF_8);
+    Files.writeString(workDir.resolve("ok.txt"), "root", StandardCharsets.UTF_8);
+    Files.writeString(workDir.resolve("wrong.txt"), "KEEP", StandardCharsets.UTF_8);
+
+    CliResult linkCfgRun =
+        spawnMainJvm(workDir, null, "run", "--config", "link/../cfg.toml", "prog.cbl");
+    assertEquals(0, linkCfgRun.exitCode(), linkCfgRun.stderr());
+    assertEquals("00", linkCfgRun.stdout().trim());
+    assertEquals("new", Files.readString(projDir.resolve("ok.txt")).trim());
+    assertEquals("root", Files.readString(workDir.resolve("ok.txt")));
+    assertEquals("KEEP", Files.readString(workDir.resolve("wrong.txt")));
+
+    Files.writeString(projDir.resolve("ok.txt"), "KEEP", StandardCharsets.UTF_8);
+    CliResult linkCfgJar =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--config",
+            "link/../cfg.toml",
+            "--jar",
+            "conf.jar",
+            "--copy-runtime",
+            "prog.cbl");
+    assertEquals(0, linkCfgJar.exitCode(), linkCfgJar.stderr());
+    CliResult linkCfgJarRun = spawnJavaJar(workDir, workDir.resolve("conf.jar"));
+    assertEquals(0, linkCfgJarRun.exitCode(), linkCfgJarRun.stderr());
+    assertEquals("00", linkCfgJarRun.stdout().trim());
+    assertEquals("new", Files.readString(projDir.resolve("ok.txt")).trim());
+    assertEquals("root", Files.readString(workDir.resolve("ok.txt")));
+    assertEquals("KEEP", Files.readString(workDir.resolve("wrong.txt")));
+
+    // 3. Single explicit source via symlink/.. resolves sibling and nested COPY from actual dir.
+    String copyProg =
+        """
+        identification division.
+        program-id. %s.
+        data division.
+        working-storage section.
+        copy fields.
+        procedure division.
+         display "%s:" result-txt ":" nested-txt.
+        """;
+    Files.writeString(
+        projDir.resolve("copy-prog.cbl"),
+        copyProg.formatted("wanted", "wanted"),
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        workDir.resolve("copy-prog.cbl"),
+        copyProg.formatted("unwanted", "unwanted"),
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        projDir.resolve("fields.cpy"),
+        "01 result-txt pic x(8) value \"wanted\".\ncopy nested.\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        projDir.resolve("nested.cpy"),
+        "01 nested-txt pic x(8) value \"nest-ok\".\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        workDir.resolve("fields.cpy"),
+        "01 result-txt pic x(8) value \"unwanted\".\ncopy nested.\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        workDir.resolve("nested.cpy"),
+        "01 nested-txt pic x(8) value \"nest-bad\".\n",
+        StandardCharsets.UTF_8);
+
+    CliResult copyRun =
+        spawnMainJvm(workDir, null, "run", "--no-config", "--free", "link/../copy-prog.cbl");
+    assertEquals(0, copyRun.exitCode(), copyRun.stderr());
+    assertEquals("wanted:wanted  :nest-ok", copyRun.stdout().trim());
+
+    // 4. In-project symlinked config directory pointing outside CWD keeps its lexical prefix
+    // without collapsing leading '..' over the symlink, while outside absolute config stays raw.
+    Path outsideParent = Files.createDirectory(tempDir.resolve("outside-parent"));
+    Path outsideCfgDir = Files.createDirectory(outsideParent.resolve("ext-target"));
+    Files.createSymbolicLink(workDir.resolve("ext-cfg"), outsideCfgDir);
+    String extToml =
+        """
+        [compiler]
+        format = "free"
+
+        [runtime.files]
+        RESULTFILE = "report.txt"
+
+        [profile.parent.runtime.files]
+        RESULTFILE = "../shared.txt"
+        """;
+    Path outsideCfgFile = outsideCfgDir.resolve("cfg.toml");
+    Files.writeString(outsideCfgFile, extToml, StandardCharsets.UTF_8);
+    Files.writeString(outsideCfgDir.resolve("report.txt"), "KEEP", StandardCharsets.UTF_8);
+    Files.writeString(workDir.resolve("report.txt"), "KEEP", StandardCharsets.UTF_8);
+    Files.writeString(outsideParent.resolve("shared.txt"), "KEEP", StandardCharsets.UTF_8);
+    Files.writeString(workDir.resolve("shared.txt"), "KEEP", StandardCharsets.UTF_8);
+
+    CliResult extJarBuild =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--config",
+            "ext-cfg/cfg.toml",
+            "--jar",
+            "ext.jar",
+            "--copy-runtime",
+            "prog.cbl");
+    assertEquals(0, extJarBuild.exitCode(), extJarBuild.stderr());
+    try (JarFile jf = new JarFile(workDir.resolve("ext.jar").toFile())) {
+      String embedded =
+          new String(
+              jf.getInputStream(jf.getEntry("META-INF/cblang/cblang.toml")).readAllBytes(),
+              StandardCharsets.UTF_8);
+      assertFalse(embedded.contains(workDir.toAbsolutePath().normalize().toString()), embedded);
+      assertFalse(
+          embedded.contains(outsideCfgDir.toAbsolutePath().normalize().toString()), embedded);
+      assertTrue(embedded.contains("RESULTFILE = \"ext-cfg/report.txt\""), embedded);
+      assertTrue(embedded.contains("RESULTFILE = \"ext-cfg/../shared.txt\""), embedded);
+    }
+    CliResult extJarRun = spawnJavaJar(workDir, workDir.resolve("ext.jar"));
+    assertEquals(0, extJarRun.exitCode(), extJarRun.stderr());
+    assertEquals("00", extJarRun.stdout().trim());
+    assertEquals("new", Files.readString(outsideCfgDir.resolve("report.txt")).trim());
+    assertEquals("KEEP", Files.readString(workDir.resolve("report.txt")));
+
+    CliResult extParentRun =
+        spawnJavaJar(workDir, workDir.resolve("ext.jar"), "-Dcblang.profile=parent");
+    assertEquals(0, extParentRun.exitCode(), extParentRun.stderr());
+    assertEquals("00", extParentRun.stdout().trim());
+    assertEquals("new", Files.readString(outsideParent.resolve("shared.txt")).trim());
+    assertEquals("KEEP", Files.readString(workDir.resolve("shared.txt")));
+
+    // Outside absolute config still embeds raw bytes verbatim.
+    assertEquals(
+        extToml,
+        new String(
+            Main.prepareEmbeddedConfig(outsideCfgFile, CblangConfig.load(outsideCfgFile), workDir),
+            StandardCharsets.UTF_8));
   }
 }

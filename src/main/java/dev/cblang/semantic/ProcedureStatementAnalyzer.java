@@ -795,10 +795,13 @@ final class ProcedureStatementAnalyzer {
       }
       if (srcChild.isGroup() && dstChild.isGroup()) {
         collectCorrespondingPairs(srcChild, dstChild, dstRef, numericOnly, out);
-      } else if (!srcChild.isGroup() && !dstChild.isGroup()) {
-        if (!numericOnly || (srcChild.isNumeric() && dstChild.isNumeric())) {
-          out.add(new AnalyzedProgram.CorrespondingPair(srcChild, dstChild, dstRef));
-        }
+      } else if (!numericOnly) {
+        out.add(new AnalyzedProgram.CorrespondingPair(srcChild, dstChild, dstRef));
+      } else if (!srcChild.isGroup()
+          && !dstChild.isGroup()
+          && srcChild.isNumeric()
+          && dstChild.isNumeric()) {
+        out.add(new AnalyzedProgram.CorrespondingPair(srcChild, dstChild, dstRef));
       }
     }
   }

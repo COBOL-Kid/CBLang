@@ -3550,8 +3550,11 @@ class SemanticAnalyzerTest {
         01 WS-JR PIC X(4) JUSTIFIED RIGHT.
            88 JR-VALID VALUE "B" THRU "AA".
         01 WS-CH PIC X(1) VALUE "(".
-           88 ALL-VALID VALUE ALL "AZ" THRU "AB".
+           88 ALL-VALID VALUE ALL "AZ" THRU "A".
            88 ALL-EQ    VALUE ALL "AB" THRU ALL "AA".
+        01 WS-CH2 PIC X(2) VALUE "AA".
+           88 ALL-MIX-OK   VALUE "A" THRU ALL "A".
+           88 ALL-TRUNC-OK VALUE ALL "ABZ" THRU "AB".
         PROCEDURE DIVISION.
             EVALUATE WS-CH
                 WHEN SPACE THRU ZERO
@@ -3580,7 +3583,9 @@ class SemanticAnalyzerTest {
         01 WS-JR  PIC X(4) JUSTIFIED RIGHT.
            88 JR-INV VALUE "AA" THRU "B".
         01 WS-CH  PIC X(1).
-           88 ALL-INV VALUE "AB" THRU ALL "AZ".
+           88 ALL-INV VALUE "B" THRU ALL "AZ".
+        01 WS-CH2 PIC X(2).
+           88 ALL-INV2 VALUE ALL "A" THRU "A".
         01 WS-STR PIC X(6) VALUE "ABCDEF".
         01 WS-PAT PIC X(2) VALUE "AB".
         01 WS-CNT PIC 9(4) VALUE 0.
@@ -3603,6 +3608,9 @@ class SemanticAnalyzerTest {
         () -> "Errors: " + badBag.errors());
     assertTrue(
         hasErrorContaining(badBag, "low value must not exceed high value on 'WS-CH'"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "low value must not exceed high value on 'WS-CH2'"),
         () -> "Errors: " + badBag.errors());
     assertTrue(
         hasErrorContaining(badBag, "INSPECT REPLACING replacement must not be empty"),
@@ -4240,5 +4248,163 @@ class SemanticAnalyzerTest {
     assertTrue(
         hasErrorContaining(odoKeyBag, "cannot contain an OCCURS DEPENDING ON item"),
         () -> "Expected ODO RECORD KEY rejection, got: " + odoKeyBag.all());
+  }
+
+  @Test
+  void validatesLevel88LiteralCapacityAndPrecision() {
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. L88-CAP-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X      PIC X.
+           88 BAD-X  VALUE "AB".
+        01 WS-X2     PIC X(2).
+           88 BAD-RNG VALUE "A" THRU "ABC".
+        01 WS-A      PIC A(2).
+           88 BAD-A  VALUE "ABC".
+        01 WS-AE     PIC XX/XX.
+           88 BAD-AE VALUE "AB/CDX".
+        01 WS-GRP.
+           88 BAD-G  VALUE "ABC".
+           05 G-1    PIC X.
+           05 G-2    PIC X.
+        01 WS-99     PIC 99.
+           88 BAD-99 VALUE 100.
+        01 WS-S99    PIC S99.
+           88 BAD-S99 VALUE -100.
+        01 WS-DEC    PIC S99V99.
+           88 BAD-FRAC VALUE 1.234.
+        01 WS-TP     PIC 9(3)PP.
+           88 BAD-TP-PREC VALUE 150.
+           88 BAD-TP-CAP  VALUE 100000.
+        01 WS-LP     PIC VPP99.
+           88 BAD-LP-CAP  VALUE 0.01.
+           88 BAD-LP-PREC VALUE 0.00995.
+        01 WS-C5-S2  PIC S9(4) COMP-5.
+           88 BAD-C5-HI VALUE 40000.
+           88 BAD-C5-LO VALUE -32769.
+        01 WS-C5-U2  PIC 9(4) COMP-5.
+           88 BAD-C5-U2 VALUE 65536.
+        01 WS-C5-F   PIC S99V99 COMP-5.
+           88 BAD-C5-F-HI   VALUE 327.68.
+           88 BAD-C5-F-PREC VALUE 1.234.
+        01 WS-C5-S4  PIC S9(9) COMP-5.
+           88 BAD-C5-S4 VALUE 2147483648.
+        01 WS-C5-U4  PIC 9(9) COMP-5.
+           88 BAD-C5-U4 VALUE 4294967296.
+        01 WS-C5-U8  PIC 9(18) COMP-5.
+           88 BAD-C5-U8 VALUE 9223372036854775808.
+        01 WS-C5-S8  PIC S9(18) COMP-5.
+           88 BAD-C5-S8 VALUE -9223372036854775809.
+        01 WS-COMP   PIC S9(4) COMP.
+           88 BAD-COMP VALUE 10000.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("l88_cap_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    assertEquals(22, badBag.errors().size(), () -> "Errors: " + badBag.errors());
+    assertTrue(hasErrorContaining(badBag, "'BAD-X' value exceeds length 1 of 'WS-X'"));
+    assertTrue(hasErrorContaining(badBag, "'BAD-RNG' value exceeds length 2 of 'WS-X2'"));
+    assertFalse(hasErrorContaining(badBag, "low value must not exceed high value"));
+    assertTrue(hasErrorContaining(badBag, "'BAD-A' value exceeds length 2 of 'WS-A'"));
+    assertTrue(hasErrorContaining(badBag, "'BAD-AE' value exceeds length 5 of 'WS-AE'"));
+    assertTrue(hasErrorContaining(badBag, "'BAD-G' value exceeds length 2 of 'WS-GRP'"));
+    assertTrue(hasErrorContaining(badBag, "'BAD-99' value 100 exceeds capacity of 'WS-99'"));
+    assertTrue(hasErrorContaining(badBag, "'BAD-S99' value -100 exceeds capacity of 'WS-S99'"));
+    assertTrue(
+        hasErrorContaining(
+            badBag, "'BAD-FRAC' value 1.234 cannot be represented without truncation in 'WS-DEC'"));
+    assertTrue(
+        hasErrorContaining(
+            badBag, "'BAD-TP-PREC' value 150 cannot be represented without truncation in 'WS-TP'"));
+    assertTrue(hasErrorContaining(badBag, "'BAD-TP-CAP' value 100000 exceeds capacity of 'WS-TP'"));
+    assertTrue(hasErrorContaining(badBag, "'BAD-LP-CAP' value 0.01 exceeds capacity of 'WS-LP'"));
+    assertTrue(
+        hasErrorContaining(
+            badBag,
+            "'BAD-LP-PREC' value 0.00995 cannot be represented without truncation in 'WS-LP'"));
+    assertTrue(
+        hasErrorContaining(badBag, "'BAD-C5-HI' value 40000 exceeds capacity of 'WS-C5-S2'"));
+    assertTrue(
+        hasErrorContaining(badBag, "'BAD-C5-LO' value -32769 exceeds capacity of 'WS-C5-S2'"));
+    assertTrue(
+        hasErrorContaining(badBag, "'BAD-C5-U2' value 65536 exceeds capacity of 'WS-C5-U2'"));
+    assertTrue(
+        hasErrorContaining(badBag, "'BAD-C5-F-HI' value 327.68 exceeds capacity of 'WS-C5-F'"));
+    assertTrue(
+        hasErrorContaining(
+            badBag, "'BAD-C5-F-PREC' value 1.234 exceeds fractional precision of 'WS-C5-F'"));
+    assertTrue(
+        hasErrorContaining(badBag, "'BAD-C5-S4' value 2147483648 exceeds capacity of 'WS-C5-S4'"));
+    assertTrue(
+        hasErrorContaining(badBag, "'BAD-C5-U4' value 4294967296 exceeds capacity of 'WS-C5-U4'"));
+    assertTrue(
+        hasErrorContaining(
+            badBag, "'BAD-C5-U8' value 9223372036854775808 exceeds capacity of 'WS-C5-U8'"));
+    assertTrue(
+        hasErrorContaining(
+            badBag, "'BAD-C5-S8' value -9223372036854775809 exceeds capacity of 'WS-C5-S8'"));
+    assertTrue(hasErrorContaining(badBag, "'BAD-COMP' value 10000 exceeds capacity of 'WS-COMP'"));
+
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. L88-CAP-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-ORD-X  PIC X VALUE "AB".
+        01 WS-ORD-99 PIC 99 VALUE 100.
+           88 OK-TZ  VALUE 99.00.
+        01 WS-DEC    PIC S99V99.
+           88 OK-DEC VALUE -99.99 1.2300 99.99.
+        01 WS-TP     PIC 9(3)PP.
+           88 OK-TP  VALUE 0 100 99900.00.
+        01 WS-LP     PIC VPP99.
+           88 OK-LP  VALUE 0 0.0001 0.00990.
+        01 WS-C5-S2  PIC S9(4) COMP-5.
+           88 OK-C5-S2 VALUE -32768 THRU 32767.
+        01 WS-C5-U2  PIC 9(4) COMP-5.
+           88 OK-C5-U2 VALUE 65535.
+        01 WS-C5-F   PIC S99V99 COMP-5.
+           88 OK-C5-F  VALUE -327.68 THRU 327.6700.
+        01 WS-C5-S4  PIC S9(9) COMP-5.
+           88 OK-C5-S4 VALUE -2147483648 THRU 2147483647.
+        01 WS-C5-U4  PIC 9(9) COMP-5.
+           88 OK-C5-U4 VALUE 4294967295.
+        01 WS-C5-S8  PIC S9(18) COMP-5.
+           88 OK-C5-S8 VALUE -9223372036854775808 THRU 9223372036854775807.
+        01 WS-C5-U8  PIC 9(18) COMP-5.
+           88 OK-C5-U8 VALUE 9223372036854775807.
+        01 WS-JR     PIC X(2) JUSTIFIED RIGHT.
+           88 OK-JR  VALUE "ABCDE".
+        01 WS-NE     PIC Z9.
+           88 OK-NE  VALUE 100.
+        01 WS-STAR   PIC **.**CR.
+           88 OK-ST  VALUE ZERO.
+        01 WS-F1     USAGE COMP-1.
+           88 OK-F1  VALUE 0.1.
+        01 WS-X1     PIC X.
+           88 OK-ALL VALUE ALL "AB".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("l88_cap_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag);
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
   }
 }

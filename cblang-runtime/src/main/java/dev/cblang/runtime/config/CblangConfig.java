@@ -372,29 +372,41 @@ public record CblangConfig(
    * baseDir}, leaving z/OS DD/dataset strings and URI targets untouched.
    */
   public CblangConfig resolveRelativePaths(Path baseDir) {
+    return resolveRelativePaths(baseDir, true);
+  }
+
+  /**
+   * Returns a copy of this configuration with all relative filesystem paths resolved against {@code
+   * baseDir}. When {@code allowLeadingParentCollapse} is {@code false}, leading {@code ..} segments
+   * are never collapsed against {@code baseDir} (for example, when {@code baseDir} traverses a
+   * symbolic link).
+   */
+  public CblangConfig resolveRelativePaths(Path baseDir, boolean allowLeadingParentCollapse) {
     if (baseDir == null) {
       return this;
     }
     ProjectConfig resolvedProject =
         new ProjectConfig(
             project.name(),
-            resolveFsPath(baseDir, project.entrypoint()),
-            resolveFsPaths(baseDir, project.sources()));
+            resolveFsPath(baseDir, project.entrypoint(), allowLeadingParentCollapse),
+            resolveFsPaths(baseDir, project.sources(), allowLeadingParentCollapse));
     CompilerConfig resolvedCompiler =
         new CompilerConfig(
             compiler.format(),
             compiler.packageName(),
-            resolveFsPath(baseDir, compiler.outputDir()));
+            resolveFsPath(baseDir, compiler.outputDir(), allowLeadingParentCollapse));
     CopybooksConfig resolvedCopybooks =
         new CopybooksConfig(
-            resolveFsPaths(baseDir, copybooks.paths()),
-            resolveFsMapValues(baseDir, copybooks.libraries()));
+            resolveFsPaths(baseDir, copybooks.paths(), allowLeadingParentCollapse),
+            resolveFsMapValues(baseDir, copybooks.libraries(), allowLeadingParentCollapse));
     LibrariesConfig resolvedLibraries =
         new LibrariesConfig(
-            resolveFsPaths(baseDir, libraries.classpath()),
-            resolveFsPaths(baseDir, libraries.libDirs()));
+            resolveFsPaths(baseDir, libraries.classpath(), allowLeadingParentCollapse),
+            resolveFsPaths(baseDir, libraries.libDirs(), allowLeadingParentCollapse));
     RuntimeConfig resolvedRuntime =
-        new RuntimeConfig(runtime.fileBackend(), resolveFileMapValues(baseDir, runtime.files()));
+        new RuntimeConfig(
+            runtime.fileBackend(),
+            resolveFileMapValues(baseDir, runtime.files(), allowLeadingParentCollapse));
 
     Map<String, ProfileConfig> resolvedProfiles = new LinkedHashMap<>(profiles.size());
     for (Map.Entry<String, ProfileConfig> entry : profiles.entrySet()) {
@@ -405,23 +417,24 @@ public record CblangConfig(
               : new CompilerConfig(
                   p.compiler().format(),
                   p.compiler().packageName(),
-                  resolveFsPath(baseDir, p.compiler().outputDir()));
+                  resolveFsPath(baseDir, p.compiler().outputDir(), allowLeadingParentCollapse));
       RuntimeConfig pr =
           p.runtime() == null
               ? null
               : new RuntimeConfig(
-                  p.runtime().fileBackend(), resolveFileMapValues(baseDir, p.runtime().files()));
+                  p.runtime().fileBackend(),
+                  resolveFileMapValues(baseDir, p.runtime().files(), allowLeadingParentCollapse));
       resolvedProfiles.put(
           entry.getKey(),
           new ProfileConfig(
               p.projectName(),
-              resolveFsPath(baseDir, p.projectEntrypoint()),
-              resolveFsPaths(baseDir, p.projectSources()),
+              resolveFsPath(baseDir, p.projectEntrypoint(), allowLeadingParentCollapse),
+              resolveFsPaths(baseDir, p.projectSources(), allowLeadingParentCollapse),
               pc,
-              resolveFsPaths(baseDir, p.copybookPaths()),
-              resolveFsMapValues(baseDir, p.copybookLibraries()),
-              resolveFsPaths(baseDir, p.librariesClasspath()),
-              resolveFsPaths(baseDir, p.librariesLibDirs()),
+              resolveFsPaths(baseDir, p.copybookPaths(), allowLeadingParentCollapse),
+              resolveFsMapValues(baseDir, p.copybookLibraries(), allowLeadingParentCollapse),
+              resolveFsPaths(baseDir, p.librariesClasspath(), allowLeadingParentCollapse),
+              resolveFsPaths(baseDir, p.librariesLibDirs(), allowLeadingParentCollapse),
               pr));
     }
     return new CblangConfig(
@@ -433,47 +446,53 @@ public record CblangConfig(
         resolvedProfiles);
   }
 
-  private static List<String> resolveFsPaths(Path baseDir, List<String> raw) {
+  private static List<String> resolveFsPaths(
+      Path baseDir, List<String> raw, boolean allowLeadingParentCollapse) {
     if (raw == null) {
       return null;
     }
     List<String> out = new ArrayList<>(raw.size());
     for (String item : raw) {
-      out.add(resolveFsPath(baseDir, item));
+      out.add(resolveFsPath(baseDir, item, allowLeadingParentCollapse));
     }
     return out;
   }
 
-  private static Map<String, String> resolveFsMapValues(Path baseDir, Map<String, String> map) {
+  private static Map<String, String> resolveFsMapValues(
+      Path baseDir, Map<String, String> map, boolean allowLeadingParentCollapse) {
     if (map == null || map.isEmpty()) {
       return map;
     }
     Map<String, String> out = new LinkedHashMap<>(map.size());
     for (Map.Entry<String, String> entry : map.entrySet()) {
-      out.put(entry.getKey(), resolveFsPath(baseDir, entry.getValue()));
+      out.put(entry.getKey(), resolveFsPath(baseDir, entry.getValue(), allowLeadingParentCollapse));
     }
     return out;
   }
 
-  private static Map<String, String> resolveFileMapValues(Path baseDir, Map<String, String> map) {
+  private static Map<String, String> resolveFileMapValues(
+      Path baseDir, Map<String, String> map, boolean allowLeadingParentCollapse) {
     if (map == null || map.isEmpty()) {
       return map;
     }
     Map<String, String> out = new LinkedHashMap<>(map.size());
     for (Map.Entry<String, String> entry : map.entrySet()) {
-      out.put(entry.getKey(), resolveFileTargetValue(baseDir, entry.getValue()));
+      out.put(
+          entry.getKey(),
+          resolveFileTargetValue(baseDir, entry.getValue(), allowLeadingParentCollapse));
     }
     return out;
   }
 
-  private static String resolveFileTargetValue(Path baseDir, String raw) {
+  private static String resolveFileTargetValue(
+      Path baseDir, String raw, boolean allowLeadingParentCollapse) {
     if (raw == null || raw.isBlank()) {
       return raw;
     }
     if (isExternalFileTarget(raw)) {
       return raw;
     }
-    return resolveFsPath(baseDir, raw);
+    return resolveFsPath(baseDir, raw, allowLeadingParentCollapse);
   }
 
   static boolean isExternalFileTarget(String raw) {
@@ -497,7 +516,8 @@ public record CblangConfig(
     return Collections.unmodifiableMap(copy);
   }
 
-  private static String resolveFsPath(Path baseDir, String raw) {
+  private static String resolveFsPath(
+      Path baseDir, String raw, boolean allowLeadingParentCollapse) {
     if (raw == null || raw.isBlank() || isCrossPlatformAbsolutePath(raw)) {
       return raw;
     }
@@ -506,14 +526,55 @@ public record CblangConfig(
       if (p.isAbsolute()) {
         return raw;
       }
-      String normalized = baseDir.resolve(p).normalize().toString();
+      // Do not lexically collapse '..' across path segments that may traverse symlinks.
+      String resolved = combineRelativePath(baseDir, p, allowLeadingParentCollapse).toString();
       if (!baseDir.isAbsolute() && java.io.File.separatorChar != '/') {
-        normalized = normalized.replace(java.io.File.separatorChar, '/');
+        resolved = resolved.replace(java.io.File.separatorChar, '/');
       }
-      return normalized.isEmpty() ? "." : normalized;
+      return resolved.isEmpty() ? "." : resolved;
     } catch (InvalidPathException e) {
       return raw;
     }
+  }
+
+  private static Path combineRelativePath(
+      Path baseDir, Path relative, boolean allowLeadingParentCollapse) {
+    Path root = baseDir.getRoot();
+    List<String> baseSegments = new ArrayList<>();
+    for (Path part : baseDir) {
+      String seg = part.toString();
+      if (!seg.isEmpty() && !seg.equals(".")) {
+        baseSegments.add(seg);
+      }
+    }
+    List<String> relSegments = new ArrayList<>();
+    for (Path part : relative) {
+      String seg = part.toString();
+      if (!seg.isEmpty() && !seg.equals(".")) {
+        relSegments.add(seg);
+      }
+    }
+    int relStart = 0;
+    // Collapse leading '..' only against symlink-free relative prefixes, never across segments
+    // coming from the config value itself or across symlinked base directories.
+    if (allowLeadingParentCollapse && root == null) {
+      while (relStart < relSegments.size()
+          && relSegments.get(relStart).equals("..")
+          && !baseSegments.isEmpty()
+          && !baseSegments.get(baseSegments.size() - 1).equals("..")) {
+        baseSegments.remove(baseSegments.size() - 1);
+        relStart++;
+      }
+    }
+    Path combined = root;
+    for (String seg : baseSegments) {
+      combined = combined == null ? Path.of(seg) : combined.resolve(seg);
+    }
+    for (int i = relStart; i < relSegments.size(); i++) {
+      String seg = relSegments.get(i);
+      combined = combined == null ? Path.of(seg) : combined.resolve(seg);
+    }
+    return combined == null ? Path.of(".") : combined;
   }
 
   private static boolean isCrossPlatformAbsolutePath(String s) {

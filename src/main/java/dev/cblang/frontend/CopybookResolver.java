@@ -322,14 +322,15 @@ public final class CopybookResolver {
 
   private ResolvedWithContext probeDirectoryWithLibrary(
       Path baseDir, String normalizedCopybook, String normalizedLib) {
-    if (baseDir == null || !Files.isDirectory(baseDir)) {
+    Path effectiveBaseDir = resolveBaseDir(baseDir);
+    if (effectiveBaseDir == null || !Files.isDirectory(effectiveBaseDir)) {
       return null;
     }
     if (normalizedLib != null) {
-      Path libDir = resolveLibraryDir(baseDir, normalizedLib);
+      Path libDir = resolveLibraryDir(effectiveBaseDir, normalizedLib);
       return libDir != null ? probeDirectory(libDir, normalizedCopybook) : null;
     }
-    return probeDirectory(baseDir, normalizedCopybook);
+    return probeDirectory(effectiveBaseDir, normalizedCopybook);
   }
 
   private static Path resolveLibraryDir(Path baseDir, String normalizedLib) {
@@ -351,12 +352,13 @@ public final class CopybookResolver {
   }
 
   private ResolvedWithContext probeDirectory(Path dir, String normalizedCopybook) {
-    if (dir == null || !Files.isDirectory(dir)) {
+    Path effectiveDir = resolveBaseDir(dir);
+    if (effectiveDir == null || !Files.isDirectory(effectiveDir)) {
       return null;
     }
 
-    Path normalizedBase = dir.toAbsolutePath().normalize();
-    Path targetDir = dir;
+    Path normalizedBase = effectiveDir.toAbsolutePath().normalize();
+    Path targetDir = effectiveDir;
     String leafName = normalizedCopybook;
     int lastSlash = normalizedCopybook.lastIndexOf('/');
     if (lastSlash >= 0) {
@@ -449,9 +451,10 @@ public final class CopybookResolver {
       String content = Files.readString(file, StandardCharsets.UTF_8);
       content = stripBom(content);
       // Preserve lexical parent directory for Tier-4 nested COPY resolution in symlinked trees,
-      // while retaining real path URI in canonicalKey for cycle detection.
-      Path lexicalParent = file.toAbsolutePath().normalize().getParent();
-      Path parentDir = lexicalParent != null ? lexicalParent : real.getParent();
+      // while resolving '..' traversal before simplifying and retaining real path URI for cycles.
+      Path absParent = file.toAbsolutePath().getParent();
+      Path resolvedParent = resolveBaseDir(absParent);
+      Path parentDir = resolvedParent != null ? resolvedParent : real.getParent();
       return new ResolvedWithContext(
           new Found(new ResolvedCopybook(real.toUri().toString(), displayPath, content, parentDir)),
           parentDir != null ? new FilesystemInclude(parentDir) : null,
@@ -467,6 +470,26 @@ public final class CopybookResolver {
           null,
           null);
     }
+  }
+
+  static Path resolveBaseDir(Path dir) {
+    if (dir == null || !containsParentTraversal(dir)) {
+      return dir;
+    }
+    try {
+      return dir.toRealPath();
+    } catch (IOException ignored) {
+      return dir;
+    }
+  }
+
+  private static boolean containsParentTraversal(Path path) {
+    for (Path part : path) {
+      if ("..".equals(part.toString())) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private ResolvedWithContext probeJarPrefix(

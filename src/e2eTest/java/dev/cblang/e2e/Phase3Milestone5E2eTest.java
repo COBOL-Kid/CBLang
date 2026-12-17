@@ -1298,6 +1298,126 @@ class Phase3Milestone5E2eTest {
     assertEquals(expected, res.normalizedStdout());
   }
 
+  @Test
+  void sequentialIoFailedRewriteConsumesEligibilityUntilNextRead(@TempDir Path tmp)
+      throws Exception {
+    Path idxFile = tmp.resolve("idxretry.dat");
+    Path seqFile = tmp.resolve("seqretry.dat");
+    Path cbl =
+        Files.writeString(
+            tmp.resolve("SEQ_RETRY.cbl"),
+            """
+            >>SOURCE FORMAT FREE
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. SEQ-RETRY.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT IDX-F ASSIGN TO IDXDD
+                    ORGANIZATION IS INDEXED
+                    ACCESS MODE IS SEQUENTIAL
+                    RECORD KEY IS IDX-KY
+                    FILE STATUS IS WS-FS.
+                SELECT SEQ-F ASSIGN TO SEQDD
+                    ORGANIZATION IS SEQUENTIAL
+                    FILE STATUS IS WS-FS.
+            DATA DIVISION.
+            FILE SECTION.
+            FD IDX-F.
+            01 IDX-REC.
+               02 IDX-KY  PIC X.
+               02 IDX-TXT PIC X(3).
+            FD SEQ-F RECORD IS VARYING IN SIZE FROM 1 TO 4 DEPENDING ON WS-LEN.
+            01 SEQ-REC PIC X(4).
+            WORKING-STORAGE SECTION.
+            01 WS-LEN PIC 9 VALUE 4.
+            01 WS-FS  PIC XX VALUE SPACES.
+            PROCEDURE DIVISION.
+                OPEN OUTPUT IDX-F
+                WRITE IDX-REC FROM "ABCD"
+                WRITE IDX-REC FROM "EFGH"
+                CLOSE IDX-F
+
+                OPEN I-O IDX-F
+                READ IDX-F
+                DISPLAY "IDX-R1:" WS-FS ":" IDX-REC
+                MOVE "B" TO IDX-KY
+                REWRITE IDX-REC
+                DISPLAY "IDX-RW1:" WS-FS
+                DELETE IDX-F RECORD
+                DISPLAY "IDX-DEL:" WS-FS
+                READ IDX-F
+                DISPLAY "IDX-R2:" WS-FS ":" IDX-REC
+                REWRITE IDX-REC FROM "EF99"
+                DISPLAY "IDX-RW2:" WS-FS
+                CLOSE IDX-F
+
+                OPEN INPUT IDX-F
+                READ IDX-F
+                DISPLAY "IDX-V1:" WS-FS ":" IDX-REC
+                READ IDX-F
+                DISPLAY "IDX-V2:" WS-FS ":" IDX-REC
+                CLOSE IDX-F
+
+                OPEN OUTPUT SEQ-F
+                MOVE 4 TO WS-LEN
+                WRITE SEQ-REC FROM "ABCD"
+                WRITE SEQ-REC FROM "EFGH"
+                CLOSE SEQ-F
+
+                OPEN I-O SEQ-F
+                READ SEQ-F
+                DISPLAY "SEQ-R1:" WS-FS ":" SEQ-REC
+                MOVE 3 TO WS-LEN
+                REWRITE SEQ-REC FROM "ZYXW"
+                DISPLAY "SEQ-RW1:" WS-FS
+                MOVE 4 TO WS-LEN
+                REWRITE SEQ-REC FROM "WXYZ"
+                DISPLAY "SEQ-RW2:" WS-FS
+                READ SEQ-F
+                DISPLAY "SEQ-R2:" WS-FS ":" SEQ-REC
+                MOVE 4 TO WS-LEN
+                REWRITE SEQ-REC FROM "EF99"
+                DISPLAY "SEQ-RW3:" WS-FS
+                CLOSE SEQ-F
+
+                OPEN INPUT SEQ-F
+                READ SEQ-F
+                DISPLAY "SEQ-V1:" WS-FS ":" SEQ-REC
+                READ SEQ-F
+                DISPLAY "SEQ-V2:" WS-FS ":" SEQ-REC
+                CLOSE SEQ-F
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+
+    Map<String, String> env =
+        Map.of(
+            "DD_IDXDD", idxFile.toAbsolutePath().toString(),
+            "DD_SEQDD", seqFile.toAbsolutePath().toString());
+    ProcessResult res = runRawCliWithEnv(tmp, env, "run", cbl.toString());
+    assertEquals(0, res.exitCode(), res.stderr());
+    String expected =
+        String.join(
+                "\n",
+                "IDX-R1:00:ABCD",
+                "IDX-RW1:21",
+                "IDX-DEL:43",
+                "IDX-R2:00:EFGH",
+                "IDX-RW2:00",
+                "IDX-V1:00:ABCD",
+                "IDX-V2:00:EF99",
+                "SEQ-R1:00:ABCD",
+                "SEQ-RW1:44",
+                "SEQ-RW2:43",
+                "SEQ-R2:00:EFGH",
+                "SEQ-RW3:00",
+                "SEQ-V1:00:ABCD",
+                "SEQ-V2:00:EF99")
+            + "\n";
+    assertEquals(expected, res.normalizedStdout());
+  }
+
   @FunctionalInterface
   private interface FrameWriter {
     void write(DataOutputStream dos) throws IOException;

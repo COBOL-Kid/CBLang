@@ -1,6 +1,7 @@
 package dev.cblang.frontend;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -348,5 +349,76 @@ class CopybookResolverTest {
       assertFoundContent("GOOD-CONTENT", resolver.resolve("GOOD", null, null));
       assertInstanceOf(CopybookResolver.NotFound.class, resolver.resolve("MISSING", null, null));
     }
+  }
+
+  @Test
+  void resolvesSiblingAndNestedCopybooksAcrossSymlinkParentTraversalWithoutRedirecting(
+      @TempDir Path workDir) throws Exception {
+    Path projDir = Files.createDirectories(workDir.resolve("proj/inc")).getParent();
+    Path altInc = Files.createDirectories(workDir.resolve("proj/alt-inc"));
+    Path cwdInc = Files.createDirectories(workDir.resolve("alt-inc"));
+    try {
+      Files.createSymbolicLink(workDir.resolve("link"), Path.of("proj/inc"));
+    } catch (UnsupportedOperationException | IOException | SecurityException e) {
+      org.junit.jupiter.api.Assumptions.assumeTrue(
+          false, "Symlinks unavailable: " + e.getMessage());
+    }
+
+    Files.writeString(workDir.resolve("fields.cpy"), "01 R PIC X(8) VALUE \"unwanted\".\n");
+    Files.writeString(workDir.resolve("inner.cpy"), "01 N PIC X(8) VALUE \"bad-in\".\n");
+    Files.writeString(
+        projDir.resolve("fields.cpy"), "01 R PIC X(8) VALUE \"wanted\".\nCOPY inner.\n");
+    Files.writeString(projDir.resolve("inner.cpy"), "01 N PIC X(8) VALUE \"good-in\".\n");
+
+    Files.writeString(
+        cwdInc.resolve("outer.cpy"), "01 O PIC X(8) VALUE \"bad-out\".\nCOPY leaf.\n");
+    Files.writeString(cwdInc.resolve("leaf.cpy"), "01 L PIC X(8) VALUE \"bad-lf\".\n");
+    Files.writeString(
+        altInc.resolve("outer.cpy"), "01 O PIC X(8) VALUE \"good-out\".\nCOPY leaf.\n");
+    Files.writeString(altInc.resolve("leaf.cpy"), "01 L PIC X(8) VALUE \"good-lf\".\n");
+
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SYM-COPY.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        COPY fields.
+        COPY outer.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    Path projProg = projDir.resolve("prog.cbl");
+    Files.writeString(projProg, src);
+
+    // Both Tier-4 source path (link/../prog.cbl) and Tier-1 -I path (link/../alt-inc) traverse
+    // symlink/.. without lexically collapsing onto workDir.
+    CopybookResolver resolver =
+        new CopybookResolver(
+            List.of(workDir.resolve("link/../alt-inc")), Map.of(), List.of(), k -> null, List.of());
+    dev.cblang.diagnostic.DiagnosticBag diag = new dev.cblang.diagnostic.DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand(
+            "link/../prog.cbl",
+            src,
+            SourceFormat.FREE,
+            workDir.resolve("link/../prog.cbl"),
+            resolver,
+            diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+    String text = expanded.text();
+    assertTrue(text.contains("\"wanted\""), text);
+    assertTrue(text.contains("\"good-in\""), text);
+    assertTrue(text.contains("\"good-out\""), text);
+    assertTrue(text.contains("\"good-lf\""), text);
+    assertFalse(text.contains("\"unwanted\""), text);
+    assertFalse(text.contains("\"bad-in\""), text);
+    assertFalse(text.contains("\"bad-out\""), text);
+    assertFalse(text.contains("\"bad-lf\""), text);
+
+    // Containment still rejects COPY ../escape even through a symlink/.. base directory.
+    assertInstanceOf(
+        CopybookResolver.NotFound.class,
+        resolver.resolve("../fields.cpy", null, workDir.resolve("link/../alt-inc")));
   }
 }

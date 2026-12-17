@@ -3971,7 +3971,7 @@ class JavaCodeGeneratorTest {
     assertFalse(snapBag.hasErrors(), () -> "Errors: " + snapBag.errors());
     GeneratedJava snapGen = JavaCodeGenerator.generate(snapAnalyzed);
     String snapOut = compileAndRun(snapGen);
-    assertEquals("IC:0\nE:      DD:I:        \nIS:XX4:  1\nC:1:8\n", snapOut.replace("\r\n", "\n"));
+    assertEquals("IC:0\nE:      DD:I:        \nIS:XX4:AA1\nC:1:8\n", snapOut.replace("\r\n", "\n"));
   }
 
   @Test
@@ -4015,6 +4015,61 @@ class JavaCodeGeneratorTest {
                 areaB("MOVE CORRESPONDING SRC TO HDR TR(J OF HDR)"),
                 areaB("DISPLAY \"[\" TB \"]\" STOP RUN.")));
     assertEquals("[.Z.]", compileAndRun(transpile(src)).strip());
+  }
+
+  @Test
+  void moveCorrespondingHandlesMixedGroupAndElementaryPairs() throws Exception {
+    String src =
+        programWithWs(
+            "CORR-MIXED",
+            fixedLines(
+                areaA("01 GRP-SIDE."),
+                areaA("   05 UNIT-A. 10 TXT PIC XX VALUE \"AB\"."),
+                areaA("   05 ED-A. 10 D1 PIC XX VALUE \"00\". 10 D2 PIC X VALUE \"7\"."),
+                areaA("   05 NUM-A. 10 P1 PIC XX VALUE \"11\". 10 P2 PIC XX VALUE \"22\"."),
+                areaA("   05 NEST. 10 SUB PIC X VALUE \"N\"."),
+                areaA("   05 AMT PIC 99 VALUE 10."),
+                areaA("01 ELEM-SIDE."),
+                areaA("   05 UNIT-A PIC XX VALUE \"XY\"."),
+                areaA("   05 ED-A PIC ZZ9 VALUE 9."),
+                areaA("   05 NUM-A PIC 9(4) VALUE 42."),
+                areaA("   05 NEST. 10 SUB PIC X VALUE \"M\"."),
+                areaA("   05 AMT PIC 99 VALUE 5."),
+                areaA("01 TBL-G."),
+                areaA("   05 ROW-G OCCURS 2."),
+                areaA("      10 U-MIX. 15 C1 PIC XX."),
+                areaA("      10 N-MIX. 15 N1 PIC XX. 15 N2 PIC XX."),
+                areaA("01 TBL-E."),
+                areaA("   05 ROW-E OCCURS 2."),
+                areaA("      10 U-MIX PIC XX."),
+                areaA("      10 N-MIX PIC 9(4).")),
+            fixedLines(
+                areaB("ADD CORRESPONDING GRP-SIDE TO ELEM-SIDE."),
+                areaB("DISPLAY \"ADD:\" NUM-A OF ELEM-SIDE \"|\" AMT OF ELEM-SIDE."),
+                areaB("SUBTRACT CORRESPONDING ELEM-SIDE FROM GRP-SIDE."),
+                areaB("MOVE CORRESPONDING GRP-SIDE TO ELEM-SIDE."),
+                areaB("DISPLAY \"GE:\" UNIT-A OF ELEM-SIDE \"|\""),
+                areaB("    ED-A OF ELEM-SIDE \"|\" SUB OF NEST OF ELEM-SIDE."),
+                areaB("MOVE \"PQ\" TO UNIT-A OF ELEM-SIDE."),
+                areaB("MOVE 0089 TO NUM-A OF ELEM-SIDE."),
+                areaB("MOVE CORRESPONDING ELEM-SIDE TO GRP-SIDE."),
+                areaB("DISPLAY \"EG:\" TXT OF GRP-SIDE \"|\""),
+                areaB("    P1 OF GRP-SIDE P2 OF GRP-SIDE."),
+                areaB("MOVE \"11\" TO C1 OF ROW-G(1)."),
+                areaB("MOVE \"22\" TO C1 OF ROW-G(2)."),
+                areaB("MOVE \"AA\" TO U-MIX OF ROW-E(1)."),
+                areaB("MOVE \"BB\" TO U-MIX OF ROW-E(2)."),
+                areaB("MOVE 1001 TO N-MIX OF ROW-E(1)."),
+                areaB("MOVE 2002 TO N-MIX OF ROW-E(2)."),
+                areaB("MOVE CORRESPONDING ROW-G(2) TO ROW-E(1)."),
+                areaB("MOVE CORRESPONDING ROW-E(2) TO ROW-G(1)."),
+                areaB("DISPLAY \"SUB:\" U-MIX OF ROW-E(1) \"|\" U-MIX OF ROW-E(2)"),
+                areaB("    \"|\" C1 OF ROW-G(1) \"|\""),
+                areaB("    N1 OF ROW-G(1) N2 OF ROW-G(1)."),
+                areaB("STOP RUN.")));
+    assertEquals(
+        "ADD:0042|15\nGE:AB|007|N\nEG:PQ|0089\nSUB:22|BB|BB|2002\n",
+        compileAndRun(transpile(src)).replace("\r\n", "\n"));
   }
 
   @Test
@@ -4693,5 +4748,90 @@ class JavaCodeGeneratorTest {
     InvocationTargetException searchEx =
         assertThrows(InvocationTargetException.class, () -> compileAndRun(searchGen));
     assertInstanceOf(IndexOutOfBoundsException.class, searchEx.getCause());
+  }
+
+  @Test
+  void initializeSelectiveReplacingOdoSenderAndFillerGroups() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INIT-SEMANTICS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP.
+           05 TXT PIC X(3) VALUE "ABC".
+           05 CNT PIC 99 VALUE 42.
+           05 AMT PIC ZZ9 VALUE 7.
+        01 SOLO PIC X(3) VALUE "ABC".
+        01 CT PIC 9 VALUE 2.
+        01 ODO-GRP.
+           05 LETTERS PIC X OCCURS 0 TO 4 DEPENDING ON CT.
+        01 DST PIC X(4) VALUE "XXXX".
+        01 CTRL PIC X(4) VALUE "XXXX".
+        01 FGRP.
+           05 FILLER.
+              10 FTXT PIC X(4) VALUE "TEST".
+              10 FILLER PIC X VALUE "X".
+           05 FEND PIC X VALUE "E".
+        01 FTBL.
+           05 FILLER OCCURS 2 TIMES.
+              10 TTXT PIC X(4) VALUE "TEST".
+              10 FILLER PIC X VALUE "X".
+           05 TEND PIC X VALUE "E".
+        01 FODOCNT PIC 9 VALUE 2.
+        01 FODO.
+           05 FILLER OCCURS 0 TO 2 DEPENDING ON FODOCNT.
+              10 OTXT PIC X(2) VALUE "ZZ".
+              10 FILLER PIC X VALUE "K".
+        PROCEDURE DIVISION.
+            INITIALIZE GRP REPLACING NUMERIC DATA BY 11.
+            DISPLAY "R1:[" GRP "]".
+            INITIALIZE GRP REPLACING ALPHANUMERIC DATA BY "XYZ".
+            DISPLAY "R2:[" GRP "]".
+            INITIALIZE GRP.
+            DISPLAY "R3:[" GRP "]".
+            INITIALIZE SOLO REPLACING NUMERIC DATA BY 11.
+            DISPLAY "S:[" SOLO "]".
+            MOVE "ABCD" TO ODO-GRP.
+            MOVE ODO-GRP TO CTRL.
+            INITIALIZE DST REPLACING ALPHANUMERIC DATA BY ODO-GRP.
+            DISPLAY "O2:[" DST "][" CTRL "][" DST(3:2) "]:" FUNCTION LENGTH(DST).
+            MOVE 0 TO CT.
+            INITIALIZE DST REPLACING ALPHANUMERIC DATA BY ODO-GRP.
+            DISPLAY "O0:[" DST "][" DST(3:2) "]".
+            INITIALIZE FGRP.
+            DISPLAY "FG:[" FGRP "]".
+            INITIALIZE FTBL REPLACING ALPHANUMERIC DATA BY "ABCD".
+            DISPLAY "FT:[" FTBL "]".
+            MOVE "AAKBBK" TO FODO.
+            MOVE 1 TO FODOCNT.
+            INITIALIZE FODO.
+            MOVE 2 TO FODOCNT.
+            DISPLAY "FO:[" FODO "]".
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "init_semantics.cbl", src, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertEquals(
+        "R1:[ABC11  7]\n"
+            + "R2:[XYZ11  7]\n"
+            + "R3:[   00  0]\n"
+            + "S:[ABC]\n"
+            + "O2:[AB  ][AB  ][  ]:4\n"
+            + "O0:[    ][  ]\n"
+            + "FG:[    X ]\n"
+            + "FT:[ABCDXABCDXA]\n"
+            + "FO:[  KBBK]\n",
+        compileAndRun(gen).replace("\r\n", "\n"));
   }
 }

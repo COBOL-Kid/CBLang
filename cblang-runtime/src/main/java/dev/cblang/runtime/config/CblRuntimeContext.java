@@ -135,7 +135,6 @@ public final class CblRuntimeContext {
     String embeddedDefaultProfile = null;
     Path rebaseDir = null;
     Path effectiveWorkDir = workingDir != null ? workingDir : Path.of(".");
-    Path normWorkDir = effectiveWorkDir.toAbsolutePath().normalize();
 
     if (!noConfig) {
       String explicitConfig = sysProps.getProperty("cblang.config");
@@ -145,8 +144,8 @@ public final class CblRuntimeContext {
         try {
           config = CblangConfig.load(path);
           configLoaded = true;
-          Path cfgDir = path.toAbsolutePath().normalize().getParent();
-          if (cfgDir != null && !cfgDir.equals(normWorkDir)) {
+          Path cfgDir = resolveConfigDir(path.toAbsolutePath().getParent());
+          if (cfgDir != null && !isSameDirectory(cfgDir, effectiveWorkDir)) {
             rebaseDir = cfgDir;
           }
         } catch (IOException e) {
@@ -203,6 +202,40 @@ public final class CblRuntimeContext {
     }
 
     return new CblRuntimeContext(backend, Map.of(), config.runtime().files(), args, env, console);
+  }
+
+  private static Path resolveConfigDir(Path dir) {
+    if (dir == null) {
+      return null;
+    }
+    if (containsParentTraversal(dir)) {
+      try {
+        return dir.toRealPath();
+      } catch (IOException ignored) {
+        return dir;
+      }
+    }
+    return dir.normalize();
+  }
+
+  private static boolean containsParentTraversal(Path path) {
+    for (Path part : path) {
+      if ("..".equals(part.toString())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isSameDirectory(Path a, Path b) {
+    if (a == null || b == null) {
+      return false;
+    }
+    try {
+      return Files.isSameFile(a, b);
+    } catch (IOException ignored) {
+      return a.toAbsolutePath().normalize().equals(b.toAbsolutePath().normalize());
+    }
   }
 
   private static String lookupEnv(Map<String, String> env, String name) {

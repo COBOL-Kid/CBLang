@@ -43,7 +43,7 @@ public final class CblFile {
   private CblFileHandle handle;
   private CblOpenMode openMode;
   private boolean hasCompletedRelativeIo;
-  private boolean relativeReadOverflow;
+  private boolean sequentialReadAuthorized;
   private byte[] boundedReadBuffer;
 
   public CblFile(CblRuntimeContext context, CblFileSpec spec, byte[] buf) {
@@ -154,6 +154,7 @@ public final class CblFile {
 
   public String open(CblOpenMode openMode, String target, boolean ddName) {
     if (handle != null) {
+      sequentialReadAuthorized = false;
       return "41";
     }
     if (openMode == null || target == null || target.trim().isEmpty()) {
@@ -185,7 +186,7 @@ public final class CblFile {
     this.handle = result.handle();
     this.openMode = openMode;
     this.hasCompletedRelativeIo = false;
-    this.relativeReadOverflow = false;
+    this.sequentialReadAuthorized = false;
     return status;
   }
 
@@ -220,6 +221,7 @@ public final class CblFile {
     if (handle == null) {
       return "47";
     }
+    sequentialReadAuthorized = false;
     byte[] readBuffer = buf;
     if (maxRelativeKey != Long.MAX_VALUE) {
       if (boundedReadBuffer == null) {
@@ -232,13 +234,12 @@ public final class CblFile {
     if (status != null && status.startsWith("0")) {
       if (readBuffer != buf && checkedRelativeKey() > maxRelativeKey) {
         // The backend advanced its cursor, but this was not a successful COBOL read.
-        relativeReadOverflow = true;
         return "14";
       }
       if (readBuffer != buf) {
         System.arraycopy(readBuffer, 0, buf, 0, buf.length);
       }
-      relativeReadOverflow = false;
+      sequentialReadAuthorized = true;
     }
     return recordRelativeIo(status);
   }
@@ -247,6 +248,7 @@ public final class CblFile {
     if (handle == null) {
       return "47";
     }
+    sequentialReadAuthorized = false;
     return recordRelativeIo(handle.readRelative(buf, relKey));
   }
 
@@ -254,6 +256,7 @@ public final class CblFile {
     if (handle == null) {
       return "47";
     }
+    sequentialReadAuthorized = false;
     return handle.readByKey(buf, keyName);
   }
 
@@ -264,6 +267,7 @@ public final class CblFile {
   public String writeSequentialRelative(int writeLen, long maxKey) {
     // Only OUTPUT advances a sequential write key. Otherwise let the handle report the mode error.
     if (openMode == CblOpenMode.OUTPUT && lastRelativeKey() >= maxKey) {
+      sequentialReadAuthorized = false;
       return "24";
     }
     return write(writeLen);
@@ -273,6 +277,7 @@ public final class CblFile {
     if (handle == null) {
       return "48";
     }
+    sequentialReadAuthorized = false;
     return recordRelativeIo(handle.write(buf, writeLen, advancing, lines));
   }
 
@@ -280,6 +285,7 @@ public final class CblFile {
     if (handle == null) {
       return "48";
     }
+    sequentialReadAuthorized = false;
     return recordRelativeIo(handle.write(buf, writeLen, beforeAdv, afterAdv));
   }
 
@@ -287,6 +293,7 @@ public final class CblFile {
     if (handle == null) {
       return "48";
     }
+    sequentialReadAuthorized = false;
     return recordRelativeIo(handle.writeRelative(buf, writeLen, relKey));
   }
 
@@ -294,20 +301,33 @@ public final class CblFile {
     if (handle == null) {
       return "49";
     }
-    return overflowBlocksMutation() ? "43" : handle.rewrite(buf);
+    if (requiresSequentialReadBeforeRewrite()) {
+      if (!sequentialReadAuthorized) {
+        return "43";
+      }
+      sequentialReadAuthorized = false;
+    }
+    return handle.rewrite(buf);
   }
 
   public String rewrite(int writeLen) {
     if (handle == null) {
       return "49";
     }
-    return overflowBlocksMutation() ? "43" : handle.rewrite(buf, writeLen);
+    if (requiresSequentialReadBeforeRewrite()) {
+      if (!sequentialReadAuthorized) {
+        return "43";
+      }
+      sequentialReadAuthorized = false;
+    }
+    return handle.rewrite(buf, writeLen);
   }
 
   public String rewriteRelative(int writeLen, long relKey) {
     if (handle == null) {
       return "49";
     }
+    sequentialReadAuthorized = false;
     return handle.rewriteRelative(buf, writeLen, relKey);
   }
 
@@ -315,19 +335,32 @@ public final class CblFile {
     if (handle == null) {
       return "49";
     }
-    return overflowBlocksMutation() ? "43" : handle.delete(buf);
+    if (requiresSequentialReadBeforeDelete()) {
+      if (!sequentialReadAuthorized) {
+        return "43";
+      }
+      sequentialReadAuthorized = false;
+    } else {
+      sequentialReadAuthorized = false;
+    }
+    return handle.delete(buf);
   }
 
-  private boolean overflowBlocksMutation() {
-    return relativeReadOverflow
-        && openMode == CblOpenMode.IO
-        && spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL;
+  private boolean requiresSequentialReadBeforeRewrite() {
+    return openMode == CblOpenMode.IO && spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL;
+  }
+
+  private boolean requiresSequentialReadBeforeDelete() {
+    return requiresSequentialReadBeforeRewrite()
+        && (spec.organization() == CblFileSpec.Organization.RELATIVE
+            || spec.organization() == CblFileSpec.Organization.INDEXED);
   }
 
   public String deleteRelative(long relKey) {
     if (handle == null) {
       return "49";
     }
+    sequentialReadAuthorized = false;
     return handle.deleteRelative(relKey);
   }
 
@@ -335,6 +368,7 @@ public final class CblFile {
     if (handle == null) {
       return "47";
     }
+    sequentialReadAuthorized = false;
     return handle.startRelative(relKey, op);
   }
 
@@ -342,6 +376,7 @@ public final class CblFile {
     if (handle == null) {
       return "47";
     }
+    sequentialReadAuthorized = false;
     return handle.startIndexed(buf, keyName, op);
   }
 
@@ -378,6 +413,7 @@ public final class CblFile {
     handle = null;
     openMode = null;
     hasCompletedRelativeIo = false;
+    sequentialReadAuthorized = false;
     return active.close();
   }
 
@@ -389,6 +425,7 @@ public final class CblFile {
     handle = null;
     openMode = null;
     hasCompletedRelativeIo = false;
+    sequentialReadAuthorized = false;
     active.closeQuietly();
   }
 }

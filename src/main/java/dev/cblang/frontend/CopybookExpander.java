@@ -72,8 +72,8 @@ public final class CopybookExpander {
     Path rootDir = null;
     Deque<StackFrame> activeStack = new ArrayDeque<>();
     if (sourcePath != null) {
-      Path absPath = sourcePath.toAbsolutePath().normalize();
-      rootDir = absPath.getParent();
+      Path absPath = sourcePath.toAbsolutePath();
+      rootDir = CopybookResolver.resolveBaseDir(absPath.getParent());
       String rootKey = canonicalKeyForPath(absPath);
       activeStack.addLast(new StackFrame(rootKey, rootPreprocessed.sourceName()));
     } else {

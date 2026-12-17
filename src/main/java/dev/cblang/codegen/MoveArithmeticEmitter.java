@@ -182,13 +182,29 @@ final class MoveArithmeticEmitter {
                 ? JavaCodeGenerator.Emitter.addOffset(
                     dstBaseVar, pair.target().byteOffset() - em.resolve(dstRef).byteOffset())
                 : em.emitOffsetExpr(pair.target(), dstRef.subscripts());
-        emitMoveFromItem(
-            pair.source(),
-            em.emitReadAtOffset(pair.source(), srcOff),
-            false,
-            pair.target(),
-            dstOff,
-            indent);
+        ResolvedDataItem src = pair.source();
+        ResolvedDataItem dst = pair.target();
+        if (src.isGroup() || dst.isGroup()) {
+          String srcStr;
+          if (src.isGroup() || src.isString()) {
+            srcStr = em.emitReadAtOffset(src, srcOff);
+          } else if (src.isBufferBacked()) {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+            srcStr =
+                "CblCodec.getAlpha("
+                    + src.recordBuffer().javaFieldName()
+                    + ", "
+                    + srcOff
+                    + ", "
+                    + src.byteLength()
+                    + ")";
+          } else {
+            srcStr = emitPlainNumericRawAlpha(src, em.emitReadAtOffset(src, srcOff));
+          }
+          emitMoveGroupAlphaToTargetAtOffset(srcStr, dst, dstOff, indent);
+        } else {
+          emitMoveFromItem(src, em.emitReadAtOffset(src, srcOff), false, dst, dstOff, indent);
+        }
       }
       return;
     }
@@ -622,7 +638,8 @@ final class MoveArithmeticEmitter {
                   indent,
                   em.emitWriteStmtAtOffset(
                       dst, dstOff, "CblData.fixAlphaRight(" + srcExpr + ", " + dst.length() + ")"));
-            } else if (dst.isBufferBacked() || src.length() == dst.length()) {
+            } else if (dst.isBufferBacked()
+                || (!em.isDynamicOdoGroup(src) && src.length() == dst.length())) {
               em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr));
             } else {
               em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
@@ -2490,14 +2507,18 @@ final class MoveArithmeticEmitter {
 
   void emitMoveGroupAlphaToTarget(
       String srcStr, IdentifierRef dstRef, ResolvedDataItem dst, int indent) {
+    emitMoveGroupAlphaToTargetAtOffset(
+        srcStr, dst, em.emitOffsetExpr(dst, dstRef.subscripts()), indent);
+  }
+
+  void emitMoveGroupAlphaToTargetAtOffset(
+      String srcStr, ResolvedDataItem dst, String dstOff, int indent) {
     if (dst.isJustifiedRight()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
       em.line(
           indent,
           em.emitWriteStmtAtOffset(
-              dst,
-              em.emitOffsetExpr(dst, dstRef.subscripts()),
-              "CblData.fixAlphaRight(" + srcStr + ", " + dst.length() + ")"));
+              dst, dstOff, "CblData.fixAlphaRight(" + srcStr + ", " + dst.length() + ")"));
     } else if (dst.isBufferBacked()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
       em.line(
@@ -2505,7 +2526,7 @@ final class MoveArithmeticEmitter {
           "CblCodec.putAlpha("
               + dst.recordBuffer().javaFieldName()
               + ", "
-              + em.emitOffsetExpr(dst, dstRef.subscripts())
+              + dstOff
               + ", "
               + em.emitGroupEffectiveByteLengthExpr(dst, true)
               + ", "
@@ -3305,7 +3326,7 @@ final class MoveArithmeticEmitter {
       return;
     }
     for (ResolvedDataItem child : item.children()) {
-      if (child.isFiller() || child.isRedefines()) {
+      if (child.isRedefines() || (child.isFiller() && !child.isGroup())) {
         continue;
       }
       if (child.ast().occurs() != null) {
@@ -3356,7 +3377,7 @@ final class MoveArithmeticEmitter {
         } else {
           emitMoveFromLiteral(snap.lit(), item, offExpr, indent);
         }
-      } else {
+      } else if (replacing.isEmpty()) {
         Literal defLit =
             (item.isNumeric() || item.isNumericEdited())
                 ? new FigurativeLiteral(FigurativeKind.ZERO, item.ast().span())
@@ -3367,7 +3388,7 @@ final class MoveArithmeticEmitter {
     }
 
     for (ResolvedDataItem child : item.children()) {
-      if (child.isFiller() || child.isRedefines()) {
+      if (child.isRedefines() || (child.isFiller() && !child.isGroup())) {
         continue;
       }
       int relOff = child.byteOffset() - item.byteOffset();

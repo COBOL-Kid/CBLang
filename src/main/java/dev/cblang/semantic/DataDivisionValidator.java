@@ -27,6 +27,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.RecordComponent;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -1498,9 +1499,9 @@ final class DataDivisionValidator {
       }
       for (ConditionValue cv : cond.values()) {
         int errorsBefore = diagnostics.errors().size();
-        validateInitialValue(cond.parent(), cv.low(), diagnostics);
+        validateConditionValue(cond, cv.low(), diagnostics);
         if (cv.isRange()) {
-          validateInitialValue(cond.parent(), cv.high(), diagnostics);
+          validateConditionValue(cond, cv.high(), diagnostics);
           boolean rangeLiteralsValid = diagnostics.errors().size() == errorsBefore;
           if (cond.parent().isNumericEdited()
               && isValidNumericEditedLiteral(cv.low())
@@ -1522,6 +1523,124 @@ final class DataDivisionValidator {
                     + "'");
           }
         }
+      }
+    }
+  }
+
+  private static void validateConditionValue(
+      ResolvedConditionName cond, Literal lit, DiagnosticBag diagnostics) {
+    int errorsBefore = diagnostics.errors().size();
+    validateInitialValue(cond.parent(), lit, diagnostics);
+    if (diagnostics.errors().size() == errorsBefore) {
+      validateConditionValueCapacity(cond, lit, diagnostics);
+    }
+  }
+
+  private static void validateConditionValueCapacity(
+      ResolvedConditionName cond, Literal lit, DiagnosticBag diagnostics) {
+    ResolvedDataItem parent = cond.parent();
+    if (parent.isNumeric()) {
+      if (parent.isFloatingPoint() || !(lit instanceof NumericLiteral num)) {
+        return;
+      }
+      BigDecimal val = num.value();
+      if (val.signum() == 0) {
+        return;
+      }
+      BigDecimal norm = val.stripTrailingZeros();
+      if (parent.isComp5()) {
+        int fracDigits = parent.fractionalDigits();
+        if (norm.scale() > fracDigits) {
+          diagnostics.error(
+              num.span(),
+              "Level 88 condition '"
+                  + cond.cobolName()
+                  + "' value "
+                  + num.raw()
+                  + " exceeds fractional precision of '"
+                  + parent.cobolName()
+                  + "'");
+          return;
+        }
+        BigInteger unscaled = norm.scaleByPowerOfTen(fracDigits).toBigIntegerExact();
+        int bytes = parent.comp5ByteWidth();
+        BigInteger min =
+            parent.signed()
+                ? switch (bytes) {
+                  case 2 -> BigInteger.valueOf(Short.MIN_VALUE);
+                  case 4 -> BigInteger.valueOf(Integer.MIN_VALUE);
+                  default -> BigInteger.valueOf(Long.MIN_VALUE);
+                }
+                : BigInteger.ZERO;
+        BigInteger max =
+            parent.signed()
+                ? switch (bytes) {
+                  case 2 -> BigInteger.valueOf(Short.MAX_VALUE);
+                  case 4 -> BigInteger.valueOf(Integer.MAX_VALUE);
+                  default -> BigInteger.valueOf(Long.MAX_VALUE);
+                }
+                : switch (bytes) {
+                  case 2 -> BigInteger.valueOf(0xFFFFL);
+                  case 4 -> BigInteger.valueOf(0xFFFFFFFFL);
+                  default -> BigInteger.valueOf(Long.MAX_VALUE);
+                };
+        if (unscaled.compareTo(min) < 0 || unscaled.compareTo(max) > 0) {
+          diagnostics.error(
+              num.span(),
+              "Level 88 condition '"
+                  + cond.cobolName()
+                  + "' value "
+                  + num.raw()
+                  + " exceeds capacity of '"
+                  + parent.cobolName()
+                  + "'");
+        }
+        return;
+      }
+      int pScale = parent.scalingPositions();
+      int maxScale = pScale > 0 ? -pScale : parent.fractionalDigits();
+      if (norm.scale() > maxScale) {
+        diagnostics.error(
+            num.span(),
+            "Level 88 condition '"
+                + cond.cobolName()
+                + "' value "
+                + num.raw()
+                + " cannot be represented without truncation in '"
+                + parent.cobolName()
+                + "'");
+        return;
+      }
+      long valIntDigits = (long) norm.precision() - norm.scale();
+      long maxIntDigits = pScale < 0 ? pScale : parent.integerDigits();
+      if (valIntDigits > maxIntDigits) {
+        diagnostics.error(
+            num.span(),
+            "Level 88 condition '"
+                + cond.cobolName()
+                + "' value "
+                + num.raw()
+                + " exceeds capacity of '"
+                + parent.cobolName()
+                + "'");
+      }
+      return;
+    }
+    if (parent.isNumericEdited()) {
+      return;
+    }
+    if (lit instanceof StringLiteral str && !parent.isJustifiedRight()) {
+      int width = parent.isGroup() ? parent.byteLength() : parent.length();
+      if (width > 0 && str.value().length() > width) {
+        diagnostics.error(
+            str.span(),
+            "Level 88 condition '"
+                + cond.cobolName()
+                + "' value exceeds length "
+                + width
+                + " of '"
+                + parent.cobolName()
+                + "'");
       }
     }
   }

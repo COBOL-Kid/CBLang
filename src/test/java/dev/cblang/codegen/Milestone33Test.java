@@ -1272,7 +1272,7 @@ class Milestone33Test {
         01 WS-DYN       PIC X(4) VALUE "AB  ".
         01 WS-HI        PIC X(3) VALUE HIGH-VALUES.
         01 WS-ZEROS     PIC X(3) VALUE "000".
-        01 WS-NE-99     PIC 99 VALUE 0.
+        01 WS-NE-99     PIC Z9 VALUE 0.
            88 NE-OVER-99 VALUE 100.
            88 NE-ZERO-99 VALUE 0.
         01 WS-NE-GRP.
@@ -2105,5 +2105,47 @@ class Milestone33Test {
             .contains("CblData.fixComp5Dec(BigDecimal.valueOf(CblConsole.acceptTime())"),
         "ACCEPT FROM TIME into fractional COMP-5 must use fixComp5Dec");
     assertEquals("MATCH\n", compileAndRun(acceptCobol).stdout());
+  }
+
+  @Test
+  void level88SetToTrueAtNativeComp5AndScaledPicBoundaries() throws Exception {
+    String cobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. L88-BOUNDS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-S2    PIC S9(4) COMP-5.
+           88 S2-MIN VALUE -32768.
+           88 S2-MAX VALUE 32767.
+        01 WS-F2    PIC S99V99 COMP-5.
+           88 F2-MIN VALUE -327.68.
+           88 F2-MAX VALUE 327.67.
+        01 WS-U8    PIC 9(18) COMP-5.
+           88 U8-MAX VALUE 9223372036854775807.
+        01 WS-TP    PIC 9(3)PP.
+           88 TP-MAX VALUE 99900.
+        01 WS-LP    PIC VPP99.
+           88 LP-MAX VALUE 0.0099.
+        PROCEDURE DIVISION.
+            SET S2-MIN TO TRUE.
+            IF S2-MIN DISPLAY "S2-MIN" END-IF.
+            SET S2-MAX TO TRUE.
+            IF S2-MAX DISPLAY "S2-MAX" END-IF.
+            SET F2-MIN TO TRUE.
+            IF F2-MIN DISPLAY "F2-MIN" END-IF.
+            SET F2-MAX TO TRUE.
+            IF F2-MAX DISPLAY "F2-MAX" END-IF.
+            SET U8-MAX TO TRUE.
+            IF U8-MAX DISPLAY "U8-MAX" END-IF.
+            SET TP-MAX TO TRUE.
+            IF TP-MAX DISPLAY "TP-MAX" END-IF.
+            SET LP-MAX TO TRUE.
+            IF LP-MAX DISPLAY "LP-MAX" END-IF.
+            STOP RUN.
+        """;
+    assertEquals(
+        "S2-MIN\nS2-MAX\nF2-MIN\nF2-MAX\nU8-MAX\nTP-MAX\nLP-MAX\n", compileAndRun(cobol).stdout());
   }
 }

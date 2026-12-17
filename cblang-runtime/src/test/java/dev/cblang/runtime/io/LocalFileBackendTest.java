@@ -186,10 +186,22 @@ class LocalFileBackendTest {
     assertEquals("FOUR", CblCodec.getAlpha(buf, 0, 4));
     CblCodec.putAlpha(buf, 0, 20, "NEW4");
     assertEquals("44", f.rewrite(6));
-    assertEquals("00", f.rewrite(4));
+    assertEquals("43", f.rewrite(4));
     assertEquals("00", f.read());
     assertEquals(10, f.lastReadLength());
     assertEquals("TENCHARS01", CblCodec.getAlpha(buf, 0, 10));
+    CblCodec.putAlpha(buf, 0, 20, "NEW10CHARS");
+    assertEquals("00", f.rewrite(10));
+    assertEquals("10", f.read());
+    assertEquals("00", f.close());
+
+    assertEquals("00", f.open(CblOpenMode.INPUT, varFile.toString(), false));
+    assertEquals("00", f.read());
+    assertEquals(4, f.lastReadLength());
+    assertEquals("FOUR", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals("00", f.read());
+    assertEquals(10, f.lastReadLength());
+    assertEquals("NEW10CHARS", CblCodec.getAlpha(buf, 0, 10));
     assertEquals("10", f.read());
     assertEquals("00", f.close());
   }
@@ -502,15 +514,15 @@ class LocalFileBackendTest {
     assertEquals("00", file.open(CblOpenMode.IO, path.toString(), false));
 
     // Oversized frame: status 04, capped copy & lastReadLength=4, full 10-byte frame skipped,
-    // and REWRITE rejects both 4 (!= physical 10), 10 (> max), and 0-arg rewrite.
+    // first REWRITE rejects with 44 and consumes prior-read eligibility (retries return 43).
     CblCodec.putAlpha(buf, 0, 10, "XXXXXXXXXX");
     assertEquals("04", file.read());
     assertEquals(4, file.lastReadLength());
     assertEquals("ABCD      ", CblCodec.getAlpha(buf, 0, 10));
     CblCodec.putAlpha(buf, 0, 10, "WXYZ      ");
     assertEquals("44", file.rewrite(4));
-    assertEquals("44", file.rewrite(10));
-    assertEquals("44", file.rewrite());
+    assertEquals("43", file.rewrite(10));
+    assertEquals("43", file.rewrite());
 
     // Short frame (0 < min 1): status 04, lastReadLength=0, buffer spaces, REWRITE rejected.
     CblCodec.putAlpha(buf, 0, 10, "YYYYYYYYYY");
@@ -518,13 +530,30 @@ class LocalFileBackendTest {
     assertEquals(0, file.lastReadLength());
     assertEquals("          ", CblCodec.getAlpha(buf, 0, 10));
     assertEquals("44", file.rewrite(0));
-    assertEquals("44", file.rewrite());
+    assertEquals("43", file.rewrite());
 
     // Next normal frame after skipping full oversized frame: status 00, len=2, "ZZ".
     assertEquals("00", file.read());
     assertEquals(2, file.lastReadLength());
     assertEquals("ZZ        ", CblCodec.getAlpha(buf, 0, 10));
     assertEquals("10", file.read());
+    assertEquals("00", file.close());
+
+    // Fresh 04 reads also reject oversized (10) and 0-arg REWRITE with 44 before consuming
+    // eligibility.
+    assertEquals("00", file.open(CblOpenMode.IO, path.toString(), false));
+    assertEquals("04", file.read());
+    assertEquals("44", file.rewrite(10));
+    assertEquals("43", file.rewrite(4));
+    assertEquals("04", file.read());
+    assertEquals("44", file.rewrite());
+    assertEquals("43", file.rewrite(0));
+    assertEquals("00", file.close());
+
+    assertEquals("00", file.open(CblOpenMode.IO, path.toString(), false));
+    assertEquals("04", file.read());
+    assertEquals("44", file.rewrite());
+    assertEquals("43", file.rewrite(4));
     assertEquals("00", file.close());
     assertArrayEquals(originalBytes, Files.readAllBytes(path));
   }
@@ -3384,5 +3413,220 @@ class LocalFileBackendTest {
     assertEquals("00", padReader.readByKey(" REC-ID "));
     assertEquals("0001ALT1XX", CblCodec.getAlpha(padBuf, 0, 10));
     assertEquals("00", padReader.close());
+  }
+
+  @Test
+  void sequentialIoMutationRequiresImmediatelyPrecedingSuccessfulRead() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+
+    // 1. INDEXED SEQUENTIAL I-O: failed REWRITE (21, 22, 44), WRITE (48), and START (00/23)
+    // consume prior-read eligibility; sequential position is preserved and new READ reauthorizes.
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("KY", 0, 1, false);
+    CblFileSpec.KeySpec alt = new CblFileSpec.KeySpec("ALT", 1, 1, false);
+    CblFileSpec idxSeqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            4,
+            2,
+            4,
+            pk,
+            List.of(alt));
+    Path idxPath = tempDir.resolve("idx-seq-eligibility.dat");
+    byte[] idxBuf = new byte[4];
+    CblFile idx = new CblFile(ctx, idxSeqSpec, idxBuf);
+    assertEquals("00", idx.open(CblOpenMode.OUTPUT, idxPath.toString(), false));
+    CblCodec.putAlpha(idxBuf, 0, 4, "ABCD");
+    assertEquals("00", idx.write(4));
+    CblCodec.putAlpha(idxBuf, 0, 4, "EFGH");
+    assertEquals("00", idx.write(4));
+    CblCodec.putAlpha(idxBuf, 0, 4, "IJKL");
+    assertEquals("00", idx.write(4));
+    CblCodec.putAlpha(idxBuf, 0, 4, "MNOP");
+    assertEquals("00", idx.write(4));
+    assertEquals("00", idx.close());
+
+    // Mode errors remain 49 in INPUT mode.
+    assertEquals("00", idx.open(CblOpenMode.INPUT, idxPath.toString(), false));
+    assertEquals("49", idx.rewrite());
+    assertEquals("49", idx.delete());
+    assertEquals("00", idx.close());
+
+    // idxretry scenario: 21 on key mismatch -> 43 on DELETE and retry REWRITE; ABCD preserved.
+    assertEquals("00", idx.open(CblOpenMode.IO, idxPath.toString(), false));
+    assertEquals("00", idx.read());
+    assertEquals("ABCD", CblCodec.getAlpha(idxBuf, 0, 4));
+    CblCodec.putAlpha(idxBuf, 0, 1, "B");
+    assertEquals("21", idx.rewrite(4));
+    assertEquals("43", idx.delete());
+    CblCodec.putAlpha(idxBuf, 0, 4, "AXXX");
+    assertEquals("43", idx.rewrite(4));
+
+    // Sequential position preserved: next READ returns EFGH and reauthorizes.
+    assertEquals("00", idx.read());
+    assertEquals("EFGH", CblCodec.getAlpha(idxBuf, 0, 4));
+    // Duplicate unique alternate key ("B" from ABCD) -> 22 consumes eligibility.
+    CblCodec.putAlpha(idxBuf, 0, 4, "EBGH");
+    assertEquals("22", idx.rewrite(4));
+    assertEquals("43", idx.delete());
+
+    // Invalid record length -> 44 consumes eligibility.
+    assertEquals("00", idx.read());
+    assertEquals("IJKL", CblCodec.getAlpha(idxBuf, 0, 4));
+    assertEquals("44", idx.rewrite(1));
+    assertEquals("43", idx.rewrite(4));
+    assertEquals("43", idx.delete());
+
+    // Failed WRITE (48) and START (00/23) consume eligibility; new READ reauthorizes.
+    assertEquals("00", idx.read());
+    assertEquals("MNOP", CblCodec.getAlpha(idxBuf, 0, 4));
+    assertEquals("48", idx.write(4));
+    assertEquals("43", idx.rewrite(4));
+    assertEquals("43", idx.delete());
+
+    CblCodec.putAlpha(idxBuf, 0, 1, "I");
+    assertEquals("00", idx.startIndexed(null, CblStartOp.EQUAL));
+    assertEquals("43", idx.delete());
+    assertEquals("00", idx.read());
+    assertEquals("IJKL", CblCodec.getAlpha(idxBuf, 0, 4));
+    CblCodec.putAlpha(idxBuf, 0, 1, "Z");
+    assertEquals("23", idx.startIndexed(null, CblStartOp.EQUAL));
+    assertEquals("43", idx.delete());
+
+    CblCodec.putAlpha(idxBuf, 0, 1, "M");
+    assertEquals("00", idx.startIndexed(null, CblStartOp.EQUAL));
+    assertEquals("00", idx.read());
+    assertEquals("MNOP", CblCodec.getAlpha(idxBuf, 0, 4));
+    CblCodec.putAlpha(idxBuf, 0, 4, "MN99");
+    assertEquals("00", idx.rewrite(4));
+    assertEquals("43", idx.delete());
+    assertEquals("00", idx.close());
+
+    assertEquals("00", idx.open(CblOpenMode.INPUT, idxPath.toString(), false));
+    assertEquals("00", idx.read());
+    assertEquals("ABCD", CblCodec.getAlpha(idxBuf, 0, 4));
+    assertEquals("00", idx.read());
+    assertEquals("EFGH", CblCodec.getAlpha(idxBuf, 0, 4));
+    assertEquals("00", idx.read());
+    assertEquals("IJKL", CblCodec.getAlpha(idxBuf, 0, 4));
+    assertEquals("00", idx.read());
+    assertEquals("MN99", CblCodec.getAlpha(idxBuf, 0, 4));
+    assertEquals("10", idx.read());
+    assertEquals("00", idx.close());
+
+    // 2. RELATIVE SEQUENTIAL I-O: failed REWRITE (44), WRITE (48), START, and READ overflow (14)
+    // consume eligibility; mode errors remain 49; subsequent READ reauthorizes.
+    CblFileSpec relSeqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            8,
+            2,
+            6,
+            null,
+            List.of());
+    Path relPath = tempDir.resolve("rel-seq-eligibility.dat");
+    byte[] relBuf = new byte[8];
+    CblFile rel = new CblFile(ctx, relSeqSpec, relBuf);
+    assertEquals("00", rel.open(CblOpenMode.OUTPUT, relPath.toString(), false));
+    CblCodec.putAlpha(relBuf, 0, 8, "REC1");
+    assertEquals("00", rel.write(4));
+    CblCodec.putAlpha(relBuf, 0, 8, "REC2");
+    assertEquals("00", rel.write(4));
+    CblCodec.putAlpha(relBuf, 0, 8, "REC3");
+    assertEquals("00", rel.write(4));
+    assertEquals("00", rel.close());
+
+    assertEquals("00", rel.open(CblOpenMode.INPUT, relPath.toString(), false));
+    assertEquals("49", rel.rewrite(4));
+    assertEquals("49", rel.delete());
+    assertEquals("00", rel.close());
+
+    assertEquals("00", rel.open(CblOpenMode.IO, relPath.toString(), false));
+    assertEquals("00", rel.read());
+    assertEquals("REC1", CblCodec.getAlpha(relBuf, 0, 4));
+    assertEquals("44", rel.rewrite(1));
+    assertEquals("43", rel.rewrite(4));
+    assertEquals("43", rel.delete());
+
+    // Next READ advances to slot 2 and reauthorizes; failed WRITE (48) consumes eligibility.
+    assertEquals("00", rel.read());
+    assertEquals("REC2", CblCodec.getAlpha(relBuf, 0, 4));
+    assertEquals("48", rel.write(4));
+    assertEquals("43", rel.delete());
+
+    // Sequential READ key overflow (14) consumes eligibility even after a prior successful READ.
+    assertEquals("00", rel.startRelative(2L, CblStartOp.EQUAL));
+    assertEquals("00", rel.read(2L));
+    assertEquals("14", rel.read(2L));
+    assertEquals("43", rel.rewrite(4));
+    assertEquals("43", rel.delete());
+
+    // New START + READ within limit reauthorizes DELETE.
+    assertEquals("00", rel.startRelative(2L, CblStartOp.EQUAL));
+    assertEquals("43", rel.delete());
+    assertEquals("00", rel.read(2L));
+    assertEquals("00", rel.delete());
+    assertEquals("43", rel.rewrite(4));
+    assertEquals("00", rel.close());
+
+    // 3. SEQUENTIAL I-O: WRITE (48) and unsupported DELETE (30) consume eligibility; mode errors
+    // remain 49.
+    CblFileSpec seqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            4,
+            1,
+            4,
+            null,
+            List.of());
+    Path seqPath = tempDir.resolve("seq-eligibility.dat");
+    byte[] seqBuf = new byte[4];
+    CblFile seq = new CblFile(ctx, seqSpec, seqBuf);
+    assertEquals("00", seq.open(CblOpenMode.OUTPUT, seqPath.toString(), false));
+    CblCodec.putAlpha(seqBuf, 0, 4, "ABCD");
+    assertEquals("00", seq.write(4));
+    CblCodec.putAlpha(seqBuf, 0, 4, "EFGH");
+    assertEquals("00", seq.write(4));
+    assertEquals("00", seq.close());
+
+    assertEquals("00", seq.open(CblOpenMode.INPUT, seqPath.toString(), false));
+    assertEquals("49", seq.rewrite(4));
+    assertEquals("00", seq.close());
+
+    assertEquals("00", seq.open(CblOpenMode.IO, seqPath.toString(), false));
+    assertEquals("00", seq.read());
+    assertEquals("48", seq.write(4));
+    assertEquals("43", seq.rewrite(4));
+    assertEquals("00", seq.read());
+    assertEquals("30", seq.delete());
+    assertEquals("43", seq.rewrite(4));
+    assertEquals("00", seq.close());
+
+    // 4. DYNAMIC INDEXED keyed REWRITE/DELETE do not require a prior READ even after failures.
+    CblFileSpec idxDynSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            4,
+            2,
+            4,
+            pk,
+            List.of(alt));
+    CblFile dyn = new CblFile(ctx, idxDynSpec, idxBuf);
+    assertEquals("00", dyn.open(CblOpenMode.IO, idxPath.toString(), false));
+    CblCodec.putAlpha(idxBuf, 0, 4, "Z123");
+    assertEquals("23", dyn.rewrite(4));
+    CblCodec.putAlpha(idxBuf, 0, 4, "AB99");
+    assertEquals("44", dyn.rewrite(1));
+    assertEquals("00", dyn.rewrite(4));
+    CblCodec.putAlpha(idxBuf, 0, 1, "E");
+    assertEquals("00", dyn.delete());
+    assertEquals("00", dyn.close());
   }
 }

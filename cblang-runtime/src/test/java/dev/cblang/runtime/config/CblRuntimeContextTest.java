@@ -3,6 +3,7 @@ package dev.cblang.runtime.config;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.abort;
 
 import dev.cblang.runtime.io.CblConsole;
@@ -193,6 +194,77 @@ class CblRuntimeContextTest {
 
     ctx.setReturnCode(12);
     assertEquals(12, ctx.returnCode());
+  }
+
+  @Test
+  void resolvesExplicitConfigAndRelativeTargetsThroughSymlinkParentTraversal(
+      @org.junit.jupiter.api.io.TempDir Path workDir) throws IOException {
+    Path projDir = Files.createDirectories(workDir.resolve("proj/inc")).getParent();
+    Path cfgDir = Files.createDirectory(workDir.resolve("cfg"));
+    try {
+      Files.createSymbolicLink(workDir.resolve("link"), Path.of("proj/inc"));
+      Files.createSymbolicLink(cfgDir.resolve("link"), Path.of("../proj/inc"));
+      Files.createSymbolicLink(workDir.resolve("cwd-sym.toml"), Path.of("proj/cfg.toml"));
+    } catch (UnsupportedOperationException | IOException | SecurityException e) {
+      org.junit.jupiter.api.Assumptions.assumeTrue(
+          false, "Symlinks unavailable: " + e.getMessage());
+    }
+
+    Files.writeString(
+        projDir.resolve("cfg.toml"),
+        """
+        [runtime.files]
+        RESULTFILE = "ok.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        workDir.resolve("cfg.toml"),
+        """
+        [runtime.files]
+        RESULTFILE = "wrong.txt"
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        cfgDir.resolve("cfg.toml"),
+        """
+        [runtime.files]
+        RESULTFILE = "link/../report.txt"
+
+        [profile.qa.runtime.files]
+        RESULTFILE = "link/../qa-report.txt"
+        """,
+        StandardCharsets.UTF_8);
+
+    Path projReport = Files.writeString(projDir.resolve("report.txt"), "P", StandardCharsets.UTF_8);
+    Path projQa = Files.writeString(projDir.resolve("qa-report.txt"), "Q", StandardCharsets.UTF_8);
+    Path projOk = Files.writeString(projDir.resolve("ok.txt"), "O", StandardCharsets.UTF_8);
+
+    // 1. Explicit config traversed through symlink/.. rebases against real config directory.
+    Properties linkCfgProps = new Properties();
+    linkCfgProps.setProperty("cblang.config", "link/../cfg.toml");
+    CblRuntimeContext linkCfgCtx =
+        CblRuntimeContext.resolveFromEnvironment(List.of(), linkCfgProps, Map.of(), workDir, null);
+    assertTrue(Files.isSameFile(projOk, Path.of(linkCfgCtx.resolveFileTarget("RESULTFILE", true))));
+
+    // 2. Config-relative symlink/.. target (base and profile) is not lexically redirected to cfg/.
+    Properties subCfgProps = new Properties();
+    subCfgProps.setProperty("cblang.config", "cfg/cfg.toml");
+    CblRuntimeContext subCfgCtx =
+        CblRuntimeContext.resolveFromEnvironment(List.of(), subCfgProps, Map.of(), workDir, null);
+    assertTrue(
+        Files.isSameFile(projReport, Path.of(subCfgCtx.resolveFileTarget("RESULTFILE", true))));
+
+    subCfgProps.setProperty("cblang.profile", "qa");
+    CblRuntimeContext subQaCtx =
+        CblRuntimeContext.resolveFromEnvironment(List.of(), subCfgProps, Map.of(), workDir, null);
+    assertTrue(Files.isSameFile(projQa, Path.of(subQaCtx.resolveFileTarget("RESULTFILE", true))));
+
+    // 3. Direct symlink config in CWD preserves CWD location convention.
+    Properties symCwdProps = new Properties();
+    symCwdProps.setProperty("cblang.config", "cwd-sym.toml");
+    CblRuntimeContext symCwdCtx =
+        CblRuntimeContext.resolveFromEnvironment(List.of(), symCwdProps, Map.of(), workDir, null);
+    assertEquals("ok.txt", symCwdCtx.resolveFileTarget("RESULTFILE", true));
   }
 
   @Test

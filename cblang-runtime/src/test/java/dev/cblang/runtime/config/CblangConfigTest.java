@@ -634,4 +634,50 @@ class CblangConfigTest {
                   ctrlProfiles));
     }
   }
+
+  @Test
+  void resolveRelativePathsPreservesSymlinkParentTraversalWithoutCollapsingValueSegments() {
+    CblangConfig cfg =
+        CblangConfig.parse(
+            """
+            [project]
+            entrypoint = "link/../main.cbl"
+            sources = ["link/../main.cbl", "./sub/helper.cbl"]
+
+            [runtime.files]
+            RESULTFILE = "link/../report.txt"
+            SHARED = "../shared/common.txt"
+            LEADING = "../link/../other.txt"
+            DDREF = "//DD:OUT"
+            URIREF = "file:///tmp/out.txt"
+
+            [profile.qa.runtime.files]
+            RESULTFILE = "link/../qa-report.txt"
+            """);
+
+    CblangConfig rel = cfg.resolveRelativePaths(Path.of("cfg"));
+    assertEquals("cfg/link/../main.cbl", rel.project().entrypoint());
+    assertEquals(List.of("cfg/link/../main.cbl", "cfg/sub/helper.cbl"), rel.project().sources());
+    assertEquals("cfg/link/../report.txt", rel.runtime().files().get("RESULTFILE"));
+    assertEquals("shared/common.txt", rel.runtime().files().get("SHARED"));
+    assertEquals("link/../other.txt", rel.runtime().files().get("LEADING"));
+    assertEquals("//DD:OUT", rel.runtime().files().get("DDREF"));
+    assertEquals("file:///tmp/out.txt", rel.runtime().files().get("URIREF"));
+    assertEquals(
+        "cfg/link/../qa-report.txt", rel.withProfile("qa").runtime().files().get("RESULTFILE"));
+
+    // Symlinked relative base directory must not collapse leading '..' over itself.
+    CblangConfig symRel = cfg.resolveRelativePaths(Path.of("cfg"), false);
+    assertEquals("cfg/../shared/common.txt", symRel.runtime().files().get("SHARED"));
+    assertEquals("cfg/../link/../other.txt", symRel.runtime().files().get("LEADING"));
+    assertEquals("cfg/link/../report.txt", symRel.runtime().files().get("RESULTFILE"));
+
+    CblangConfig abs = cfg.resolveRelativePaths(Path.of("/work/cfg"));
+    assertEquals(
+        Path.of("/work/cfg").resolve("link/../report.txt").toString(),
+        abs.runtime().files().get("RESULTFILE"));
+    assertEquals(
+        Path.of("/work/cfg").resolve("../shared/common.txt").toString(),
+        abs.runtime().files().get("SHARED"));
+  }
 }

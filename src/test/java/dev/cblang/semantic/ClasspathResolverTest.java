@@ -1965,6 +1965,270 @@ class ClasspathResolverTest {
     }
   }
 
+  @Test
+  void reconcilesCrossArgumentWildcardSelfReferentialAndDependentBounds(@TempDir Path tempDir)
+      throws Exception {
+    String source =
+        """
+        package com.acme.bounds;
+        import java.util.ArrayList;
+        import java.util.Collections;
+        import java.util.List;
+        public class Reconcile {
+          public static class Ints extends ArrayList<Integer> {}
+          public static class Strs extends ArrayList<String> {}
+          public static class Nums extends ArrayList<Number> {}
+          public static class Objs extends ArrayList<Object> {}
+          public static class Runnables extends ArrayList<Runnable> {}
+          public static class CompInts extends ArrayList<Comparable<Integer>> {}
+          public static class NestedInts extends ArrayList<List<Integer>> {}
+          public static class NestedStrs extends ArrayList<List<String>> {}
+          public static class IntWild extends ArrayList<List<? extends Integer>> {}
+          public static class NumsLower extends ArrayList<List<? super Number>> {}
+          public static class Wilds<T> extends ArrayList<List<? super T>> {}
+          public static class SuperInts extends Wilds<Integer> {}
+          public static class Good<T> implements Comparable<Good<T>> {
+            public int compareTo(Good<T> o) { return 0; }
+          }
+          public static class First extends Good<Integer> {}
+          public static class Second extends Good<String> {}
+          public static class Firsts extends ArrayList<First> {}
+          public static class Seconds extends ArrayList<Second> {}
+
+          public static <E> int opposite(List<? extends E> a, List<? super E> b) { return 7; }
+          public static String opposite(Object a, Object b) { return "abc"; }
+          public static <E> int nestedSuper(List<? super List<E>> a, List<? super List<E>> b) {
+            return 7;
+          }
+          public static String nestedSuper(Object a, Object b) { return "abc"; }
+          public static <E> int twoSupers(List<? super E> a, List<? super E> b) { return 7; }
+          public static String twoSupers(Object a, Object b) { return "abc"; }
+          public static <E extends Comparable<E>> int selfPair(
+              List<? extends E> a, List<? extends E> b) {
+            return 7;
+          }
+          public static String selfPair(Object a, Object b) { return "abc"; }
+          public static <E extends Comparable<E>> int selfMixed(List<? extends E> a, E b) {
+            return 7;
+          }
+          public static String selfMixed(Object a, Object b) { return "abc"; }
+          public static <E extends Comparable<E>> int selfMixedRev(E a, List<? extends E> b) {
+            return 7;
+          }
+          public static String selfMixedRev(Object a, Object b) { return "abc"; }
+          public static <E extends Comparable<E>> int selfUpper(
+              List<? extends E> a, List<? super E> b) {
+            return 7;
+          }
+          public static String selfUpper(Object a, Object b) { return "abc"; }
+          public static <E extends Comparable<E>> int selfUpperRev(
+              List<? super E> a, List<? extends E> b) {
+            return 7;
+          }
+          public static String selfUpperRev(Object a, Object b) { return "abc"; }
+          public static <E, F extends E> int dep(List<E> a, List<F> b) { return 7; }
+          public static String dep(Object a, Object b) { return "abc"; }
+          public static <E, F extends E> int depRev(List<F> a, List<E> b) { return 7; }
+          public static String depRev(Object a, Object b) { return "abc"; }
+          public static <E, F extends E> int depWild(List<? super E> a, List<? extends F> b) {
+            return 7;
+          }
+          public static String depWild(Object a, Object b) { return "abc"; }
+          public static <E, F extends E> int depWildRev(List<? extends F> a, List<? super E> b) {
+            return 7;
+          }
+          public static String depWildRev(Object a, Object b) { return "abc"; }
+
+          public static int[] javacPicksTyped(
+              Ints ints,
+              Strs strs,
+              Nums nums,
+              Objs objs,
+              Runnables runnables,
+              CompInts compInts,
+              IntWild intWild,
+              SuperInts superInts,
+              Firsts firsts) {
+            Collections.copy(nums, ints);
+            return new int[] {
+              opposite(ints, nums),
+              nestedSuper(intWild, superInts),
+              nestedSuper(superInts, intWild),
+              twoSupers(nums, compInts),
+              twoSupers(strs, runnables),
+              selfPair(firsts, firsts),
+              selfUpper(firsts, objs),
+              selfUpperRev(objs, firsts),
+              dep(nums, ints),
+              depRev(ints, nums),
+              depWild(nums, ints),
+              depWildRev(ints, nums)
+            };
+          }
+
+          public static String[] javacPicksFallback(
+              Ints ints,
+              Strs strs,
+              NestedInts nestedInts,
+              NestedStrs nestedStrs,
+              IntWild intWild,
+              NumsLower numsLower,
+              Firsts firsts,
+              Seconds seconds) {
+            return new String[] {
+              opposite(ints, strs),
+              nestedSuper(intWild, numsLower),
+              nestedSuper(numsLower, intWild),
+              twoSupers(ints, strs),
+              twoSupers(nestedInts, nestedStrs),
+              selfPair(ints, strs),
+              selfPair(firsts, seconds),
+              selfMixed(ints, "x"),
+              selfMixedRev("x", ints),
+              selfUpper(firsts, firsts),
+              selfUpperRev(firsts, firsts),
+              dep(ints, strs),
+              depRev(strs, ints),
+              depWild(strs, ints),
+              depWildRev(ints, strs)
+            };
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.bounds", "Reconcile", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.bounds.Reconcile").orElseThrow();
+      var ints =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.Ints").orElseThrow());
+      var strs =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.Strs").orElseThrow());
+      var nums =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.Nums").orElseThrow());
+      var objs =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.Objs").orElseThrow());
+      var runnables =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.Runnables").orElseThrow());
+      var compInts =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.CompInts").orElseThrow());
+      var nestedInts =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.NestedInts").orElseThrow());
+      var nestedStrs =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.NestedStrs").orElseThrow());
+      var intWild =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.IntWild").orElseThrow());
+      var numsLower =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.NumsLower").orElseThrow());
+      var superInts =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.SuperInts").orElseThrow());
+      var firsts =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.Firsts").orElseThrow());
+      var seconds =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Reconcile.Seconds").orElseThrow());
+      var strObj = ClasspathResolver.CobolArg.objectRef(String.class);
+
+      assertAll(
+          () -> {
+            assertStaticMethod(
+                resolver, api, "opposite", List.of(ints, nums), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "opposite", List.of(ints, strs), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "nestedSuper", List.of(intWild, superInts), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "nestedSuper", List.of(superInts, intWild), List.class, List.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "nestedSuper",
+                List.of(intWild, numsLower),
+                Object.class,
+                Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "nestedSuper",
+                List.of(numsLower, intWild),
+                Object.class,
+                Object.class);
+            assertStaticMethod(
+                resolver, api, "twoSupers", List.of(nums, compInts), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "twoSupers", List.of(strs, runnables), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "twoSupers", List.of(ints, strs), Object.class, Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "twoSupers",
+                List.of(nestedInts, nestedStrs),
+                Object.class,
+                Object.class);
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.Found.class,
+                resolver.resolveMethod(
+                    java.util.Collections.class, "copy", true, List.of(nums, ints)));
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.NotFound.class,
+                resolver.resolveMethod(
+                    java.util.Collections.class, "copy", true, List.of(strs, ints)));
+          },
+          () -> {
+            assertStaticMethod(
+                resolver, api, "selfPair", List.of(firsts, firsts), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "selfPair", List.of(ints, strs), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "selfPair", List.of(firsts, seconds), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "selfMixed", List.of(ints, strObj), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "selfMixedRev", List.of(strObj, ints), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "selfUpper", List.of(firsts, objs), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "selfUpperRev", List.of(objs, firsts), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "selfUpper", List.of(firsts, firsts), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "selfUpperRev", List.of(firsts, firsts), Object.class, Object.class);
+          },
+          () -> {
+            assertStaticMethod(resolver, api, "dep", List.of(nums, ints), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "depRev", List.of(ints, nums), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "dep", List.of(ints, strs), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "depRev", List.of(strs, ints), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "depWild", List.of(nums, ints), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "depWildRev", List.of(ints, nums), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "depWild", List.of(strs, ints), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "depWildRev", List.of(ints, strs), Object.class, Object.class);
+          });
+    }
+  }
+
   private static void assertStaticMethod(
       ClasspathResolver resolver,
       Class<?> api,
