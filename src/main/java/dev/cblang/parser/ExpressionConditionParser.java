@@ -58,10 +58,7 @@ final class ExpressionConditionParser {
   OperandListResult parseOperandList(boolean stopOnGoTo, boolean stopOnSizeError) {
     List<Operand> operands = new ArrayList<>();
     boolean sawAttempt = false;
-    while (true) {
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError, operands.isEmpty())) {
-        break;
-      }
+    while (isOperandStart(stopOnGoTo, stopOnSizeError, operands.isEmpty())) {
       sawAttempt = true;
       Operand op = parseOperand();
       if (op != null) {
@@ -119,10 +116,7 @@ final class ExpressionConditionParser {
   TargetListResult parseTargetList(String context, boolean stopOnGoTo, boolean stopOnSizeError) {
     List<IdentifierRef> targets = new ArrayList<>();
     boolean sawAttempt = false;
-    while (true) {
-      if (!isOperandStart(stopOnGoTo, stopOnSizeError, targets.isEmpty())) {
-        break;
-      }
+    while (isOperandStart(stopOnGoTo, stopOnSizeError, targets.isEmpty())) {
       sawAttempt = true;
       if (p.at(TokenType.IDENT)) {
         targets.add(parseIdentifierRef());
