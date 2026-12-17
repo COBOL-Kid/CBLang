@@ -40,6 +40,16 @@ class CblEditTest {
     assertEquals(
         "*****7.50", CblEdit.formatNumericEdited(new BigDecimal("7.50"), "**,**9.99", false));
     assertEquals("***.**", CblEdit.formatNumericEdited(BigDecimal.ZERO, "***.**", false));
+    assertEquals("*****.***", CblEdit.formatNumericEdited(BigDecimal.ZERO, "*,***.**+", false));
+    assertEquals("*****.***", CblEdit.formatNumericEdited(BigDecimal.ZERO, "*,***.**-", false));
+    assertEquals("****.****", CblEdit.formatNumericEdited(BigDecimal.ZERO, "$***.**CR", false));
+    assertEquals(
+        "***********.******",
+        CblEdit.formatNumericEdited(BigDecimal.ZERO, "$B*,***,***.**BBDB", false));
+    assertEquals("********", CblEdit.formatNumericEdited(BigDecimal.ZERO, "$***V**CR", false));
+    assertEquals("$***.00  ", CblEdit.formatNumericEdited(BigDecimal.ZERO, "$***.99CR", false));
+    assertEquals(
+        "$**1.25CR", CblEdit.formatNumericEdited(new BigDecimal("-1.25"), "$***.**CR", false));
     assertEquals(
         "   123.45CR",
         CblEdit.formatNumericEdited(new BigDecimal("-123.45"), "ZZ,ZZ9.99CR", false));

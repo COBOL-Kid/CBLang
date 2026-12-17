@@ -57,13 +57,7 @@ public final class CblEdit {
         if (s == '.') {
           starOut.append('.');
         } else if (s == 'C' || s == 'D') {
-          starOut.append("  ");
-        } else if (s == '+') {
-          starOut.append('+');
-        } else if (s == '-') {
-          starOut.append(' ');
-        } else if (s == '$' && pm.floatingChar == 0) {
-          starOut.append('$');
+          starOut.append("**");
         } else {
           starOut.append('*');
         }

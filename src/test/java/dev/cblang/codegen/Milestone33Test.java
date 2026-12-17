@@ -1436,9 +1436,9 @@ class Milestone33Test {
                     DISPLAY "EV-SP-OK"
             END-EVALUATE.
             EVALUATE FUNCTION TRIM("   ")
-                WHEN ALL " A"
+                WHEN ALL "AB"
                     DISPLAY "EV-TR-BAD"
-                WHEN SPACES
+                WHEN ALL " A"
                     DISPLAY "EV-TR-OK"
             END-EVALUATE.
             EVALUATE ALL "0"
@@ -1453,7 +1453,7 @@ class Milestone33Test {
             IF HIGH-VALUES > LOW-VALUES DISPLAY "F6" END-IF.
             IF ALL "0" NOT = SPACES DISPLAY "F7" END-IF.
             IF QUOTES = ALL '""' DISPLAY "F8" END-IF.
-            IF "" NOT = ALL " A" DISPLAY "F9" END-IF.
+            IF "" = ALL " A" AND "" NOT = ALL "AB" DISPLAY "F9" END-IF.
             STOP RUN.
         """;
     RunResult res = compileAndRun(cobol);
@@ -1720,9 +1720,10 @@ class Milestone33Test {
         PROGRAM-ID. M33-G4-G5.
         DATA DIVISION.
         WORKING-STORAGE SECTION.
-        01 WS-C1        PIC X VALUE "A".
+        01 WS-C1        PIC X VALUE SPACE.
            88 IS-AB     VALUE ALL "AB".
            88 IS-AB-RNG VALUE ALL "AA" THRU ALL "AC".
+           88 IS-AB-EQ  VALUE ALL "AZ" THRU ALL "AA".
         01 WS-C2        PIC X(2) VALUE "AB".
            88 IS-C2-AB  VALUE ALL "AB".
         01 WS-C1-REF    PIC X(3) VALUE "A  ".
@@ -1736,43 +1737,51 @@ class Milestone33Test {
               10 WS-K   PIC X.
               10 WS-V   PIC X(2).
         PROCEDURE DIVISION.
-            IF IS-AB OR IS-AB-RNG
-                DISPLAY "L88-BAD"
+            SET IS-AB TO TRUE.
+            IF IS-AB AND IS-AB-RNG AND IS-AB-EQ
+                DISPLAY "L88-OK=" WS-C1
             ELSE
-                DISPLAY "L88-OK"
+                DISPLAY "L88-BAD=" WS-C1
             END-IF.
             IF IS-C2-AB
                 DISPLAY "L88-C2-OK"
             END-IF.
-            IF WS-C1 = ALL "AB"
-                DISPLAY "IF1-BAD"
-            ELSE
+            IF WS-C1 = ALL "AB" AND ALL "AB" = WS-C1
                 DISPLAY "IF1-OK"
+            ELSE
+                DISPLAY "IF1-BAD"
             END-IF.
-            IF ALL "AB" > WS-C1 AND "A" < ALL "AB" AND ALL "AB" > "A"
+            IF "A" = ALL "AB" AND ALL "AB" = "A" AND ALL "AB" < "B"
                 DISPLAY "IF2-OK"
             END-IF.
             IF WS-C2 = ALL "AB"
                 DISPLAY "IF3-OK"
             END-IF.
-            IF WS-C1-REF(1:1) < ALL "AB"
+            IF WS-C1-REF(1:1) = ALL "AB" AND ALL "AB" = WS-C1-REF(1:1)
+               AND WS-C1-REF(1:2) < ALL "AB"
                 DISPLAY "IF4-OK"
             END-IF.
             EVALUATE WS-C1
-                WHEN ALL "AB" DISPLAY "EV1-BAD"
-                WHEN OTHER DISPLAY "EV1-OK"
+                WHEN ALL "AB" DISPLAY "EV1-OK"
+                WHEN OTHER DISPLAY "EV1-BAD"
             END-EVALUATE.
             EVALUATE ALL "AB"
-                WHEN WS-C1 DISPLAY "EV2-BAD"
-                WHEN "A" DISPLAY "EV2-BAD2"
-                WHEN WS-C2 DISPLAY "EV2-OK"
-                WHEN OTHER DISPLAY "EV2-BAD3"
+                WHEN WS-C1 DISPLAY "EV2-OK"
+                WHEN OTHER DISPLAY "EV2-BAD"
+            END-EVALUATE.
+            EVALUATE ALL "AB"
+                WHEN "A" DISPLAY "EV3-OK"
+                WHEN OTHER DISPLAY "EV3-BAD"
+            END-EVALUATE.
+            EVALUATE ALL "AB"
+                WHEN WS-C2 DISPLAY "EV4-OK"
+                WHEN OTHER DISPLAY "EV4-BAD"
             END-EVALUATE.
             MOVE "A" TO WS-K(1). MOVE "K1" TO WS-V(1).
             MOVE "B" TO WS-K(2). MOVE "K2" TO WS-V(2).
             SEARCH ALL WS-ROW
-                AT END DISPLAY "SA-OK"
-                WHEN WS-K(K-IDX) = ALL "AB" DISPLAY "SA-BAD=" WS-V(K-IDX)
+                AT END DISPLAY "SA-BAD"
+                WHEN WS-K(K-IDX) = ALL "AB" DISPLAY "SA-OK=" WS-V(K-IDX)
             END-SEARCH.
             MOVE FUNCTION INTEGER(-WS-MIN) TO WS-NEG-INT.
             DISPLAY "NEGMIN=" WS-NEG-INT "|" FUNCTION INTEGER(-WS-MIN) "|"
@@ -1784,7 +1793,7 @@ class Milestone33Test {
     assertEquals(
         String.join(
             "\n",
-            "L88-OK",
+            "L88-OK=A",
             "L88-C2-OK",
             "IF1-OK",
             "IF2-OK",
@@ -1792,7 +1801,9 @@ class Milestone33Test {
             "IF4-OK",
             "EV1-OK",
             "EV2-OK",
-            "SA-OK",
+            "EV3-OK",
+            "EV4-OK",
+            "SA-OK=K1",
             "NEGMIN=09223372036854775808|9223372036854775808|9223372036854775808",
             ""),
         res.stdout());
@@ -1870,5 +1881,229 @@ class Milestone33Test {
         """;
     RunResult res = compileAndRun(cobol);
     assertEquals("SA-HIT=A4\nSTR=[0042  ]|IX=7\n", res.stdout());
+  }
+
+  @Test
+  void inspectDynamicEmptyDelimitersPatternsAndCombinedTallyingReplacingFailBeforeMutation()
+      throws Exception {
+    String baseHeader =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INSPECT-EMPTY.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 CT PIC 9 VALUE 0.
+        01 PAT.
+           05 CH PIC X OCCURS 0 TO 3 DEPENDING ON CT.
+        01 TXT PIC X(3) VALUE "ABC".
+        01 CNT PIC 9(2) VALUE 5.
+        PROCEDURE DIVISION.
+        """;
+
+    for (String stmt :
+        List.of(
+            "INSPECT TXT REPLACING CHARACTERS BY \"Z\" AFTER INITIAL PAT.",
+            "INSPECT TXT REPLACING CHARACTERS BY \"Z\" BEFORE INITIAL PAT.",
+            "INSPECT TXT REPLACING CHARACTERS BY \"Z\" BEFORE INITIAL PAT AFTER INITIAL \"Q\".",
+            "INSPECT TXT TALLYING CNT FOR ALL PAT.",
+            "INSPECT TXT CONVERTING PAT TO SPACES.")) {
+      InvocationTargetException ex =
+          assertThrows(
+              InvocationTargetException.class,
+              () -> compileAndRun(baseHeader + "    " + stmt + "\n    STOP RUN.\n"));
+      assertInstanceOf(IllegalArgumentException.class, ex.getCause(), stmt);
+    }
+
+    // Combined TALLYING ... REPLACING with a bad dynamic bound must fail before mutating CNT/TXT.
+    String combined =
+        baseHeader
+            + """
+                INSPECT TXT
+                    TALLYING CNT FOR ALL "A"
+                    REPLACING CHARACTERS BY "Z" AFTER INITIAL PAT.
+                STOP RUN.
+            """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(FixedFormatPreprocessor.preprocess("m33.cbl", combined, bag), bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    Path outDir = tempDir.resolve(gen.className() + "_" + System.nanoTime());
+    var compiled = JavaSourceCompiler.compile(gen, outDir);
+    assertTrue(compiled.success(), () -> "javac failed:\n" + compiled.diagnostics());
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+      Class<?> cls = loader.loadClass(gen.className());
+      Object instance = cls.getConstructor().newInstance();
+      InvocationTargetException ex =
+          assertThrows(
+              InvocationTargetException.class, () -> cls.getMethod("run").invoke(instance));
+      assertInstanceOf(IllegalArgumentException.class, ex.getCause());
+      var cntField = cls.getDeclaredField("cnt");
+      cntField.setAccessible(true);
+      assertEquals(5L, cntField.get(instance));
+      var txtField = cls.getDeclaredField("txt");
+      txtField.setAccessible(true);
+      assertEquals("ABC", txtField.get(instance));
+    }
+  }
+
+  @Test
+  void unsignedEightByteComp5TalliesRejectOverflowWithoutWrapping() throws Exception {
+    for (String stmt :
+        List.of(
+            "INSPECT SRC TALLYING CNT FOR CHARACTERS.",
+            "INSPECT ONE TALLYING CNT FOR CHARACTERS.",
+            "UNSTRING SRC INTO A B C TALLYING IN CNT.")) {
+      String cobol =
+          """
+          >>SOURCE FORMAT FREE
+          IDENTIFICATION DIVISION.
+          PROGRAM-ID. COMP5-TALLY-OV.
+          DATA DIVISION.
+          WORKING-STORAGE SECTION.
+          01 SRC PIC X(3) VALUE "ABC".
+          01 ONE PIC X VALUE "A".
+          01 A PIC X.
+          01 B PIC X.
+          01 C PIC X.
+          01 CNT PIC 9(18) COMP-5 VALUE 9223372036854775807.
+          PROCEDURE DIVISION.
+          """
+              + "    "
+              + stmt
+              + "\n    STOP RUN.\n";
+      InvocationTargetException ex =
+          assertThrows(InvocationTargetException.class, () -> compileAndRun(cobol), stmt);
+      assertInstanceOf(ArithmeticException.class, ex.getCause(), stmt);
+      assertEquals("Size error", ex.getCause().getMessage(), stmt);
+    }
+
+    // Zero delta on unsigned 8-byte COMP-5 and wraparound on 2/4-byte unsigned and 8-byte signed.
+    String okCobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-TALLY-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 SRC PIC X(3) VALUE "ABC".
+        01 A PIC X.
+        01 B PIC X.
+        01 C PIC X.
+        01 U8 PIC 9(18) COMP-5 VALUE 9223372036854775807.
+        01 S8 PIC S9(18) COMP-5 VALUE 9223372036854775807.
+        01 U2 PIC 9(4) COMP-5 VALUE 65535.
+        01 U4 PIC 9(9) COMP-5 VALUE 4294967295.
+        PROCEDURE DIVISION.
+            INSPECT SRC TALLYING U8 FOR ALL "Q".
+            INSPECT SRC TALLYING S8 FOR CHARACTERS.
+            INSPECT SRC TALLYING U2 FOR CHARACTERS.
+            UNSTRING SRC INTO A B C TALLYING IN U4.
+            DISPLAY U8 "|" S8 "|" U2 "|" U4.
+            STOP RUN.
+        """;
+    assertEquals(
+        "9223372036854775807|-9223372036854775806|0002|000000002\n",
+        compileAndRun(okCobol).stdout());
+  }
+
+  @Test
+  void fractionalComp5DisplayAndAcceptDateTimeUseNativeCapacity() throws Exception {
+    String displayCobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-FRAC-DISP.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 AMT PIC SV99 COMP-5 VALUE 123.45.
+        01 WIDE-AMT PIC S999V99.
+        01 VAL-PIC PIC SV99 VALUE .23.
+        01 GR.
+           05 RAW-AMT PIC SV99 COMP-5.
+        01 RAW-FLD REDEFINES GR PIC XX.
+        01 U4 PIC 9(4) COMP-5 VALUE 65535.
+        01 ALPHA-OUT PIC X(5).
+        PROCEDURE DIVISION.
+            MOVE AMT TO WIDE-AMT.
+            DISPLAY AMT ":" WIDE-AMT ":" VAL-PIC.
+            COMPUTE AMT = -127.99.
+            MOVE AMT TO WIDE-AMT.
+            DISPLAY AMT ":" WIDE-AMT.
+            MOVE "09" TO RAW-FLD.
+            MOVE RAW-AMT TO WIDE-AMT.
+            DISPLAY RAW-AMT ":" WIDE-AMT.
+            MOVE U4 TO ALPHA-OUT.
+            DISPLAY "[" ALPHA-OUT "]".
+            STOP RUN.
+        """;
+    assertEquals(
+        "123.45:123.45:.23\n-127.99:-127.99\n123.45:123.45\n[5535 ]\n",
+        compileAndRun(displayCobol).stdout());
+
+    String acceptCobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-ACCEPT-DT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 D-BEFORE PIC 9(6).
+        01 D-DIRECT PIC 9(5)V9 COMP-5.
+        01 D-AFTER PIC 9(6).
+        01 M-BEFORE PIC 9(5)V9 COMP-5.
+        01 M-AFTER PIC 9(5)V9 COMP-5.
+        01 Y1 PIC 9(7)V9 COMP-5.
+        01 J1 PIC 9(6)V9 COMP-5.
+        01 T1 PIC 9(7)V9 COMP-5.
+        PROCEDURE DIVISION.
+            ACCEPT D-BEFORE FROM DATE.
+            ACCEPT D-DIRECT FROM DATE.
+            ACCEPT D-AFTER FROM DATE.
+            MOVE D-BEFORE TO M-BEFORE.
+            MOVE D-AFTER TO M-AFTER.
+            ACCEPT Y1 FROM DATE YYYYMMDD.
+            ACCEPT J1 FROM DAY YYYYDDD.
+            ACCEPT T1 FROM TIME.
+            IF D-DIRECT = M-BEFORE OR D-DIRECT = M-AFTER
+                DISPLAY "MATCH"
+            ELSE
+                DISPLAY "MISMATCH:" D-DIRECT ":" M-BEFORE ":" M-AFTER
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre = FixedFormatPreprocessor.preprocess("m33.cbl", acceptCobol, bag);
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(pre, bag), bag), bag);
+    assertFalse(bag.hasErrors());
+    GeneratedJava generated = JavaCodeGenerator.generate(analyzed);
+    assertTrue(
+        generated
+            .sourceCode()
+            .contains("CblData.fixComp5Dec(BigDecimal.valueOf(CblConsole.acceptDate())"),
+        "ACCEPT FROM DATE into fractional COMP-5 must use fixComp5Dec");
+    assertTrue(
+        generated
+            .sourceCode()
+            .contains("CblData.fixComp5Dec(BigDecimal.valueOf(CblConsole.acceptDateYyyymmdd())"),
+        "ACCEPT FROM DATE YYYYMMDD into fractional COMP-5 must use fixComp5Dec");
+    assertTrue(
+        generated
+            .sourceCode()
+            .contains("CblData.fixComp5Dec(BigDecimal.valueOf(CblConsole.acceptDayYyyyddd())"),
+        "ACCEPT FROM DAY YYYYDDD into fractional COMP-5 must use fixComp5Dec");
+    assertTrue(
+        generated
+            .sourceCode()
+            .contains("CblData.fixComp5Dec(BigDecimal.valueOf(CblConsole.acceptTime())"),
+        "ACCEPT FROM TIME into fractional COMP-5 must use fixComp5Dec");
+    assertEquals("MATCH\n", compileAndRun(acceptCobol).stdout());
   }
 }

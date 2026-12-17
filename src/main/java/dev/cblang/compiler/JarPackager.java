@@ -42,11 +42,28 @@ public final class JarPackager {
       throws IOException {
     Objects.requireNonNull(classesDir, "classesDir");
     Objects.requireNonNull(jarPath, "jarPath");
+    if (configToml != null && isSameConfigTarget(configToml, jarPath)) {
+      throw new IOException(
+          "JAR output '" + jarPath + "' refers to config file '" + configToml + "'");
+    }
     byte[] embeddedConfig =
         (configToml != null && Files.isRegularFile(configToml))
             ? Files.readAllBytes(configToml)
             : null;
     packageJar(classesDir, jarPath, mainClass, classPath, embeddedConfig, null);
+  }
+
+  private static boolean isSameConfigTarget(Path configToml, Path jarPath) {
+    Path configPath = configToml.toAbsolutePath();
+    Path normalizedJar = jarPath.toAbsolutePath().normalize();
+    if (configPath.equals(normalizedJar)) {
+      return true;
+    }
+    try {
+      return Files.isSameFile(configPath, normalizedJar);
+    } catch (IOException ignored) {
+      return false;
+    }
   }
 
   public static void packageJar(

@@ -1286,6 +1286,11 @@ class ClasspathResolverTest {
           public static class NestedInts extends ArrayList<List<Integer>> {}
           public static class NestedListStrings extends ArrayList<List<String>> {}
           public static class NestedStrings extends ArrayList<ArrayList<String>> {}
+          public static class NumNested extends ArrayList<List<? extends Number>> {}
+          public static class WildInt extends ArrayList<List<? extends Integer>> {}
+          public static class WildBase<T> extends ArrayList<List<? extends T>> {}
+          public static class WildInts extends WildBase<Integer> {}
+          public static class WildStrs extends WildBase<String> {}
           public static <E> int arrays(List<E[]> a, List<E> b) { return 7; }
           public static <E> int forward(List<? extends E> a, List<E> b) { return 7; }
           public static String forward(Object a, Object b) { return "abc"; }
@@ -1336,6 +1341,20 @@ class ClasspathResolverTest {
           public static String arrPlain(Object a, Object b) { return "abc"; }
           public static <E extends Number> int lowerNum(List<? super E> a) { return 7; }
           public static String lowerNum(Object a) { return "abc"; }
+          public static <E> int wild(List<? extends List<? extends E>> a, List<E> b) { return 7; }
+          public static String wild(Object a, Object b) { return "abc"; }
+          public static <E> int lowerOrder(List<? super List<E>> a, List<? extends List<E>> b) {
+            return 7;
+          }
+          public static String lowerOrder(Object a, Object b) { return "abc"; }
+          public static <E> int lowerReverse(List<? extends List<E>> b, List<? super List<E>> a) {
+            return 7;
+          }
+          public static String lowerReverse(Object b, Object a) { return "abc"; }
+          public static <E> int wildExact(List<List<? extends E>> a, List<E> b) { return 7; }
+          public static String wildExact(Object a, Object b) { return "abc"; }
+          public static int wildExactFixed(List<List<? extends Integer>> a) { return 7; }
+          public static String wildExactFixed(Object a) { return "abc"; }
           public static int[] javacPicksTyped(
               StringArrays a,
               Strings b,
@@ -1348,7 +1367,10 @@ class ClasspathResolverTest {
               IntArrays intArr,
               NumArrays numArr,
               ListIntArrays listIntArr,
-              ArrayListIntArrays arrListIntArr) {
+              ArrayListIntArrays arrListIntArr,
+              NumNested numNested,
+              WildInt wildInt,
+              WildInts wildInts) {
             return new int[] {
               arrays(a, b),
               forward(b, b),
@@ -1359,8 +1381,11 @@ class ClasspathResolverTest {
               nestedLower(c),
               nestedVariable(c, b),
               lowerOnly(e),
+              lowerOnly(numNested),
               lowerBound(e),
+              lowerBound(numNested),
               lowerDirect(e, n),
+              lowerDirect(numNested, n),
               share(e, e),
               shareWild(d, e),
               shareDirect(e, n),
@@ -1375,7 +1400,14 @@ class ClasspathResolverTest {
               plainWide(nums, n, dbl),
               arrNum(intArr),
               arrPlain(numArr, n),
-              lowerNum(d)
+              lowerNum(d),
+              wild(wildInts, d),
+              wild(wildInt, d),
+              lowerOrder(numNested, e),
+              lowerReverse(e, numNested),
+              wildExact(wildInt, d),
+              wildExact(wildInts, d),
+              wildExactFixed(wildInt)
             };
           }
           public static String[] javacPicksFallback(
@@ -1391,7 +1423,9 @@ class ClasspathResolverTest {
               Numbers nums,
               Number numVal,
               Integer n,
-              Double dbl) {
+              Double dbl,
+              NumNested numNested,
+              WildStrs wildStrs) {
             return new String[] {
               forward(a, b),
               reverse(b, a),
@@ -1400,7 +1434,9 @@ class ClasspathResolverTest {
               nestedLower(c),
               nestedVariable(c, b),
               lowerBound(d),
+              lowerBound(wildStrs),
               lowerDirect(c, "s"),
+              lowerDirect(numNested, "s"),
               share(c, d),
               share(d, c),
               shareWild(b, c),
@@ -1418,7 +1454,14 @@ class ClasspathResolverTest {
               plainWide(a, n, dbl),
               arrNum(strArr),
               arrPlain(intArr, "s"),
-              lowerNum(b)
+              lowerNum(b),
+              wild(wildStrs, a),
+              lowerOrder(numNested, d),
+              lowerReverse(d, numNested),
+              wildExact(numNested, a),
+              wildExact(c, a),
+              wildExact(wildStrs, a),
+              wildExactFixed(numNested)
             };
           }
         }
@@ -1469,6 +1512,18 @@ class ClasspathResolverTest {
       var nestedStrings =
           ClasspathResolver.CobolArg.objectRef(
               resolver.resolveClass("com.acme.bounds.Wildcards.NestedStrings").orElseThrow());
+      var numNested =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.NumNested").orElseThrow());
+      var wildInt =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.WildInt").orElseThrow());
+      var wildInts =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.WildInts").orElseThrow());
+      var wildStrs =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.WildStrs").orElseThrow());
       var intObj = ClasspathResolver.CobolArg.objectRef(Integer.class);
       var dblObj = ClasspathResolver.CobolArg.objectRef(Double.class);
       var numObj = ClasspathResolver.CobolArg.objectRef(Number.class);
@@ -1654,6 +1709,258 @@ class ClasspathResolverTest {
                 resolver, api, "arrPlain", List.of(intArrays, strObj), Object.class, Object.class);
             assertStaticMethod(resolver, api, "lowerNum", List.of(ints), List.class);
             assertStaticMethod(resolver, api, "lowerNum", List.of(strings), Object.class);
+          },
+          () -> {
+            assertStaticMethod(
+                resolver, api, "wild", List.of(wildInts, ints), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "wild", List.of(wildInt, ints), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "wild", List.of(wildStrs, ints), Object.class, Object.class);
+            assertStaticMethod(resolver, api, "lowerOnly", List.of(numNested), List.class);
+            assertStaticMethod(resolver, api, "lowerBound", List.of(numNested), List.class);
+            assertStaticMethod(resolver, api, "lowerBound", List.of(wildStrs), Object.class);
+            assertStaticMethod(
+                resolver, api, "lowerDirect", List.of(numNested, intObj), List.class, Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "lowerDirect",
+                List.of(numNested, strObj),
+                Object.class,
+                Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "lowerOrder",
+                List.of(numNested, nestedInts),
+                List.class,
+                List.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "lowerReverse",
+                List.of(nestedInts, numNested),
+                List.class,
+                List.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "lowerOrder",
+                List.of(numNested, nestedListStrings),
+                Object.class,
+                Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "lowerReverse",
+                List.of(nestedListStrings, numNested),
+                Object.class,
+                Object.class);
+            assertStaticMethod(
+                resolver, api, "wildExact", List.of(wildInt, ints), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "wildExact", List.of(wildInts, ints), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "wildExact", List.of(numNested, ints), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "wildExact", List.of(nestedInts, ints), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "wildExact", List.of(wildStrs, ints), Object.class, Object.class);
+            assertStaticMethod(resolver, api, "wildExactFixed", List.of(wildInt), List.class);
+            assertStaticMethod(resolver, api, "wildExactFixed", List.of(numNested), Object.class);
+          });
+    }
+  }
+
+  @Test
+  void checksSelfReferentialBoundsForConcreteProjections(@TempDir Path tempDir) throws Exception {
+    String source =
+        """
+        package com.acme.bounds;
+        import java.util.ArrayList;
+        import java.util.List;
+        public class SelfBounds {
+          public interface Marker {}
+          public static class Ints extends ArrayList<Integer> {}
+          public static class Base implements Comparable<Base> {
+            public int compareTo(Base o) { return 0; }
+          }
+          public static class Sub extends Base implements Marker {}
+          public static class Subs extends ArrayList<Sub> {}
+          public static class MarkedGood implements Marker, Comparable<MarkedGood> {
+            public int compareTo(MarkedGood o) { return 0; }
+          }
+          public static class MarkedGoods extends ArrayList<MarkedGood> {}
+          public static class Bad implements Comparable<String> {
+            public int compareTo(String o) { return 0; }
+          }
+          public static class Bads extends ArrayList<Bad> {}
+          public static class GoodGen<T> implements Comparable<GoodGen<T>> {
+            public int compareTo(GoodGen<T> o) { return 0; }
+          }
+          public static class GoodGens extends ArrayList<GoodGen<Integer>> {}
+          public static class GoodGenSub extends GoodGen<Integer> {}
+          public static class GoodGenSubs extends ArrayList<GoodGenSub> {}
+          public static class BadGen<T> implements Comparable<BadGen<String>> {
+            public int compareTo(BadGen<String> o) { return 0; }
+          }
+          public static class BadGens extends ArrayList<BadGen<Integer>> {}
+          public static class BadGenStrs extends ArrayList<BadGen<String>> {}
+          public static class BadGenSub extends BadGen<Integer> {}
+          public static class BadGenSubs extends ArrayList<BadGenSub> {}
+          @SuppressWarnings("rawtypes")
+          public static class RawComp implements Comparable {
+            public int compareTo(Object o) { return 0; }
+          }
+          public static class RawComps extends ArrayList<RawComp> {}
+
+          public static <E extends Comparable<E>> int comp(List<? extends E> a) { return 7; }
+          public static String comp(Object a) { return "abc"; }
+          public static <E extends Comparable<E>> int compgen(List<E> a) { return 7; }
+          public static String compgen(Object a) { return "abc"; }
+          public static <E extends Comparable<? super E>> int compSuper(List<E> a) { return 7; }
+          public static String compSuper(Object a) { return "abc"; }
+          public static <E extends Marker & Comparable<E>> int compInter(List<? extends E> a) {
+            return 7;
+          }
+          public static String compInter(Object a) { return "abc"; }
+          public static <E extends Comparable<E>> int directComp(E a) { return 7; }
+          public static String directComp(Object a) { return "abc"; }
+
+          public static int[] javacPicksTyped(
+              Ints ints,
+              Subs subs,
+              MarkedGoods markedGoods,
+              GoodGens goodGens,
+              GoodGenSub goodGenSub,
+              GoodGenSubs goodGenSubs,
+              BadGenStrs badGenStrs) {
+            return new int[] {
+              comp(ints),
+              compgen(ints),
+              comp(subs),
+              compSuper(subs),
+              compInter(markedGoods),
+              comp(goodGens),
+              compgen(goodGens),
+              comp(goodGenSubs),
+              directComp(goodGenSub),
+              comp(badGenStrs),
+              compgen(badGenStrs)
+            };
+          }
+
+          public static String[] javacPicksFallback(
+              Subs subs,
+              Bads bads,
+              GoodGenSubs goodGenSubs,
+              BadGens badGens,
+              BadGenSub badGenSub,
+              BadGenSubs badGenSubs) {
+            return new String[] {
+              comp(bads),
+              compgen(bads),
+              compgen(subs),
+              compInter(subs),
+              compgen(goodGenSubs),
+              comp(badGens),
+              compgen(badGens),
+              compSuper(badGens),
+              comp(badGenSubs),
+              directComp(badGenSub)
+            };
+          }
+
+          @SuppressWarnings("unchecked")
+          public static int[] javacPicksUnchecked(RawComps rawComps) {
+            return new int[] {comp(rawComps), compgen(rawComps)};
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.bounds", "SelfBounds", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.bounds.SelfBounds").orElseThrow();
+      var ints =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.Ints").orElseThrow());
+      var subs =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.Subs").orElseThrow());
+      var markedGoods =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.MarkedGoods").orElseThrow());
+      var bads =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.Bads").orElseThrow());
+      var goodGens =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.GoodGens").orElseThrow());
+      var goodGenSub =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.GoodGenSub").orElseThrow());
+      var goodGenSubs =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.GoodGenSubs").orElseThrow());
+      var badGens =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.BadGens").orElseThrow());
+      var badGenStrs =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.BadGenStrs").orElseThrow());
+      var badGenSub =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.BadGenSub").orElseThrow());
+      var badGenSubs =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.BadGenSubs").orElseThrow());
+      var rawComps =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.SelfBounds.RawComps").orElseThrow());
+
+      assertAll(
+          () -> {
+            assertStaticMethod(resolver, api, "comp", List.of(ints), List.class);
+            assertStaticMethod(resolver, api, "compgen", List.of(ints), List.class);
+            assertStaticMethod(resolver, api, "comp", List.of(subs), List.class);
+            assertStaticMethod(resolver, api, "compgen", List.of(subs), Object.class);
+            assertStaticMethod(resolver, api, "compSuper", List.of(subs), List.class);
+            assertStaticMethod(resolver, api, "compInter", List.of(markedGoods), List.class);
+            assertStaticMethod(resolver, api, "compInter", List.of(subs), Object.class);
+          },
+          () -> {
+            assertStaticMethod(resolver, api, "comp", List.of(bads), Object.class);
+            assertStaticMethod(resolver, api, "compgen", List.of(bads), Object.class);
+            assertStaticMethod(resolver, api, "comp", List.of(goodGens), List.class);
+            assertStaticMethod(resolver, api, "compgen", List.of(goodGens), List.class);
+            assertStaticMethod(resolver, api, "comp", List.of(goodGenSubs), List.class);
+            assertStaticMethod(resolver, api, "compgen", List.of(goodGenSubs), Object.class);
+            assertStaticMethod(resolver, api, "directComp", List.of(goodGenSub), Comparable.class);
+          },
+          () -> {
+            assertStaticMethod(resolver, api, "comp", List.of(badGens), Object.class);
+            assertStaticMethod(resolver, api, "compgen", List.of(badGens), Object.class);
+            assertStaticMethod(resolver, api, "compSuper", List.of(badGens), Object.class);
+            assertStaticMethod(resolver, api, "comp", List.of(badGenStrs), List.class);
+            assertStaticMethod(resolver, api, "compgen", List.of(badGenStrs), List.class);
+            assertStaticMethod(resolver, api, "comp", List.of(badGenSubs), Object.class);
+            assertStaticMethod(resolver, api, "directComp", List.of(badGenSub), Object.class);
+          },
+          () -> {
+            var compShadow =
+                assertInstanceOf(
+                    ClasspathResolver.ResolveResult.NotFound.class,
+                    resolver.resolveMethod(api, "comp", true, List.of(rawComps)));
+            assertTrue(compShadow.reason().contains("shadowed in Java"), compShadow.reason());
+            var compgenShadow =
+                assertInstanceOf(
+                    ClasspathResolver.ResolveResult.NotFound.class,
+                    resolver.resolveMethod(api, "compgen", true, List.of(rawComps)));
+            assertTrue(compgenShadow.reason().contains("shadowed in Java"), compgenShadow.reason());
           });
     }
   }

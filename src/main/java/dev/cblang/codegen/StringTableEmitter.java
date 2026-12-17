@@ -401,8 +401,18 @@ final class StringTableEmitter {
       ResolvedDataItem item, String offset, String deltaLongExpr, int indent) {
     String read = em.emitReadAtOffset(item, offset);
     switch (item.javaType()) {
-      case LONG ->
+      case LONG -> {
+        if (item.isComp5() && !item.signed() && item.comp5ByteWidth() == 8) {
+          em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+          emitAssignDecimal(
+              item,
+              offset,
+              "BigDecimal.valueOf(" + read + ").add(BigDecimal.valueOf(" + deltaLongExpr + "))",
+              indent);
+        } else {
           emitWriteLongToItem(item, offset, "(" + read + " + (" + deltaLongExpr + "))", indent);
+        }
+      }
       case INT ->
           em.line(
               indent,
@@ -564,9 +574,12 @@ final class StringTableEmitter {
               fromVar, toVar, conv.to() instanceof FigurativeLiteral, beforeExpr, afterExpr);
     }
 
+    record FlatTally(ResolvedDataItem item, String offset, InspectStmt.TallyRule rule) {}
+    List<FlatTally> flatTallies = List.of();
+    String singleTallyVar = null;
+    String multiTallyVar = null;
     if (hasTallies) {
-      record FlatTally(ResolvedDataItem item, String offset, InspectStmt.TallyRule rule) {}
-      List<FlatTally> flatTallies = new ArrayList<>();
+      flatTallies = new ArrayList<>();
       // Snapshot counter offsets before any tally updates can change subscripts or ODO bounds.
       for (InspectStmt.TallyClause clause : stmt.tallies()) {
         ResolvedDataItem cntItem = em.resolve(clause.counter());
@@ -582,8 +595,12 @@ final class StringTableEmitter {
         String patExpr = rule.pattern() == null ? "null" : emitStringOperand(rule.pattern());
         String beforeExpr = emitInspectBound(rule.bounds(), InspectStmt.BoundKind.BEFORE);
         String afterExpr = emitInspectBound(rule.bounds(), InspectStmt.BoundKind.AFTER);
-        String tallyCall =
-            "CblStringOps.inspectTally("
+        singleTallyVar = em.nextTemp();
+        em.line(
+            indent,
+            "long "
+                + singleTallyVar
+                + " = CblStringOps.inspectTally("
                 + sVar
                 + ", "
                 + modeConst
@@ -593,8 +610,7 @@ final class StringTableEmitter {
                 + beforeExpr
                 + ", "
                 + afterExpr
-                + ")";
-        emitIncrementItemByLong(ft.item(), ft.offset(), tallyCall, indent);
+                + ");");
       } else if (!flatTallies.isEmpty()) {
         List<String> modes = new ArrayList<>();
         List<String> pats = new ArrayList<>();
@@ -607,11 +623,11 @@ final class StringTableEmitter {
           befores.add(emitInspectBound(rule.bounds(), InspectStmt.BoundKind.BEFORE));
           afters.add(emitInspectBound(rule.bounds(), InspectStmt.BoundKind.AFTER));
         }
-        String countsVar = em.nextTemp();
+        multiTallyVar = em.nextTemp();
         em.line(
             indent,
             "long[] "
-                + countsVar
+                + multiTallyVar
                 + " = CblStringOps.inspectTally("
                 + sVar
                 + ", new int[]{"
@@ -623,10 +639,6 @@ final class StringTableEmitter {
                 + "}, new String[]{"
                 + String.join(", ", afters)
                 + "});");
-        for (int i = 0; i < flatTallies.size(); i++) {
-          FlatTally ft = flatTallies.get(i);
-          emitIncrementItemByLong(ft.item(), ft.offset(), countsVar + "[" + i + "]", indent);
-        }
       }
     }
     if (!stmt.replacements().isEmpty()) {
@@ -750,7 +762,6 @@ final class StringTableEmitter {
                 + String.join(", ", afters)
                 + "});");
       }
-      emitAlphaWriteBack(targetItem, offExpr, widthExpr, rmStartVar, rmLenVar, sVar, indent);
     }
     if (stmt.converting() != null) {
       String fromExpr;
@@ -803,6 +814,18 @@ final class StringTableEmitter {
               + ", "
               + afterExpr
               + ");");
+    }
+    // Mutate counters and target only after all tally/replace/convert operands have validated.
+    if (singleTallyVar != null) {
+      FlatTally ft = flatTallies.getFirst();
+      emitIncrementItemByLong(ft.item(), ft.offset(), singleTallyVar, indent);
+    } else if (multiTallyVar != null) {
+      for (int i = 0; i < flatTallies.size(); i++) {
+        FlatTally ft = flatTallies.get(i);
+        emitIncrementItemByLong(ft.item(), ft.offset(), multiTallyVar + "[" + i + "]", indent);
+      }
+    }
+    if (mutating) {
       emitAlphaWriteBack(targetItem, offExpr, widthExpr, rmStartVar, rmLenVar, sVar, indent);
     }
   }

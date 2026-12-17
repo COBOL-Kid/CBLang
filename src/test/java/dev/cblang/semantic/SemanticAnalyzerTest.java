@@ -3550,7 +3550,8 @@ class SemanticAnalyzerTest {
         01 WS-JR PIC X(4) JUSTIFIED RIGHT.
            88 JR-VALID VALUE "B" THRU "AA".
         01 WS-CH PIC X(1) VALUE "(".
-           88 ALL-VALID VALUE "AB" THRU ALL "AZ".
+           88 ALL-VALID VALUE ALL "AZ" THRU "AB".
+           88 ALL-EQ    VALUE ALL "AB" THRU ALL "AA".
         PROCEDURE DIVISION.
             EVALUATE WS-CH
                 WHEN SPACE THRU ZERO
@@ -3578,6 +3579,8 @@ class SemanticAnalyzerTest {
         WORKING-STORAGE SECTION.
         01 WS-JR  PIC X(4) JUSTIFIED RIGHT.
            88 JR-INV VALUE "AA" THRU "B".
+        01 WS-CH  PIC X(1).
+           88 ALL-INV VALUE "AB" THRU ALL "AZ".
         01 WS-STR PIC X(6) VALUE "ABCDEF".
         01 WS-PAT PIC X(2) VALUE "AB".
         01 WS-CNT PIC 9(4) VALUE 0.
@@ -3596,7 +3599,10 @@ class SemanticAnalyzerTest {
             badBag),
         badBag);
     assertTrue(
-        hasErrorContaining(badBag, "low value must not exceed high value"),
+        hasErrorContaining(badBag, "low value must not exceed high value on 'WS-JR'"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "low value must not exceed high value on 'WS-CH'"),
         () -> "Errors: " + badBag.errors());
     assertTrue(
         hasErrorContaining(badBag, "INSPECT REPLACING replacement must not be empty"),

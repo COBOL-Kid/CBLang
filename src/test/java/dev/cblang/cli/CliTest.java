@@ -27,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1418,6 +1419,198 @@ class CliTest {
     assertCleanCliError(res, source);
     assertTrue(res.stderr().contains(source), res.stderr());
     assertTrue(res.stderr().contains("refers to the --jar output"), res.stderr());
+  }
+
+  private record InputGuardProject(
+      Path source, Path outerCopy, Path innerCopy, Path config, Map<Path, byte[]> originals) {
+    void assertBytesIntact() throws IOException {
+      for (Map.Entry<Path, byte[]> orig : originals.entrySet()) {
+        assertArrayEquals(orig.getValue(), Files.readAllBytes(orig.getKey()));
+      }
+    }
+  }
+
+  private static InputGuardProject createInputGuardProject(Path root) throws IOException {
+    Path incDir = Files.createDirectories(root.resolve("inc"));
+    Path innerCopy =
+        Files.writeString(
+            incDir.resolve("inner.cpy"), "01 MSG PIC X(2) VALUE \"OK\".\n", StandardCharsets.UTF_8);
+    Path outerCopy =
+        Files.writeString(incDir.resolve("outer.cpy"), "COPY inner.\n", StandardCharsets.UTF_8);
+    Path source =
+        Files.writeString(
+            root.resolve("app.cbl"),
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. INPUT-GUARD.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            COPY outer.
+            PROCEDURE DIVISION.
+                DISPLAY MSG.
+                STOP RUN.
+            """,
+            StandardCharsets.UTF_8);
+    Path config =
+        Files.writeString(
+            root.resolve("cblang.toml"),
+            """
+            [compiler]
+            format = "free"
+
+            [copybooks]
+            paths = ["inc"]
+            """,
+            StandardCharsets.UTF_8);
+    Map<Path, byte[]> originals = new LinkedHashMap<>();
+    originals.put(source, Files.readAllBytes(source));
+    originals.put(outerCopy, Files.readAllBytes(outerCopy));
+    originals.put(innerCopy, Files.readAllBytes(innerCopy));
+    originals.put(config, Files.readAllBytes(config));
+    return new InputGuardProject(source, outerCopy, innerCopy, config, originals);
+  }
+
+  @Test
+  void rejectsJarOutputOverwritingActiveBuildInputsWithoutMutatingBytes() throws Exception {
+    InputGuardProject proj = createInputGuardProject(tempDir);
+    Path runtimeDir = tempDir.resolve("runtime-unused");
+    for (Map.Entry<Path, String> target :
+        List.of(
+            Map.entry(proj.source(), "source file"),
+            Map.entry(proj.outerCopy(), "copybook"),
+            Map.entry(proj.innerCopy(), "copybook"),
+            Map.entry(proj.config(), "config file"))) {
+      CliResult res =
+          runCli(
+              "build",
+              "--config",
+              proj.config().toString(),
+              proj.source().toString(),
+              "--jar",
+              target.getKey().toString(),
+              "--copy-runtime",
+              "-o",
+              runtimeDir.toString());
+      assertCleanCliError(res, target.getValue());
+      assertTrue(res.stderr().contains("--jar output"), res.stderr());
+      assertTrue(res.stderr().contains(target.getValue()), res.stderr());
+      assertFalse(Files.exists(runtimeDir));
+      proj.assertBytesIntact();
+    }
+
+    Path outJar = tempDir.resolve("dist").resolve("app.jar");
+    for (int build = 1; build <= 2; build++) {
+      CliResult ok =
+          runCli(
+              "build",
+              "--config",
+              proj.config().toString(),
+              proj.source().toString(),
+              "--jar",
+              outJar.toString(),
+              "--copy-runtime");
+      final int buildNum = build;
+      assertEquals(0, ok.exitCode(), () -> "Build " + buildNum + " failed: " + ok.stderr());
+      try (JarFile jf = new JarFile(outJar.toFile())) {
+        assertNotNull(jf.getJarEntry("InputGuard.class"));
+      }
+    }
+    proj.assertBytesIntact();
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void rejectsJarAndRuntimeCopyAliasesOfActiveBuildInputs(@TempDir Path workDir) throws Exception {
+    Path projectDir = Files.createDirectory(workDir.resolve("project"));
+    InputGuardProject proj = createInputGuardProject(projectDir);
+    Path aliases = Files.createDirectory(workDir.resolve("aliases"));
+    Path unusedRuntimeDir = workDir.resolve("runtime-unused");
+
+    // Symlink to source and hard link to nested copybook.
+    for (Map.Entry<Path, String> alias :
+        List.of(
+            Map.entry(
+                Files.createSymbolicLink(aliases.resolve("src.jar"), proj.source()), "source file"),
+            Map.entry(
+                Files.createLink(aliases.resolve("inner.jar"), proj.innerCopy()), "copybook"))) {
+      CliResult res =
+          runCli(
+              "build",
+              "--config",
+              proj.config().toString(),
+              proj.source().toString(),
+              "--jar",
+              alias.getKey().toString(),
+              "--copy-runtime",
+              "-o",
+              unusedRuntimeDir.toString());
+      assertCleanCliError(res, alias.getValue());
+      assertTrue(res.stderr().contains("--jar output"), res.stderr());
+      assertTrue(res.stderr().contains(alias.getValue()), res.stderr());
+      assertFalse(Files.exists(unusedRuntimeDir));
+      proj.assertBytesIntact();
+    }
+
+    // Hard link to CWD-discovered cblang.toml.
+    Path cfgHardLink = Files.createLink(aliases.resolve("cfg.jar"), proj.config());
+    CliResult cwdCfgRes =
+        spawnMainJvm(projectDir, null, "build", "app.cbl", "--jar", cfgHardLink.toString());
+    assertCleanCliError(cwdCfgRes, "config file");
+    assertTrue(cwdCfgRes.stderr().contains("--jar output"), cwdCfgRes.stderr());
+    assertTrue(cwdCfgRes.stderr().contains("config file"), cwdCfgRes.stderr());
+    proj.assertBytesIntact();
+
+    // --copy-runtime destination aliasing active build inputs (hard link & symlink).
+    Path rtHardDir = Files.createDirectory(workDir.resolve("rt-hard"));
+    Files.createLink(rtHardDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH), proj.source());
+    Path rtSymDir = Files.createDirectory(workDir.resolve("rt-sym"));
+    Files.createSymbolicLink(
+        rtSymDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH), proj.config());
+    Path uncreatedJar = workDir.resolve("never.jar");
+    for (Map.Entry<Path, String> rtCase :
+        List.of(Map.entry(rtHardDir, "source file"), Map.entry(rtSymDir, "config file"))) {
+      CliResult res =
+          runCli(
+              "build",
+              "--config",
+              proj.config().toString(),
+              proj.source().toString(),
+              "--jar",
+              uncreatedJar.toString(),
+              "--copy-runtime",
+              "-o",
+              rtCase.getKey().toString());
+      assertCleanCliError(res, rtCase.getValue());
+      assertTrue(res.stderr().contains("--copy-runtime destination"), res.stderr());
+      assertTrue(res.stderr().contains(rtCase.getValue()), res.stderr());
+      assertFalse(Files.exists(uncreatedJar));
+      proj.assertBytesIntact();
+    }
+
+    // Symlink + '..' traversal: caller/link -> ../project/inc, so link/../app.cbl reads
+    // project/app.cbl (and link/../cblang.toml reads project/cblang.toml).
+    Path callerDir = Files.createDirectory(workDir.resolve("caller"));
+    Path dirLink =
+        Files.createSymbolicLink(callerDir.resolve("link"), proj.outerCopy().getParent());
+    Path dottedSource = dirLink.resolve("../app.cbl");
+    Path dottedConfig = dirLink.resolve("../cblang.toml");
+    for (Map.Entry<Path, String> target :
+        List.of(Map.entry(proj.source(), "source file"), Map.entry(proj.config(), "config file"))) {
+      CliResult res =
+          runCli(
+              "build",
+              "--config",
+              dottedConfig.toString(),
+              "-I",
+              proj.outerCopy().getParent().toString(),
+              dottedSource.toString(),
+              "--jar",
+              target.getKey().toString());
+      assertCleanCliError(res, target.getValue());
+      assertTrue(res.stderr().contains("--jar output"), res.stderr());
+      assertTrue(res.stderr().contains(target.getValue()), res.stderr());
+      proj.assertBytesIntact();
+    }
   }
 
   @Test

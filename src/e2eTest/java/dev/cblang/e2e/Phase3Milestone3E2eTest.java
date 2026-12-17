@@ -269,7 +269,7 @@ class Phase3Milestone3E2eTest {
     Path src = Files.writeString(workDir.resolve("m33_fig_cmp.cbl"), prog, StandardCharsets.UTF_8);
     String expected =
         String.join(
-                "\n", "1:FALSE", "2:FALSE", "3:TRUE", "4:TRUE", "5:TRUE", "6:FALSE", "7:TRUE",
+                "\n", "1:TRUE", "2:TRUE", "3:FALSE", "4:TRUE", "5:TRUE", "6:FALSE", "7:TRUE",
                 "8:FALSE", "9:TRUE")
             + "\n";
     ProcessResult runRes = runClean(src, workDir);

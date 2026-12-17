@@ -229,6 +229,12 @@ public final class CblStringOps {
     boolean[] leadingActive = new boolean[n];
     boolean[] firstUsed = new boolean[n];
     for (int r = 0; r < n; r++) {
+      if (modes[r] != MODE_CHARACTERS) {
+        String pat = patterns[r];
+        if (pat == null || pat.isEmpty()) {
+          throw new IllegalArgumentException("INSPECT TALLYING pattern must not be empty");
+        }
+      }
       int[] bounds = resolveInspectWindow(target, beforeDelims[r], afterDelims[r]);
       winStart[r] = bounds[0];
       winEnd[r] = bounds[1];
@@ -251,9 +257,6 @@ public final class CblStringOps {
           break;
         }
         String pat = patterns[r];
-        if (pat == null || pat.isEmpty()) {
-          continue;
-        }
         int patLen = pat.length();
         if (pos + patLen > winEnd[r]) {
           continue;
@@ -417,13 +420,13 @@ public final class CblStringOps {
     if (from == null || to == null) {
       return target;
     }
+    if (from.isEmpty() || to.isEmpty()) {
+      throw new IllegalArgumentException("INSPECT CONVERTING FROM and TO must not be empty");
+    }
     boolean singleTo = figurativeTo && to.length() == 1;
     if (!singleTo && from.length() != to.length()) {
       throw new IllegalArgumentException(
           "INSPECT CONVERTING FROM and TO must have equal length (or 1-char figurative TO)");
-    }
-    if (from.isEmpty()) {
-      return target;
     }
     int[] bounds = resolveInspectWindow(target, beforeDelim, afterDelim);
     int start = bounds[0];
@@ -443,16 +446,21 @@ public final class CblStringOps {
   }
 
   private static int[] resolveInspectWindow(String target, String beforeDelim, String afterDelim) {
+    if ((beforeDelim != null && beforeDelim.isEmpty())
+        || (afterDelim != null && afterDelim.isEmpty())) {
+      throw new IllegalArgumentException(
+          "INSPECT BEFORE/AFTER INITIAL delimiter must not be empty");
+    }
     int start = 0;
     int end = target.length();
-    if (afterDelim != null && !afterDelim.isEmpty()) {
+    if (afterDelim != null) {
       int afterIdx = target.indexOf(afterDelim);
       if (afterIdx < 0) {
         return new int[] {end, end};
       }
       start = afterIdx + afterDelim.length();
     }
-    if (beforeDelim != null && !beforeDelim.isEmpty()) {
+    if (beforeDelim != null) {
       int beforeIdx = target.indexOf(beforeDelim);
       if (beforeIdx >= 0) {
         end = beforeIdx;

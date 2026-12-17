@@ -866,9 +866,10 @@ final class FileIoInteropEmitter {
     String fdBuf = file.recordBuffer().javaFieldName();
     String readLenExpr = String.valueOf(file.recordLength());
     if (file.isVariableLength()) {
+      int maxReadLen = Math.min(file.recordLength(), file.maxRecordLength());
       readLenExpr =
           "Math.min("
-              + readLenExpr
+              + maxReadLen
               + ", Math.max(0, "
               + file.javaFieldName()
               + ".lastReadLength()))";
@@ -936,12 +937,13 @@ final class FileIoInteropEmitter {
     em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
     String fdBuf = file.recordBuffer().javaFieldName();
     String lenVar = em.nextTemp();
+    int maxReadLen = Math.min(file.recordLength(), file.maxRecordLength());
     em.line(
         indent,
         "int "
             + lenVar
             + " = Math.min("
-            + file.recordLength()
+            + maxReadLen
             + ", Math.max(0, "
             + file.javaFieldName()
             + ".lastReadLength()));");

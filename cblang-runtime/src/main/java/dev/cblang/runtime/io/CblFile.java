@@ -350,7 +350,8 @@ public final class CblFile {
       return 0;
     }
     int len = handle.lastReadLength();
-    return len >= 0 ? len : spec.recordLength();
+    int effective = len >= 0 ? len : spec.recordLength();
+    return spec.isVariableLength() ? Math.min(effective, spec.maxRecordLength()) : effective;
   }
 
   public long lastRelativeKey() {

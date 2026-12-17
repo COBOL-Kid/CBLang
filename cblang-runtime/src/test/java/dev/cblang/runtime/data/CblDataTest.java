@@ -36,6 +36,10 @@ class CblDataTest {
     assertEquals("0042", CblData.fmtLong(42L, 4));
     assertEquals("-0042", CblData.fmtLong(-42L, 4));
     assertEquals(".25", CblData.fmtDec(new BigDecimal("0.25"), 0, 2));
+    assertEquals("-.25", CblData.fmtDec(new BigDecimal("-0.25"), 0, 2));
+    assertEquals(".00", CblData.fmtDec(BigDecimal.ZERO, 0, 2));
+    assertEquals("123.45", CblData.fmtDec(new BigDecimal("123.45"), 0, 2));
+    assertEquals("-127.99", CblData.fmtDec(new BigDecimal("-127.99"), 0, 2));
     assertEquals("-007.25", CblData.fmtDec(new BigDecimal("-7.25"), 3, 2));
 
     assertEquals(99L, CblData.checkDecToLong(new BigDecimal("99.4"), 2, true, true));
@@ -125,23 +129,27 @@ class CblDataTest {
 
   @Test
   void figurativeComparisonExpandsPatternAndHandlesFigToFig() {
-    assertTrue(CblData.cmpAlphaFigurative(" A", "") > 0);
-    assertTrue(CblData.cmpAlphaToFigurative("", " A") < 0);
-    assertEquals(CblData.cmpAlphaFigurative(" A", ""), -CblData.cmpAlphaToFigurative("", " A"));
+    assertEquals(0, CblData.cmpAlphaFigurative(" A", ""));
+    assertEquals(0, CblData.cmpAlphaToFigurative("", " A"));
+    assertTrue(CblData.cmpAlphaFigurative("AB", "") > 0);
+    assertTrue(CblData.cmpAlphaToFigurative("", "AB") < 0);
+    assertEquals(CblData.cmpAlphaFigurative("AB", ""), -CblData.cmpAlphaToFigurative("", "AB"));
+    assertTrue(CblData.cmpAlphaFigurative(" A", "  ") > 0);
+    assertEquals(CblData.cmpAlphaFigurative(" A", "  "), -CblData.cmpAlphaToFigurative("  ", " A"));
 
-    assertTrue(CblData.cmpAlphaFigurative("AB", "A") > 0);
-    assertEquals(CblData.cmpAlphaFigurative("AB", "A"), -CblData.cmpAlphaToFigurative("A", "AB"));
-
-    assertTrue(CblData.cmpAlphaFigurative("ABA", "AB") > 0);
-    assertEquals(
-        CblData.cmpAlphaFigurative("ABA", "AB"), -CblData.cmpAlphaToFigurative("AB", "ABA"));
+    assertEquals(0, CblData.cmpAlphaFigurative("AB", "A"));
+    assertEquals(0, CblData.cmpAlphaToFigurative("A", "AB"));
+    assertEquals(0, CblData.cmpAlphaFigurative("ABA", "AB"));
+    assertEquals(0, CblData.cmpAlphaToFigurative("AB", "ABA"));
+    assertEquals(0, CblData.cmpAlphaFigurative("ABABAB", "ABAB"));
+    assertTrue(CblData.cmpAlphaFigurative("AB", "AC") < 0);
+    assertEquals(CblData.cmpAlphaFigurative("AB", "AC"), -CblData.cmpAlphaToFigurative("AC", "AB"));
 
     assertEquals(0, CblData.cmpAlphaFigurative("A ", "A"));
     assertEquals(0, CblData.cmpAlphaToFigurative("A", "A "));
     assertEquals(0, CblData.cmpAlphaFigurative("  ", ""));
     assertEquals(0, CblData.cmpAlphaToFigurative("", "  "));
     assertEquals(0, CblData.cmpAlphaFigurative("AB", "ABABA"));
-    assertTrue(CblData.cmpAlphaFigurative("ABABAB", "ABAB") > 0);
     assertEquals(0, CblData.cmpAlphaFigurative("", ""));
     assertEquals(0, CblData.cmpAlphaFigurative(null, ""));
     assertTrue(CblData.cmpAlphaFigurative(null, "A") < 0);

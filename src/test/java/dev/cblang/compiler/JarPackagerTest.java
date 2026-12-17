@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -217,6 +218,23 @@ class JarPackagerTest {
       assertNotNull(jf.getJarEntry("App.class"));
       assertNull(jf.getJarEntry("nested.jar"));
     }
+  }
+
+  @Test
+  void rejectsConfigPathOverwritingItself() throws Exception {
+    Path classesDir = Files.createDirectory(tempDir.resolve("cfg-self-classes"));
+    Files.writeString(classesDir.resolve("App.class"), "bytecode", StandardCharsets.UTF_8);
+    Path cfgFile = tempDir.resolve("cblang.toml");
+    String toml = "[compiler]\nformat = \"free\"\n";
+    Files.writeString(cfgFile, toml, StandardCharsets.UTF_8);
+
+    IOException ex =
+        assertThrows(
+            IOException.class,
+            () ->
+                JarPackager.packageJar(classesDir, cfgFile, "App", "cblang-runtime.jar", cfgFile));
+    assertTrue(ex.getMessage().contains("config file"), ex.getMessage());
+    assertEquals(toml, Files.readString(cfgFile, StandardCharsets.UTF_8));
   }
 
   private static String readEntry(JarFile jf, String name) throws IOException {

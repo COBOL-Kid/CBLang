@@ -920,7 +920,7 @@ final class ControlFlowExprEmitter {
     }
     int objWidth = inferAlphaSubjectWidth(objExpr);
     if (objWidth >= 1) {
-      String figExpanded = em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, objWidth));
+      String figExpanded = em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(objWidth));
       String objStr = emitAlphaEvalOperand(objExpr, objWidth);
       return "CblData.cmpAlpha(" + figExpanded + ", " + objStr + ")";
     }
@@ -1017,16 +1017,13 @@ final class ControlFlowExprEmitter {
         }
         if (subjectWidth < 0 && subjectVarName != null) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          int minWidth = comparisonFigurativeWidth(fig, 1);
           yield "CblData.repeatToLength("
               + em.emitFigurativeSingleChar(fig)
-              + ", Math.max("
-              + minWidth
-              + ", "
+              + ", Math.max(1, "
               + subjectVarName
               + ".length()))";
         }
-        yield em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, subjectWidth));
+        yield em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(subjectWidth));
       }
       case NumericLiteral ignored ->
           throw new IllegalArgumentException(
@@ -1777,7 +1774,7 @@ final class ControlFlowExprEmitter {
             + opSym
             + " 0)";
       } else {
-        rightStr = em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, parent.length()));
+        rightStr = em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(parent.length()));
       }
     } else {
       throw new IllegalArgumentException(
@@ -2007,26 +2004,22 @@ final class ControlFlowExprEmitter {
             String pat = em.emitFigurativeSingleChar(fig);
             yield "CblData.repeatToLength("
                 + pat
-                + ", Math.max("
-                + comparisonFigurativeWidth(fig, 1)
-                + ", ("
+                + ", Math.max(1, ("
                 + em.emitRead(otherRef)
                 + ").length()))";
           }
-          yield em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, otherItem.length()));
+          yield em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(otherItem.length()));
         }
         if (other instanceof StringLiteral otherStr) {
           yield em.emitFigurativeForWidth(
-              fig, comparisonFigurativeWidth(fig, otherStr.value().length()));
+              fig, comparisonFigurativeWidth(otherStr.value().length()));
         }
         if (other instanceof FunctionCall otherFn) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
           String pat = em.emitFigurativeSingleChar(fig);
           yield "CblData.repeatToLength("
               + pat
-              + ", Math.max("
-              + comparisonFigurativeWidth(fig, 1)
-              + ", ("
+              + ", Math.max(1, ("
               + emitAlphaFunctionCall(otherFn)
               + ").length()))";
         }
@@ -2042,14 +2035,13 @@ final class ControlFlowExprEmitter {
       if (fig.kind() == FigurativeKind.SPACE) {
         return "\"\"";
       }
-      return em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(fig, otherWidth));
+      return em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(otherWidth));
     }
     return emitAlphaCompareOperand(op, null);
   }
 
-  private static int comparisonFigurativeWidth(FigurativeLiteral fig, int peerWidth) {
-    int figWidth = fig.kind() == FigurativeKind.ALL ? Math.max(1, fig.allLiteral().length()) : 1;
-    return Math.max(figWidth, peerWidth);
+  private static int comparisonFigurativeWidth(int peerWidth) {
+    return Math.max(1, peerWidth);
   }
 
   private static String opSymbol(ComparisonOp op) {

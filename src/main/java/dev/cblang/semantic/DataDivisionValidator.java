@@ -1537,20 +1537,9 @@ final class DataDivisionValidator {
       return lowNum != null && highNum != null && lowNum.compareTo(highNum) > 0;
     }
     int baseWidth = Math.max(1, parent.isGroup() ? parent.byteLength() : parent.length());
-    int cmpWidth = baseWidth;
-    if (low instanceof FigurativeLiteral fl
-        && fl.kind() == FigurativeKind.ALL
-        && fl.allLiteral() != null) {
-      cmpWidth = Math.max(cmpWidth, fl.allLiteral().length());
-    }
-    if (high instanceof FigurativeLiteral fh
-        && fh.kind() == FigurativeKind.ALL
-        && fh.allLiteral() != null) {
-      cmpWidth = Math.max(cmpWidth, fh.allLiteral().length());
-    }
     boolean justifiedRight = !parent.isGroup() && parent.isJustifiedRight();
-    String lowStr = stringLiteralValue(low, baseWidth, cmpWidth, justifiedRight);
-    String highStr = stringLiteralValue(high, baseWidth, cmpWidth, justifiedRight);
+    String lowStr = stringLiteralValue(low, baseWidth, justifiedRight);
+    String highStr = stringLiteralValue(high, baseWidth, justifiedRight);
     if (lowStr == null || highStr == null) {
       return false;
     }
@@ -1575,35 +1564,34 @@ final class DataDivisionValidator {
     return null;
   }
 
-  private static String stringLiteralValue(
-      Literal lit, int baseWidth, int cmpWidth, boolean justifiedRight) {
+  private static String stringLiteralValue(Literal lit, int width, boolean justifiedRight) {
     if (lit instanceof StringLiteral str) {
       String val = str.value();
       if (justifiedRight) {
-        if (val.length() > baseWidth) {
-          return val.substring(val.length() - baseWidth);
+        if (val.length() > width) {
+          return val.substring(val.length() - width);
         }
-        return " ".repeat(baseWidth - val.length()) + val;
+        return " ".repeat(width - val.length()) + val;
       }
       return val;
     }
     if (lit instanceof FigurativeLiteral fig) {
       return switch (fig.kind()) {
-        case SPACE -> " ".repeat(cmpWidth);
-        case ZERO -> "0".repeat(cmpWidth);
-        case HIGH_VALUE -> "\u00FF".repeat(cmpWidth);
-        case LOW_VALUE -> "\u0000".repeat(cmpWidth);
-        case QUOTE -> "\"".repeat(cmpWidth);
+        case SPACE -> " ".repeat(width);
+        case ZERO -> "0".repeat(width);
+        case HIGH_VALUE -> "\u00FF".repeat(width);
+        case LOW_VALUE -> "\u0000".repeat(width);
+        case QUOTE -> "\"".repeat(width);
         case ALL -> {
           String pattern = fig.allLiteral();
           if (pattern == null || pattern.isEmpty()) {
             yield "";
           }
-          StringBuilder sb = new StringBuilder(cmpWidth);
-          while (sb.length() < cmpWidth) {
+          StringBuilder sb = new StringBuilder(width);
+          while (sb.length() < width) {
             sb.append(pattern);
           }
-          yield sb.substring(0, cmpWidth);
+          yield sb.substring(0, width);
         }
         case NULL -> null;
       };

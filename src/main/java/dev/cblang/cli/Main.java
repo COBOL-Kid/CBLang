@@ -295,11 +295,18 @@ public final class Main {
     List<TranspiledUnit> transpiledUnits = new ArrayList<>(sourceFiles.size());
     List<GeneratedJava> generatedUnits = new ArrayList<>(sourceFiles.size());
     Map<Path, String> sourceToClass = new LinkedHashMap<>();
+    Set<Path> consumedCopybooks = new LinkedHashSet<>();
     Map<String, TranspiledUnit> seenClasses = new LinkedHashMap<>();
     for (String sourceFile : sourceFiles) {
       TranspiledUnit unit =
           transpileSource(
-              sourceFile, effectiveFormat, copybookResolver, extraClasspath, effectivePackage, err);
+              sourceFile,
+              effectiveFormat,
+              copybookResolver,
+              extraClasspath,
+              effectivePackage,
+              consumedCopybooks,
+              err);
       if (unit == null) {
         return EXIT_ERROR;
       }
@@ -370,6 +377,9 @@ public final class Main {
         }
       }
 
+      List<BuildInput> buildInputs =
+          collectBuildInputs(transpiledUnits, consumedCopybooks, loadedConfigPath);
+
       return executeBuild(
           options,
           generatedUnits,
@@ -379,6 +389,7 @@ public final class Main {
           extraClasspath,
           loadedConfigPath,
           unmergedConfig,
+          buildInputs,
           err);
     }
 
@@ -625,8 +636,77 @@ public final class Main {
         cliCopybookPaths, configLibraries, configPaths, System::getenv, extraClasspath);
   }
 
+  private record BuildInput(String kind, Path path) {}
+
+  private static List<BuildInput> collectBuildInputs(
+      List<TranspiledUnit> transpiledUnits, Set<Path> consumedCopybooks, Path loadedConfigPath) {
+    List<BuildInput> inputs =
+        new ArrayList<>(
+            transpiledUnits.size() + consumedCopybooks.size() + (loadedConfigPath != null ? 1 : 0));
+    for (TranspiledUnit unit : transpiledUnits) {
+      inputs.add(new BuildInput("source file", unit.resolvedSourcePath()));
+    }
+    for (Path copybook : consumedCopybooks) {
+      inputs.add(new BuildInput("copybook", toIdentityPath(copybook)));
+    }
+    if (loadedConfigPath != null) {
+      inputs.add(new BuildInput("config file", toIdentityPath(loadedConfigPath)));
+    }
+    return inputs;
+  }
+
+  private static Path toIdentityPath(Path path) {
+    try {
+      return path.toRealPath();
+    } catch (IOException ignored) {
+      return path.toAbsolutePath();
+    }
+  }
+
+  private static boolean checkBuildInputCollisions(
+      Path outputJar,
+      Path rawJarOption,
+      RuntimeCopy runtimeCopy,
+      List<BuildInput> buildInputs,
+      PrintStream err) {
+    if (outputJar != null) {
+      for (BuildInput input : buildInputs) {
+        if (isSamePath(input.path(), outputJar)) {
+          err.println(
+              "error: --jar output '"
+                  + rawJarOption
+                  + "' refers to "
+                  + input.kind()
+                  + " '"
+                  + input.path()
+                  + "'");
+          return false;
+        }
+      }
+    }
+    if (runtimeCopy != null) {
+      for (BuildInput input : buildInputs) {
+        if (isRuntimeCopyTarget(runtimeCopy.target(), input.path())) {
+          err.println(
+              "error: --copy-runtime destination '"
+                  + runtimeCopy.target()
+                  + "' conflicts with "
+                  + input.kind()
+                  + " '"
+                  + input.path()
+                  + "'");
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   private record TranspiledUnit(
-      String sourceFile, AnalyzedProgram analyzed, GeneratedJava generated) {}
+      String sourceFile,
+      Path resolvedSourcePath,
+      AnalyzedProgram analyzed,
+      GeneratedJava generated) {}
 
   private static TranspiledUnit transpileSource(
       String sourceFile,
@@ -634,6 +714,7 @@ public final class Main {
       CopybookResolver copybookResolver,
       List<Path> extraClasspath,
       String packageName,
+      Set<Path> consumedCopybooks,
       PrintStream err) {
     Path sourcePath;
     try {
@@ -680,7 +761,11 @@ public final class Main {
         SourcePreprocessor.preprocess(sourceFile, rawSource, format, diagnostics);
     preprocessed =
         CopybookExpander.expand(
-            preprocessed, sourcePath.toAbsolutePath().normalize(), copybookResolver, diagnostics);
+            preprocessed,
+            sourcePath.toAbsolutePath().normalize(),
+            copybookResolver,
+            diagnostics,
+            consumedCopybooks::add);
     List<Token> tokens = Lexer.tokenize(preprocessed, diagnostics);
     Program ast = Parser.parse(tokens, diagnostics);
 
@@ -695,7 +780,10 @@ public final class Main {
     }
 
     return new TranspiledUnit(
-        sourceFile, analyzed, JavaCodeGenerator.generate(analyzed, packageName));
+        sourceFile,
+        toIdentityPath(sourcePath),
+        analyzed,
+        JavaCodeGenerator.generate(analyzed, packageName));
   }
 
   private static int executeBuild(
@@ -707,8 +795,12 @@ public final class Main {
       List<Path> extraClasspath,
       Path loadedConfigPath,
       CblangConfig unmergedConfig,
+      List<BuildInput> buildInputs,
       PrintStream err) {
     if (options.compile()) {
+      if (!checkBuildInputCollisions(null, null, runtimeCopy, buildInputs, err)) {
+        return EXIT_ERROR;
+      }
       CompileResult compileResult =
           JavaSourceCompiler.compile(generatedUnits, outputDir, extraClasspath);
       for (Diagnostic diagnostic : compileResult.diagnostics()) {
@@ -750,6 +842,10 @@ public final class Main {
                 + "' refers to the --jar output '"
                 + options.jarFile()
                 + "'");
+        return EXIT_ERROR;
+      }
+      if (!checkBuildInputCollisions(
+          normalizedJar, options.jarFile(), runtimeCopy, buildInputs, err)) {
         return EXIT_ERROR;
       }
       if (generatedUnits.size() > 1 && mainClass == null) {
@@ -817,6 +913,10 @@ public final class Main {
         TempDirectories.deleteRecursively(tempDir);
       }
       return runtimeCopy != null ? copyRuntimeJar(runtimeCopy, err) : EXIT_OK;
+    }
+
+    if (!checkBuildInputCollisions(null, null, runtimeCopy, buildInputs, err)) {
+      return EXIT_ERROR;
     }
 
     try {

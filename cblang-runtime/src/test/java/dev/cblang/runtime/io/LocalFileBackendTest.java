@@ -14,6 +14,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.io.Writer;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -377,6 +378,155 @@ class LocalFileBackendTest {
       assertEquals(
           "39", new CblFile(ctx, relativeSpec(4, 8), buf).open(mode, path.toString(), false));
     }
+  }
+
+  @Test
+  void relativeV2EnforcesEncodedMinimumWhileLegacyV1KeepsStatus04() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec seqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            8,
+            4,
+            8,
+            null,
+            List.of());
+
+    // 1. CBLR v2: slot length below encoded minimum returns 30 without mutating buffer/state.
+    Path v2Path = tempDir.resolve("v2-min-corrupt.rrds");
+    byte[] buf = new byte[8];
+    CblFile v2 = new CblFile(ctx, seqSpec, buf);
+    assertEquals("00", v2.open(CblOpenMode.OUTPUT, v2Path.toString(), false));
+    CblCodec.putAlpha(buf, 0, 8, "DATA");
+    assertEquals("00", v2.write(4));
+    assertEquals("00", v2.close());
+
+    try (RandomAccessFile raf = new RandomAccessFile(v2Path.toFile(), "rw")) {
+      raf.seek(17L);
+      raf.writeInt(3);
+    }
+    assertEquals("00", v2.open(CblOpenMode.IO, v2Path.toString(), false));
+    CblCodec.putAlpha(buf, 0, 8, "SENTINEL");
+    assertEquals("30", v2.read());
+    assertEquals("SENTINEL", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("43", v2.delete());
+    assertEquals("43", v2.rewrite(4));
+    assertEquals("30", v2.readRelative(1L));
+    assertEquals("SENTINEL", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", v2.close());
+
+    // Length above max also returns 30 without mutating buffer/state; valid 4 succeeds.
+    try (RandomAccessFile raf = new RandomAccessFile(v2Path.toFile(), "rw")) {
+      raf.seek(17L);
+      raf.writeInt(9);
+    }
+    assertEquals("00", v2.open(CblOpenMode.IO, v2Path.toString(), false));
+    CblCodec.putAlpha(buf, 0, 8, "SENTINEL");
+    assertEquals("30", v2.read());
+    assertEquals("SENTINEL", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("43", v2.delete());
+    assertEquals("00", v2.close());
+
+    try (RandomAccessFile raf = new RandomAccessFile(v2Path.toFile(), "rw")) {
+      raf.seek(17L);
+      raf.writeInt(4);
+    }
+    assertEquals("00", v2.open(CblOpenMode.IO, v2Path.toString(), false));
+    assertEquals("00", v2.read());
+    assertEquals(4, v2.lastReadLength());
+    assertEquals("DATA    ", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", v2.delete());
+    assertEquals("00", v2.close());
+
+    // 2. Legacy CBLR v1 (flags=1, no encoded minimum) retains 04 compatibility for short slots.
+    Path legacyV1 = tempDir.resolve("legacy-v1-short.rrds");
+    writeV1VariableRelativeFile(legacyV1, 1);
+    try (RandomAccessFile raf = new RandomAccessFile(legacyV1.toFile(), "rw")) {
+      raf.seek(17L);
+      raf.writeInt(3);
+    }
+    CblFile legacyFile = new CblFile(ctx, seqSpec, buf);
+    assertEquals("00", legacyFile.open(CblOpenMode.IO, legacyV1.toString(), false));
+    CblCodec.putAlpha(buf, 0, 8, "SENTINEL");
+    assertEquals("04", legacyFile.read());
+    assertEquals(3, legacyFile.lastReadLength());
+    assertEquals("DAT     ", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", legacyFile.delete());
+    assertEquals("00", legacyFile.close());
+
+    // 3. CBLR v1 with encoded minimum (flags=9) rejects slot length below minimum with 30.
+    Path encodedV1 = tempDir.resolve("encoded-v1-short.rrds");
+    writeV1VariableRelativeFile(encodedV1, 9);
+    try (RandomAccessFile raf = new RandomAccessFile(encodedV1.toFile(), "rw")) {
+      raf.seek(17L);
+      raf.writeInt(3);
+    }
+    CblFile encodedFile = new CblFile(ctx, seqSpec, buf);
+    assertEquals("00", encodedFile.open(CblOpenMode.IO, encodedV1.toString(), false));
+    CblCodec.putAlpha(buf, 0, 8, "SENTINEL");
+    assertEquals("30", encodedFile.read());
+    assertEquals("SENTINEL", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("43", encodedFile.delete());
+    assertEquals("00", encodedFile.close());
+  }
+
+  @Test
+  void variableSequentialOversizedReadCapsEffectiveLengthAndPreservesPhysicalFrameForRewrite()
+      throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path path = tempDir.resolve("seq-over.dat");
+    try (var out = new DataOutputStream(Files.newOutputStream(path))) {
+      out.writeInt(10);
+      out.writeBytes("ABCDEFGHIJ");
+      out.writeInt(0);
+      out.writeInt(2);
+      out.writeBytes("ZZ");
+    }
+    byte[] originalBytes = Files.readAllBytes(path);
+
+    // Wider record buffer (10) than declared maxRecordLength (4).
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            10,
+            1,
+            4,
+            null,
+            List.of());
+    byte[] buf = new byte[10];
+    CblFile file = new CblFile(ctx, spec, buf);
+    assertEquals("00", file.open(CblOpenMode.IO, path.toString(), false));
+
+    // Oversized frame: status 04, capped copy & lastReadLength=4, full 10-byte frame skipped,
+    // and REWRITE rejects both 4 (!= physical 10), 10 (> max), and 0-arg rewrite.
+    CblCodec.putAlpha(buf, 0, 10, "XXXXXXXXXX");
+    assertEquals("04", file.read());
+    assertEquals(4, file.lastReadLength());
+    assertEquals("ABCD      ", CblCodec.getAlpha(buf, 0, 10));
+    CblCodec.putAlpha(buf, 0, 10, "WXYZ      ");
+    assertEquals("44", file.rewrite(4));
+    assertEquals("44", file.rewrite(10));
+    assertEquals("44", file.rewrite());
+
+    // Short frame (0 < min 1): status 04, lastReadLength=0, buffer spaces, REWRITE rejected.
+    CblCodec.putAlpha(buf, 0, 10, "YYYYYYYYYY");
+    assertEquals("04", file.read());
+    assertEquals(0, file.lastReadLength());
+    assertEquals("          ", CblCodec.getAlpha(buf, 0, 10));
+    assertEquals("44", file.rewrite(0));
+    assertEquals("44", file.rewrite());
+
+    // Next normal frame after skipping full oversized frame: status 00, len=2, "ZZ".
+    assertEquals("00", file.read());
+    assertEquals(2, file.lastReadLength());
+    assertEquals("ZZ        ", CblCodec.getAlpha(buf, 0, 10));
+    assertEquals("10", file.read());
+    assertEquals("00", file.close());
+    assertArrayEquals(originalBytes, Files.readAllBytes(path));
   }
 
   private static CblFileSpec relativeSpec(int minRecordLength, int maxRecordLength) {

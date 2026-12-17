@@ -15,6 +15,7 @@ final class LocalSequentialHandle implements CblFileHandle {
   private boolean atEof;
   private long lastReadPos = -1L;
   private int lastReadLength = -1;
+  private int lastPhysicalReadLength = -1;
   private RandomAccessFile raf;
 
   LocalSequentialHandle(CblFileSpec spec, CblOpenMode mode, RandomAccessFile raf) {
@@ -55,7 +56,8 @@ final class LocalSequentialHandle implements CblFileHandle {
           raf.seek(pos);
           return "30";
         }
-        int toCopy = Math.min(len, buf.length);
+        int effectiveLen = Math.min(len, spec.maxRecordLength());
+        int toCopy = Math.min(effectiveLen, buf.length);
         int total = 0;
         while (total < toCopy) {
           int r = raf.read(buf, total, toCopy - total);
@@ -71,7 +73,8 @@ final class LocalSequentialHandle implements CblFileHandle {
           Arrays.fill(buf, toCopy, buf.length, (byte) 0x20);
         }
         lastReadPos = pos;
-        lastReadLength = len;
+        lastReadLength = effectiveLen;
+        lastPhysicalReadLength = len;
         return (len < spec.minRecordLength() || len > spec.maxRecordLength()) ? "04" : "00";
       }
       int targetWidth = Math.min(recLen, buf.length);
@@ -175,7 +178,9 @@ final class LocalSequentialHandle implements CblFileHandle {
 
   @Override
   public String rewrite(byte[] buf) {
-    return rewrite(buf, variableLength ? (lastReadLength >= 0 ? lastReadLength : recLen) : recLen);
+    return rewrite(
+        buf,
+        variableLength ? (lastPhysicalReadLength >= 0 ? lastPhysicalReadLength : recLen) : recLen);
   }
 
   @Override
@@ -191,7 +196,7 @@ final class LocalSequentialHandle implements CblFileHandle {
     }
     try {
       if (variableLength) {
-        if (writeLen != lastReadLength) {
+        if (writeLen != lastPhysicalReadLength) {
           return "44";
         }
         raf.seek(lastReadPos + 4L);

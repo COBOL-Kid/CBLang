@@ -12,6 +12,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /**
  * Expands COBOL {@code COPY} (with {@code OF}/{@code IN}, {@code SUPPRESS}, {@code REPLACING}) and
@@ -45,6 +46,15 @@ public final class CopybookExpander {
       Path sourcePath,
       CopybookResolver resolver,
       DiagnosticBag diagnostics) {
+    return expand(rootPreprocessed, sourcePath, resolver, diagnostics, null);
+  }
+
+  public static PreprocessedSource expand(
+      PreprocessedSource rootPreprocessed,
+      Path sourcePath,
+      CopybookResolver resolver,
+      DiagnosticBag diagnostics,
+      Consumer<Path> consumedCopybookListener) {
     Objects.requireNonNull(rootPreprocessed, "rootPreprocessed");
     Objects.requireNonNull(diagnostics, "diagnostics");
 
@@ -81,7 +91,8 @@ public final class CopybookExpander {
             null,
             activeStack,
             effectiveResolver,
-            diagnostics);
+            diagnostics,
+            consumedCopybookListener);
 
     afterCopies = coalescePicMasks(afterCopies);
 
@@ -875,7 +886,8 @@ public final class CopybookExpander {
       SourcePosition currentIncludedFrom,
       Deque<StackFrame> activeStack,
       CopybookResolver resolver,
-      DiagnosticBag diagnostics) {
+      DiagnosticBag diagnostics,
+      Consumer<Path> consumedCopybookListener) {
     SourcePosition eofPos = currentSource.eofPosition().withIncludedFrom(currentIncludedFrom);
     List<ExpandedPiece> out = new ArrayList<>(pieces.size());
     int i = 0;
@@ -919,6 +931,9 @@ public final class CopybookExpander {
         }
 
         CopybookResolver.ResolvedCopybook resolved = ((CopybookResolver.Found) res).copybook();
+        if (consumedCopybookListener != null && resolvedWithCtx.resolvedFile() != null) {
+          consumedCopybookListener.accept(resolvedWithCtx.resolvedFile());
+        }
         if (isInActiveStack(activeStack, resolved.canonicalKey())) {
           diagnostics.error(
               copySitePos,
@@ -960,7 +975,8 @@ public final class CopybookExpander {
                   copySitePos,
                   activeStack,
                   resolver,
-                  diagnostics);
+                  diagnostics,
+                  consumedCopybookListener);
         } finally {
           activeStack.removeLast();
         }

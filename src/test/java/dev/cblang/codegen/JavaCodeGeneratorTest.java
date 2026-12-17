@@ -1,5 +1,6 @@
 package dev.cblang.codegen;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -2754,6 +2755,87 @@ class JavaCodeGeneratorTest {
   }
 
   @Test
+  void variableSequentialOversizedReadCapsDependingOnBufferAndReadInto() throws Exception {
+    Path overFile = tempDir.resolve("over.dat");
+    try (var out = new java.io.DataOutputStream(Files.newOutputStream(overFile))) {
+      out.writeInt(10);
+      out.writeBytes("ABCDEFGHIJ");
+      out.writeInt(2);
+      out.writeBytes("ZZ");
+    }
+    byte[] originalBytes = Files.readAllBytes(overFile);
+    String pathStr = overFile.toAbsolutePath().toString().replace("\\", "/");
+    String src =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OVER-VARYING.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-NARROW ASSIGN TO "%s"
+                ORGANIZATION IS SEQUENTIAL FILE STATUS IS ST-1.
+            SELECT F-WIDE-CNT ASSIGN TO "%s"
+                ORGANIZATION IS SEQUENTIAL FILE STATUS IS ST-2.
+            SELECT F-WIDE-REC ASSIGN TO "%s"
+                ORGANIZATION IS SEQUENTIAL FILE STATUS IS ST-3.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-NARROW RECORD VARYING FROM 1 TO 4 DEPENDING ON LEN-1.
+        01 REC-1 PIC X(4).
+        FD F-WIDE-CNT RECORD VARYING FROM 1 TO 4 DEPENDING ON LEN-2.
+        01 REC-2 PIC X(4).
+        FD F-WIDE-REC RECORD VARYING FROM 1 TO 4 DEPENDING ON LEN-3.
+        01 REC-3 PIC X(10).
+        WORKING-STORAGE SECTION.
+        01 ST-1 PIC XX.
+        01 ST-2 PIC XX.
+        01 ST-3 PIC XX.
+        01 LEN-1 PIC 9.
+        01 LEN-2 PIC 99.
+        01 LEN-3 PIC 9.
+        01 WS-OUT PIC X(10).
+        PROCEDURE DIVISION.
+            OPEN INPUT F-NARROW F-WIDE-CNT.
+            MOVE ALL "Q" TO WS-OUT.
+            READ F-NARROW INTO WS-OUT.
+            DISPLAY ST-1 ":" LEN-1 ":[" WS-OUT "]".
+            READ F-NARROW INTO WS-OUT.
+            DISPLAY ST-1 ":" LEN-1 ":[" WS-OUT "]".
+            MOVE ALL "Q" TO WS-OUT.
+            READ F-WIDE-CNT INTO WS-OUT.
+            DISPLAY ST-2 ":" LEN-2 ":[" WS-OUT "]".
+            READ F-WIDE-CNT INTO WS-OUT.
+            DISPLAY ST-2 ":" LEN-2 ":[" WS-OUT "]".
+            CLOSE F-NARROW F-WIDE-CNT.
+
+            OPEN I-O F-WIDE-REC.
+            MOVE ALL "X" TO REC-3.
+            READ F-WIDE-REC.
+            DISPLAY ST-3 ":" LEN-3 ":[" REC-3 "]".
+            MOVE "WXYZ" TO REC-3.
+            REWRITE REC-3.
+            DISPLAY "RW:" ST-3.
+            MOVE ALL "Q" TO WS-OUT.
+            READ F-WIDE-REC INTO WS-OUT.
+            DISPLAY ST-3 ":" LEN-3 ":[" WS-OUT "]".
+            CLOSE F-WIDE-REC.
+        """
+            .formatted(pathStr, pathStr, pathStr);
+
+    assertEquals(
+        "04:4:[ABCD      ]\n"
+            + "00:2:[ZZ        ]\n"
+            + "04:04:[ABCD      ]\n"
+            + "00:02:[ZZ        ]\n"
+            + "04:4:[ABCD      ]\n"
+            + "RW:44\n"
+            + "00:2:[ZZ        ]\n",
+        compileAndRun(transpile(src)).replace("\r\n", "\n"));
+    assertArrayEquals(originalBytes, Files.readAllBytes(overFile));
+  }
+
+  @Test
   void writesAndRewritesZeroWidthOdoRecordsWithoutStaleBytes() throws Exception {
     Path lineFile = tempDir.resolve("line-odo.dat");
     Path seqFile = tempDir.resolve("seq-odo.dat");
@@ -4051,6 +4133,7 @@ class JavaCodeGeneratorTest {
                 areaA("01 GR."),
                 areaA("   88 HI-GR VALUE HIGH-VALUES."),
                 areaA("   88 PATTERN-GR VALUE ALL \"AB\"."),
+                areaA("   88 PATTERN-RNG VALUE ALL \"AA\" THRU ALL \"AZ\"."),
                 areaA("   05 ITEMS PIC X OCCURS 0 TO 4 DEPENDING ON CNT.")),
             fixedLines(
                 areaB("MOVE HIGH-VALUES TO GR"),
@@ -4061,11 +4144,21 @@ class JavaCodeGeneratorTest {
                 areaB("IF GR = ALL \"AB\" DISPLAY \"direct pattern\" END-IF"),
                 areaB("IF PATTERN-GR DISPLAY \"88 pattern\" END-IF"),
                 areaB("MOVE 1 TO CNT"),
-                areaB("IF GR NOT = ALL \"AB\" AND NOT PATTERN-GR"),
+                areaB("IF GR = ALL \"AB\" AND ALL \"AB\" = GR"),
+                areaB("   AND PATTERN-GR AND PATTERN-RNG"),
                 areaB("    DISPLAY \"short pattern\" END-IF"),
+                areaB("MOVE \"Z\" TO GR"),
+                areaB("SET PATTERN-GR TO TRUE"),
+                areaB("IF PATTERN-GR AND GR = ALL \"AB\""),
+                areaB("    DISPLAY \"set short\" END-IF"),
+                areaB("MOVE 0 TO CNT"),
+                areaB("IF GR NOT = ALL \"AB\" AND ALL \"AB\" NOT = GR"),
+                areaB("   AND NOT PATTERN-GR"),
+                areaB("    DISPLAY \"empty pattern\" END-IF"),
                 areaB("STOP RUN.")));
     assertEquals(
-        "direct\n88\ndirect pattern\n88 pattern\nshort pattern\n", compileAndRun(transpile(src)));
+        "direct\n88\ndirect pattern\n88 pattern\nshort pattern\nset short\nempty pattern\n",
+        compileAndRun(transpile(src)));
   }
 
   @Test

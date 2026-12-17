@@ -3066,38 +3066,15 @@ final class MoveArithmeticEmitter {
       }
       case BIG_DECIMAL -> {
         em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
-        if (target.scalingPositions() != 0) {
-          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          em.line(
-              indent,
-              em.emitWriteStmt(
-                  targetRef,
-                  "CblData.fixScaledDec(BigDecimal.valueOf("
-                      + callExpr
-                      + "), "
-                      + target.storageDigits()
-                      + ", "
-                      + target.scalingPositions()
-                      + ", "
-                      + target.signed()
-                      + ", false)"));
-        } else if (conceptualWidth <= target.integerDigits() && target.fractionalDigits() == 0) {
-          em.line(indent, em.emitWriteStmt(targetRef, "BigDecimal.valueOf(" + callExpr + ")"));
+        String bdExpr = "BigDecimal.valueOf(" + callExpr + ")";
+        if (!target.isComp5()
+            && target.scalingPositions() == 0
+            && conceptualWidth <= target.integerDigits()
+            && target.fractionalDigits() == 0) {
+          em.line(indent, em.emitWriteStmt(targetRef, bdExpr));
         } else {
-          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
           em.line(
-              indent,
-              em.emitWriteStmt(
-                  targetRef,
-                  "CblData.fixDec(BigDecimal.valueOf("
-                      + callExpr
-                      + "), "
-                      + target.integerDigits()
-                      + ", "
-                      + target.fractionalDigits()
-                      + ", "
-                      + target.signed()
-                      + ")"));
+              indent, em.emitWriteStmt(targetRef, fitFromBigDecimal(target, bdExpr, false, false)));
         }
       }
       case FLOAT, DOUBLE -> em.line(indent, em.emitWriteStmt(targetRef, callExpr));

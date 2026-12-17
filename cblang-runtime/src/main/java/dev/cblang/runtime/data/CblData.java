@@ -66,7 +66,8 @@ public final class CblData {
       return neg ? "-" + plain : plain;
     }
     int dot = plain.indexOf('.');
-    String intPart = m == 0 ? "" : plain.substring(0, dot);
+    String rawIntPart = plain.substring(0, dot);
+    String intPart = (m == 0 && rawIntPart.equals("0")) ? "" : rawIntPart;
     String fracPart = plain.substring(dot + 1);
     if (m > 0 && intPart.length() < m) {
       intPart = "0".repeat(m - intPart.length()) + intPart;
@@ -89,14 +90,12 @@ public final class CblData {
   }
 
   public static int cmpAlphaFigurative(String figPattern, String value) {
-    int patLen = figPattern == null ? 0 : figPattern.length();
-    String fig = repeatToLength(figPattern, Math.max(Math.max(1, patLen), value.length()));
+    String fig = repeatToLength(figPattern, Math.max(1, value.length()));
     return cmpAlpha(fig, value);
   }
 
   public static int cmpAlphaToFigurative(String value, String figPattern) {
-    int patLen = figPattern == null ? 0 : figPattern.length();
-    String fig = repeatToLength(figPattern, Math.max(Math.max(1, patLen), value.length()));
+    String fig = repeatToLength(figPattern, Math.max(1, value.length()));
     return cmpAlpha(value, fig);
   }
 

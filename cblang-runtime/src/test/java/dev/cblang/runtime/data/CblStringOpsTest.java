@@ -180,5 +180,44 @@ class CblStringOpsTest {
     assertEquals("ABCD", CblStringOps.inspectConvert("ABCD", null, "ABC", false, null, null));
     assertEquals("ABCD", CblStringOps.inspectConvert("ABCD", "ABC", null, false, null, null));
     assertEquals("ABCD", CblStringOps.inspectConvert("ABCD", null, null, false, null, null));
+
+    // Supplied empty BEFORE/AFTER delimiters fail even when the other delimiter misses.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            CblStringOps.inspectReplace("ABC", CblStringOps.MODE_CHARACTERS, null, "Z", null, ""));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            CblStringOps.inspectReplace("ABC", CblStringOps.MODE_CHARACTERS, null, "Z", "", null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectReplace("ABC", CblStringOps.MODE_CHARACTERS, null, "Z", "", "Q"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectReplace("ABC", CblStringOps.MODE_CHARACTERS, null, "Z", "Q", ""));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectTally("ABC", CblStringOps.MODE_CHARACTERS, null, "", "Q"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectConvert("ABC", "A", "Z", false, "", "Q"));
+
+    // Non-CHARACTERS TALLYING patterns and CONVERTING FROM/TO must not be empty.
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectTally("ABC", CblStringOps.MODE_ALL, "", null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectTally("ABC", CblStringOps.MODE_LEADING, null, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectConvert("ABC", "", " ", true, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectConvert("ABC", "", "", false, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblStringOps.inspectConvert("ABC", "A", "", true, null, null));
   }
 }

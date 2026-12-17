@@ -166,6 +166,7 @@ public final class LocalFileBackend implements CblFileBackend {
       int slotRecLen = spec.isVariableLength() ? spec.maxRecordLength() : spec.recordLength();
       int flags =
           spec.isVariableLength() ? (spec.minRecordLength() << 1) | RELATIVE_VARIABLE_FLAG : 0;
+      boolean enforceMinLength = spec.isVariableLength();
 
       switch (openMode) {
         case INPUT -> {
@@ -179,10 +180,12 @@ public final class LocalFileBackend implements CblFileBackend {
             return OpenResult.error("30");
           }
           raf = new RandomAccessFile(p.toFile(), "r");
-          if (!validateRelativeHeader(raf, slotRecLen, flags)) {
+          RelativeHeaderValidation header = validateRelativeHeader(raf, slotRecLen, flags);
+          if (header == RelativeHeaderValidation.INVALID) {
             closeSilently(null, null, raf);
             return OpenResult.error("39");
           }
+          enforceMinLength = header == RelativeHeaderValidation.COMPATIBLE_ENFORCE_MIN;
         }
         case OUTPUT -> {
           if (Files.isDirectory(p)) {
@@ -208,9 +211,13 @@ public final class LocalFileBackend implements CblFileBackend {
             raf = new RandomAccessFile(p.toFile(), "rw");
             if (raf.length() == 0L) {
               writeRelativeHeader(raf, slotRecLen, flags);
-            } else if (!validateRelativeHeader(raf, slotRecLen, flags)) {
-              closeSilently(null, null, raf);
-              return OpenResult.error("39");
+            } else {
+              RelativeHeaderValidation header = validateRelativeHeader(raf, slotRecLen, flags);
+              if (header == RelativeHeaderValidation.INVALID) {
+                closeSilently(null, null, raf);
+                return OpenResult.error("39");
+              }
+              enforceMinLength = header == RelativeHeaderValidation.COMPATIBLE_ENFORCE_MIN;
             }
           }
         }
@@ -218,11 +225,18 @@ public final class LocalFileBackend implements CblFileBackend {
           return OpenResult.error("30");
         }
       }
-      return OpenResult.ok(okStatus, new LocalRelativeHandle(spec, openMode, raf, slotRecLen));
+      return OpenResult.ok(
+          okStatus, new LocalRelativeHandle(spec, openMode, raf, slotRecLen, enforceMinLength));
     } catch (IOException | IllegalArgumentException e) {
       closeSilently(null, null, raf);
       return OpenResult.error("30");
     }
+  }
+
+  private enum RelativeHeaderValidation {
+    INVALID,
+    COMPATIBLE_NO_MIN,
+    COMPATIBLE_ENFORCE_MIN
   }
 
   private static void writeRelativeHeader(RandomAccessFile raf, int slotRecLen, int flags)
@@ -234,29 +248,41 @@ public final class LocalFileBackend implements CblFileBackend {
     raf.writeInt(flags);
   }
 
-  private static boolean validateRelativeHeader(
+  private static RelativeHeaderValidation validateRelativeHeader(
       RandomAccessFile raf, int expectedSlotRecLen, int expectedFlags) throws IOException {
     if (raf.length() < RELATIVE_HEADER_BYTES) {
-      return false;
+      return RelativeHeaderValidation.INVALID;
     }
     raf.seek(0L);
     int magic = raf.readInt();
     int version = raf.readInt();
     int slotRecLen = raf.readInt();
     int flags = raf.readInt();
-    // Legacy v1 flags=1 means the minimum was not recorded; v2 encodes even a zero minimum.
-    boolean compatibleFlags =
-        switch (version) {
-          case RELATIVE_FORMAT_V1 ->
-              flags == expectedFlags || (flags == RELATIVE_VARIABLE_FLAG && expectedFlags != 0);
-          case RELATIVE_FORMAT_V2 -> expectedFlags != 0 && flags == expectedFlags;
-          default -> false;
-        };
     long slotStride = 5L + expectedSlotRecLen;
-    return magic == RELATIVE_MAGIC
-        && compatibleFlags
-        && slotRecLen == expectedSlotRecLen
-        && (raf.length() - RELATIVE_HEADER_BYTES) % slotStride == 0L;
+    if (magic != RELATIVE_MAGIC
+        || slotRecLen != expectedSlotRecLen
+        || (raf.length() - RELATIVE_HEADER_BYTES) % slotStride != 0L) {
+      return RelativeHeaderValidation.INVALID;
+    }
+    // Legacy v1 flags=1 means the minimum was not recorded; v2 encodes even a zero minimum.
+    return switch (version) {
+      case RELATIVE_FORMAT_V1 -> {
+        if (flags == RELATIVE_VARIABLE_FLAG && expectedFlags != 0) {
+          yield RelativeHeaderValidation.COMPATIBLE_NO_MIN;
+        }
+        if (flags == expectedFlags) {
+          yield expectedFlags != 0
+              ? RelativeHeaderValidation.COMPATIBLE_ENFORCE_MIN
+              : RelativeHeaderValidation.COMPATIBLE_NO_MIN;
+        }
+        yield RelativeHeaderValidation.INVALID;
+      }
+      case RELATIVE_FORMAT_V2 ->
+          expectedFlags != 0 && flags == expectedFlags
+              ? RelativeHeaderValidation.COMPATIBLE_ENFORCE_MIN
+              : RelativeHeaderValidation.INVALID;
+      default -> RelativeHeaderValidation.INVALID;
+    };
   }
 
   private OpenResult openIndexed(CblFileSpec spec, CblOpenMode openMode, String resolvedTarget) {

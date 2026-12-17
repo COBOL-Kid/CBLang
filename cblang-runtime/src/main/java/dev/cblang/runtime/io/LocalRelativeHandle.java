@@ -10,6 +10,7 @@ final class LocalRelativeHandle implements CblFileHandle {
   private final CblOpenMode mode;
   private final int slotRecLen;
   private final long slotStride;
+  private final boolean enforceMinLength;
   private RandomAccessFile raf;
 
   private long cursorSlot = 0L;
@@ -20,12 +21,18 @@ final class LocalRelativeHandle implements CblFileHandle {
   private long nextWriteSlot = 1L;
   private boolean atEof;
 
-  LocalRelativeHandle(CblFileSpec spec, CblOpenMode mode, RandomAccessFile raf, int slotRecLen) {
+  LocalRelativeHandle(
+      CblFileSpec spec,
+      CblOpenMode mode,
+      RandomAccessFile raf,
+      int slotRecLen,
+      boolean enforceMinLength) {
     this.spec = spec;
     this.mode = mode;
     this.raf = raf;
     this.slotRecLen = slotRecLen;
     this.slotStride = 1L + 4L + slotRecLen;
+    this.enforceMinLength = enforceMinLength;
   }
 
   private long slotOffset(long slot) {
@@ -68,6 +75,7 @@ final class LocalRelativeHandle implements CblFileHandle {
     int actualLen = raf.readInt();
     if (actualLen < 0
         || actualLen > slotRecLen
+        || (enforceMinLength && actualLen < spec.minRecordLength())
         || (!spec.isVariableLength() && actualLen != slotRecLen)
         || offset + 5L + actualLen > raf.length()) {
       return "30";
