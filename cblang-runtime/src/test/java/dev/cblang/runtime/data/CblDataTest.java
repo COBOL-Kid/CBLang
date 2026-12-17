@@ -201,6 +201,23 @@ class CblDataTest {
   }
 
   @Test
+  void fractionalComp5AppliesNativeCapacityToTheUnscaledInteger() {
+    assertEquals(
+        new BigDecimal("327.67"),
+        CblData.fixComp5Dec(new BigDecimal("327.679"), 2, 2, true, false));
+    assertEquals(
+        new BigDecimal("-327.68"),
+        CblData.fixComp5Dec(new BigDecimal("327.679"), 2, 2, true, true));
+    assertEquals(
+        new BigDecimal("92233720368547758.07"),
+        CblData.fixComp5Dec(new BigDecimal("-92233720368547758.079"), 8, 2, false, false));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblData.fixComp5Dec(new BigDecimal("92233720368547758.079"), 8, 2, false, true));
+    assertEquals(10000L, CblData.checkDecToComp5Long(BigDecimal.valueOf(10000), 2, true, false));
+  }
+
+  @Test
   void handlesExtremeExponentsWithoutOomInComp5AndPScaledHelpers() {
     BigDecimal huge = new BigDecimal("1E+999999999");
     BigDecimal tiny = new BigDecimal("1E-999999999");
@@ -212,6 +229,10 @@ class CblDataTest {
     assertThrows(
         ArithmeticException.class, () -> CblData.checkDecToComp5Long(huge, 8, true, false));
     assertEquals(0L, CblData.checkDecToComp5Long(tiny, 8, true, true));
+    assertEquals(
+        new BigDecimal("0.00"),
+        CblData.fixComp5Dec(
+            BigDecimal.ONE.scaleByPowerOfTen(Integer.MAX_VALUE), 2, 2, true, false));
 
     assertEquals(BigDecimal.ZERO, CblData.fixScaledDec(huge, 2, 2, false, false));
     assertEquals(BigDecimal.ZERO, CblData.fixScaledDec(tiny, 2, 2, false, true));

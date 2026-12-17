@@ -182,34 +182,23 @@ public final class CblEdit {
           out[outIdx++] = neg ? '-' : '+';
         } else if (s == '-') {
           out[outIdx++] = neg ? '-' : ' ';
-        } else if (s == ',' || s == 'B' || s == '0' || s == '/') {
-          boolean enclosedInFloat =
-              pm.floatingChar != 0 && i > pm.firstFloatBeforeDec && i <= pm.lastFloatBeforeDec;
-          boolean precedesFloat =
+        } else if (isSimpleInsertion(s)) {
+          boolean inFloatRun =
               pm.floatingChar != 0
                   && pm.firstFloatBeforeDec >= 0
-                  && i < pm.firstFloatBeforeDec
-                  && (s == ','
-                      || (digitIdx < unscaled.length() && unscaled.charAt(digitIdx) == '0'));
-          boolean enclosedInSuppress =
+                  && i > pm.firstFloatBeforeDec
+                  && i <= pm.lastFloatBeforeDec;
+          boolean inSuppressRun =
               pm.floatingChar == 0
                   && pm.firstSuppressBeforeDec >= 0
                   && i > pm.firstSuppressBeforeDec
                   && i <= pm.lastSuppressBeforeDec;
-          boolean precedesSuppress =
-              pm.floatingChar == 0
-                  && pm.firstSuppressBeforeDec >= 0
-                  && i < pm.firstSuppressBeforeDec
-                  && (s == ','
-                      || (digitIdx < unscaled.length() && unscaled.charAt(digitIdx) == '0'));
-          if (enclosedInFloat && !significant) {
+          if (inFloatRun && !significant) {
             if (!floatPlaced) {
               lastFloatPos = outIdx;
             }
             out[outIdx++] = ' ';
-          } else if (precedesFloat && !significant) {
-            out[outIdx++] = ' ';
-          } else if ((enclosedInSuppress || precedesSuppress) && !significant) {
+          } else if (inSuppressRun && !significant) {
             out[outIdx++] = pm.suppressChar;
           } else {
             out[outIdx++] = (s == 'B') ? ' ' : s;
@@ -230,10 +219,7 @@ public final class CblEdit {
             floatPlaced = true;
           }
           out[outIdx++] = unscaled.charAt(digitIdx++);
-        } else if (pm.floatingChar != 0
-            && seenFirstFloat
-            && !floatPlaced
-            && (s == ',' || s == 'B' || s == '0' || s == '/')) {
+        } else if (pm.floatingChar != 0 && seenFirstFloat && !floatPlaced && isSimpleInsertion(s)) {
           lastFloatPos = outIdx;
           out[outIdx++] = ' ';
         } else if (s == '+') {
@@ -479,15 +465,17 @@ public final class CblEdit {
       }
     }
 
-    // Grouping commas immediately following Z/* or floating strings suppress until significant.
+    // Simple-insertion symbols (B 0 / ,) within or immediately right of a suppression/floating
+    // string participate in it; preceding insertions do not (IBM Enterprise COBOL 6.4, pp.
+    // 222-225).
     while (lastFloatBeforeDec >= 0
         && lastFloatBeforeDec + 1 < decimalIdx
-        && slots[lastFloatBeforeDec + 1] == ',') {
+        && isSimpleInsertion(slots[lastFloatBeforeDec + 1])) {
       lastFloatBeforeDec++;
     }
     while (lastSuppressBeforeDec >= 0
         && lastSuppressBeforeDec + 1 < decimalIdx
-        && slots[lastSuppressBeforeDec + 1] == ',') {
+        && isSimpleInsertion(slots[lastSuppressBeforeDec + 1])) {
       lastSuppressBeforeDec++;
     }
 
@@ -504,5 +492,9 @@ public final class CblEdit {
         lastFloatBeforeDec,
         firstSuppressBeforeDec,
         lastSuppressBeforeDec);
+  }
+
+  private static boolean isSimpleInsertion(char s) {
+    return s == ',' || s == 'B' || s == '0' || s == '/';
   }
 }

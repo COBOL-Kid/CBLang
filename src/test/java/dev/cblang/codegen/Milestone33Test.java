@@ -151,6 +151,161 @@ class Milestone33Test {
   }
 
   @Test
+  void numericEditedSimpleInsertionBoundariesFollowIbmRules() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. M33-IBM-EDIT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 IBM-REF    PIC $B*,***,***.**BBDB.
+        01 ED-SUP     PIC ZZ/99.
+        01 ED-STAR    PIC **B99.
+        01 ED-FLTB    PIC $$$B99.
+        01 ED-FLTS    PIC $$$/99.
+        01 ED-FLTZ    PIC $$$099.
+        01 ED-Z0      PIC ZZ099.
+        01 ED-LEAD0   PIC 0***.
+        01 DEED-AMT   PIC S9(7)V99.
+        PROCEDURE DIVISION.
+            MOVE -12345.67 TO IBM-REF.
+            MOVE IBM-REF TO DEED-AMT.
+            DISPLAY "[" IBM-REF "]|" DEED-AMT.
+            MOVE 12 TO ED-SUP ED-STAR ED-FLTB ED-FLTS ED-FLTZ ED-Z0.
+            DISPLAY "[" ED-SUP "][" ED-STAR "][" ED-FLTB "][" ED-FLTS "][" ED-FLTZ "][" ED-Z0 "]".
+            MOVE 123 TO ED-SUP ED-STAR ED-FLTB ED-FLTS ED-FLTZ ED-Z0.
+            DISPLAY "[" ED-SUP "][" ED-STAR "][" ED-FLTB "][" ED-FLTS "][" ED-FLTZ "][" ED-Z0 "]".
+            MOVE 5 TO ED-LEAD0.
+            DISPLAY "[" ED-LEAD0 "]".
+            STOP RUN.
+        """;
+
+    RunResult res = compileAndRun(cobol);
+    assertEquals(
+        "[$ ***12,345.67  DB]|-0012345.67\n"
+            + "[   12][***12][   $12][   $12][   $12][   12]\n"
+            + "[ 1/23][*1 23][ $1 23][ $1/23][ $1023][ 1023]\n"
+            + "[0**5]\n",
+        res.stdout());
+  }
+
+  @Test
+  void fractionalComp5StoresNativeValuesInPlainAndBufferedItems() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-FRACTIONAL.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 AMT PIC S99V99 COMP-5 VALUE 327.67.
+        01 BUCKET.
+           05 BACK-AMT PIC S99V99 COMP-5 VALUE -327.68.
+        01 WIDE-AMT PIC S999V99.
+        01 INT-AMT PIC S999 VALUE -300.
+        01 FLOAT-AMT COMP-1 VALUE 123.25.
+        01 DOUBLE-AMT COMP-2 VALUE -123.50.
+        PROCEDURE DIVISION.
+            DISPLAY AMT ":" BACK-AMT.
+            MOVE 123.459 TO AMT BACK-AMT.
+            DISPLAY AMT ":" BACK-AMT.
+            MOVE -327.68 TO WIDE-AMT.
+            MOVE WIDE-AMT TO AMT.
+            MOVE AMT TO BACK-AMT.
+            DISPLAY AMT ":" BACK-AMT.
+            MOVE INT-AMT TO AMT.
+            MOVE FLOAT-AMT TO BACK-AMT.
+            DISPLAY AMT ":" BACK-AMT.
+            COMPUTE AMT ROUNDED = 327.666 END-COMPUTE.
+            COMPUTE BACK-AMT = DOUBLE-AMT END-COMPUTE.
+            DISPLAY AMT ":" BACK-AMT.
+            STOP RUN.
+        """;
+    assertEquals(
+        "327.67:-327.68\n"
+            + "123.45:123.45\n"
+            + "-327.68:-327.68\n"
+            + "-300.00:123.25\n"
+            + "327.67:-123.50\n",
+        compileAndRun(cobol).stdout());
+  }
+
+  @Test
+  void fractionalComp5MoveFitsOrdinaryDecimalReceiverEvenWithSamePicture() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-RAW.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 BUCKET.
+           05 AMT PIC S99V99 COMP-5.
+        01 RAW-BUF REDEFINES BUCKET PIC XX.
+        01 WIDE-AMT PIC S999V99.
+        01 SMALL-AMT PIC S99V99.
+        PROCEDURE DIVISION.
+            MOVE "09" TO RAW-BUF.
+            MOVE AMT TO WIDE-AMT SMALL-AMT.
+            DISPLAY WIDE-AMT.
+            DISPLAY SMALL-AMT.
+            STOP RUN.
+        """;
+    assertEquals("123.45\n23.45\n", compileAndRun(cobol).stdout());
+  }
+
+  @Test
+  void comp5CheckedArithmeticUsesPictureBoundsAfterRoundingOrTruncation() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMP5-SIZE-ERROR.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 QTY PIC 9(4) COMP-5 VALUE 9999.
+        01 AMT PIC S99V99 COMP-5 VALUE 12.34.
+        01 BUCKET.
+           05 BACK-AMT PIC S99V99 COMP-5 VALUE -12.34.
+        01 DOUBLE-AMT COMP-2 VALUE 9999.6.
+        01 FLOAT-AMT COMP-1 VALUE -99.996.
+        PROCEDURE DIVISION.
+            ADD 1 TO QTY
+                ON SIZE ERROR DISPLAY "add:" QTY
+                NOT ON SIZE ERROR DISPLAY "unexpected success"
+            END-ADD.
+            COMPUTE QTY ROUNDED = DOUBLE-AMT
+                ON SIZE ERROR DISPLAY "rounded integer:" QTY
+                NOT ON SIZE ERROR DISPLAY "unexpected success"
+            END-COMPUTE.
+            ADD 1 TO QTY.
+            DISPLAY "unchecked:" QTY.
+            COMPUTE AMT = 100.00
+                ON SIZE ERROR DISPLAY "decimal:" AMT
+                NOT ON SIZE ERROR DISPLAY "unexpected success"
+            END-COMPUTE.
+            COMPUTE BACK-AMT ROUNDED = FLOAT-AMT
+                ON SIZE ERROR DISPLAY "rounded decimal:" BACK-AMT
+                NOT ON SIZE ERROR DISPLAY "unexpected success"
+            END-COMPUTE.
+            COMPUTE BACK-AMT = FLOAT-AMT
+                ON SIZE ERROR DISPLAY "unexpected error"
+                NOT ON SIZE ERROR DISPLAY "truncated:" BACK-AMT
+            END-COMPUTE.
+            STOP RUN.
+        """;
+    assertEquals(
+        "add:9999\n"
+            + "rounded integer:9999\n"
+            + "unchecked:10000\n"
+            + "decimal:12.34\n"
+            + "rounded decimal:-12.34\n"
+            + "truncated:-99.99\n",
+        compileAndRun(cobol).stdout());
+  }
+
+  @Test
   void unsignedEightByteComp5LiteralsAcceptTruncatedMaxMagnitude() throws Exception {
     String cobol =
         """
@@ -451,6 +606,124 @@ class Milestone33Test {
     assertEquals(
         "2:HI\n[ ,]16:0000000000000000007\n[..]08:0000000000000000008\n",
         compileAndRun(cobol).stdout());
+  }
+
+  @Test
+  void stringSnapshotsPointerLocationAndPreservesOverflowHandling() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STRING-PTR-SNAPSHOT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 DST.
+           05 IDX PIC 9 VALUE 1.
+        01 PTRS.
+           05 PP PIC 9 OCCURS 2 VALUE 1.
+        01 BIG-PTRS.
+           05 BIG-PP PIC 9(20) OCCURS 2 VALUE 1.
+        01 OVF PIC XX VALUE "NO".
+        PROCEDURE DIVISION.
+            STRING "2" DELIMITED BY SIZE INTO DST WITH POINTER PP(IDX)
+                ON OVERFLOW MOVE "OV" TO OVF
+                NOT ON OVERFLOW MOVE "OK" TO OVF
+            END-STRING.
+            DISPLAY DST ":" PTRS ":" OVF.
+
+            MOVE 1 TO IDX.
+            MOVE "11" TO PTRS.
+            MOVE "NO" TO OVF.
+            STRING "23" DELIMITED BY SIZE INTO DST WITH POINTER PP(IDX)
+                ON OVERFLOW MOVE "OV" TO OVF
+                NOT ON OVERFLOW MOVE "OK" TO OVF
+            END-STRING.
+            DISPLAY DST ":" PTRS ":" OVF.
+
+            MOVE 1 TO IDX.
+            MOVE 0 TO PP(1).
+            MOVE 1 TO PP(2).
+            MOVE "NO" TO OVF.
+            STRING "2" DELIMITED BY SIZE INTO DST WITH POINTER PP(IDX)
+                ON OVERFLOW MOVE "OV" TO OVF
+                NOT ON OVERFLOW MOVE "OK" TO OVF
+            END-STRING.
+            DISPLAY DST ":" PTRS ":" OVF.
+
+            MOVE 1 TO IDX.
+            MOVE 18446744073709551617 TO BIG-PP(1).
+            MOVE 1 TO BIG-PP(2).
+            MOVE "NO" TO OVF.
+            STRING "2" DELIMITED BY SIZE INTO DST WITH POINTER BIG-PP(IDX)
+                ON OVERFLOW MOVE "OV" TO OVF
+                NOT ON OVERFLOW MOVE "OK" TO OVF
+            END-STRING.
+            DISPLAY DST ":" BIG-PP(1) ":" BIG-PP(2) ":" OVF.
+
+            MOVE 1 TO IDX.
+            MOVE 1 TO BIG-PP(1).
+            MOVE 1 TO BIG-PP(2).
+            MOVE "NO" TO OVF.
+            STRING "2" DELIMITED BY SIZE INTO DST WITH POINTER BIG-PP(IDX)
+                ON OVERFLOW MOVE "OV" TO OVF
+                NOT ON OVERFLOW MOVE "OK" TO OVF
+            END-STRING.
+            DISPLAY DST ":" BIG-PP(1) ":" BIG-PP(2) ":" OVF.
+            STOP RUN.
+        """;
+    assertEquals(
+        "2:21:OK\n"
+            + "2:21:OV\n"
+            + "1:01:OV\n"
+            + "1:18446744073709551617:00000000000000000001:OV\n"
+            + "2:00000000000000000002:00000000000000000001:OK\n",
+        compileAndRun(cobol).stdout());
+  }
+
+  @Test
+  void inspectTallyingSnapshotsCounterLocationsAndAccumulatesRepeatedStorage() throws Exception {
+    String cobol =
+        """
+        >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INSPECT-TALLY-SNAPSHOT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 SRC PIC XX VALUE "AB".
+        01 SRC2 PIC X(5) VALUE "AABCD".
+        01 SRC3 PIC X(10) VALUE "AAAAAAAAAB".
+        01 IDX PIC 9 VALUE 1.
+        01 CTRS.
+           05 CC PIC 9 OCCURS 2 VALUE 0.
+        01 ODO-LEN PIC 9 VALUE 2.
+        01 ODO-TBL.
+           05 OC PIC 9 OCCURS 0 TO 2 DEPENDING ON ODO-LEN.
+        PROCEDURE DIVISION.
+            INSPECT SRC TALLYING IDX FOR ALL "A" CC(IDX) FOR ALL "B".
+            DISPLAY IDX ":" CTRS.
+
+            MOVE 1 TO IDX.
+            MOVE "00" TO CTRS.
+            INSPECT SRC2 TALLYING
+                CC(IDX) FOR ALL "A"
+                IDX FOR ALL "B"
+                CC(IDX) FOR ALL "C" ALL "D".
+            DISPLAY IDX ":" CTRS.
+
+            MOVE 1 TO IDX.
+            MOVE 3 TO CC(1).
+            MOVE 0 TO CC(2).
+            INSPECT SRC TALLYING CC(1) FOR ALL "A" CC(IDX) FOR ALL "B".
+            DISPLAY CTRS.
+
+            MOVE 0 TO OC(1) OC(2).
+            INSPECT SRC3 TALLYING ODO-LEN FOR ALL "A" OC(2) FOR ALL "B".
+            DISPLAY ODO-LEN.
+            MOVE 2 TO ODO-LEN.
+            DISPLAY OC(1) OC(2).
+            STOP RUN.
+        """;
+    assertEquals("2:10\n2:40\n50\n1\n01\n", compileAndRun(cobol).stdout());
   }
 
   @Test

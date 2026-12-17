@@ -1541,6 +1541,65 @@ class SemanticAnalyzerTest {
   }
 
   @ParameterizedTest
+  @CsvSource({
+    "'', '', '', 4, 4",
+    "05 FILLER PIC X., '', '', 5, 5",
+    "'', 05 FILLER PIC X., '', 5, 5",
+    "'', '', FROM 2 TO 4, 2, 4",
+    "'', '', TO 3, 3, 3"
+  })
+  void recordVaryingMinimumUsesAllocatedRedefinesStorage(
+      String prefix, String suffix, String bounds, int minimum, int maximum, @TempDir Path tempDir)
+      throws IOException {
+    Path dataFile = tempDir.resolve("v.dat");
+    String source =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VARYING-OVERLAY.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-VARY ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL FILE STATUS IS F-STATUS.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-VARY RECORD IS VARYING IN SIZE %s DEPENDING ON REC-LEN.
+        01 F-REC.
+           %s
+           05 OVERLAY-GROUP.
+              10 BASE-FLD PIC X.
+              10 WIDE-FLD REDEFINES BASE-FLD PIC X(4).
+           %s
+        WORKING-STORAGE SECTION.
+        01 REC-LEN PIC 9 VALUE %d.
+        01 F-STATUS PIC XX.
+        PROCEDURE DIVISION.
+            OPEN OUTPUT F-VARY
+            WRITE F-REC FROM "ABCDE"
+            DISPLAY F-STATUS
+            ADD 1 TO REC-LEN
+            WRITE F-REC FROM "ABCDE"
+            DISPLAY F-STATUS
+            CLOSE F-VARY.
+        """
+            .formatted(dataFile, bounds, prefix, suffix, minimum - 1);
+    DiagnosticBag bag = new DiagnosticBag();
+    var preprocessed = SourcePreprocessor.preprocess("vary.cbl", source, SourceFormat.FREE, bag);
+    var analyzed =
+        SemanticAnalyzer.analyze(Parser.parse(Lexer.tokenize(preprocessed, bag), bag), bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected errors: " + bag.errors());
+    ResolvedFile file = analyzed.files().lookupFile("F-VARY");
+    assertEquals(minimum, file.minRecordLength());
+    assertEquals(maximum, file.maxRecordLength());
+    var generated = JavaCodeGenerator.generate(analyzed);
+    var compiled = JavaSourceCompiler.compile(generated, tempDir);
+    assertTrue(compiled.success(), () -> "Compilation failed: " + compiled.diagnostics());
+    var run = ProgramRunner.runCapturing(tempDir, generated.className());
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals("44\n00\n", run.stdout().replace("\r\n", "\n"));
+    assertEquals(Integer.BYTES + minimum, Files.size(dataFile));
+  }
+
+  @ParameterizedTest
   @CsvSource({"'', 12, 9", "'', 8, 8", "FROM 10 TO 13 CHARACTERS, 12, 10"})
   void recordVaryingMinimumUsesTheShortestOfFixedAndNestedOdoRecords(
       String bounds, int fixedLength, int minimum) {
@@ -1557,11 +1616,13 @@ class SemanticAnalyzerTest {
         FD F-VARY RECORD IS VARYING IN SIZE %s.
         01 FIXED-REC PIC X(%d).
         01 NESTED-REC.
-           05 PREFIX-ITEM PIC XX.
+           05 PREFIX-ITEM PIC X.
            05 PREFIX-VIEW REDEFINES PREFIX-ITEM PIC 99.
            05 TAIL-GROUP.
               10 FILLER PIC XXX.
-              10 TAB-ITEM PIC XX OCCURS 2 TO 4 DEPENDING ON TAB-COUNT.
+              10 TAB-ITEM OCCURS 2 TO 4 DEPENDING ON TAB-COUNT.
+                 15 CELL-ITEM PIC X.
+                 15 CELL-VIEW REDEFINES CELL-ITEM PIC XX.
         WORKING-STORAGE SECTION.
         01 TAB-COUNT PIC 9.
         PROCEDURE DIVISION.

@@ -182,10 +182,7 @@ final class StringTableEmitter {
       return null;
     }
     ResolvedDataItem item = em.resolve(ref);
-    String offset = em.emitOffsetExpr(item, ref.subscripts());
-    if (!ref.subscripts().isEmpty()) {
-      offset = snapshot("int", offset, indent);
-    }
+    String offset = snapshotOffset(item, ref, indent);
     String width = null;
     if (em.isDynamicOdoGroup(item)) {
       width = snapshot("int", em.emitGroupEffectiveByteLengthExpr(item, true), indent);
@@ -201,6 +198,14 @@ final class StringTableEmitter {
       }
     }
     return new UnstringReceiver(item, offset, width, start, length);
+  }
+
+  private String snapshotOffset(ResolvedDataItem item, IdentifierRef ref, int indent) {
+    String offset = em.emitOffsetExpr(item, ref.subscripts());
+    if (!ref.subscripts().isEmpty()) {
+      offset = snapshot("int", offset, indent);
+    }
+    return offset;
   }
 
   private String snapshot(String type, String expr, int indent) {
@@ -253,7 +258,7 @@ final class StringTableEmitter {
       return emitClampedPointerInit(null, null, indent);
     }
     ResolvedDataItem item = em.resolve(ptrRef);
-    return emitClampedPointerInit(item, em.emitOffsetExpr(item, ptrRef.subscripts()), indent);
+    return emitClampedPointerInit(item, snapshotOffset(item, ptrRef, indent), indent);
   }
 
   private ClampedPointer emitClampedPointerInit(
@@ -560,12 +565,14 @@ final class StringTableEmitter {
     }
 
     if (hasTallies) {
-      record FlatTally(IdentifierRef counter, ResolvedDataItem item, InspectStmt.TallyRule rule) {}
+      record FlatTally(ResolvedDataItem item, String offset, InspectStmt.TallyRule rule) {}
       List<FlatTally> flatTallies = new ArrayList<>();
+      // Snapshot counter offsets before any tally updates can change subscripts or ODO bounds.
       for (InspectStmt.TallyClause clause : stmt.tallies()) {
         ResolvedDataItem cntItem = em.resolve(clause.counter());
+        String cntOffset = snapshotOffset(cntItem, clause.counter(), indent);
         for (InspectStmt.TallyRule rule : clause.rules()) {
-          flatTallies.add(new FlatTally(clause.counter(), cntItem, rule));
+          flatTallies.add(new FlatTally(cntItem, cntOffset, rule));
         }
       }
       if (flatTallies.size() == 1) {
@@ -587,7 +594,7 @@ final class StringTableEmitter {
                 + ", "
                 + afterExpr
                 + ")";
-        emitIncrementItemByLong(ft.counter(), ft.item(), tallyCall, indent);
+        emitIncrementItemByLong(ft.item(), ft.offset(), tallyCall, indent);
       } else if (!flatTallies.isEmpty()) {
         List<String> modes = new ArrayList<>();
         List<String> pats = new ArrayList<>();
@@ -618,7 +625,7 @@ final class StringTableEmitter {
                 + "});");
         for (int i = 0; i < flatTallies.size(); i++) {
           FlatTally ft = flatTallies.get(i);
-          emitIncrementItemByLong(ft.counter(), ft.item(), countsVar + "[" + i + "]", indent);
+          emitIncrementItemByLong(ft.item(), ft.offset(), countsVar + "[" + i + "]", indent);
         }
       }
     }

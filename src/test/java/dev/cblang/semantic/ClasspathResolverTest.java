@@ -1274,9 +1274,17 @@ class ClasspathResolverTest {
         import java.util.List;
         public class Wildcards {
           public static class Ints extends ArrayList<Integer> {}
+          public static class Numbers extends ArrayList<Number> {}
           public static class Strings extends LinkedList<String> {}
           public static class StringArrays extends ArrayList<String[]> {}
+          public static class IntArrays extends ArrayList<Integer[]> {}
+          public static class NumArrays extends ArrayList<Number[]> {}
+          public static class PrimIntArrays extends ArrayList<int[]> {}
+          public static class ListIntArrays extends ArrayList<List<Integer>[]> {}
+          public static class ArrayListIntArrays extends ArrayList<ArrayList<Integer>[]> {}
+          public static class ListStrArrays extends ArrayList<List<String>[]> {}
           public static class NestedInts extends ArrayList<List<Integer>> {}
+          public static class NestedListStrings extends ArrayList<List<String>> {}
           public static class NestedStrings extends ArrayList<ArrayList<String>> {}
           public static <E> int arrays(List<E[]> a, List<E> b) { return 7; }
           public static <E> int forward(List<? extends E> a, List<E> b) { return 7; }
@@ -1292,13 +1300,126 @@ class ClasspathResolverTest {
           public static String nestedLower(Object a) { return "abc"; }
           public static <E> int nestedVariable(List<? super ArrayList<E>> a, List<E> b) { return 7; }
           public static String nestedVariable(Object a, Object b) { return "abc"; }
-          public static int[] javacPicksTyped(StringArrays a, Strings b, NestedStrings c, Ints d) {
-            return new int[] { arrays(a, b), forward(b, b), reverse(b, b), lower(b, b),
-                               withDirect(d, "s"), nested(c), nestedLower(c), nestedVariable(c, b) };
+          public static <E> int lowerOnly(List<? super List<E>> a) { return 7; }
+          public static <E, T extends List<? super List<E>>> int lowerRawBound(T a) { return 7; }
+          public static <E extends Number> int lowerBound(List<? super List<E>> a) { return 7; }
+          public static String lowerBound(Object a) { return "abc"; }
+          public static <E> int lowerDirect(List<? super List<E>> a, E b) { return 7; }
+          public static String lowerDirect(Object a, Object b) { return "abc"; }
+          public static <E> int share(List<? extends List<E>> a, List<? extends List<E>> b) {
+            return 7;
           }
-          public static String[] javacPicksFallback(Ints a, Strings b, NestedInts c) {
-            return new String[] { forward(a, b), reverse(b, a), lower(a, b),
-                                  nested(c), nestedLower(c), nestedVariable(c, b) };
+          public static String share(Object a, Object b) { return "abc"; }
+          public static <E> int shareWild(List<? extends E> a, List<? extends List<E>> b) {
+            return 7;
+          }
+          public static String shareWild(Object a, Object b) { return "abc"; }
+          public static <E> int shareDirect(List<? extends List<E>> a, E b) { return 7; }
+          public static String shareDirect(Object a, Object b) { return "abc"; }
+          public static <E extends Number> int shareBound(List<? extends List<E>> a) { return 7; }
+          public static String shareBound(Object a) { return "abc"; }
+          public static int fixed(List<? extends List<Integer>[]> a) { return 7; }
+          public static String fixed(Object a) { return "abc"; }
+          public static <E> int arr(List<? extends E[]> a, List<E> b) { return 7; }
+          public static String arr(Object a, Object b) { return "abc"; }
+          public static <E> int arrSuper(List<? super E[]> a, List<E> b) { return 7; }
+          public static String arrSuper(Object a, Object b) { return "abc"; }
+          public static <E extends Number> int num(List<? extends E> a) { return 7; }
+          public static String num(Object a) { return "abc"; }
+          public static <E> int plain(List<? super E> a, E b) { return 7; }
+          public static String plain(Object a, Object b) { return "abc"; }
+          public static <E> int plainWide(List<? super E> a, E b, E c) { return 7; }
+          public static String plainWide(Object a, Object b, Object c) { return "abc"; }
+          public static <E extends Number> int arrNum(List<? extends E[]> a) { return 7; }
+          public static String arrNum(Object a) { return "abc"; }
+          public static <E> int arrPlain(List<? super E[]> a, E b) { return 7; }
+          public static String arrPlain(Object a, Object b) { return "abc"; }
+          public static <E extends Number> int lowerNum(List<? super E> a) { return 7; }
+          public static String lowerNum(Object a) { return "abc"; }
+          public static int[] javacPicksTyped(
+              StringArrays a,
+              Strings b,
+              NestedStrings c,
+              Ints d,
+              NestedInts e,
+              Integer n,
+              Double dbl,
+              Numbers nums,
+              IntArrays intArr,
+              NumArrays numArr,
+              ListIntArrays listIntArr,
+              ArrayListIntArrays arrListIntArr) {
+            return new int[] {
+              arrays(a, b),
+              forward(b, b),
+              reverse(b, b),
+              lower(b, b),
+              withDirect(d, "s"),
+              nested(c),
+              nestedLower(c),
+              nestedVariable(c, b),
+              lowerOnly(e),
+              lowerBound(e),
+              lowerDirect(e, n),
+              share(e, e),
+              shareWild(d, e),
+              shareDirect(e, n),
+              shareBound(e),
+              fixed(listIntArr),
+              fixed(arrListIntArr),
+              arr(a, b),
+              arr(intArr, nums),
+              arrSuper(numArr, d),
+              num(d),
+              plain(nums, n),
+              plainWide(nums, n, dbl),
+              arrNum(intArr),
+              arrPlain(numArr, n),
+              lowerNum(d)
+            };
+          }
+          public static String[] javacPicksFallback(
+              Ints a,
+              Strings b,
+              NestedInts c,
+              NestedListStrings d,
+              StringArrays strArr,
+              IntArrays intArr,
+              NumArrays numArr,
+              PrimIntArrays primArr,
+              ListStrArrays listStrArr,
+              Numbers nums,
+              Number numVal,
+              Integer n,
+              Double dbl) {
+            return new String[] {
+              forward(a, b),
+              reverse(b, a),
+              lower(a, b),
+              nested(c),
+              nestedLower(c),
+              nestedVariable(c, b),
+              lowerBound(d),
+              lowerDirect(c, "s"),
+              share(c, d),
+              share(d, c),
+              shareWild(b, c),
+              shareDirect(c, "s"),
+              shareBound(d),
+              fixed(listStrArr),
+              arr(strArr, a),
+              arr(numArr, a),
+              arr(primArr, a),
+              arrSuper(intArr, nums),
+              arrSuper(primArr, a),
+              num(b),
+              plain(a, b),
+              plain(a, numVal),
+              plainWide(a, n, dbl),
+              arrNum(strArr),
+              arrPlain(intArr, "s"),
+              lowerNum(b)
+            };
           }
         }
         """;
@@ -1312,18 +1433,47 @@ class ClasspathResolverTest {
       var ints =
           ClasspathResolver.CobolArg.objectRef(
               resolver.resolveClass("com.acme.bounds.Wildcards.Ints").orElseThrow());
+      var numbers =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.Numbers").orElseThrow());
       var strings =
           ClasspathResolver.CobolArg.objectRef(
               resolver.resolveClass("com.acme.bounds.Wildcards.Strings").orElseThrow());
       var arrays =
           ClasspathResolver.CobolArg.objectRef(
               resolver.resolveClass("com.acme.bounds.Wildcards.StringArrays").orElseThrow());
+      var intArrays =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.IntArrays").orElseThrow());
+      var numArrays =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.NumArrays").orElseThrow());
+      var primArrays =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.PrimIntArrays").orElseThrow());
+      var listIntArrays =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.ListIntArrays").orElseThrow());
+      var arrListIntArrays =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.ArrayListIntArrays").orElseThrow());
+      var listStrArrays =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.ListStrArrays").orElseThrow());
       var nestedInts =
           ClasspathResolver.CobolArg.objectRef(
               resolver.resolveClass("com.acme.bounds.Wildcards.NestedInts").orElseThrow());
+      var nestedListStrings =
+          ClasspathResolver.CobolArg.objectRef(
+              resolver.resolveClass("com.acme.bounds.Wildcards.NestedListStrings").orElseThrow());
       var nestedStrings =
           ClasspathResolver.CobolArg.objectRef(
               resolver.resolveClass("com.acme.bounds.Wildcards.NestedStrings").orElseThrow());
+      var intObj = ClasspathResolver.CobolArg.objectRef(Integer.class);
+      var dblObj = ClasspathResolver.CobolArg.objectRef(Double.class);
+      var numObj = ClasspathResolver.CobolArg.objectRef(Number.class);
+      var strObj = ClasspathResolver.CobolArg.objectRef(String.class);
+      var rawList = ClasspathResolver.CobolArg.objectRef(java.util.ArrayList.class);
       assertAll(
           "generic applicability",
           () -> {
@@ -1387,7 +1537,138 @@ class ClasspathResolverTest {
                         api, "nestedVariable", true, List.of(nestedStrings, strings)));
             assertEquals(
                 api.getMethod("nestedVariable", List.class, List.class), typed.executable());
+          },
+          () -> {
+            assertStaticMethod(resolver, api, "lowerOnly", List.of(nestedInts), List.class);
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.NotFound.class,
+                resolver.resolveMethod(api, "lowerOnly", true, List.of(nestedStrings)));
+            assertInstanceOf(
+                ClasspathResolver.ResolveResult.NotFound.class,
+                resolver.resolveMethod(api, "lowerRawBound", true, List.of(rawList)));
+            assertStaticMethod(resolver, api, "lowerBound", List.of(nestedInts), List.class);
+            assertStaticMethod(
+                resolver, api, "lowerBound", List.of(nestedListStrings), Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "lowerDirect",
+                List.of(nestedInts, intObj),
+                List.class,
+                Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "lowerDirect",
+                List.of(nestedInts, strObj),
+                Object.class,
+                Object.class);
+          },
+          () -> {
+            assertStaticMethod(
+                resolver, api, "share", List.of(nestedInts, nestedInts), List.class, List.class);
+            for (var mismatch :
+                List.of(
+                    List.of(nestedInts, nestedListStrings),
+                    List.of(nestedListStrings, nestedInts))) {
+              assertStaticMethod(resolver, api, "share", mismatch, Object.class, Object.class);
+            }
+            assertStaticMethod(
+                resolver, api, "shareWild", List.of(ints, nestedInts), List.class, List.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "shareWild",
+                List.of(strings, nestedInts),
+                Object.class,
+                Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "shareDirect",
+                List.of(nestedInts, intObj),
+                List.class,
+                Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "shareDirect",
+                List.of(nestedInts, strObj),
+                Object.class,
+                Object.class);
+            assertStaticMethod(resolver, api, "shareBound", List.of(nestedInts), List.class);
+            assertStaticMethod(
+                resolver, api, "shareBound", List.of(nestedListStrings), Object.class);
+          },
+          () -> {
+            assertStaticMethod(resolver, api, "fixed", List.of(listIntArrays), List.class);
+            assertStaticMethod(resolver, api, "fixed", List.of(arrListIntArrays), List.class);
+            assertStaticMethod(resolver, api, "fixed", List.of(listStrArrays), Object.class);
+            assertStaticMethod(
+                resolver, api, "arr", List.of(arrays, strings), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "arr", List.of(intArrays, numbers), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "arr", List.of(arrays, ints), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "arr", List.of(numArrays, ints), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "arr", List.of(primArrays, ints), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "arrSuper", List.of(numArrays, ints), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "arrSuper", List.of(intArrays, numbers), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "arrSuper", List.of(primArrays, ints), Object.class, Object.class);
+          },
+          () -> {
+            assertStaticMethod(resolver, api, "num", List.of(ints), List.class);
+            assertStaticMethod(resolver, api, "num", List.of(strings), Object.class);
+            assertStaticMethod(
+                resolver, api, "plain", List.of(numbers, intObj), List.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "plain", List.of(ints, strings), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "plain", List.of(ints, numObj), Object.class, Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "plainWide",
+                List.of(numbers, intObj, dblObj),
+                List.class,
+                Object.class,
+                Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "plainWide",
+                List.of(ints, intObj, dblObj),
+                Object.class,
+                Object.class,
+                Object.class);
+            assertStaticMethod(resolver, api, "arrNum", List.of(intArrays), List.class);
+            assertStaticMethod(resolver, api, "arrNum", List.of(arrays), Object.class);
+            assertStaticMethod(
+                resolver, api, "arrPlain", List.of(numArrays, intObj), List.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "arrPlain", List.of(intArrays, strObj), Object.class, Object.class);
+            assertStaticMethod(resolver, api, "lowerNum", List.of(ints), List.class);
+            assertStaticMethod(resolver, api, "lowerNum", List.of(strings), Object.class);
           });
     }
+  }
+
+  private static void assertStaticMethod(
+      ClasspathResolver resolver,
+      Class<?> api,
+      String name,
+      List<ClasspathResolver.CobolArg> args,
+      Class<?>... expectedParams)
+      throws NoSuchMethodException {
+    var found =
+        assertInstanceOf(
+            ClasspathResolver.ResolveResult.Found.class,
+            resolver.resolveMethod(api, name, true, args));
+    assertEquals(api.getMethod(name, expectedParams), found.executable());
   }
 }

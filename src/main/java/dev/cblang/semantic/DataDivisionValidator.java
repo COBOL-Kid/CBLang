@@ -1153,7 +1153,7 @@ final class DataDivisionValidator {
             minLen = varying.minLength();
           } else {
             for (ResolvedDataItem rec : fdLayout.records()) {
-              minLen = Math.min(minLen, minimumItemByteLength(rec));
+              minLen = Math.min(minLen, rec.byteLength() - unusedOdoByteLength(rec));
             }
           }
           boolean boundsValid = false;
@@ -1281,18 +1281,18 @@ final class DataDivisionValidator {
     return resolvedFiles.isEmpty() ? FileTable.empty() : new FileTable(resolvedFiles);
   }
 
-  private static int minimumItemByteLength(ResolvedDataItem item) {
+  private static int unusedOdoByteLength(ResolvedDataItem item) {
     if (item.ast().occurs() != null) {
       OccursDimension dim = item.dimensions().getLast();
-      return dim.minTimes() * dim.elementStride();
+      return dim.isVariable() ? (dim.maxTimes() - dim.minTimes()) * dim.elementStride() : 0;
     }
-    // Simple ODO can only vary the trailing item; REDEFINES does not add a trailing item.
+    // Simple ODO can only vary the trailing base item, never a REDEFINES overlay.
     for (ResolvedDataItem child : item.children().reversed()) {
       if (!child.isRedefines()) {
-        return child.byteOffset() - item.byteOffset() + minimumItemByteLength(child);
+        return unusedOdoByteLength(child);
       }
     }
-    return item.byteLength();
+    return 0;
   }
 
   private static boolean canHoldRecordLength(ResolvedDataItem item, int maxLength) {

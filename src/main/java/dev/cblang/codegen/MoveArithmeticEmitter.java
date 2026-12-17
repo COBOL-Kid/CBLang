@@ -576,6 +576,38 @@ final class MoveArithmeticEmitter {
       return;
     }
 
+    if (dst.isComp5()) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+      String fitted;
+      if (src.javaType() == JavaTypeKind.LONG && dst.javaType() == JavaTypeKind.LONG) {
+        fitted =
+            "CblData.fixComp5Long("
+                + srcExpr
+                + ", "
+                + dst.comp5ByteWidth()
+                + ", "
+                + dst.signed()
+                + ")";
+      } else {
+        String decimal =
+            switch (src.javaType()) {
+              case LONG -> {
+                em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+                yield "BigDecimal.valueOf(" + srcExpr + ")";
+              }
+              case BIG_DECIMAL -> srcExpr;
+              case FLOAT -> "CblData.floatToDec(" + srcExpr + ")";
+              case DOUBLE -> "CblData.doubleToDec(" + srcExpr + ")";
+              case STRING, INT, OBJECT_REF ->
+                  throw new IllegalArgumentException(
+                      "Cannot MOVE string/index/object item to COMP-5 target: " + dst.cobolName());
+            };
+        fitted = fitFromBigDecimal(dst, decimal, false, false);
+      }
+      em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, fitted));
+      return;
+    }
+
     switch (dst.javaType()) {
       case STRING -> {
         if (srcRefMod) {
@@ -645,45 +677,6 @@ final class MoveArithmeticEmitter {
         }
       }
       case LONG -> {
-        if (dst.isComp5()) {
-          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          int bytes = dst.comp5ByteWidth();
-          String expr =
-              switch (src.javaType()) {
-                case LONG ->
-                    "CblData.fixComp5Long(" + srcExpr + ", " + bytes + ", " + dst.signed() + ")";
-                case BIG_DECIMAL ->
-                    "CblData.decToComp5Long("
-                        + srcExpr
-                        + ", "
-                        + bytes
-                        + ", "
-                        + dst.signed()
-                        + ", false)";
-                case FLOAT ->
-                    "CblData.decToComp5Long(CblData.floatToDec("
-                        + srcExpr
-                        + "), "
-                        + bytes
-                        + ", "
-                        + dst.signed()
-                        + ", false)";
-                case DOUBLE ->
-                    "CblData.decToComp5Long(CblData.doubleToDec("
-                        + srcExpr
-                        + "), "
-                        + bytes
-                        + ", "
-                        + dst.signed()
-                        + ", false)";
-                case STRING, INT, OBJECT_REF ->
-                    throw new IllegalArgumentException(
-                        "Cannot MOVE string/index/object item to COMP-5 target: "
-                            + dst.cobolName());
-              };
-          em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, expr));
-          return;
-        }
         if (dst.scalingPositions() > 0) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
           String expr =
@@ -856,7 +849,8 @@ final class MoveArithmeticEmitter {
             }
           }
           case BIG_DECIMAL -> {
-            if (src.integerDigits() <= dst.integerDigits()
+            if (!src.isComp5()
+                && src.integerDigits() <= dst.integerDigits()
                 && src.fractionalDigits() == dst.fractionalDigits()
                 && (!src.signed() || dst.signed())) {
               em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr));
@@ -1063,7 +1057,11 @@ final class MoveArithmeticEmitter {
                   dst, dstOff, CodegenHelpers.zeroBigDecimalExpr(dst.fractionalDigits())));
         } else if (lit instanceof NumericLiteral num) {
           String fitted;
-          if (dst.scalingPositions() != 0) {
+          if (dst.isComp5()) {
+            fitted =
+                CodegenHelpers.fitComp5DecLiteralExpr(
+                    num.value(), dst.comp5ByteWidth(), dst.fractionalDigits(), dst.signed());
+          } else if (dst.scalingPositions() != 0) {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
             fitted =
                 "CblData.fixScaledDec(new BigDecimal("
@@ -2579,20 +2577,10 @@ final class MoveArithmeticEmitter {
           + ")";
     }
     if (checkOverflow) {
+      // Size-error arithmetic uses decimal PIC bounds even for COMP-5.
       return switch (target.javaType()) {
         case LONG -> {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          if (target.isComp5()) {
-            yield "CblData.checkDecToComp5Long("
-                + bdExpr
-                + ", "
-                + target.comp5ByteWidth()
-                + ", "
-                + target.signed()
-                + ", "
-                + rounded
-                + ")";
-          }
           if (target.scalingPositions() > 0) {
             yield "CblData.checkFixScaledDec("
                 + bdExpr
@@ -2689,6 +2677,19 @@ final class MoveArithmeticEmitter {
       }
       case BIG_DECIMAL -> {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+        if (target.isComp5()) {
+          yield "CblData.fixComp5Dec("
+              + bdExpr
+              + ", "
+              + target.comp5ByteWidth()
+              + ", "
+              + target.fractionalDigits()
+              + ", "
+              + target.signed()
+              + ", "
+              + rounded
+              + ")";
+        }
         if (target.scalingPositions() != 0) {
           yield "CblData.fixScaledDec("
               + bdExpr
@@ -2756,7 +2757,7 @@ final class MoveArithmeticEmitter {
 
   String fitFromDouble(
       ResolvedDataItem target, String dblExpr, boolean rounded, boolean checkOverflow) {
-    if (target.isNumericEdited()) {
+    if (target.isComp5() || target.isNumericEdited()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
       return fitFromBigDecimal(
           target, "CblData.doubleToDec(" + dblExpr + ")", rounded, checkOverflow);
@@ -2765,17 +2766,6 @@ final class MoveArithmeticEmitter {
       return switch (target.javaType()) {
         case LONG -> {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          if (target.isComp5()) {
-            yield "CblData.checkDecToComp5Long(CblData.doubleToDec("
-                + dblExpr
-                + "), "
-                + target.comp5ByteWidth()
-                + ", "
-                + target.signed()
-                + ", "
-                + rounded
-                + ")";
-          }
           if (target.scalingPositions() > 0) {
             yield "CblData.checkFixScaledDec(CblData.doubleToDec("
                 + dblExpr
@@ -2842,17 +2832,6 @@ final class MoveArithmeticEmitter {
     return switch (target.javaType()) {
       case LONG -> {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-        if (target.isComp5()) {
-          yield "CblData.decToComp5Long(CblData.doubleToDec("
-              + dblExpr
-              + "), "
-              + target.comp5ByteWidth()
-              + ", "
-              + target.signed()
-              + ", "
-              + rounded
-              + ")";
-        }
         if (target.scalingPositions() > 0) {
           yield "CblData.fixScaledDec(CblData.doubleToDec("
               + dblExpr

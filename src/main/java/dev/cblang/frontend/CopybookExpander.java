@@ -12,7 +12,6 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.stream.Collectors;
 
 /**
  * Expands COBOL {@code COPY} (with {@code OF}/{@code IN}, {@code SUPPRESS}, {@code REPLACING}) and
@@ -835,9 +834,14 @@ public final class CopybookExpander {
     TRAILING
   }
 
-  private record MatchToken(TextTokenKind kind, String text, boolean requireAdjacent) {
+  private record MatchToken(
+      TextTokenKind kind, String text, boolean requireAdjacent, boolean contiguousWithPrevious) {
     MatchToken(TextTokenKind kind, String text) {
-      this(kind, text, false);
+      this(kind, text, false, false);
+    }
+
+    MatchToken(TextTokenKind kind, String text, boolean requireAdjacent) {
+      this(kind, text, requireAdjacent, false);
     }
   }
 
@@ -857,7 +861,6 @@ public final class CopybookExpander {
       List<MatchToken> oldTokens,
       String newRawText,
       String partialWord,
-      String contiguousPseudoText,
       Integer firstTokenFixedCol,
       boolean freeFormat) {}
 
@@ -1545,7 +1548,6 @@ public final class CopybookExpander {
 
     boolean pseudoText = false;
     String partialWord = null;
-    String contiguousPseudoText = null;
     List<MatchToken> oldTokens;
     ExpandedPiece firstOld = pieces.get(idx);
     if (isPseudoDelimStartPieces(pieces, idx)) {
@@ -1573,9 +1575,6 @@ public final class CopybookExpander {
           return new RuleParseResult(false, null, closeOld + 2);
         }
         oldTokens = List.of(new MatchToken(TextTokenKind.WORD, partialWord));
-      } else if (oldTokens.size() > 1 && !hasInternalTrivia) {
-        contiguousPseudoText =
-            oldTokens.stream().map(MatchToken::text).collect(Collectors.joining());
       }
       idx = skipTriviaPieces(pieces, closeOld + 2);
     } else if (!allowNonPseudo) {
@@ -1691,7 +1690,6 @@ public final class CopybookExpander {
             oldTokens,
             newRawText,
             partialWord,
-            contiguousPseudoText,
             firstTokenFixedCol,
             firstNew.startFreeFormat()),
         idx);
@@ -1819,7 +1817,7 @@ public final class CopybookExpander {
       }
       boolean requireAdjacent =
           !sawTriviaSincePrev && prevCanLeadSign && kind == TextTokenKind.WORD;
-      result.add(new MatchToken(kind, text, requireAdjacent));
+      result.add(new MatchToken(kind, text, requireAdjacent, !sawTriviaSincePrev));
       boolean canLeadSign = isSignPunct(kind, text) && (sawTriviaSincePrev || !prevWasValueEnding);
       prevCanLeadSign = canLeadSign;
       prevWasValueEnding = isValueEndingToken(kind, text);
@@ -2165,8 +2163,14 @@ public final class CopybookExpander {
         continue;
       }
       if (!tokenMatches(pieces.get(pIdx), expected)) {
-        matched = false;
-        break;
+        int maskEnd = rule.pseudoText() ? matchPicMask(pieces, pIdx, pattern, k) : -1;
+        if (maskEnd < 0) {
+          matched = false;
+          break;
+        }
+        k = maskEnd;
+        lastMatchedIdx = pIdx++;
+        continue;
       }
       if (k + 1 < pattern.size()
           && pattern.get(k + 1).requireAdjacent()
@@ -2194,15 +2198,6 @@ public final class CopybookExpander {
           rule.newRawText(), lastMatchedIdx + 1, rule.firstTokenFixedCol(), rule.freeFormat());
     }
 
-    // Bare pseudo-text can split a mask into tokens; a source PIC mask matches only as a whole.
-    if (rule.contiguousPseudoText() != null
-        && first.kind() == TextTokenKind.WORD
-        && first.text().equalsIgnoreCase(rule.contiguousPseudoText())
-        && isPicMaskAt(pieces, index)) {
-      return new MatchOutcome(
-          rule.newRawText(), index + 1, rule.firstTokenFixedCol(), rule.freeFormat());
-    }
-
     // Pseudo-text partial-word fallback (e.g. ==:TAG:-== BY ==WS-==, ==-IN== BY ==-OUT==).
     if (rule.pseudoText() && rule.partialWord() != null && first.kind() == TextTokenKind.WORD) {
       String oldWord = rule.partialWord();
@@ -2215,6 +2210,32 @@ public final class CopybookExpander {
     }
 
     return null;
+  }
+
+  private static int matchPicMask(
+      List<ExpandedPiece> pieces, int index, List<MatchToken> pattern, int start) {
+    ExpandedPiece piece = pieces.get(index);
+    if (piece.kind() != TextTokenKind.WORD) {
+      return -1;
+    }
+    // Outside PIC context, pseudo-text can scan a mask as punctuation or split it into tokens.
+    String mask = piece.text();
+    int offset = 0;
+    for (int k = start; k < pattern.size(); k++) {
+      MatchToken fragment = pattern.get(k);
+      String text = fragment.text();
+      if ((k > start && !fragment.contiguousWithPrevious())
+          || !mask.regionMatches(true, offset, text, 0, text.length())) {
+        return -1;
+      }
+      offset += text.length();
+      if (offset == mask.length()) {
+        return (k > start || fragment.kind() == TextTokenKind.PUNCT) && isPicMaskAt(pieces, index)
+            ? k
+            : -1;
+      }
+    }
+    return -1;
   }
 
   private static boolean isPartialWordEligible(String oldWord) {

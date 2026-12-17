@@ -476,8 +476,12 @@ public final class Main {
                 .toList();
         for (Path jar : jars) {
           Path normalizedJar = jar.toAbsolutePath().normalize();
-          if (isSamePath(normalizedJar, outputJar)) {
+          if (normalizedJar.equals(outputJar)) {
             continue;
+          }
+          if (isSamePath(normalizedJar, outputJar)) {
+            reportJarClasspathCollision(outputJar, jar, "libraries.lib-dirs", err);
+            return null;
           }
           if (runtimeCopy != null && isRuntimeCopyTarget(runtimeCopy.target(), normalizedJar)) {
             // A rebuild can rediscover its own runtime copy, but not an unrelated input JAR.
@@ -507,14 +511,7 @@ public final class Main {
       PrintStream err) {
     Path normalized = entry.toAbsolutePath().normalize();
     if (isSamePath(normalized, outputJar)) {
-      err.println(
-          "error: "
-              + source
-              + " entry '"
-              + entry
-              + "' refers to the --jar output '"
-              + outputJar
-              + "'");
+      reportJarClasspathCollision(outputJar, entry, source, err);
       return false;
     }
     if (runtimeCopy != null && isRuntimeCopyTarget(runtimeCopy.target(), normalized)) {
@@ -523,6 +520,18 @@ public final class Main {
     }
     entries.add(normalized);
     return true;
+  }
+
+  private static void reportJarClasspathCollision(
+      Path outputJar, Path entry, String source, PrintStream err) {
+    err.println(
+        "error: "
+            + source
+            + " entry '"
+            + entry
+            + "' refers to the --jar output '"
+            + outputJar
+            + "'");
   }
 
   private static void reportRuntimeClasspathCollision(

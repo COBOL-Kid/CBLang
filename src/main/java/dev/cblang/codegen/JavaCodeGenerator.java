@@ -1342,6 +1342,10 @@ public final class JavaCodeGenerator {
             yield CodegenHelpers.zeroBigDecimalExpr(item.fractionalDigits());
           }
           if (init instanceof NumericLiteral num) {
+            if (item.isComp5()) {
+              yield CodegenHelpers.fitComp5DecLiteralExpr(
+                  num.value(), item.comp5ByteWidth(), item.fractionalDigits(), item.signed());
+            }
             if (item.scalingPositions() != 0) {
               useImport(IMPORT_CBL_DATA);
               yield "CblData.fixScaledDec(new BigDecimal("

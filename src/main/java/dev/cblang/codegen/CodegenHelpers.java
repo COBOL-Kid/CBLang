@@ -107,6 +107,11 @@ final class CodegenHelpers {
     return fitted + "L";
   }
 
+  static String fitComp5DecLiteralExpr(BigDecimal value, int bytes, int scale, boolean signed) {
+    String unscaled = fitComp5LongLiteralExpr(value.scaleByPowerOfTen(scale), bytes, signed);
+    return "BigDecimal.valueOf(" + unscaled + ", " + scale + ")";
+  }
+
   static String fitLongLiteralExpr(BigDecimal value, int integerDigits, boolean signed) {
     if (value.signum() == 0
         || value.scale() <= -18

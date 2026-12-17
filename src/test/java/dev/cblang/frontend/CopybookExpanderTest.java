@@ -1367,6 +1367,40 @@ class CopybookExpanderTest {
   }
 
   @Test
+  void replacesCompletePicMasksWithinMultiTokenOperands(@TempDir Path tempDir) throws Exception {
+    writeFile(tempDir.resolve("FIELDS.cpy"), "01 COPIED PIC x(4) VALUE \"COPY\".\n");
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(tempDir), Map.of(), List.of(), k -> null, List.of());
+    String src =
+        """
+        COPY FIELDS REPLACING ==X(4) VALUE== BY ==X(8) VALUE==.
+        REPLACE ==X(4) VALUE== BY ==X(8) VALUE==
+                ==IS Z(3).ZZ VALUE== BY ==IS Z(4).ZZ VALUE==
+                ==** VALUE== BY ==*** VALUE==
+                ==S9 (4) VALUE== BY ==S9(6) VALUE==.
+        01 LOCAL PIC x(4) value "MAIN".
+        01 EDITED PICTURE IS Z(3).ZZ VALUE 0.
+        01 STARRED PIC ** VALUE 0.
+        01 NO-VALUE PIC X(4).
+        01 WIDER PIC X(4)X VALUE "KEEP".
+        01 SPACED PIC S9(4) VALUE 0.
+        REPLACE OFF.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand("pic_sequence.cbl", src, SourceFormat.FREE, null, resolver, diag);
+    assertFalse(diag.hasErrors(), () -> "Expand errors: " + diag.all());
+    String text = expanded.text();
+    assertTrue(text.contains("01 COPIED PIC X(8) VALUE \"COPY\"."), text);
+    assertTrue(text.contains("01 LOCAL PIC X(8) VALUE \"MAIN\"."), text);
+    assertTrue(text.contains("01 EDITED PICTURE IS Z(4).ZZ VALUE 0."), text);
+    assertTrue(text.contains("01 STARRED PIC *** VALUE 0."), text);
+    assertTrue(text.contains("01 NO-VALUE PIC X(4)."), text);
+    assertTrue(text.contains("01 WIDER PIC X(4)X VALUE \"KEEP\"."), text);
+    assertTrue(text.contains("01 SPACED PIC S9(4) VALUE 0."), text);
+  }
+
+  @Test
   void handlesCopiedPicUnderReplaceMultiLineFixedReplaceConcatStringsAndIdApostrophe(
       @TempDir Path tempDir) throws Exception {
     Path incDir = Files.createDirectory(tempDir.resolve("review-exp-inc"));

@@ -70,13 +70,50 @@ class CblEditTest {
 
   @Test
   void simpleInsertionAdjacentToFloatingAndSuppression() {
-    assertEquals("  $005", CblEdit.formatNumericEdited(5L, "$$$099", false));
-    assertEquals("  $000", CblEdit.formatNumericEdited(0L, "$$$099", false));
+    assertEquals(
+        "$ ***12,345.67  DB",
+        CblEdit.formatNumericEdited(new BigDecimal("-12345.67"), "$B*,***,***.**BBDB", false));
+    assertEquals(
+        new BigDecimal("-12345.67"),
+        CblEdit.deeditNumeric("$ ***12,345.67  DB", "$B*,***,***.**BBDB"));
+
+    assertEquals("   12", CblEdit.formatNumericEdited(12L, "ZZ/99", false));
+    assertEquals(" 1/23", CblEdit.formatNumericEdited(123L, "ZZ/99", false));
+    assertEquals("***12", CblEdit.formatNumericEdited(12L, "**B99", false));
+    assertEquals("*1 23", CblEdit.formatNumericEdited(123L, "**B99", false));
+    assertEquals("   $12", CblEdit.formatNumericEdited(12L, "$$$B99", false));
+    assertEquals(" $1 23", CblEdit.formatNumericEdited(123L, "$$$B99", false));
+    assertEquals("   $12", CblEdit.formatNumericEdited(12L, "$$$/99", false));
+    assertEquals(" $1/23", CblEdit.formatNumericEdited(123L, "$$$/99", false));
+    assertEquals("   $12", CblEdit.formatNumericEdited(12L, "$$$099", false));
+    assertEquals(" $1023", CblEdit.formatNumericEdited(123L, "$$$099", false));
+    assertEquals("   12", CblEdit.formatNumericEdited(12L, "ZZ099", false));
+    assertEquals(" 1023", CblEdit.formatNumericEdited(123L, "ZZ099", false));
+
+    assertEquals("   $05", CblEdit.formatNumericEdited(5L, "$$$099", false));
+    assertEquals("   $00", CblEdit.formatNumericEdited(0L, "$$$099", false));
     assertEquals("      ", CblEdit.formatNumericEdited(0L, "$$$099", true));
-    assertEquals("***5", CblEdit.formatNumericEdited(5L, "0***", false));
+    assertEquals("0**5", CblEdit.formatNumericEdited(5L, "0***", false));
     assertEquals("0125", CblEdit.formatNumericEdited(125L, "0***", false));
-    assertEquals("   /05", CblEdit.formatNumericEdited(5L, "ZZZ/99", false));
+    assertEquals("****", CblEdit.formatNumericEdited(0L, "0***", false));
+    assertEquals("    05", CblEdit.formatNumericEdited(5L, "ZZZ/99", false));
     assertEquals("123/45", CblEdit.formatNumericEdited(12345L, "ZZZ/99", false));
+
+    assertEquals("   +12", CblEdit.formatNumericEdited(12L, "+++B99", false));
+    assertEquals("   -12", CblEdit.formatNumericEdited(-12L, "+++B99", false));
+    assertEquals(" +1 23", CblEdit.formatNumericEdited(123L, "+++B99", false));
+    assertEquals("   -12", CblEdit.formatNumericEdited(-12L, "---/99", false));
+    assertEquals("    12", CblEdit.formatNumericEdited(12L, "---/99", false));
+    assertEquals("   $.50", CblEdit.formatNumericEdited(new BigDecimal("0.50"), "$$$B.99", false));
+    assertEquals(" $1 .50", CblEdit.formatNumericEdited(new BigDecimal("1.50"), "$$$B.99", false));
+    assertEquals("****.50", CblEdit.formatNumericEdited(new BigDecimal("0.50"), "***B.99", false));
+
+    assertEquals(new BigDecimal("12"), CblEdit.deeditNumeric("   12", "ZZ/99"));
+    assertEquals(new BigDecimal("123"), CblEdit.deeditNumeric("*1 23", "**B99"));
+    assertEquals(new BigDecimal("12"), CblEdit.deeditNumeric("   $12", "$$$B99"));
+    assertEquals(new BigDecimal("123"), CblEdit.deeditNumeric(" $1023", "$$$099"));
+    assertEquals(new BigDecimal("5"), CblEdit.deeditNumeric("0**5", "0***"));
+    assertEquals(new BigDecimal("-12"), CblEdit.deeditNumeric("   -12", "---/99"));
   }
 
   @Test
@@ -192,9 +229,9 @@ class CblEditTest {
     assertTrue(
         CblEdit.isNumericEditedInRange(".0$25", ".0$$$", false, BigDecimal.ZERO, BigDecimal.ONE));
 
-    // Leading simple insertion suppression before floating $, +, - and post-decimal floating.
-    assertEquals("    $5", CblEdit.formatNumericEdited(new BigDecimal("5"), "0$,$$$", false));
-    assertEquals("  +5", CblEdit.formatNumericEdited(new BigDecimal("5"), "0+++", false));
+    // Preceding simple insertions stay literal before floating $, +, -; enclosed ones participate.
+    assertEquals("0   $5", CblEdit.formatNumericEdited(new BigDecimal("5"), "0$,$$$", false));
+    assertEquals("0 +5", CblEdit.formatNumericEdited(new BigDecimal("5"), "0+++", false));
     assertEquals(". $050", CblEdit.formatNumericEdited(new BigDecimal("0.05"), ".$,$$$", false));
     assertEquals("      ", CblEdit.formatNumericEdited(BigDecimal.ZERO, ".$,$$$", false));
     assertEquals(

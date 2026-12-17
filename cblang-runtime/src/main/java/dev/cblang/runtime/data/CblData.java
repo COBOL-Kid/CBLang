@@ -442,6 +442,14 @@ public final class CblData {
     };
   }
 
+  public static BigDecimal fixComp5Dec(
+      BigDecimal v, int bytes, int scale, boolean signed, boolean rounded) {
+    // If the scale shift would underflow, the value is already large enough for native overflow.
+    BigDecimal unscaled =
+        (long) v.scale() - scale < Integer.MIN_VALUE ? v : v.scaleByPowerOfTen(scale);
+    return BigDecimal.valueOf(decToComp5Long(unscaled, bytes, signed, rounded), scale);
+  }
+
   public static long checkDecToComp5Long(BigDecimal v, int bytes, boolean signed, boolean rounded) {
     if (v.signum() == 0) {
       return 0L;

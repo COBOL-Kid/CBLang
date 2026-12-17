@@ -1373,6 +1373,47 @@ class CliTest {
     assertEquals("keep original", Files.readString(outJar));
   }
 
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void rejectsJarOutputAliasesOfScannedDependenciesWithoutWritingOutput() throws Exception {
+    Path source = writeJarBuildSource();
+    Path libs = tempDir.resolve("libs");
+    Path dependency = Files.move(writeJarDependency(libs), libs.resolve("api.jar"));
+    byte[] originalBytes = Files.readAllBytes(dependency);
+    Path symLink = Files.createSymbolicLink(tempDir.resolve("app.jar"), dependency);
+    Path hardLink = Files.createLink(libs.resolve("app.jar"), dependency);
+    Path runtimeDir = tempDir.resolve("runtime");
+    Path config =
+        Files.writeString(
+            tempDir.resolve("cblang.toml"),
+            """
+            [libraries]
+            lib-dirs = ["libs"]
+            """);
+
+    for (Path alias : List.of(symLink, hardLink)) {
+      CliResult res =
+          runCli(
+              "build",
+              "--config",
+              config.toString(),
+              "--free",
+              source.toString(),
+              "--jar",
+              alias.toString(),
+              "--copy-runtime",
+              "-o",
+              runtimeDir.toString());
+
+      assertJarClasspathCollision(res, "libraries.lib-dirs");
+      assertTrue(res.stderr().contains(dependency.toString()), res.stderr());
+      assertTrue(res.stderr().contains(alias.toString()), res.stderr());
+      assertArrayEquals(originalBytes, Files.readAllBytes(dependency));
+      assertTrue(Files.isSameFile(alias, dependency));
+      assertFalse(Files.exists(runtimeDir));
+    }
+  }
+
   private static void assertJarClasspathCollision(CliResult res, String source) {
     assertCleanCliError(res, source);
     assertTrue(res.stderr().contains(source), res.stderr());
