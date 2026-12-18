@@ -4512,4 +4512,181 @@ class SemanticAnalyzerTest {
         okBag);
     assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
   }
+
+  @Test
+  void resolvesQualifiedRawTransferPromotionWithoutPromotingUnrelatedWideComp() {
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. QUAL-PROMO-OK.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-RAW ASSIGN TO "fraw.dat" ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-RAW.
+        01 F-REC.
+           05 F-TXT PIC X(3).
+        WORKING-STORAGE SECTION.
+        01 NUM PIC 9(20) COMP VALUE 12345678901234567890.
+        01 GRP.
+           02 FILLER PIC X(3) VALUE "ABC".
+        01 OUTER-G.
+           02 NUM PIC 999.
+        01 SRC1.
+           02 SHARED-GRP.
+              03 INSIDE-TXT PIC X.
+        01 SRC2.
+           02 SHARED-GRP PIC 9 VALUE 1.
+        01 RAW-MOVE-DST PIC 999.
+        01 RAW-READ-DST PIC 999.
+        PROCEDURE DIVISION.
+            MOVE GRP TO NUM OF OUTER-G.
+            MOVE SHARED-GRP OF SRC2 TO NUM.
+            READ F-RAW INTO NUM OF OUTER-G.
+            MOVE GRP TO RAW-MOVE-DST.
+            READ F-RAW INTO RAW-READ-DST.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    AnalyzedProgram okProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "qual_promo_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                    okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+    ResolvedDataItem wideComp = okProg.symbols().lookup("NUM").orElseThrow();
+    assertEquals(StorageKind.PLAIN, wideComp.storageKind());
+    assertEquals(JavaTypeKind.BIG_DECIMAL, wideComp.javaType());
+    assertEquals(
+        StorageKind.BUFFER, okProg.symbols().lookup("RAW-MOVE-DST").orElseThrow().storageKind());
+    assertEquals(
+        StorageKind.BUFFER, okProg.symbols().lookup("RAW-READ-DST").orElseThrow().storageKind());
+
+    String ambigSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. QUAL-PROMO-AMBIG.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-RAW ASSIGN TO "fraw.dat" ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-RAW.
+        01 F-REC.
+           05 F-TXT PIC X(2).
+        WORKING-STORAGE SECTION.
+        01 NUM PIC 9(20) COMP VALUE 1.
+        01 SRC1.
+           02 SHARED-GRP.
+              03 INSIDE-TXT PIC X.
+           02 DUP PIC 99.
+        01 SRC2.
+           02 SHARED-GRP PIC 9 VALUE 1.
+           02 DUP PIC 99.
+        PROCEDURE DIVISION.
+            MOVE SHARED-GRP TO NUM.
+            READ F-RAW INTO DUP.
+            STOP RUN.
+        """;
+    DiagnosticBag ambigBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "qual_promo_ambig.cbl", ambigSrc, SourceFormat.FREE, ambigBag),
+                ambigBag),
+            ambigBag),
+        ambigBag);
+    assertTrue(
+        hasErrorContaining(ambigBag, "Ambiguous reference 'SHARED-GRP'"),
+        () -> "Errors: " + ambigBag.errors());
+    assertTrue(
+        hasErrorContaining(ambigBag, "Ambiguous reference 'DUP'"),
+        () -> "Errors: " + ambigBag.errors());
+    assertFalse(
+        hasErrorContaining(ambigBag, "in record buffer cannot exceed 18 digits"),
+        () -> "Unexpected wide COMP buffer error: " + ambigBag.errors());
+  }
+
+  @Test
+  void rejectsPScaledStringSendersAndDelimitersWhilePreservingValidOperands() {
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STR-P-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 P-TRAIL PIC 99P VALUE 120.
+        01 P-SIGN PIC S99P VALUE -120.
+        01 P-COMP PIC 99P COMP VALUE 120.
+        01 P-LEAD PIC P99 VALUE .012.
+        01 DST PIC X(10).
+        PROCEDURE DIVISION.
+            STRING P-TRAIL DELIMITED BY SIZE INTO DST END-STRING.
+            STRING "ABC120DEF" DELIMITED BY P-TRAIL INTO DST END-STRING.
+            STRING P-SIGN DELIMITED BY P-COMP INTO DST END-STRING.
+            STRING P-LEAD DELIMITED BY SIZE INTO DST END-STRING.
+            STRING "ABC" DELIMITED BY P-LEAD INTO DST END-STRING.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("str_p_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    assertEquals(6, badBag.errors().size(), () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "STRING operand 'P-TRAIL' cannot use 'P' scaling"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "STRING operand 'P-SIGN' cannot use 'P' scaling"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "STRING operand 'P-COMP' cannot use 'P' scaling"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            badBag,
+            "STRING operand 'P-LEAD' must be alphanumeric, alphabetic, group, or integer numeric"),
+        () -> "Errors: " + badBag.errors());
+
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STR-P-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 S-TRAIL PIC S999 VALUE -123.
+        01 S-LEAD PIC S999 SIGN LEADING VALUE -123.
+        01 S-SEP PIC S999 SIGN LEADING SEPARATE VALUE -123.
+        01 U-NUM PIC 999 VALUE 42.
+        01 N-ED PIC ZZZ9 VALUE 42.
+        01 C-INT PIC 999 COMP VALUE 42.
+        01 P-TRAIL PIC 99P VALUE 120.
+        01 DST PIC X(20).
+        PROCEDURE DIVISION.
+            STRING S-TRAIL S-LEAD S-SEP U-NUM N-ED C-INT P-TRAIL(1:2)
+                DELIMITED BY S-TRAIL INTO DST END-STRING.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("str_p_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag);
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+  }
 }

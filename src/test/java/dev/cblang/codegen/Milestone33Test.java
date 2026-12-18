@@ -1843,8 +1843,9 @@ class Milestone33Test {
         edGen.sourceCode().contains("import dev.cblang.runtime.data.CblEdit;"),
         () -> "Unexpected unused CblEdit import:\n" + edGen.sourceCode());
 
-    // 2. Nested SEARCH ALL with outer subscript aliasing IN-IDX, STRING with negative PIC S9(4),
-    //    and SET IDX TO FUNCTION INTEGER(COMP-1 * 10).
+    // 2. Nested SEARCH ALL with outer subscript aliasing IN-IDX, STRING with negative PIC S9(4)
+    //    (IBM zoned trailing overpunch storage representation: -42 -> "004K"), and SET IDX TO
+    //    FUNCTION INTEGER(COMP-1 * 10).
     String cobol =
         """
                >>SOURCE FORMAT FREE
@@ -1880,7 +1881,7 @@ class Milestone33Test {
             STOP RUN.
         """;
     RunResult res = compileAndRun(cobol);
-    assertEquals("SA-HIT=A4\nSTR=[0042  ]|IX=7\n", res.stdout());
+    assertEquals("SA-HIT=A4\nSTR=[004K  ]|IX=7\n", res.stdout());
   }
 
   @Test

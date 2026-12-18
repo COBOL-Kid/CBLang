@@ -307,4 +307,99 @@ class CblDataTest {
     assertEquals(64, uncached.sectionIndex());
     assertEquals(0, uncached.getStackTrace().length);
   }
+
+  @Test
+  void exactComputeDivAndPowPreserveWideValuesWithBoundedFallbacksAndCheckedZeroPowZero() {
+    BigDecimal n18 = new BigDecimal("999999999999999999");
+    BigDecimal sq = n18.multiply(n18);
+    assertEquals(0, sq.compareTo(CblData.div(sq, BigDecimal.ONE)));
+    assertEquals(0, sq.compareTo(CblData.pow(n18, BigDecimal.valueOf(2))));
+    assertEquals(0, BigDecimal.ZERO.compareTo(CblData.div(sq, BigDecimal.ONE).subtract(sq)));
+    assertEquals(
+        0, BigDecimal.ZERO.compareTo(CblData.pow(n18, BigDecimal.valueOf(2)).subtract(sq)));
+
+    BigDecimal n40 = new BigDecimal("1234567890123456789012345678901234567890");
+    assertEquals(0, n40.compareTo(CblData.div(n40, BigDecimal.ONE)));
+    assertEquals(0, n40.compareTo(CblData.pow(n40, BigDecimal.ONE)));
+    assertEquals(0, n40.negate().compareTo(CblData.div(n40, BigDecimal.ONE.negate())));
+    assertEquals(
+        0,
+        new BigDecimal("617283945061728394506172839450617283945")
+            .compareTo(CblData.div(n40, BigDecimal.TWO)));
+
+    BigDecimal f40 = new BigDecimal("1.234567890123456789012345678901234567890");
+    assertEquals(0, f40.compareTo(CblData.div(f40, BigDecimal.ONE)));
+    assertEquals(0, f40.compareTo(CblData.pow(f40, BigDecimal.ONE)));
+
+    // Exact negative integer powers and reciprocals within the exact precision budget.
+    BigDecimal twoPow100 = BigDecimal.TWO.pow(100);
+    assertEquals(
+        0, twoPow100.compareTo(CblData.pow(new BigDecimal("0.5"), BigDecimal.valueOf(-100))));
+    BigDecimal invTwoPow100 = CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(-100));
+    assertEquals(0, BigDecimal.ONE.compareTo(invTwoPow100.multiply(twoPow100)));
+
+    // Exact 2048-digit boundary for positive powers and exact reciprocals (including 5 ** -4000).
+    BigDecimal p2_3400 = CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(3400));
+    BigDecimal p2_1700 = CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(1700));
+    assertEquals(1024, p2_3400.precision());
+    assertEquals(0, BigDecimal.ZERO.compareTo(p2_3400.subtract(p2_1700.multiply(p2_1700))));
+    assertEquals(1205, CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(4000)).precision());
+    assertEquals(2048, CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(6800)).precision());
+    assertEquals(2048, CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(6803)).precision());
+    assertEquals(34, CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(6804)).precision());
+    BigDecimal inv5_4000 = CblData.pow(BigDecimal.valueOf(5), BigDecimal.valueOf(-4000));
+    assertEquals(1205, inv5_4000.precision());
+    assertEquals(0, BigDecimal.TWO.pow(4000).movePointLeft(4000).compareTo(inv5_4000));
+    assertEquals(2048, CblData.pow(BigDecimal.valueOf(5), BigDecimal.valueOf(-6803)).precision());
+    assertEquals(34, CblData.pow(BigDecimal.valueOf(5), BigDecimal.valueOf(-6804)).precision());
+    assertEquals(2048, CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(-2930)).precision());
+    assertEquals(34, CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(-2931)).precision());
+    assertEquals(34, CblData.pow(BigDecimal.valueOf(3), BigDecimal.valueOf(-100)).precision());
+    assertEquals(56, CblData.pow(n40, BigDecimal.valueOf(-1)).precision());
+
+    // Non-terminating division uses DECIMAL128 for ordinary operands and scales up for wide ones.
+    BigDecimal oneThird = CblData.div(BigDecimal.ONE, BigDecimal.valueOf(3));
+    assertEquals(34, oneThird.precision());
+    BigDecimal wideNonTerm = CblData.div(n40.add(BigDecimal.ONE), BigDecimal.valueOf(3));
+    assertEquals(56, wideNonTerm.precision());
+    assertEquals(
+        new BigDecimal("411522630041152263004115226300411522630"),
+        wideNonTerm.setScale(0, java.math.RoundingMode.DOWN));
+    assertThrows(ArithmeticException.class, () -> CblData.div(BigDecimal.ONE, BigDecimal.ZERO));
+
+    // Extreme power-of-10 and bounded non-power-of-10 exponents stay O(1)/O(log n).
+    assertEquals(
+        new BigDecimal("1E+999999999"),
+        CblData.pow(BigDecimal.TEN, BigDecimal.valueOf(999_999_999L)));
+    assertEquals(
+        new BigDecimal("1E-999999999"),
+        CblData.pow(BigDecimal.TEN, BigDecimal.valueOf(-999_999_999L)));
+    assertEquals(
+        new BigDecimal("1E-4000000"),
+        CblData.pow(new BigDecimal("0.0001"), BigDecimal.valueOf(1_000_000L)));
+    BigDecimal hugeTwo = CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(999_999_999L));
+    assertEquals(34, hugeTwo.precision());
+    assertTrue(hugeTwo.scale() < -300_000_000);
+    BigDecimal tinyTwo = CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(-999_999_999L));
+    assertEquals(34, tinyTwo.precision());
+    assertTrue(tinyTwo.scale() > 300_000_000);
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblData.pow(BigDecimal.TWO, BigDecimal.valueOf(1_000_000_000L)));
+
+    // Checked 0 ** 0 throws while unchecked 0 ** 0 remains 1.
+    assertEquals(BigDecimal.ONE, CblData.pow(BigDecimal.ZERO, BigDecimal.ZERO));
+    assertEquals(1.0d, CblData.powDouble(0.0d, 0.0d));
+    assertThrows(
+        ArithmeticException.class, () -> CblData.powChecked(BigDecimal.ZERO, BigDecimal.ZERO));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblData.powChecked(new BigDecimal("0.00"), new BigDecimal("0.00")));
+    assertThrows(ArithmeticException.class, () -> CblData.powDoubleChecked(0.0d, 0.0d));
+    assertThrows(ArithmeticException.class, () -> CblData.powDoubleChecked(-0.0d, 0.0d));
+    assertEquals(BigDecimal.ZERO, CblData.powChecked(BigDecimal.ZERO, BigDecimal.valueOf(5)));
+    assertEquals(BigDecimal.ONE, CblData.powChecked(BigDecimal.valueOf(5), BigDecimal.ZERO));
+    assertEquals(0.0d, CblData.powDoubleChecked(0.0d, 5.0d));
+    assertEquals(1.0d, CblData.powDoubleChecked(5.0d, 0.0d));
+  }
 }

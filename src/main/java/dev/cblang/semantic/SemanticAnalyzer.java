@@ -384,7 +384,7 @@ public final class SemanticAnalyzer {
               invalidSymbols,
               resolvedClasses,
               promotionKeys.refModTargetKeys(),
-              promotionKeys.rawTransferTargetKeys(),
+              promotionKeys.rawTransferTargets(),
               reservedPackageRoots,
               diagnostics);
 

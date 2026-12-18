@@ -717,7 +717,7 @@ class JavaCodeGeneratorTest {
             areaB("COMPUTE WS-R1 = - - WS-N."),
             areaB("COMPUTE WS-FR = - - WS-F."),
             areaB("DISPLAY WS-R1 \"|\" WS-FR."),
-            // DECIMAL128 intermediate division: (1 / 2) * 10 = 5
+            // Exact intermediate division: (1 / 2) * 10 = 5
             areaB("COMPUTE WS-R1 WS-R2 = (1 / 2) * 10."),
             areaB("DISPLAY WS-R1 \"|\" WS-R2."),
             // Valid ** edge cases: 0**0=1, 0**5=0, (-2)**3=-8, 4**0.5=2, 2**100, 1**2e9=1,
@@ -5190,5 +5190,314 @@ class JavaCodeGeneratorTest {
     assertEquals("TRL1", Files.readString(trailSpaced, StandardCharsets.ISO_8859_1));
     assertEquals("original", Files.readString(trailPlain, StandardCharsets.ISO_8859_1));
     assertEquals("DYN1", Files.readString(dynFile, StandardCharsets.ISO_8859_1));
+  }
+
+  @Test
+  void bufferedBinaryMoveFitsElementaryReceiversWithoutDeadCodeDrift() throws Exception {
+    Path binFile = tempDir.resolve("bin_src.dat");
+    Files.write(binFile, new byte[] {0x04, (byte) 0xD2});
+    String base =
+        String.format(
+            Locale.ROOT,
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. BIN-FIT.
+            ENVIRONMENT DIVISION.
+            INPUT-OUTPUT SECTION.
+            FILE-CONTROL.
+                SELECT F-BIN ASSIGN TO "%s" ORGANIZATION IS SEQUENTIAL.
+            DATA DIVISION.
+            FILE SECTION.
+            FD F-BIN.
+            01 F-NUM PIC 99 COMP.
+            WORKING-STORAGE SECTION.
+            01 GRP.
+               02 RAWNUM PIC 9(4) COMP VALUE 1234.
+            01 OVR-NUM REDEFINES GRP PIC 99 COMP.
+            01 FRAC-NUM PIC 9V9 BINARY.
+            01 C5-NUM PIC 99 COMP-5.
+            01 RES PIC 99.
+            01 RES-P3 PIC 99 COMP-3.
+            01 RES-GRP.
+               02 RESBUF PIC 99.
+               02 RES-BIN PIC 99 COMP.
+               02 FRAC-BUF PIC 9V9.
+            01 FRAC-RES PIC 9V9.
+            01 WIDE PIC 9999.
+            01 WIDE-FRAC PIC 999V9.
+            01 C5-DST PIC 99 COMP-5.
+            01 TXT PIC X(4).
+            01 FILE-RES PIC 99.
+            PROCEDURE DIVISION.
+                MOVE OVR-NUM TO RES RES-P3 RESBUF RES-BIN WIDE C5-DST TXT.
+                DISPLAY "OVR:" OVR-NUM ":" RES ":" RES-P3 ":" RESBUF ":" RES-BIN ":" WIDE ":" C5-DST ":[" TXT "]".
+                IF RES = RESBUF DISPLAY "OVR-EQ" ELSE DISPLAY "OVR-NE" END-IF.
+                MOVE GRP TO FRAC-NUM.
+                MOVE FRAC-NUM TO FRAC-RES FRAC-BUF WIDE WIDE-FRAC.
+                DISPLAY "FRAC:" FRAC-NUM ":" FRAC-RES ":" FRAC-BUF ":" WIDE ":" WIDE-FRAC.
+                IF FRAC-RES = FRAC-BUF DISPLAY "FRAC-EQ" ELSE DISPLAY "FRAC-NE" END-IF.
+                MOVE GRP TO C5-NUM.
+                MOVE C5-NUM TO RES RESBUF WIDE TXT.
+                DISPLAY "C5:" C5-NUM ":" RES ":" RESBUF ":" WIDE ":[" TXT "]".
+                OPEN INPUT F-BIN.
+                READ F-BIN INTO FILE-RES.
+                MOVE F-NUM TO WIDE.
+                CLOSE F-BIN.
+                DISPLAY "FILE:" FILE-RES ":" WIDE.
+            """,
+            binFile.toAbsolutePath());
+    String withoutDead = base + "    STOP RUN.\n";
+    String withDead = base + "    IF 1 = 2 MOVE GRP TO RES FRAC-RES END-IF.\n    STOP RUN.\n";
+    String expected =
+        String.join(
+                "\n",
+                "OVR:1234:34:34:34:34:1234:1234:[34  ]",
+                "OVR-EQ",
+                "FRAC:123.4:3.4:3.4:0123:123.4",
+                "FRAC-EQ",
+                "C5:1234:34:34:1234:[34  ]",
+                "FILE:34:1234")
+            + "\n";
+    for (String cobol : List.of(withoutDead, withDead)) {
+      DiagnosticBag bag = new DiagnosticBag();
+      AnalyzedProgram analyzed =
+          SemanticAnalyzer.analyze(
+              Parser.parse(
+                  Lexer.tokenize(
+                      SourcePreprocessor.preprocess("bin_fit.cbl", cobol, SourceFormat.FREE, bag),
+                      bag),
+                  bag),
+              bag);
+      assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+      GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+      assertStandaloneInvariants(gen);
+      assertNoUnusedImports(gen);
+      assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+    }
+  }
+
+  @Test
+  void preservesExactWideFixedPointComputeAndChecksZeroPowZeroSizeError() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMPUTE-EXACT-POW.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 N18 PIC 9(18) VALUE 999999999999999999.
+        01 D2 PIC S99 VALUE 7.
+        01 D18 PIC S9(18) VALUE 7.
+        01 N40 PIC 9(40) VALUE 1234567890123456789012345678901234567890.
+        01 D40 PIC 9(40) VALUE 7.
+        01 N35 PIC 9(35) VALUE 99999999999999999999999999999999999.
+        01 D35 PIC 9(35) VALUE 7.
+        01 F40 PIC 9V9(39) VALUE 1.23456789012345678901234567890123456789.
+        01 DF40 PIC 9V9(39) VALUE 7.
+        01 ZFIX PIC S99V99 VALUE 0.
+        01 ZFLT COMP-1 VALUE 0.
+        01 ZDBL COMP-2 VALUE 0.
+        01 R1 PIC 9 VALUE 7.
+        01 R2 PIC 9 VALUE 8.
+        01 R3 PIC S999V99 VALUE 12.
+        01 R4 COMP-1 VALUE 5.5.
+        PROCEDURE DIVISION.
+            COMPUTE D2 = (N18 * N18 / 1) - (N18 * N18)
+                ON SIZE ERROR DISPLAY "ERR-C1" END-COMPUTE.
+            DISPLAY "C1:" D2.
+            COMPUTE D2 = N18 ** 2 - (N18 * N18)
+                ON SIZE ERROR DISPLAY "ERR-P1" END-COMPUTE.
+            DISPLAY "P1:" D2.
+            COMPUTE D2 = 2 ** 3400 - (2 ** 1700 * 2 ** 1700)
+                ON SIZE ERROR DISPLAY "ERR-P3400" END-COMPUTE.
+            DISPLAY "P3400:" D2.
+            COMPUTE D18 = (N18 * N18 / 1) - ((N18 - 1) * N18)
+                ON SIZE ERROR DISPLAY "ERR-C2" END-COMPUTE.
+            DISPLAY "C2:" D18.
+            COMPUTE D18 = N18 ** 2 - ((N18 - 1) * N18)
+                ON SIZE ERROR DISPLAY "ERR-P2" END-COMPUTE.
+            DISPLAY "P2:" D18.
+            COMPUTE D40 = N40 / 1 ON SIZE ERROR DISPLAY "ERR-40D" END-COMPUTE.
+            DISPLAY "40D:" D40.
+            COMPUTE D40 = N40 ** 1 ON SIZE ERROR DISPLAY "ERR-40P" END-COMPUTE.
+            DISPLAY "40P:" D40.
+            COMPUTE D40 = (N40 + 1) / 3 ON SIZE ERROR DISPLAY "ERR-40NT" END-COMPUTE.
+            DISPLAY "40NT:" D40.
+            COMPUTE D35 = N35 / 1 ON SIZE ERROR DISPLAY "ERR-35D" END-COMPUTE.
+            DISPLAY "35D:" D35.
+            COMPUTE D35 = N35 ** 1 ON SIZE ERROR DISPLAY "ERR-35P" END-COMPUTE.
+            DISPLAY "35P:" D35.
+            COMPUTE DF40 = F40 / 1 ON SIZE ERROR DISPLAY "ERR-FD" END-COMPUTE.
+            DISPLAY "FD:" DF40.
+            COMPUTE DF40 = F40 ** 1 ON SIZE ERROR DISPLAY "ERR-FP" END-COMPUTE.
+            DISPLAY "FP:" DF40.
+            COMPUTE D2 = 2 ** 999999999
+                ON SIZE ERROR DISPLAY "HUGE-ERR:" D2
+                NOT ON SIZE ERROR DISPLAY "HUGE-OK" END-COMPUTE.
+            COMPUTE R1 R2 = 0 ** 0
+                ON SIZE ERROR DISPLAY "Z0-ERR:" R1 ":" R2
+                NOT ON SIZE ERROR DISPLAY "Z0-OK" END-COMPUTE.
+            COMPUTE R3 = ZFIX ** 0
+                ON SIZE ERROR DISPLAY "ZF-ERR:" R3
+                NOT ON SIZE ERROR DISPLAY "ZF-OK" END-COMPUTE.
+            COMPUTE R3 = ZFLT ** 0
+                ON SIZE ERROR DISPLAY "Z1-ERR:" R3
+                NOT ON SIZE ERROR DISPLAY "Z1-OK" END-COMPUTE.
+            COMPUTE R3 = ZDBL ** 0
+                ON SIZE ERROR DISPLAY "Z2-ERR:" R3
+                NOT ON SIZE ERROR DISPLAY "Z2-OK" END-COMPUTE.
+            COMPUTE R1 = 1 + (0 ** 0)
+                ON SIZE ERROR DISPLAY "ZN-ERR:" R1
+                NOT ON SIZE ERROR DISPLAY "ZN-OK" END-COMPUTE.
+            COMPUTE R1 = FUNCTION MAX(5, 0 ** 0)
+                ON SIZE ERROR DISPLAY "ZFN-ERR:" R1
+                NOT ON SIZE ERROR DISPLAY "ZFN-OK" END-COMPUTE.
+            COMPUTE R4 = 1.0 + (ZFLT ** 0)
+                ON SIZE ERROR DISPLAY "ZFP-ERR:" R4
+                NOT ON SIZE ERROR DISPLAY "ZFP-OK" END-COMPUTE.
+            COMPUTE R1 = 0 ** 0
+                NOT ON SIZE ERROR DISPLAY "NOTONLY-OK" END-COMPUTE.
+            DISPLAY "NOTONLY:" R1.
+            COMPUTE R1 = 0 ** 0
+                ON SIZE ERROR
+                    COMPUTE R2 = 0 ** 0 END-COMPUTE
+                    DISPLAY "INNER-UNCHK:" R1 ":" R2
+                END-COMPUTE.
+            COMPUTE R1 = 0 ** 0 END-COMPUTE.
+            DISPLAY "UNCHK:" R1.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "compute_exact.cbl", cobol, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    String expected =
+        String.join(
+                "\n",
+                "C1:00",
+                "P1:00",
+                "P3400:00",
+                "C2:999999999999999999",
+                "P2:999999999999999999",
+                "40D:1234567890123456789012345678901234567890",
+                "40P:1234567890123456789012345678901234567890",
+                "40NT:0411522630041152263004115226300411522630",
+                "35D:99999999999999999999999999999999999",
+                "35P:99999999999999999999999999999999999",
+                "FD:1.234567890123456789012345678901234567890",
+                "FP:1.234567890123456789012345678901234567890",
+                "HUGE-ERR:00",
+                "Z0-ERR:7:8",
+                "ZF-ERR:012.00",
+                "Z1-ERR:012.00",
+                "Z2-ERR:012.00",
+                "ZN-ERR:7",
+                "ZFN-ERR:7",
+                "ZFP-ERR:5.5",
+                "NOTONLY:7",
+                "INNER-UNCHK:7:1",
+                "UNCHK:1")
+            + "\n";
+    assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void stringUsesAlphanumericStorageRepresentationForDisplayNumericSendersAndDelimiters()
+      throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STR-DISPLAY-REP.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP-TRAIL.
+           02 B-NEG PIC S999 VALUE -123.
+           02 B-POS PIC S999 VALUE 123.
+           02 B-ZRO PIC S999 VALUE 0.
+           02 B-LEAD PIC S999 SIGN LEADING VALUE -123.
+           02 B-LSEP PIC S999 SIGN LEADING SEPARATE VALUE -123.
+           02 B-TSEP PIC S999 SIGN TRAILING SEPARATE VALUE -123.
+           02 B-UNS PIC 999 VALUE 42.
+        01 GRP-RAW.
+           02 R-OVR PIC S999.
+        01 GRP-RSEP.
+           02 R-SEP PIC S999 SIGN LEADING SEPARATE.
+        01 GRP-TBL.
+           02 T-NUM PIC S999 OCCURS 2 TIMES.
+        01 S-NEG PIC S999 VALUE -123.
+        01 S-POS PIC S999 VALUE 123.
+        01 S-ZRO PIC S999 VALUE 0.
+        01 S-LEAD PIC S999 SIGN LEADING VALUE -123.
+        01 S-LSEP PIC S999 SIGN LEADING SEPARATE VALUE -123.
+        01 S-TSEP PIC S999 SIGN TRAILING SEPARATE VALUE -123.
+        01 S-UNS PIC 999 VALUE 42.
+        01 S-WIDE PIC S9(20) VALUE -123.
+        01 N-ED PIC ZZZ9 VALUE 42.
+        01 N-BWZ PIC 999 BLANK WHEN ZERO VALUE 0.
+        01 C-EXT PIC 999 COMP VALUE 7.
+        01 MV-DST PIC X(4) VALUE SPACES.
+        01 OUT1 PIC X(40) VALUE SPACES.
+        01 OUT2 PIC X(40) VALUE SPACES.
+        01 OUT3 PIC X(40) VALUE SPACES.
+        01 D1 PIC X(9) VALUE SPACES.
+        01 D2 PIC X(9) VALUE SPACES.
+        01 D3 PIC X(9) VALUE SPACES.
+        PROCEDURE DIVISION.
+            STRING B-NEG "|" B-POS "|" B-ZRO "|" B-LEAD "|" B-LSEP "|" B-TSEP "|" B-UNS
+                DELIMITED BY SIZE INTO OUT1 END-STRING.
+            STRING S-NEG "|" S-POS "|" S-ZRO "|" S-LEAD "|" S-LSEP "|" S-TSEP "|" S-UNS
+                DELIMITED BY SIZE INTO OUT2 END-STRING.
+            MOVE "ABC" TO GRP-RAW.
+            MOVE "ABCD" TO GRP-RSEP.
+            MOVE -12 TO T-NUM(1).
+            MOVE 34 TO T-NUM(2).
+            STRING R-OVR "|" R-SEP "|" T-NUM(1) "|" T-NUM(2) "|" N-ED "|" N-BWZ "|" C-EXT
+                DELIMITED BY SIZE INTO OUT3 END-STRING.
+            STRING "AB12LXYZ" DELIMITED BY B-NEG INTO D1 END-STRING.
+            STRING "PQJ23RST" DELIMITED BY S-LEAD INTO D2 END-STRING.
+            STRING "HIABCJKL" DELIMITED BY R-OVR INTO D3 END-STRING.
+            MOVE S-NEG TO MV-DST.
+            DISPLAY "BUF:[" OUT1 "]".
+            DISPLAY "STD:[" OUT2 "]".
+            DISPLAY "RAW:[" OUT3 "]".
+            DISPLAY "DEL:[" D1 "][" D2 "][" D3 "]".
+            MOVE SPACES TO OUT1.
+            STRING S-WIDE DELIMITED BY SIZE INTO OUT1 END-STRING.
+            DISPLAY "WIDE:[" OUT1(1:20) "]|MV:[" MV-DST "]".
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "str_display_rep.cbl", cobol, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    String expected =
+        String.join(
+                "\n",
+                "BUF:[12L|12C|00{|J23|-123|123-|042           ]",
+                "STD:[12L|12C|00{|J23|-123|123-|042           ]",
+                "RAW:[ABC|ABCD|01K|03D|  42|   |007           ]",
+                "DEL:[AB       ][PQ       ][HI       ]",
+                "WIDE:[0000000000000000012L]|MV:[123 ]")
+            + "\n";
+    assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
   }
 }

@@ -58,7 +58,7 @@ final class DataLayoutCalculator {
   private final Set<String> invalidSymbols;
   private final Map<String, ResolvedClass> resolvedClasses;
   private final Set<String> refModTargetKeys;
-  private final Set<String> rawTransferTargetKeys;
+  private final Set<BuildNode> rawTransferTargets;
   private final Set<String> reservedPackageRoots;
   private final DiagnosticBag diagnostics;
 
@@ -77,14 +77,14 @@ final class DataLayoutCalculator {
       Set<String> invalidSymbols,
       Map<String, ResolvedClass> resolvedClasses,
       Set<String> refModTargetKeys,
-      Set<String> rawTransferTargetKeys,
+      Set<BuildNode> rawTransferTargets,
       Set<String> reservedPackageRoots,
       DiagnosticBag diagnostics) {
     this.usedJavaFieldNames = usedJavaFieldNames;
     this.invalidSymbols = invalidSymbols;
     this.resolvedClasses = resolvedClasses;
     this.refModTargetKeys = refModTargetKeys;
-    this.rawTransferTargetKeys = rawTransferTargetKeys;
+    this.rawTransferTargets = rawTransferTargets;
     this.reservedPackageRoots = reservedPackageRoots;
     this.diagnostics = diagnostics;
   }
@@ -115,7 +115,7 @@ final class DataLayoutCalculator {
       Set<String> invalidSymbols,
       Map<String, ResolvedClass> resolvedClasses,
       Set<String> refModTargetKeys,
-      Set<String> rawTransferTargetKeys,
+      Set<BuildNode> rawTransferTargets,
       Set<String> reservedPackageRoots,
       DiagnosticBag diagnostics) {
     return new DataLayoutCalculator(
@@ -123,7 +123,7 @@ final class DataLayoutCalculator {
             invalidSymbols,
             resolvedClasses,
             refModTargetKeys,
-            rawTransferTargetKeys,
+            rawTransferTargets,
             reservedPackageRoots,
             diagnostics)
         .computeAll(roots, fdGroups);
@@ -213,10 +213,7 @@ final class DataLayoutCalculator {
   }
 
   private boolean isRawTransferNumeric(BuildNode base) {
-    if (base.ast.filler() || base.ast.name() == null) {
-      return false;
-    }
-    if (!rawTransferTargetKeys.contains(NamingUtil.canonicalCobolKey(base.ast.name()))) {
+    if (!rawTransferTargets.contains(base)) {
       return false;
     }
     JavaTypeKind javaType =

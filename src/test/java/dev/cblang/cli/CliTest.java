@@ -2634,4 +2634,399 @@ class CliTest {
     assertEquals(0, symJarRun.exitCode(), symJarRun.stderr());
     assertEquals(":sym", symJarRun.stdout().trim());
   }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void protectsRuntimeOnlyManifestDependenciesAcrossJdkUrlFormsSymlinkContextsAndCycles(
+      @TempDir Path workDir) throws Exception {
+    Path classesDir = Files.createDirectories(workDir.resolve("classes"));
+    CompileResult compiled =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava(
+                    "q",
+                    "Api",
+                    "package q; public class Api { public static String text() { return"
+                        + " Helper.text(); } }"),
+                new GeneratedJava(
+                    "q",
+                    "Helper",
+                    "package q; public class Helper { public static String text() { return"
+                        + " \"OK\"; } }")),
+            classesDir,
+            List.of());
+    assertTrue(compiled.success(), () -> "Compile failed: " + compiled.diagnostics());
+    Path apiDir = Files.createDirectories(workDir.resolve("api-only"));
+    Files.createDirectories(apiDir.resolve("q"));
+    Files.copy(classesDir.resolve("q/Api.class"), apiDir.resolve("q/Api.class"));
+    Path helperDir = Files.createDirectories(workDir.resolve("helper-only"));
+    Files.createDirectories(helperDir.resolve("q"));
+    Files.copy(classesDir.resolve("q/Helper.class"), helperDir.resolve("q/Helper.class"));
+    Path emptyDir = Files.createDirectories(workDir.resolve("empty"));
+    String cobolSrc =
+        """
+        identification division.
+        program-id. prog.
+        environment division.
+        configuration section.
+        repository.
+         class api-cls is "q.Api".
+        data division.
+        working-storage section.
+        01 res pic xx.
+        procedure division.
+         invoke api-cls "text" returning res
+         display res.
+        """;
+
+    // 1. Relative file: URL, distinct sibling symlink contexts, encoded parent traversal, and
+    // repeated physical archive at a new URL context along a single chain (a/s -> ..).
+    Path relCase = Files.createDirectories(workDir.resolve("rel-file-url"));
+    JarPackager.packageJar(helperDir, relCase.resolve("dep.jar"), null, (String) null);
+    JarPackager.packageJar(apiDir, relCase.resolve("bundle.jar"), null, "file:dep.jar");
+    assertProtectedManifestDep(relCase, cobolSrc, "bundle.jar", "dep.jar", "file:dep.jar");
+
+    Path aliasCase = Files.createDirectories(workDir.resolve("symlink-contexts"));
+    Files.createDirectories(aliasCase.resolve("a"));
+    Files.createDirectories(aliasCase.resolve("b"));
+    Files.createDirectories(aliasCase.resolve("real"));
+    Files.createSymbolicLink(aliasCase.resolve("a/s"), Path.of("../real"));
+    Files.createSymbolicLink(aliasCase.resolve("b/s"), Path.of("../real"));
+    JarPackager.packageJar(emptyDir, aliasCase.resolve("real/mid.jar"), null, "../dep.jar");
+    JarPackager.packageJar(helperDir, aliasCase.resolve("b/dep.jar"), null, (String) null);
+    JarPackager.packageJar(
+        apiDir, aliasCase.resolve("bundle.jar"), null, "a/s/mid.jar b/s/mid.jar");
+    assertProtectedManifestDep(
+        aliasCase, cobolSrc, "bundle.jar", "b/dep.jar", "distinct symlink contexts");
+
+    Path encCase = Files.createDirectories(workDir.resolve("encoded-parent"));
+    Files.createDirectories(encCase.resolve("real/sub"));
+    Files.createSymbolicLink(encCase.resolve("s"), Path.of("real/sub"));
+    JarPackager.packageJar(helperDir, encCase.resolve("real/dep.jar"), null, (String) null);
+    JarPackager.packageJar(apiDir, encCase.resolve("bundle.jar"), null, "s/%2e%2e/dep.jar");
+    assertProtectedManifestDep(
+        encCase, cobolSrc, "bundle.jar", "real/dep.jar", "encoded parent traversal");
+
+    Path chainCase = Files.createDirectories(workDir.resolve("repeated-archive-chain"));
+    Files.createDirectories(chainCase.resolve("a"));
+    Files.createSymbolicLink(chainCase.resolve("a/s"), Path.of(".."));
+    JarPackager.packageJar(helperDir, chainCase.resolve("a/dep.jar"), null, (String) null);
+    JarPackager.packageJar(apiDir, chainCase.resolve("mid.jar"), null, "a/s/mid.jar ../dep.jar");
+    assertProtectedManifestDep(
+        chainCase, cobolSrc, "mid.jar", "a/dep.jar", "repeated archive along single chain");
+
+    // 2. Ordinary manifest cycle succeeds for unrelated outputs while protecting cycle archives.
+    Path cycleCase = Files.createDirectories(workDir.resolve("ordinary-cycle"));
+    Path cycleProg = Files.writeString(cycleCase.resolve("prog.cbl"), cobolSrc);
+    Path cycleB = cycleCase.resolve("b.jar");
+    JarPackager.packageJar(helperDir, cycleB, null, "a.jar");
+    JarPackager.packageJar(apiDir, cycleCase.resolve("a.jar"), null, "b.jar");
+    CliResult cycleOk =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            cycleCase.resolve("a.jar").toString(),
+            "--jar",
+            cycleCase.resolve("out.jar").toString(),
+            cycleProg.toString());
+    assertEquals(0, cycleOk.exitCode(), cycleOk.stderr());
+    CliResult cycleCollide =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            cycleCase.resolve("a.jar").toString(),
+            "--jar",
+            cycleB.toString(),
+            cycleProg.toString());
+    assertCleanCliError(cycleCollide, "ordinary cycle collision");
+    assertTrue(cycleCollide.stderr().contains("classpath dependency"), cycleCollide.stderr());
+
+    // 3. Branching symlink loop exhausts the expansion budget and fails closed before publishing.
+    Path budgetCase = Files.createDirectories(workDir.resolve("budget-loop"));
+    Path budgetProg = Files.writeString(budgetCase.resolve("prog.cbl"), cobolSrc);
+    Files.createSymbolicLink(budgetCase.resolve("l1"), Path.of("."));
+    Files.createSymbolicLink(budgetCase.resolve("l2"), Path.of("."));
+    Path budgetJar = budgetCase.resolve("mid.jar");
+    JarPackager.packageJar(apiDir, budgetJar, null, "l1/mid.jar l2/mid.jar");
+    Path untouchedJar = Files.writeString(budgetCase.resolve("app.jar"), "keep-app");
+    CliResult budgetRes =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            budgetJar.toString(),
+            "--jar",
+            untouchedJar.toString(),
+            budgetProg.toString());
+    assertCleanCliError(budgetRes, "manifest expansion budget exhausted");
+    assertTrue(budgetRes.stderr().contains("manifest Class-Path"), budgetRes.stderr());
+    assertEquals("keep-app", Files.readString(untouchedJar));
+
+    // 4. Fragment (dep.jar#more) and localhost (file://localhost/...) URLs protect hard-linked
+    // source-only outputs and fail cleanly (no uncaught exception) in compiled modes.
+    for (String kind : List.of("fragment", "localhost")) {
+      Path urlCase = Files.createDirectories(workDir.resolve("url-" + kind));
+      Path urlProg = Files.writeString(urlCase.resolve("prog.cbl"), cobolSrc);
+      Path urlDep = urlCase.resolve("dep.jar");
+      JarPackager.packageJar(classesDir, urlDep, null, (String) null);
+      byte[] urlDepOriginal = Files.readAllBytes(urlDep);
+      String manifestCp =
+          kind.equals("fragment")
+              ? "dep.jar#more"
+              : "file://localhost" + urlDep.toAbsolutePath().toUri().getRawPath();
+      Path bundle = urlCase.resolve("bundle.jar");
+      JarPackager.packageJar(emptyDir, bundle, null, manifestCp);
+
+      Path hardLinkedJava = Files.createLink(urlCase.resolve("Prog.java"), urlDep);
+      CliResult srcBuild =
+          runCli(
+              "build",
+              "--free",
+              "-cp",
+              bundle.toString(),
+              "-o",
+              urlCase.toString(),
+              urlProg.toString());
+      assertCleanCliError(srcBuild, kind + " source-only hardlink");
+      assertTrue(srcBuild.stderr().contains("classpath dependency"), srcBuild.stderr());
+      assertArrayEquals(urlDepOriginal, Files.readAllBytes(urlDep));
+      Files.delete(hardLinkedJava);
+
+      Path compileOut = urlCase.resolve("cls-out");
+      assertCleanCliError(
+          runCli(
+              "build",
+              "--free",
+              "--compile",
+              "-cp",
+              bundle.toString(),
+              "-o",
+              compileOut.toString(),
+              urlProg.toString()),
+          kind + " --compile");
+      assertFalse(Files.exists(compileOut));
+
+      Path outJar = urlCase.resolve("out.jar");
+      assertCleanCliError(
+          runCli(
+              "build",
+              "--free",
+              "-cp",
+              bundle.toString(),
+              "--jar",
+              outJar.toString(),
+              urlProg.toString()),
+          kind + " --jar");
+      assertFalse(Files.exists(outJar));
+
+      assertCleanCliError(
+          runCli("run", "--free", "-cp", bundle.toString(), urlProg.toString()), kind + " run");
+      assertArrayEquals(urlDepOriginal, Files.readAllBytes(urlDep));
+    }
+  }
+
+  private void assertProtectedManifestDep(
+      Path caseDir, String cobolSrc, String cpJar, String depRel, String label) throws Exception {
+    Path prog = Files.writeString(caseDir.resolve("prog.cbl"), cobolSrc, StandardCharsets.UTF_8);
+    Path dep = caseDir.resolve(depRel);
+    byte[] depOriginal = Files.readAllBytes(dep);
+    String cpArg = caseDir.resolve(cpJar).toString();
+    CliResult run1 = runCli("run", "--free", "-cp", cpArg, prog.toString());
+    assertEquals(0, run1.exitCode(), () -> label + " initial run failed: " + run1.stderr());
+    assertEquals("OK", run1.stdout().trim());
+    CliResult build =
+        runCli("build", "--free", "-cp", cpArg, "--jar", dep.toString(), prog.toString());
+    assertCleanCliError(build, label);
+    assertTrue(build.stderr().contains("classpath dependency"), build.stderr());
+    assertArrayEquals(depOriginal, Files.readAllBytes(dep));
+    CliResult run2 = runCli("run", "--free", "-cp", cpArg, prog.toString());
+    assertEquals(0, run2.exitCode(), () -> label + " follow-up run failed: " + run2.stderr());
+    assertEquals("OK", run2.stdout().trim());
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void validatesOutputDestinationsAncestorsAndRequiredDirConflictsBeforePublishing(
+      @TempDir Path workDir) throws Exception {
+    Path src =
+        Files.writeString(
+            workDir.resolve("prog.cbl"),
+            """
+            identification division.
+            program-id. prog.
+            procedure division.
+             display "OK".
+            """);
+    Path secondSrc =
+        Files.writeString(
+            workDir.resolve("second.cbl"),
+            """
+            identification division.
+            program-id. second-prog.
+            procedure division.
+             display "TWO".
+            """);
+
+    // 1. File-vs-required-directory conflicts: preexisting archive, fresh paths, and reversed
+    // runtime-target-as-jar-parent.
+    Path existingJar = Files.writeString(workDir.resolve("app.jar"), "important-archive");
+    assertCleanCliError(
+        runCli(
+            "build",
+            "--free",
+            "--jar",
+            existingJar.toString(),
+            "--copy-runtime",
+            "-o",
+            existingJar.toString(),
+            src.toString()),
+        "--jar app.jar --copy-runtime -o app.jar (existing)");
+    assertEquals("important-archive", Files.readString(existingJar));
+
+    Path freshJar = workDir.resolve("fresh.jar");
+    for (Path outOpt : List.of(freshJar, freshJar.resolve("sub"))) {
+      assertCleanCliError(
+          runCli(
+              "build",
+              "--free",
+              "--jar",
+              freshJar.toString(),
+              "--copy-runtime",
+              "-o",
+              outOpt.toString(),
+              src.toString()),
+          "fresh conflict " + outOpt.getFileName());
+      assertFalse(Files.exists(freshJar));
+    }
+    Path revOut = workDir.resolve("rev-out");
+    assertCleanCliError(
+        runCli(
+            "build",
+            "--free",
+            "--jar",
+            revOut.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH).resolve("app.jar").toString(),
+            "--copy-runtime",
+            "-o",
+            revOut.toString(),
+            src.toString()),
+        "runtime file as jar parent");
+    assertFalse(Files.exists(revOut));
+
+    // 2. Empty dir, nonempty dir, and symlink-to-dir at out/cblang-runtime.jar rejected before
+    // publishing across --jar, --compile, and source-only builds.
+    for (String dirKind : List.of("empty", "nonempty", "symlink")) {
+      Path caseDir = Files.createDirectories(workDir.resolve("rt-dir-" + dirKind));
+      Path outDir = Files.createDirectories(caseDir.resolve("out"));
+      Path rtTarget = outDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+      if (dirKind.equals("empty")) {
+        Files.createDirectory(rtTarget);
+      } else if (dirKind.equals("nonempty")) {
+        Files.createDirectory(rtTarget);
+        Files.writeString(rtTarget.resolve("marker"), "keep");
+      } else {
+        Files.createSymbolicLink(rtTarget, Files.createDirectory(caseDir.resolve("real-dir")));
+      }
+      Path jarTarget = Files.writeString(caseDir.resolve("app.jar"), "old-app");
+
+      assertCleanCliError(
+          runCli(
+              "build",
+              "--free",
+              "--jar",
+              jarTarget.toString(),
+              "--copy-runtime",
+              "-o",
+              outDir.toString(),
+              src.toString()),
+          "jar + rt " + dirKind + " dir");
+      assertEquals("old-app", Files.readString(jarTarget));
+      assertTrue(Files.isDirectory(rtTarget));
+      if (dirKind.equals("nonempty")) {
+        assertEquals("keep", Files.readString(rtTarget.resolve("marker")));
+      }
+
+      assertCleanCliError(
+          runCli(
+              "build",
+              "--free",
+              "--compile",
+              "--copy-runtime",
+              "-o",
+              outDir.toString(),
+              src.toString()),
+          "compile + rt " + dirKind + " dir");
+      assertFalse(Files.exists(outDir.resolve("Prog.class")));
+      assertTrue(Files.isDirectory(rtTarget));
+
+      assertCleanCliError(
+          runCli("build", "--free", "--copy-runtime", "-o", outDir.toString(), src.toString()),
+          "source + rt " + dirKind + " dir");
+      assertFalse(Files.exists(outDir.resolve("Prog.java")));
+      assertTrue(Files.isDirectory(rtTarget));
+    }
+
+    // 3. Directory target at --jar (empty & nonempty) and non-directory ancestors (file & dangling
+    // symlink) rejected before write.
+    Path emptyJarDir = Files.createDirectory(workDir.resolve("empty.jar"));
+    Path fullJarDir = Files.createDirectory(workDir.resolve("full.jar"));
+    Files.writeString(fullJarDir.resolve("keep.txt"), "stay");
+    for (Path dirJar : List.of(emptyJarDir, fullJarDir)) {
+      assertCleanCliError(
+          runCli("build", "--free", "--jar", dirJar.toString(), src.toString()),
+          "--jar directory " + dirJar.getFileName());
+      assertTrue(Files.isDirectory(dirJar));
+    }
+    assertEquals("stay", Files.readString(fullJarDir.resolve("keep.txt")));
+
+    Path blockerFile = Files.writeString(workDir.resolve("blocker"), "file");
+    Path danglingLink = Files.createSymbolicLink(workDir.resolve("dangling"), Path.of("missing"));
+    for (Path badOut : List.of(blockerFile, danglingLink)) {
+      assertCleanCliError(
+          runCli(
+              "build",
+              "--free",
+              "--jar",
+              existingJar.toString(),
+              "--copy-runtime",
+              "-o",
+              badOut.toString(),
+              src.toString()),
+          "--jar --copy-runtime bad -o " + badOut.getFileName());
+      assertEquals("important-archive", Files.readString(existingJar));
+    }
+    Path pkgOut = Files.createDirectories(workDir.resolve("pkg-out"));
+    Files.createSymbolicLink(pkgOut.resolve("com"), Path.of("missing-com"));
+    for (boolean compile : List.of(false, true)) {
+      List<String> args = new ArrayList<>(List.of("build", "--free", "--package", "com.demo"));
+      if (compile) {
+        args.add("--compile");
+      }
+      args.addAll(List.of("-o", pkgOut.toString(), src.toString(), secondSrc.toString()));
+      assertCleanCliError(
+          runCli(args.toArray(String[]::new)), "dangling package ancestor compile=" + compile);
+      assertFalse(Files.exists(workDir.resolve("missing-com")));
+    }
+
+    // 4. Legitimate replacement control: rebuilding over regular files succeeds and runs.
+    Path legitDir = Files.createDirectories(workDir.resolve("legit-replace"));
+    Path legitOut = Files.createDirectories(legitDir.resolve("out"));
+    Path legitJar = Files.writeString(legitDir.resolve("app.jar"), "stale-jar");
+    Files.writeString(legitOut.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH), "stale-rt");
+    CliResult legitRes =
+        runCli(
+            "build",
+            "--free",
+            "--jar",
+            legitJar.toString(),
+            "--copy-runtime",
+            "-o",
+            legitOut.toString(),
+            src.toString());
+    assertEquals(0, legitRes.exitCode(), legitRes.stderr());
+    CliResult legitRun = spawnJavaJar(legitDir, legitJar);
+    assertEquals(0, legitRun.exitCode(), legitRun.stderr());
+    assertEquals("OK", legitRun.stdout().trim());
+  }
 }

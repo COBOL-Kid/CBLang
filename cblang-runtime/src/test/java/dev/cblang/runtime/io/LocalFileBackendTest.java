@@ -3816,4 +3816,222 @@ class LocalFileBackendTest {
     assertEquals("00", file.close());
     assertEquals("DYN2", Files.readString(dynFile, StandardCharsets.ISO_8859_1));
   }
+
+  @Test
+  void binarySequentialOpenExtendValidatesFramingBeforeAppend() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    byte[] buf = new byte[4];
+
+    // Fixed-length: reject unaligned files with 30 leaving bytes unchanged; accept
+    // aligned/OPTIONAL.
+    CblFileSpec fixedSpec = CblFileSpec.sequential(4);
+    Path badFixed = tempDir.resolve("extend-bad-fixed.dat");
+    Files.writeString(badFixed, "AB", StandardCharsets.ISO_8859_1);
+    CblFile fixedFile = new CblFile(ctx, fixedSpec, buf);
+    assertEquals("30", fixedFile.open(CblOpenMode.EXTEND, badFixed.toString(), false));
+    CblCodec.putAlpha(buf, 0, 4, "WXYZ");
+    assertEquals("48", fixedFile.write(4));
+    assertEquals("42", fixedFile.close());
+    assertEquals("AB", Files.readString(badFixed, StandardCharsets.ISO_8859_1));
+    Files.delete(badFixed);
+
+    Path goodFixed = tempDir.resolve("extend-good-fixed.dat");
+    Files.writeString(goodFixed, "ABCD", StandardCharsets.ISO_8859_1);
+    assertEquals("00", fixedFile.open(CblOpenMode.EXTEND, goodFixed.toString(), false));
+    assertEquals("00", fixedFile.write(4));
+    assertEquals("00", fixedFile.close());
+    assertEquals("ABCDWXYZ", Files.readString(goodFixed, StandardCharsets.ISO_8859_1));
+
+    CblFileSpec optFixedSpec = seqExtendSpec(true, 0, 0);
+    Path optFixedMissing = tempDir.resolve("extend-opt-fixed-missing.dat");
+    CblFile optFixed = new CblFile(ctx, optFixedSpec, buf);
+    assertEquals("05", optFixed.open(CblOpenMode.EXTEND, optFixedMissing.toString(), false));
+    assertEquals("00", optFixed.write(4));
+    assertEquals("00", optFixed.close());
+    assertEquals("WXYZ", Files.readString(optFixedMissing, StandardCharsets.ISO_8859_1));
+
+    Path optFixedBad = tempDir.resolve("extend-opt-fixed-bad.dat");
+    Files.writeString(optFixedBad, "ABCDEF", StandardCharsets.ISO_8859_1);
+    assertEquals("30", optFixed.open(CblOpenMode.EXTEND, optFixedBad.toString(), false));
+    assertEquals("ABCDEF", Files.readString(optFixedBad, StandardCharsets.ISO_8859_1));
+
+    // Variable-length: reject truncated headers/payloads and negative/overflow lengths with 30.
+    CblFileSpec varSpec = seqExtendSpec(false, 0, 4);
+    List<byte[]> malformedVarCases =
+        List.of(
+            new byte[] {0, 0, 0, 4, 'A', 'B'},
+            new byte[] {0, 0},
+            new byte[] {0, 0, 0, 2, 'A', 'B', 0, 1},
+            new byte[] {0, 0, 0, 2, 'A', 'B', 0, 0, 0, 4, 'C', 'D'},
+            new byte[] {(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF},
+            new byte[] {0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF});
+    for (int i = 0; i < malformedVarCases.size(); i++) {
+      Path badVar = tempDir.resolve("extend-bad-var-" + i + ".dat");
+      byte[] seed = malformedVarCases.get(i);
+      Files.write(badVar, seed);
+      CblFile file = new CblFile(ctx, varSpec, buf);
+      assertEquals("30", file.open(CblOpenMode.EXTEND, badVar.toString(), false));
+      assertEquals("48", file.write(4));
+      assertEquals("42", file.close());
+      assertArrayEquals(seed, Files.readAllBytes(badVar));
+      Files.delete(badVar);
+    }
+
+    // Variable-length allows zero-length frames, complete out-of-range frames, and OPTIONAL.
+    Path validVar = tempDir.resolve("extend-valid-var-mixed.dat");
+    try (var out = new DataOutputStream(Files.newOutputStream(validVar))) {
+      out.writeInt(0);
+      out.writeInt(0);
+      out.writeInt(6);
+      out.writeBytes("ABCDEF");
+      out.writeInt(4);
+      out.writeBytes("1234");
+    }
+    CblFile strictVar = new CblFile(ctx, seqExtendSpec(false, 2, 4), buf);
+    assertEquals("00", strictVar.open(CblOpenMode.EXTEND, validVar.toString(), false));
+    assertEquals("00", strictVar.write(4));
+    assertEquals("00", strictVar.close());
+
+    assertEquals("00", strictVar.open(CblOpenMode.INPUT, validVar.toString(), false));
+    assertEquals("04", strictVar.read());
+    assertEquals(0, strictVar.lastReadLength());
+    assertEquals("04", strictVar.read());
+    assertEquals(0, strictVar.lastReadLength());
+    assertEquals("04", strictVar.read());
+    assertEquals("ABCD", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals("00", strictVar.read());
+    assertEquals("1234", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals("00", strictVar.read());
+    assertEquals("WXYZ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals("10", strictVar.read());
+    assertEquals("00", strictVar.close());
+
+    Path optVarMissing = tempDir.resolve("extend-opt-var-missing.dat");
+    CblFile optVar = new CblFile(ctx, seqExtendSpec(true, 0, 4), buf);
+    assertEquals("05", optVar.open(CblOpenMode.EXTEND, optVarMissing.toString(), false));
+    assertEquals("00", optVar.write(0));
+    assertEquals("00", optVar.write(4));
+    assertEquals("00", optVar.close());
+    assertEquals("00", optVar.open(CblOpenMode.INPUT, optVarMissing.toString(), false));
+    assertEquals("00", optVar.read());
+    assertEquals(0, optVar.lastReadLength());
+    assertEquals("00", optVar.read());
+    assertEquals("WXYZ", CblCodec.getAlpha(buf, 0, 4));
+    assertEquals("10", optVar.read());
+    assertEquals("00", optVar.close());
+  }
+
+  private static CblFileSpec seqExtendSpec(boolean optional, int min, int max) {
+    return new CblFileSpec(
+        CblFileSpec.Organization.SEQUENTIAL,
+        CblFileSpec.AccessMode.SEQUENTIAL,
+        optional,
+        4,
+        min,
+        max,
+        null,
+        List.of());
+  }
+
+  @Test
+  void lineSequentialExtendPreservesInheritedCrBlankRecordsAndNoWriteClose() throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblFileSpec lsSpec = CblFileSpec.lineSequential(4);
+    byte[] buf = new byte[4];
+
+    // No-write close / closeQuietly / failed write must never mutate existing data.
+    for (String seed : List.of("ABCD", "ABCD\r")) {
+      Path p = tempDir.resolve("noop-" + Math.abs(seed.hashCode()) + ".txt");
+      Files.writeString(p, seed, StandardCharsets.ISO_8859_1);
+      CblFile f = new CblFile(ctx, lsSpec, buf);
+      assertEquals("00", f.open(CblOpenMode.EXTEND, p.toString(), false));
+      assertEquals("44", f.write(5));
+      assertEquals("00", f.close());
+      assertEquals(seed, Files.readString(p, StandardCharsets.ISO_8859_1));
+      assertEquals("00", f.open(CblOpenMode.EXTEND, p.toString(), false));
+      f.closeQuietly();
+      assertEquals(seed, Files.readString(p, StandardCharsets.ISO_8859_1));
+    }
+
+    // Ordinary blank append after inherited bare CR (spaces or 0-width ODO) preserves blank
+    // alongside unterminated/CRLF controls; single blank after bare CR is also preserved.
+    for (String seed : List.of("ABCD\r", "ABCD", "ABCD\r\n")) {
+      for (int blankLen : new int[] {4, 0}) {
+        Path p = tempDir.resolve("blank-" + Math.abs(seed.hashCode()) + "-" + blankLen + ".txt");
+        Files.writeString(p, seed, StandardCharsets.ISO_8859_1);
+        CblFile f = new CblFile(ctx, lsSpec, buf);
+        assertEquals("00", f.open(CblOpenMode.EXTEND, p.toString(), false));
+        CblCodec.putAlpha(buf, 0, 4, "    ");
+        assertEquals("00", f.write(blankLen));
+        CblCodec.putAlpha(buf, 0, 4, "NEXT");
+        assertEquals("00", f.write(4));
+        assertEquals("00", f.close());
+
+        assertEquals("00", f.open(CblOpenMode.INPUT, p.toString(), false));
+        assertEquals("00", f.read());
+        assertEquals("ABCD", CblCodec.getAlpha(buf, 0, 4));
+        assertEquals("00", f.read());
+        assertEquals("    ", CblCodec.getAlpha(buf, 0, 4));
+        assertEquals("00", f.read());
+        assertEquals("NEXT", CblCodec.getAlpha(buf, 0, 4));
+        assertEquals("10", f.read());
+        assertEquals("00", f.close());
+      }
+    }
+
+    Path singleBlankCr = tempDir.resolve("single-blank-cr.txt");
+    Files.writeString(singleBlankCr, "ABCD\r", StandardCharsets.ISO_8859_1);
+    CblFile singleBlank = new CblFile(ctx, lsSpec, buf);
+    assertEquals("00", singleBlank.open(CblOpenMode.EXTEND, singleBlankCr.toString(), false));
+    CblCodec.putAlpha(buf, 0, 4, "    ");
+    assertEquals("00", singleBlank.write(4));
+    assertEquals("00", singleBlank.close());
+    assertEquals("ABCD\r\n\n", Files.readString(singleBlankCr, StandardCharsets.ISO_8859_1));
+
+    // Nonempty plain append after bare CR and real append + closeQuietly on unterminated file.
+    Path nonEmptyCr = tempDir.resolve("nonempty-cr.txt");
+    Files.writeString(nonEmptyCr, "ABCD\r", StandardCharsets.ISO_8859_1);
+    CblFile nec = new CblFile(ctx, lsSpec, buf);
+    assertEquals("00", nec.open(CblOpenMode.EXTEND, nonEmptyCr.toString(), false));
+    CblCodec.putAlpha(buf, 0, 4, "NEXT");
+    assertEquals("00", nec.write(4));
+    assertEquals("00", nec.close());
+    assertEquals("ABCD\rNEXT\n", Files.readString(nonEmptyCr, StandardCharsets.ISO_8859_1));
+
+    Path quietAfterWrite = tempDir.resolve("quiet-after-write.txt");
+    Files.writeString(quietAfterWrite, "ABCD", StandardCharsets.ISO_8859_1);
+    CblFile qaw = new CblFile(ctx, lsSpec, buf);
+    assertEquals("00", qaw.open(CblOpenMode.EXTEND, quietAfterWrite.toString(), false));
+    assertEquals("00", qaw.write(4));
+    qaw.closeQuietly();
+    assertEquals("ABCD\nNEXT\n", Files.readString(quietAfterWrite, StandardCharsets.ISO_8859_1));
+
+    // Prior ADVANCING print-stream semantics remain unchanged (both OPEN OUTPUT and EXTEND after
+    // CR).
+    Path outputCr = tempDir.resolve("output-before-zero.txt");
+    CblFile outCr = new CblFile(ctx, lsSpec, buf);
+    assertEquals("00", outCr.open(CblOpenMode.OUTPUT, outputCr.toString(), false));
+    CblCodec.putAlpha(buf, 0, 4, "ABCD");
+    assertEquals("00", outCr.write(4, CblAdvancing.BEFORE_LINES, 0));
+    CblCodec.putAlpha(buf, 0, 4, "    ");
+    assertEquals("00", outCr.write(4));
+    CblCodec.putAlpha(buf, 0, 4, "NEXT");
+    assertEquals("00", outCr.write(4));
+    assertEquals("00", outCr.close());
+    assertEquals("ABCD\r\nNEXT\n", Files.readString(outputCr, StandardCharsets.ISO_8859_1));
+
+    Path extendOwnCr = tempDir.resolve("extend-own-before-zero.txt");
+    Files.writeString(extendOwnCr, "ABCD\r", StandardCharsets.ISO_8859_1);
+    CblFile extOwn = new CblFile(ctx, lsSpec, buf);
+    assertEquals("00", extOwn.open(CblOpenMode.EXTEND, extendOwnCr.toString(), false));
+    CblCodec.putAlpha(buf, 0, 4, "REC1");
+    assertEquals("00", extOwn.write(4, CblAdvancing.BEFORE_LINES, 0));
+    CblCodec.putAlpha(buf, 0, 4, "    ");
+    assertEquals("00", extOwn.write(4));
+    CblCodec.putAlpha(buf, 0, 4, "NEXT");
+    assertEquals("00", extOwn.write(4));
+    assertEquals("00", extOwn.close());
+    assertEquals(
+        "ABCD\rREC1\r\nNEXT\n", Files.readString(extendOwnCr, StandardCharsets.ISO_8859_1));
+  }
 }

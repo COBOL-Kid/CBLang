@@ -22,15 +22,18 @@ import dev.cblang.parser.Parser;
 import dev.cblang.runtime.config.CblangConfig;
 import dev.cblang.runtime.config.TomlParseException;
 import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.ClasspathResolver;
 import dev.cblang.semantic.SemanticAnalyzer;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.PrintStream;
-import java.net.URI;
+import java.net.MalformedURLException;
+import java.net.URL;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -412,7 +415,11 @@ public final class Main {
               consumedDependencies,
               loadedConfigPath,
               extraClasspath,
-              runtimeCopy);
+              runtimeCopy,
+              err);
+      if (buildInputs == null) {
+        return EXIT_ERROR;
+      }
 
       return executeBuild(
           options,
@@ -747,8 +754,13 @@ public final class Main {
       Set<Path> consumedDependencies,
       Path loadedConfigPath,
       List<Path> extraClasspath,
-      RuntimeCopy runtimeCopy) {
-    List<Path> manifestArchives = collectManifestClasspathArchives(extraClasspath, runtimeCopy);
+      RuntimeCopy runtimeCopy,
+      PrintStream err) {
+    List<Path> manifestArchives =
+        collectManifestClasspathArchives(extraClasspath, runtimeCopy, err);
+    if (manifestArchives == null) {
+      return null;
+    }
     Path runtimeJar = resolveBundledRuntimeJar(runtimeCopy);
     List<BuildInput> inputs =
         new ArrayList<>(
@@ -786,29 +798,54 @@ public final class Main {
     return inputs;
   }
 
-  private record ManifestVisitKey(Path parentIdentity, Path jarIdentity) {}
+  private static final int MAX_MANIFEST_EXPANSIONS = 1024;
+
+  private record ManifestQueueEntry(URL jarUrl, List<String> tokens) {}
 
   private static List<Path> collectManifestClasspathArchives(
-      List<Path> extraClasspath, RuntimeCopy runtimeCopy) {
+      List<Path> extraClasspath, RuntimeCopy runtimeCopy, PrintStream err) {
     Set<Path> discovered = new LinkedHashSet<>();
-    Set<ManifestVisitKey> visitedJars = new LinkedHashSet<>();
-    Deque<Path> queue = new ArrayDeque<>();
+    Set<String> visitedUrls = new LinkedHashSet<>();
+    Map<Path, List<String>> manifestTokensCache = new LinkedHashMap<>();
+    int totalExpansions = 0;
+    Deque<ManifestQueueEntry> queue = new ArrayDeque<>();
     for (Path entry : extraClasspath) {
       if (Files.isRegularFile(entry)) {
-        Path urlPath = entry.toAbsolutePath().normalize();
-        if (visitedJars.add(manifestVisitKey(urlPath, toIdentityPath(urlPath)))) {
-          queue.add(urlPath);
+        try {
+          URL entryUrl = entry.toAbsolutePath().toUri().toURL();
+          Path id = toIdentityPath(entry);
+          if (visitedUrls.add(manifestUrlKey(entryUrl))) {
+            List<String> tokens =
+                manifestTokensCache.computeIfAbsent(id, Main::readManifestClassPathTokens);
+            if (!tokens.isEmpty()) {
+              queue.add(new ManifestQueueEntry(entryUrl, tokens));
+            }
+          }
+        } catch (MalformedURLException ignored) {
+          // Ignore entries that cannot be represented as a URL.
         }
       }
     }
     while (!queue.isEmpty()) {
-      Path jarPath = queue.removeFirst();
-      for (Path ref : readManifestClassPathEntries(jarPath)) {
-        if (!Files.isRegularFile(ref)) {
+      ManifestQueueEntry current = queue.removeFirst();
+      for (String token : current.tokens()) {
+        URL entryUrl;
+        try {
+          entryUrl = resolveManifestUrl(current.jarUrl(), token);
+        } catch (MalformedURLException ignored) {
+          // Ignore malformed Class-Path URL tokens, matching URLClassLoader behavior.
           continue;
         }
-        Path urlPath = ref.toAbsolutePath().normalize();
-        Path id = toIdentityPath(urlPath);
+        if (!"file".equalsIgnoreCase(entryUrl.getProtocol())) {
+          continue;
+        }
+        Path ref = ClasspathResolver.toLocalFilePath(entryUrl);
+        if (ref == null || !Files.isRegularFile(ref)) {
+          continue;
+        }
+        // Resolve physical identity directly so encoded parent traversals over symlinks match the
+        // file the OS opens instead of collapsing lexically.
+        Path id = toIdentityPath(ref);
         if (runtimeCopy != null && isRuntimeCopyTarget(runtimeCopy.target(), id)) {
           // Allow rebuilding when another JAR's manifest points at a genuine runtime copy.
           try {
@@ -820,22 +857,40 @@ public final class Main {
           }
         }
         discovered.add(id);
-        // Preserve URL spelling for relative Class-Path resolution while keying cycles by
-        // (resolved parent directory, resolved archive) so symlink loops cannot diverge.
-        if (visitedJars.add(manifestVisitKey(urlPath, id))) {
-          queue.add(urlPath);
+        List<String> childTokens =
+            manifestTokensCache.computeIfAbsent(id, Main::readManifestClassPathTokens);
+        if (childTokens.isEmpty()) {
+          continue;
+        }
+        // Deduplicate by URL context (not physical archive) so the same archive referenced under a
+        // new relative URL context is still expanded; fail closed if a symlink loop exhausts the
+        // expansion budget rather than silently skipping reachable dependencies.
+        if (visitedUrls.add(manifestUrlKey(entryUrl))) {
+          if (totalExpansions >= MAX_MANIFEST_EXPANSIONS) {
+            err.println(
+                "error: manifest Class-Path dependency traversal exceeded "
+                    + MAX_MANIFEST_EXPANSIONS
+                    + " expansions; refusing to publish outputs");
+            return null;
+          }
+          totalExpansions++;
+          queue.add(new ManifestQueueEntry(entryUrl, childTokens));
         }
       }
     }
     return new ArrayList<>(discovered);
   }
 
-  private static ManifestVisitKey manifestVisitKey(Path urlPath, Path jarIdentity) {
-    Path parent = urlPath.getParent();
-    return new ManifestVisitKey(parent != null ? toIdentityPath(parent) : null, jarIdentity);
+  private static String manifestUrlKey(URL url) {
+    String host = url.getHost();
+    String normalizedHost =
+        (host == null || host.isEmpty() || host.equalsIgnoreCase("localhost"))
+            ? ""
+            : host.toLowerCase(Locale.ROOT);
+    return url.getProtocol().toLowerCase(Locale.ROOT) + "://" + normalizedHost + url.getFile();
   }
 
-  private static List<Path> readManifestClassPathEntries(Path jarPath) {
+  private static List<String> readManifestClassPathTokens(Path jarPath) {
     try (JarFile jarFile = new JarFile(jarPath.toFile())) {
       Manifest manifest = jarFile.getManifest();
       if (manifest == null) {
@@ -845,25 +900,23 @@ public final class Main {
       if (classPath == null || classPath.isBlank()) {
         return List.of();
       }
-      URI baseUri = jarPath.toUri();
-      List<Path> resolved = new ArrayList<>();
+      List<String> tokens = new ArrayList<>();
       for (String token : classPath.trim().split("\\s+")) {
-        if (token.isEmpty()) {
-          continue;
-        }
-        try {
-          URI entryUri = baseUri.resolve(token);
-          if ("file".equalsIgnoreCase(entryUri.getScheme())) {
-            resolved.add(Path.of(entryUri));
-          }
-        } catch (IllegalArgumentException ignored) {
-          // Ignore malformed Class-Path URI tokens, matching URLClassLoader behavior.
+        if (!token.isEmpty()) {
+          tokens.add(token);
         }
       }
-      return resolved;
+      return tokens;
     } catch (IOException ignored) {
       return List.of();
     }
+  }
+
+  @SuppressWarnings("deprecation")
+  private static URL resolveManifestUrl(URL baseUrl, String token) throws MalformedURLException {
+    // Mirror JDK URLClassPath resolution, including relative same-protocol tokens like file:dep.jar
+    // and preserving percent-encoded path segments such as %2e%2e.
+    return new URL(baseUrl, token);
   }
 
   private static Path toIdentityPath(Path path) {
@@ -915,15 +968,32 @@ public final class Main {
 
   private static boolean checkGeneratedOutputCollisions(
       List<Path> outputFiles,
+      Path outputDir,
       RuntimeCopy runtimeCopy,
       Path runtimeJar,
       List<BuildInput> buildInputs,
       PrintStream err) {
+    Set<Path> requiredDirs = new LinkedHashSet<>();
+    if (!validateRequiredDirectory(outputDir, null, err)) {
+      return false;
+    }
+    try {
+      if (!validateRequiredDirectory(resolveJarPath(outputDir), requiredDirs, err)) {
+        return false;
+      }
+    } catch (IOException e) {
+      err.println("error: invalid output directory '" + outputDir + "': " + describeIoError(e));
+      return false;
+    }
+
     List<Path> resolvedOutputs = new ArrayList<>(outputFiles.size());
     for (int i = 0; i < outputFiles.size(); i++) {
       Path outputFile = outputFiles.get(i);
       if (Files.isDirectory(outputFile)) {
         err.println("error: output target is a directory: " + outputFile);
+        return false;
+      }
+      if (!validateRequiredDirectory(outputFile.toAbsolutePath().getParent(), null, err)) {
         return false;
       }
       Path resolvedOutput;
@@ -935,6 +1005,9 @@ public final class Main {
       }
       if (Files.isDirectory(resolvedOutput)) {
         err.println("error: output target is a directory: " + outputFile);
+        return false;
+      }
+      if (!validateRequiredDirectory(resolvedOutput.getParent(), requiredDirs, err)) {
         return false;
       }
       boolean outputExists = Files.exists(resolvedOutput);
@@ -977,6 +1050,128 @@ public final class Main {
                 + "'");
         return false;
       }
+    }
+
+    Path resolvedRuntime = null;
+    if (runtimeCopy != null) {
+      resolvedRuntime = validateRuntimeCopyDestination(runtimeCopy, null, requiredDirs, err);
+      if (resolvedRuntime == null) {
+        return false;
+      }
+    }
+    for (int i = 0; i < resolvedOutputs.size(); i++) {
+      if (!checkFileAgainstRequiredDirs(
+          "generated output",
+          outputFiles.get(i),
+          resolvedOutputs.get(i),
+          null,
+          requiredDirs,
+          err)) {
+        return false;
+      }
+    }
+    return runtimeCopy == null
+        || checkFileAgainstRequiredDirs(
+            "--copy-runtime destination",
+            runtimeCopy.target(),
+            resolvedRuntime,
+            runtimeCopy.target(),
+            requiredDirs,
+            err);
+  }
+
+  private static boolean validateJarDestinations(
+      CliOptions options,
+      Path outputJar,
+      Path outputDir,
+      RuntimeCopy runtimeCopy,
+      PrintStream err) {
+    Path rawJar = options.jarFile();
+    if (Files.isDirectory(rawJar) || Files.isDirectory(outputJar)) {
+      err.println("error: --jar output '" + rawJar + "' is a directory");
+      return false;
+    }
+    Set<Path> requiredDirs = new LinkedHashSet<>();
+    if (!validateRequiredDirectory(rawJar.toAbsolutePath().getParent(), null, err)
+        || !validateRequiredDirectory(outputJar.getParent(), requiredDirs, err)) {
+      return false;
+    }
+    Path resolvedRuntime = null;
+    if (runtimeCopy != null) {
+      Path rawRuntimeDir = options.explicitOutputDir() ? outputDir : null;
+      resolvedRuntime =
+          validateRuntimeCopyDestination(runtimeCopy, rawRuntimeDir, requiredDirs, err);
+      if (resolvedRuntime == null) {
+        return false;
+      }
+    }
+    if (!checkFileAgainstRequiredDirs("--jar output", rawJar, outputJar, null, requiredDirs, err)) {
+      return false;
+    }
+    return runtimeCopy == null
+        || checkFileAgainstRequiredDirs(
+            "--copy-runtime destination",
+            runtimeCopy.target(),
+            resolvedRuntime,
+            runtimeCopy.target(),
+            requiredDirs,
+            err);
+  }
+
+  private static Path validateRuntimeCopyDestination(
+      RuntimeCopy runtimeCopy, Path rawOutputDir, Set<Path> requiredDirs, PrintStream err) {
+    Path target = runtimeCopy.target();
+    if (!validateRequiredDirectory(rawOutputDir, null, err)
+        || !validateRequiredDirectory(target.getParent(), requiredDirs, err)) {
+      return null;
+    }
+    if (Files.isDirectory(target)) {
+      err.println("error: --copy-runtime destination '" + target + "' is a directory");
+      return null;
+    }
+    try {
+      return resolveJarPath(target);
+    } catch (IOException e) {
+      if (Files.isSymbolicLink(target)) {
+        return target;
+      }
+      err.println(
+          "error: invalid --copy-runtime destination '" + target + "': " + describeIoError(e));
+      return null;
+    }
+  }
+
+  private static boolean validateRequiredDirectory(
+      Path dir, Set<Path> requiredDirs, PrintStream err) {
+    if (dir == null) {
+      return true;
+    }
+    Path cur = dir.toAbsolutePath();
+    while (cur != null) {
+      if (Files.exists(cur, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(cur)) {
+        err.println("error: required output directory '" + cur + "' is not a directory");
+        return false;
+      }
+      if (requiredDirs != null) {
+        requiredDirs.add(cur);
+      }
+      cur = cur.getParent();
+    }
+    return true;
+  }
+
+  private static boolean checkFileAgainstRequiredDirs(
+      String label,
+      Path displayPath,
+      Path resolvedPath,
+      Path linkPath,
+      Set<Path> requiredDirs,
+      PrintStream err) {
+    if ((resolvedPath != null && requiredDirs.contains(resolvedPath))
+        || (linkPath != null && requiredDirs.contains(linkPath))) {
+      err.println(
+          "error: " + label + " '" + displayPath + "' conflicts with a required output directory");
+      return false;
     }
     return true;
   }
@@ -1137,7 +1332,7 @@ public final class Main {
           actualClassOutputs.add(outputDir.resolve(rel));
         }
         if (!checkGeneratedOutputCollisions(
-            actualClassOutputs, runtimeCopy, runtimeJar, buildInputs, err)) {
+            actualClassOutputs, outputDir, runtimeCopy, runtimeJar, buildInputs, err)) {
           return EXIT_ERROR;
         }
         Files.createDirectories(outputDir);
@@ -1177,6 +1372,9 @@ public final class Main {
         return EXIT_ERROR;
       }
       if (!checkBuildInputCollisions(outputJar, options.jarFile(), runtimeCopy, buildInputs, err)) {
+        return EXIT_ERROR;
+      }
+      if (!validateJarDestinations(options, outputJar, outputDir, runtimeCopy, err)) {
         return EXIT_ERROR;
       }
       if (generatedUnits.size() > 1 && mainClass == null) {
@@ -1249,7 +1447,7 @@ public final class Main {
       plannedJavaOutputs.add(outputDir.resolve(generated.relativeJavaPath()));
     }
     if (!checkGeneratedOutputCollisions(
-        plannedJavaOutputs, runtimeCopy, runtimeJar, buildInputs, err)) {
+        plannedJavaOutputs, outputDir, runtimeCopy, runtimeJar, buildInputs, err)) {
       return EXIT_ERROR;
     }
 

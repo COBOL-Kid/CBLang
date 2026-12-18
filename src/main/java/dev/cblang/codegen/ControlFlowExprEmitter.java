@@ -59,9 +59,20 @@ import java.util.Locale;
 
 final class ControlFlowExprEmitter {
   private final JavaCodeGenerator.Emitter em;
+  private boolean sizeErrorContext;
 
   ControlFlowExprEmitter(JavaCodeGenerator.Emitter em) {
     this.em = em;
+  }
+
+  boolean enterSizeErrorContext() {
+    boolean previous = sizeErrorContext;
+    sizeErrorContext = true;
+    return previous;
+  }
+
+  void exitSizeErrorContext(boolean previous) {
+    sizeErrorContext = previous;
   }
 
   boolean emitStopRun(StopRunStmt stmt, int indent) {
@@ -1416,12 +1427,13 @@ final class ControlFlowExprEmitter {
           case SUB -> left + ".subtract(" + right + ")";
           case MUL -> left + ".multiply(" + right + ")";
           case DIV -> {
-            em.useImport(JavaCodeGenerator.IMPORT_MATH_CONTEXT);
-            yield left + ".divide(" + right + ", MathContext.DECIMAL128)";
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            yield "CblData.div(" + left + ", " + right + ")";
           }
           case POW -> {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-            yield "CblData.pow(" + left + ", " + right + ")";
+            String powHelper = sizeErrorContext ? "CblData.powChecked(" : "CblData.pow(";
+            yield powHelper + left + ", " + right + ")";
           }
         };
       }
@@ -1450,7 +1462,9 @@ final class ControlFlowExprEmitter {
           }
           case POW -> {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-            yield "((float) CblData.powDouble(" + left + ", " + right + "))";
+            String powHelper =
+                sizeErrorContext ? "CblData.powDoubleChecked(" : "CblData.powDouble(";
+            yield "((float) " + powHelper + left + ", " + right + "))";
           }
         };
       }
@@ -1479,7 +1493,9 @@ final class ControlFlowExprEmitter {
           }
           case POW -> {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-            yield "CblData.powDouble(" + left + ", " + right + ")";
+            String powHelper =
+                sizeErrorContext ? "CblData.powDoubleChecked(" : "CblData.powDouble(";
+            yield powHelper + left + ", " + right + ")";
           }
         };
       }

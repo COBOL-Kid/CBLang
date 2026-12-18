@@ -193,10 +193,7 @@ public final class SymbolTable {
       return new ResolutionResult.NotFound();
     }
     String key = NamingUtil.canonicalCobolKey(name);
-    List<String> canonQuals = new ArrayList<>(qualifiers.size());
-    for (String q : qualifiers) {
-      canonQuals.add(NamingUtil.canonicalCobolKey(q));
-    }
+    List<String> canonQuals = canonicalQualifiers(qualifiers);
 
     List<ResolvedRef> matches = new ArrayList<>();
     List<ResolvedRef> exactMatches = new ArrayList<>();
@@ -268,7 +265,15 @@ public final class SymbolTable {
     return chain;
   }
 
-  private static boolean isSubsequence(List<String> needle, List<String> haystack) {
+  static List<String> canonicalQualifiers(List<String> qualifiers) {
+    List<String> canonQuals = new ArrayList<>(qualifiers.size());
+    for (String q : qualifiers) {
+      canonQuals.add(NamingUtil.canonicalCobolKey(q));
+    }
+    return canonQuals;
+  }
+
+  static boolean isSubsequence(List<String> needle, List<String> haystack) {
     if (needle.isEmpty()) {
       return true;
     }

@@ -1974,6 +1974,11 @@ final class ProcedureStatementAnalyzer {
                     + "' cannot be used in "
                     + context
                     + "; use SET");
+          } else if (allowIntegerIdentifier
+              && SemanticAnalyzer.isIntegerNumeric(item)
+              && item.scalingPositions() != 0) {
+            sem.diagnostics.error(
+                ref.span(), context + " operand '" + item.cobolName() + "' cannot use 'P' scaling");
           } else if (!item.isString()
               && !item.isGroup()
               && !(allowIntegerIdentifier && SemanticAnalyzer.isIntegerNumeric(item))) {

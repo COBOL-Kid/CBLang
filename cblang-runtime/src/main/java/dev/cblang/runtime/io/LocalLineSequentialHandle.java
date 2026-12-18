@@ -11,7 +11,9 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     START_OF_FILE,
     AFTER_RECORD,
     AT_NEW_LINE,
-    AFTER_CR
+    AFTER_CR,
+    INHERITED_RECORD,
+    INHERITED_CR
   }
 
   private final CblFileSpec spec;
@@ -134,6 +136,18 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     }
   }
 
+  private boolean isAfterRecord() {
+    return carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.INHERITED_RECORD;
+  }
+
+  private boolean isAfterCr() {
+    return carriage == CarriageState.AFTER_CR || carriage == CarriageState.INHERITED_CR;
+  }
+
+  private boolean hasPendingOwnLineTerminator() {
+    return carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.AFTER_CR;
+  }
+
   private void writeLineBytes(byte[] buf, int end) throws IOException {
     for (int i = 0; i < end; i++) {
       writer.write(buf[i] & 0xFF);
@@ -157,14 +171,14 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       CblAdvancing adv = advancing == null ? CblAdvancing.NONE : advancing;
       switch (adv) {
         case NONE -> {
-          if (carriage == CarriageState.AFTER_RECORD) {
+          if (isAfterRecord() || (carriage == CarriageState.INHERITED_CR && end == 0)) {
             writer.write('\n');
           }
           writeLineBytes(buf, end);
           carriage = CarriageState.AFTER_RECORD;
         }
         case BEFORE_PAGE -> {
-          if (carriage == CarriageState.AFTER_RECORD) {
+          if (isAfterRecord()) {
             writer.write('\n');
           }
           writeLineBytes(buf, end);
@@ -172,7 +186,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
           carriage = CarriageState.AT_NEW_LINE;
         }
         case BEFORE_LINES -> {
-          if (carriage == CarriageState.AFTER_RECORD) {
+          if (isAfterRecord()) {
             writer.write('\n');
           }
           writeLineBytes(buf, end);
@@ -188,7 +202,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
           }
         }
         case AFTER_PAGE -> {
-          if (carriage == CarriageState.AFTER_RECORD) {
+          if (isAfterRecord()) {
             writer.write('\n');
           }
           writer.write('\f');
@@ -198,7 +212,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
         case AFTER_LINES -> {
           int n = Math.max(0, lines);
           if (n == 0) {
-            if (carriage == CarriageState.AFTER_RECORD) {
+            if (isAfterRecord()) {
               writer.write('\r');
             }
           } else {
@@ -244,7 +258,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       return "44";
     }
     try {
-      if (carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.AFTER_CR) {
+      if (isAfterRecord() || isAfterCr()) {
         writer.write('\n');
       }
       for (int i = 0; i < beforeAdv; i++) {
@@ -297,7 +311,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
         BufferedWriter w = writer;
         writer = null;
         try {
-          if (carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.AFTER_CR) {
+          if (hasPendingOwnLineTerminator()) {
             carriage = CarriageState.AT_NEW_LINE;
             w.write('\n');
           }
@@ -318,8 +332,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     BufferedWriter w = writer;
     reader = null;
     writer = null;
-    if (w != null
-        && (carriage == CarriageState.AFTER_RECORD || carriage == CarriageState.AFTER_CR)) {
+    if (w != null && hasPendingOwnLineTerminator()) {
       carriage = CarriageState.AT_NEW_LINE;
       try {
         w.write('\n');

@@ -107,14 +107,17 @@ public final class LocalFileBackend implements CblFileBackend {
           if (lineSeq) {
             if (existed && Files.size(p) > 0L) {
               try (RandomAccessFile tail = new RandomAccessFile(p.toFile(), "r")) {
-                tail.seek(tail.length() - 1L);
-                int last = tail.read();
-                if (last == '\n' || last == '\f') {
-                  initialCarriage = LocalLineSequentialHandle.CarriageState.AT_NEW_LINE;
-                } else if (last == '\r') {
-                  initialCarriage = LocalLineSequentialHandle.CarriageState.AFTER_CR;
-                } else {
-                  initialCarriage = LocalLineSequentialHandle.CarriageState.AFTER_RECORD;
+                long len = tail.length();
+                if (len > 0L) {
+                  tail.seek(len - 1L);
+                  int last = tail.read();
+                  if (last == '\n' || last == '\f') {
+                    initialCarriage = LocalLineSequentialHandle.CarriageState.AT_NEW_LINE;
+                  } else if (last == '\r') {
+                    initialCarriage = LocalLineSequentialHandle.CarriageState.INHERITED_CR;
+                  } else {
+                    initialCarriage = LocalLineSequentialHandle.CarriageState.INHERITED_RECORD;
+                  }
                 }
               }
             }
@@ -127,6 +130,10 @@ public final class LocalFileBackend implements CblFileBackend {
                     StandardOpenOption.WRITE);
           } else {
             raf = new RandomAccessFile(p.toFile(), "rw");
+            if (!validateBinarySequentialExtend(spec, raf)) {
+              closeSilently(null, null, raf);
+              return OpenResult.error("30");
+            }
             raf.seek(raf.length());
           }
         }
@@ -152,6 +159,33 @@ public final class LocalFileBackend implements CblFileBackend {
       closeSilently(reader, writer, raf);
       return OpenResult.error("30");
     }
+  }
+
+  private static boolean validateBinarySequentialExtend(CblFileSpec spec, RandomAccessFile raf)
+      throws IOException {
+    long fileLen = raf.length();
+    if (fileLen == 0L) {
+      return true;
+    }
+    if (!spec.isVariableLength()) {
+      return fileLen % spec.recordLength() == 0L;
+    }
+    long pos = 0L;
+    raf.seek(0L);
+    while (pos < fileLen) {
+      if (fileLen - pos < 4L) {
+        return false;
+      }
+      int recLen = raf.readInt();
+      if (recLen < 0 || recLen > fileLen - pos - 4L) {
+        return false;
+      }
+      pos += 4L + recLen;
+      if (recLen > 0) {
+        raf.seek(pos);
+      }
+    }
+    return true;
   }
 
   private OpenResult openRelative(CblFileSpec spec, CblOpenMode openMode, String resolvedTarget) {

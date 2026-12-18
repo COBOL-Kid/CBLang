@@ -748,7 +748,7 @@ final class MoveArithmeticEmitter {
         long mod = CodegenHelpers.pow10Long(dst.integerDigits());
         switch (src.javaType()) {
           case LONG -> {
-            if (!src.isComp5()
+            if (!mayExceedDeclaredPic(src)
                 && src.integerDigits() <= dst.integerDigits()
                 && (!src.signed() || dst.signed())) {
               em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr));
@@ -840,7 +840,7 @@ final class MoveArithmeticEmitter {
         switch (src.javaType()) {
           case LONG -> {
             em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
-            if (!src.isComp5()
+            if (!mayExceedDeclaredPic(src)
                 && src.integerDigits() <= dst.integerDigits()
                 && dst.fractionalDigits() == 0
                 && (!src.signed() || dst.signed())) {
@@ -866,7 +866,7 @@ final class MoveArithmeticEmitter {
             }
           }
           case BIG_DECIMAL -> {
-            if (!src.isComp5()
+            if (!mayExceedDeclaredPic(src)
                 && src.integerDigits() <= dst.integerDigits()
                 && src.fractionalDigits() == dst.fractionalDigits()
                 && (!src.signed() || dst.signed())) {
@@ -958,6 +958,21 @@ final class MoveArithmeticEmitter {
           throw new IllegalArgumentException(
               "Cannot MOVE to USAGE INDEX target: " + dst.cobolName());
     }
+  }
+
+  private static boolean mayExceedDeclaredPic(ResolvedDataItem item) {
+    if (item.isComp5()) {
+      return true;
+    }
+    // Buffer-backed binary items can hold arbitrary 2/4/8-byte values via REDEFINES, group MOVE,
+    // or file I/O that exceed their declared decimal PIC width.
+    if (!item.isBufferBacked()) {
+      return false;
+    }
+    return switch (item.effectiveUsage()) {
+      case COMP, COMP_4, BINARY -> true;
+      default -> false;
+    };
   }
 
   private void emitMoveFromLiteral(Literal lit, ResolvedDataItem dst, String dstOff, int indent) {
@@ -1155,7 +1170,12 @@ final class MoveArithmeticEmitter {
     String excVar = em.nextTemp();
     em.line(indent, "boolean " + seVar + " = false;");
     em.line(indent, "try {");
-    body.emit(seVar, indent + 1);
+    boolean prevSizeError = em.controlFlowExprEmitter.enterSizeErrorContext();
+    try {
+      body.emit(seVar, indent + 1);
+    } finally {
+      em.controlFlowExprEmitter.exitSizeErrorContext(prevSizeError);
+    }
     em.line(indent, "} catch (java.lang.ArithmeticException " + excVar + ") {");
     em.line(indent + 1, seVar + " = true;");
     em.line(indent, "}");

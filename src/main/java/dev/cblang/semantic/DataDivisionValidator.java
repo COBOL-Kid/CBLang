@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -114,18 +115,90 @@ final class DataDivisionValidator {
     roots.add(dot >= 0 ? pkg.substring(0, dot) : pkg);
   }
 
-  record BufferPromotionKeys(Set<String> refModTargetKeys, Set<String> rawTransferTargetKeys) {}
+  record BufferPromotionKeys(Set<String> refModTargetKeys, Set<BuildNode> rawTransferTargets) {}
+
+  private record BuildNodeLookup(
+      Map<String, List<BuildNode>> dataNodesByName,
+      Map<String, List<BuildNode>> conditionOwnersByName,
+      Set<String> indexNames) {
+    BuildNode resolveUniqueDataNode(IdentifierRef ref) {
+      if (ref == null || ref.name() == null) {
+        return null;
+      }
+      String key = NamingUtil.canonicalCobolKey(ref.name());
+      List<String> canonQuals = SymbolTable.canonicalQualifiers(ref.qualifiers());
+      List<BuildNode> dataMatches = new ArrayList<>();
+      List<BuildNode> exactDataMatches = new ArrayList<>();
+      int totalMatches = 0;
+      int totalExactMatches = 0;
+
+      List<BuildNode> dataCandidates = dataNodesByName.get(key);
+      if (dataCandidates != null) {
+        for (BuildNode node : dataCandidates) {
+          List<String> chain = nonFillerAncestorChain(node.parent);
+          if (SymbolTable.isSubsequence(canonQuals, chain)) {
+            totalMatches++;
+            dataMatches.add(node);
+            if (chain.equals(canonQuals)) {
+              totalExactMatches++;
+              exactDataMatches.add(node);
+            }
+          }
+        }
+      }
+
+      List<BuildNode> condOwners = conditionOwnersByName.get(key);
+      if (condOwners != null) {
+        for (BuildNode owner : condOwners) {
+          List<String> chain = nonFillerAncestorChain(owner);
+          if (SymbolTable.isSubsequence(canonQuals, chain)) {
+            totalMatches++;
+            if (chain.equals(canonQuals)) {
+              totalExactMatches++;
+            }
+          }
+        }
+      }
+
+      if (canonQuals.isEmpty() && indexNames.contains(key)) {
+        totalMatches++;
+        totalExactMatches++;
+      }
+
+      if (totalMatches == 1) {
+        return dataMatches.size() == 1 ? dataMatches.getFirst() : null;
+      }
+      if (totalExactMatches == 1) {
+        return exactDataMatches.size() == 1 ? exactDataMatches.getFirst() : null;
+      }
+      return null;
+    }
+
+    private static List<String> nonFillerAncestorChain(BuildNode start) {
+      List<String> chain = new ArrayList<>();
+      BuildNode curr = start;
+      while (curr != null) {
+        if (!curr.ast.filler() && curr.ast.name() != null) {
+          chain.add(NamingUtil.canonicalCobolKey(curr.ast.name()));
+        }
+        curr = curr.parent;
+      }
+      return chain;
+    }
+  }
 
   static BufferPromotionKeys collectBufferPromotionKeys(
       Program program,
       List<BuildNode> roots,
       List<FdBuildGroup> fdGroups,
       Map<String, FileDescription> fdsByKey) {
-    Set<String> groupKeys = new HashSet<>();
-    collectGroupKeys(roots, groupKeys);
+    Map<String, List<BuildNode>> dataNodesByName = new HashMap<>();
+    Map<String, List<BuildNode>> conditionOwnersByName = new HashMap<>();
+    Set<String> indexNames = new HashSet<>();
+    indexBuildNodes(roots, dataNodesByName, conditionOwnersByName, indexNames);
     Set<String> rawSendFileKeys = new HashSet<>();
     for (FdBuildGroup fdGroup : fdGroups) {
-      collectGroupKeys(fdGroup.roots(), groupKeys);
+      indexBuildNodes(fdGroup.roots(), dataNodesByName, conditionOwnersByName, indexNames);
       String fileKey = NamingUtil.canonicalCobolKey(fdGroup.fileName());
       FileDescription fd = fdsByKey.get(fileKey);
       boolean isVariableLength = fd != null && fd.recordVarying() != null;
@@ -136,89 +209,116 @@ final class DataDivisionValidator {
         rawSendFileKeys.add(fileKey);
       }
     }
+    BuildNodeLookup lookup =
+        new BuildNodeLookup(dataNodesByName, conditionOwnersByName, indexNames);
     Set<String> refModKeys = new HashSet<>();
-    Set<String> rawTransferKeys = new HashSet<>();
+    Set<BuildNode> rawTransferTargets = Collections.newSetFromMap(new IdentityHashMap<>());
     collectBufferPromotionTargets(
-        program.statements(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+        program.statements(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
     collectBufferPromotionTargets(
-        program.paragraphs(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+        program.paragraphs(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
     collectBufferPromotionTargets(
-        program.sections(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
-    return new BufferPromotionKeys(refModKeys, rawTransferKeys);
+        program.sections(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+    return new BufferPromotionKeys(refModKeys, rawTransferTargets);
   }
 
-  private static void collectGroupKeys(List<BuildNode> nodes, Set<String> groupKeys) {
+  private static void indexBuildNodes(
+      List<BuildNode> nodes,
+      Map<String, List<BuildNode>> dataNodesByName,
+      Map<String, List<BuildNode>> conditionOwnersByName,
+      Set<String> indexNames) {
     for (BuildNode node : nodes) {
-      if (node.isGroup()) {
-        if (!node.ast.filler() && node.ast.name() != null) {
-          groupKeys.add(NamingUtil.canonicalCobolKey(node.ast.name()));
-        }
-        collectGroupKeys(node.children, groupKeys);
+      if (!node.valid) {
+        continue;
       }
+      if (!node.ast.filler() && node.ast.name() != null) {
+        String key = NamingUtil.canonicalCobolKey(node.ast.name());
+        dataNodesByName.computeIfAbsent(key, k -> new ArrayList<>()).add(node);
+      }
+      for (DataItem cond : node.conditionItems) {
+        if (cond.name() != null) {
+          String condKey = NamingUtil.canonicalCobolKey(cond.name());
+          conditionOwnersByName.computeIfAbsent(condKey, k -> new ArrayList<>()).add(node);
+        }
+      }
+      if (node.ast.occurs() != null) {
+        for (String idxName : node.ast.occurs().indexedBy()) {
+          indexNames.add(NamingUtil.canonicalCobolKey(idxName));
+        }
+      }
+      indexBuildNodes(node.children, dataNodesByName, conditionOwnersByName, indexNames);
     }
   }
 
   private static void collectBufferPromotionTargets(
       Object node,
-      Set<String> groupKeys,
+      BuildNodeLookup lookup,
       Set<String> rawSendFileKeys,
       Set<String> refModKeys,
-      Set<String> rawTransferKeys) {
+      Set<BuildNode> rawTransferTargets) {
     switch (node) {
       case null -> {}
       case SourceSpan ignored -> {}
       case MoveStmt move -> {
         if (!move.corresponding()
             && move.source() instanceof IdentifierRef srcRef
-            && !srcRef.hasRefMod()
-            && groupKeys.contains(NamingUtil.canonicalCobolKey(srcRef.name()))) {
-          for (IdentifierRef target : move.targets()) {
-            if (!target.hasRefMod()) {
-              rawTransferKeys.add(NamingUtil.canonicalCobolKey(target.name()));
+            && !srcRef.hasRefMod()) {
+          BuildNode srcNode = lookup.resolveUniqueDataNode(srcRef);
+          if (srcNode != null && srcNode.isGroup()) {
+            for (IdentifierRef target : move.targets()) {
+              if (!target.hasRefMod()) {
+                BuildNode targetNode = lookup.resolveUniqueDataNode(target);
+                if (targetNode != null) {
+                  rawTransferTargets.add(targetNode);
+                }
+              }
             }
           }
         }
         collectBufferPromotionTargets(
-            move.source(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+            move.source(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         collectBufferPromotionTargets(
-            move.targets(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+            move.targets(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
       }
       case ReadStmt read -> {
         if (read.intoTarget() != null
             && !read.intoTarget().hasRefMod()
             && rawSendFileKeys.contains(NamingUtil.canonicalCobolKey(read.fileName()))) {
-          rawTransferKeys.add(NamingUtil.canonicalCobolKey(read.intoTarget().name()));
+          BuildNode targetNode = lookup.resolveUniqueDataNode(read.intoTarget());
+          if (targetNode != null) {
+            rawTransferTargets.add(targetNode);
+          }
         }
         collectBufferPromotionTargets(
-            read.intoTarget(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+            read.intoTarget(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         collectBufferPromotionTargets(
-            read.keyRef(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+            read.keyRef(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         collectBufferPromotionTargets(
-            read.atEnd(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+            read.atEnd(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         collectBufferPromotionTargets(
-            read.notAtEnd(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+            read.notAtEnd(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         collectBufferPromotionTargets(
-            read.invalidKey(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+            read.invalidKey(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         collectBufferPromotionTargets(
-            read.notInvalidKey(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+            read.notInvalidKey(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
       }
       case IdentifierRef ref -> {
         if (ref.hasRefMod()) {
           refModKeys.add(NamingUtil.canonicalCobolKey(ref.name()));
         }
         collectBufferPromotionTargets(
-            ref.subscripts(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+            ref.subscripts(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         if (ref.refMod() != null) {
           collectBufferPromotionTargets(
-              ref.refMod().start(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+              ref.refMod().start(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
           collectBufferPromotionTargets(
-              ref.refMod().length(), groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+              ref.refMod().length(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         }
       }
       case Iterable<?> list -> {
         for (Object elem : list) {
           collectBufferPromotionTargets(
-              elem, groupKeys, rawSendFileKeys, refModKeys, rawTransferKeys);
+              elem, lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         }
       }
       default -> {
@@ -228,10 +328,10 @@ final class DataDivisionValidator {
             try {
               collectBufferPromotionTargets(
                   comp.getAccessor().invoke(node),
-                  groupKeys,
+                  lookup,
                   rawSendFileKeys,
                   refModKeys,
-                  rawTransferKeys);
+                  rawTransferTargets);
             } catch (ReflectiveOperationException e) {
               throw new IllegalStateException("Failed to traverse AST node " + cls.getName(), e);
             }

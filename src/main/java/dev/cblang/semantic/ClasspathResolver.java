@@ -14,9 +14,15 @@ import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
 import java.math.BigDecimal;
 import java.net.MalformedURLException;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.CodeSource;
@@ -201,6 +207,82 @@ public final class ClasspathResolver implements AutoCloseable {
         urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader(), loadedDependencyPaths);
   }
 
+  public static Path toLocalFilePath(URL url) {
+    if (url == null || !"file".equalsIgnoreCase(url.getProtocol())) {
+      return null;
+    }
+    if (url.getPort() != -1 || url.getUserInfo() != null) {
+      return null;
+    }
+    String host = url.getHost();
+    String effectiveHost =
+        (host == null || host.isEmpty() || host.equalsIgnoreCase("localhost")) ? "" : host;
+    String rawFile = url.getFile();
+    if (rawFile == null || rawFile.isEmpty()) {
+      return null;
+    }
+    String decoded;
+    try {
+      decoded = decodePercentEncoded(rawFile);
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
+    if (!decoded.startsWith("/")) {
+      return null;
+    }
+    try {
+      // Encode through URI.toASCIIString so platform Path parsing handles drive letters, spaces,
+      // non-ASCII characters, and special path characters without normalizing '..' segments.
+      URI uri = URI.create(new URI("file", effectiveHost, decoded, null).toASCIIString());
+      return Path.of(uri);
+    } catch (URISyntaxException | IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  private static String decodePercentEncoded(String raw) {
+    int len = raw.length();
+    if (raw.indexOf('%') < 0) {
+      return raw;
+    }
+    StringBuilder out = new StringBuilder(len);
+    byte[] buf = new byte[len / 3];
+    CharsetDecoder decoder =
+        StandardCharsets.UTF_8
+            .newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+    int i = 0;
+    while (i < len) {
+      char c = raw.charAt(i);
+      if (c != '%') {
+        out.append(c);
+        i++;
+        continue;
+      }
+      int byteCount = 0;
+      while (i < len && raw.charAt(i) == '%') {
+        if (i + 2 >= len) {
+          throw new IllegalArgumentException("Incomplete percent escape in URL path");
+        }
+        int hi = Character.digit(raw.charAt(i + 1), 16);
+        int lo = Character.digit(raw.charAt(i + 2), 16);
+        if (hi < 0 || lo < 0) {
+          throw new IllegalArgumentException("Invalid percent escape in URL path");
+        }
+        buf[byteCount++] = (byte) ((hi << 4) | lo);
+        i += 3;
+      }
+      try {
+        out.append(decoder.decode(ByteBuffer.wrap(buf, 0, byteCount)));
+      } catch (CharacterCodingException e) {
+        throw new IllegalArgumentException("Invalid UTF-8 percent escape in URL path", e);
+      }
+      decoder.reset();
+    }
+    return out.toString();
+  }
+
   private static final class TrackingURLClassLoader extends URLClassLoader {
     private final Set<Path> loadedDependencyPaths;
 
@@ -220,13 +302,8 @@ public final class ClasspathResolver implements AutoCloseable {
       ProtectionDomain pd = cls.getProtectionDomain();
       CodeSource cs = pd != null ? pd.getCodeSource() : null;
       URL location = cs != null ? cs.getLocation() : null;
-      if (location == null || !"file".equalsIgnoreCase(location.getProtocol())) {
-        return;
-      }
-      Path root;
-      try {
-        root = Path.of(location.toURI());
-      } catch (URISyntaxException | IllegalArgumentException e) {
+      Path root = toLocalFilePath(location);
+      if (root == null) {
         return;
       }
       Path origin = null;
@@ -572,6 +649,66 @@ public final class ClasspathResolver implements AutoCloseable {
     }
   }
 
+  private record SubstitutedParameterizedType(Type rawType, Type ownerType, List<Type> typeArgs)
+      implements ParameterizedType {
+    @Override
+    public Type[] getActualTypeArguments() {
+      return typeArgs.toArray(Type[]::new);
+    }
+
+    @Override
+    public Type getRawType() {
+      return rawType;
+    }
+
+    @Override
+    public Type getOwnerType() {
+      return ownerType;
+    }
+  }
+
+  private record SubstitutedWildcardType(List<Type> upperBounds, List<Type> lowerBounds)
+      implements WildcardType {
+    @Override
+    public Type[] getUpperBounds() {
+      return upperBounds.toArray(Type[]::new);
+    }
+
+    @Override
+    public Type[] getLowerBounds() {
+      return lowerBounds.toArray(Type[]::new);
+    }
+  }
+
+  private record SubstitutedGenericArrayType(Type genericComponentType)
+      implements GenericArrayType {
+    @Override
+    public Type getGenericComponentType() {
+      return genericComponentType;
+    }
+  }
+
+  private record IntersectionType(List<TypeProjection> components) implements Type {}
+
+  private record FreshTypeVar(
+      TypeVariable<?> source,
+      Set<TypeVariable<?>> varUppers,
+      List<TypeProjection> properUppers,
+      List<TypeProjection> nonProperUppers)
+      implements Type {}
+
+  private static final class CaptureType implements Type {
+    private final WildcardType wildcard;
+
+    CaptureType(WildcardType wildcard) {
+      this.wildcard = wildcard;
+    }
+
+    WildcardType wildcard() {
+      return wildcard;
+    }
+  }
+
   private static Type substituteType(
       Type type, Map<TypeVariable<?>, Type> map, Set<TypeVariable<?>> seen) {
     if (map.isEmpty() || type == null) {
@@ -582,7 +719,66 @@ public final class ClasspathResolver implements AutoCloseable {
       if (mapped == null || !seen.add(tv)) {
         return tv;
       }
-      return substituteType(mapped, map, seen);
+      try {
+        return substituteType(mapped, map, seen);
+      } finally {
+        seen.remove(tv);
+      }
+    }
+    if (type instanceof ParameterizedType pt) {
+      Type owner = pt.getOwnerType();
+      Type newOwner = owner != null ? substituteType(owner, map, seen) : null;
+      Type[] args = pt.getActualTypeArguments();
+      boolean changed = newOwner != owner;
+      List<Type> newArgs = new ArrayList<>(args.length);
+      for (Type arg : args) {
+        Type sub = substituteType(arg, map, seen);
+        if (sub != arg) {
+          changed = true;
+        }
+        newArgs.add(sub);
+      }
+      return changed ? new SubstitutedParameterizedType(pt.getRawType(), newOwner, newArgs) : pt;
+    }
+    if (type instanceof WildcardType wt) {
+      Type[] uppers = wt.getUpperBounds();
+      Type[] lowers = wt.getLowerBounds();
+      boolean changed = false;
+      List<Type> newUppers = new ArrayList<>(uppers.length);
+      for (Type ub : uppers) {
+        Type sub = substituteType(ub, map, seen);
+        if (sub != ub) {
+          changed = true;
+        }
+        newUppers.add(sub);
+      }
+      List<Type> newLowers = new ArrayList<>(lowers.length);
+      for (Type lb : lowers) {
+        Type sub = substituteType(lb, map, seen);
+        if (sub != lb) {
+          changed = true;
+        }
+        newLowers.add(sub);
+      }
+      return changed ? new SubstitutedWildcardType(newUppers, newLowers) : wt;
+    }
+    if (type instanceof GenericArrayType gat) {
+      Type comp = gat.getGenericComponentType();
+      Type newComp = substituteType(comp, map, seen);
+      return newComp != comp ? new SubstitutedGenericArrayType(newComp) : gat;
+    }
+    if (type instanceof IntersectionType it) {
+      boolean changed = false;
+      List<TypeProjection> newComps = new ArrayList<>(it.components().size());
+      for (TypeProjection comp : it.components()) {
+        Type base = substituteType(comp.type(), comp.substitutions(), new HashSet<>());
+        Type sub = substituteType(base, map, seen);
+        if (sub != comp.type() || !comp.substitutions().isEmpty()) {
+          changed = true;
+        }
+        newComps.add(new TypeProjection(sub, Map.of()));
+      }
+      return changed ? new IntersectionType(newComps) : it;
     }
     return type;
   }
@@ -598,6 +794,41 @@ public final class ClasspathResolver implements AutoCloseable {
     if (type instanceof ParameterizedType pt && pt.getRawType() instanceof Class<?> raw) {
       return raw;
     }
+    if (type instanceof IntersectionType it) {
+      Class<?> first = null;
+      for (TypeProjection comp : it.components()) {
+        Class<?> erased = comp.erasedType();
+        if (first == null) {
+          first = erased;
+        }
+        if (!erased.isInterface() && erased != Object.class) {
+          return erased;
+        }
+      }
+      return first != null ? first : Object.class;
+    }
+    if (type instanceof FreshTypeVar ftv) {
+      Class<?> first = null;
+      for (TypeProjection comp : ftv.properUppers()) {
+        Class<?> erased = comp.erasedType();
+        if (first == null) {
+          first = erased;
+        }
+        if (!erased.isInterface() && erased != Object.class) {
+          return erased;
+        }
+      }
+      for (TypeProjection comp : ftv.nonProperUppers()) {
+        Class<?> erased = comp.erasedType();
+        if (first == null) {
+          first = erased;
+        }
+        if (!erased.isInterface() && erased != Object.class) {
+          return erased;
+        }
+      }
+      return first != null ? first : Object.class;
+    }
     if (type instanceof TypeVariable<?> tv) {
       if (!seen.add(tv)) {
         return fallback;
@@ -611,6 +842,10 @@ public final class ClasspathResolver implements AutoCloseable {
     }
     if (type instanceof WildcardType wt) {
       Type[] upper = wt.getUpperBounds();
+      return upper.length > 0 ? eraseType(upper[0], map, fallback, seen) : Object.class;
+    }
+    if (type instanceof CaptureType ct) {
+      Type[] upper = ct.wildcard().getUpperBounds();
       return upper.length > 0 ? eraseType(upper[0], map, fallback, seen) : Object.class;
     }
     if (type instanceof GenericArrayType gat) {
@@ -864,17 +1099,7 @@ public final class ClasspathResolver implements AutoCloseable {
       return false;
     }
 
-    for (TypeVariable<?> tv : exec.getTypeParameters()) {
-      if (inferredTypeArgs.containsKey(tv)) {
-        continue;
-      }
-      Type[] bounds = tv.getBounds();
-      if (Arrays.stream(bounds).anyMatch(bound -> mentionsTypeVariable(bound, tv))
-          && !satisfiesSelfReferentialBounds(tv, bounds, typeArgs)) {
-        return false;
-      }
-    }
-    return true;
+    return resolveRemainingTypeVariables(typeArgs);
   }
 
   private static boolean mentionsTypeVariable(Type type, TypeVariable<?> tv) {
@@ -889,7 +1114,57 @@ public final class ClasspathResolver implements AutoCloseable {
                 || Arrays.stream(wt.getLowerBounds())
                     .anyMatch(bound -> mentionsTypeVariable(bound, tv))))
         || (type instanceof GenericArrayType array
-            && mentionsTypeVariable(array.getGenericComponentType(), tv));
+            && mentionsTypeVariable(array.getGenericComponentType(), tv))
+        || (type instanceof IntersectionType it
+            && it.components().stream()
+                .anyMatch(c ->
+                    mentionsTypeVariable(
+                        substituteType(c.type(), c.substitutions(), new HashSet<>()), tv)));
+  }
+
+  private static boolean mentionsAnyTypeVariable(Type type, Set<TypeVariable<?>> vars) {
+    if (type == null || vars.isEmpty()) {
+      return false;
+    }
+    if (type instanceof TypeVariable<?> tv) {
+      return vars.contains(tv);
+    }
+    if (type instanceof ParameterizedType pt) {
+      if (mentionsAnyTypeVariable(pt.getOwnerType(), vars)) {
+        return true;
+      }
+      for (Type arg : pt.getActualTypeArguments()) {
+        if (mentionsAnyTypeVariable(arg, vars)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (type instanceof WildcardType wt) {
+      for (Type bound : wt.getUpperBounds()) {
+        if (mentionsAnyTypeVariable(bound, vars)) {
+          return true;
+        }
+      }
+      for (Type bound : wt.getLowerBounds()) {
+        if (mentionsAnyTypeVariable(bound, vars)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (type instanceof GenericArrayType array) {
+      return mentionsAnyTypeVariable(array.getGenericComponentType(), vars);
+    }
+    if (type instanceof IntersectionType it) {
+      for (TypeProjection comp : it.components()) {
+        if (mentionsAnyTypeVariable(
+            substituteType(comp.type(), comp.substitutions(), new HashSet<>()), vars)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static Set<Class<?>> computeCommonSupertypes(List<Class<?>> types) {
@@ -962,20 +1237,55 @@ public final class ClasspathResolver implements AutoCloseable {
     if (input.type() == null || !(expected.getRawType() instanceof Class<?> raw)) {
       return false;
     }
+    if (input.type() instanceof IntersectionType it) {
+      for (TypeProjection comp : it.components()) {
+        var trial = typeArgs.fork(typeArgs.substitutions());
+        if (matchesProjection(comp, expected, selfTv, selfActual, trial, allowUnchecked)
+            && processWildcards(trial)) {
+          typeArgs.mergeFrom(trial);
+          return true;
+        }
+      }
+      return false;
+    }
+    if (input.type() instanceof FreshTypeVar ftv) {
+      for (TypeProjection comp : ftv.properUppers()) {
+        var trial = typeArgs.fork(typeArgs.substitutions());
+        if (matchesProjection(comp, expected, selfTv, selfActual, trial, allowUnchecked)
+            && processWildcards(trial)) {
+          typeArgs.mergeFrom(trial);
+          return true;
+        }
+      }
+      for (TypeProjection comp : ftv.nonProperUppers()) {
+        var trial = typeArgs.fork(typeArgs.substitutions());
+        if (matchesProjection(comp, expected, selfTv, selfActual, trial, allowUnchecked)
+            && processWildcards(trial)) {
+          typeArgs.mergeFrom(trial);
+          return true;
+        }
+      }
+      return false;
+    }
     Class<?> inputType = input.erasedType();
     if (!raw.isAssignableFrom(inputType)) {
       return false;
     }
     Map<TypeVariable<?>, Type> inputSuperMap;
     if (input.type() instanceof ParameterizedType pt) {
+      Type resolved = substituteType(pt, input.substitutions(), new HashSet<>());
+      ParameterizedType resolvedPt = resolved instanceof ParameterizedType rpt ? rpt : pt;
       if (raw == inputType
           && !sameProjectedType(
-              pt.getOwnerType(), input.substitutions(),
+              resolvedPt.getOwnerType(), input.substitutions(),
               expected.getOwnerType(), typeArgs.substitutions())) {
         return false;
       }
+      if (raw != inputType) {
+        resolvedPt = captureWildcards(resolvedPt);
+      }
       inputSuperMap = new HashMap<>();
-      recordSupertype(pt, inputSuperMap, new HashSet<>());
+      recordSupertype(resolvedPt, inputSuperMap, new HashSet<>());
     } else {
       inputSuperMap =
           hasRawTypeParameters(inputType) ? Map.of() : collectSupertypeTypeArgs(inputType);
@@ -1308,6 +1618,19 @@ public final class ClasspathResolver implements AutoCloseable {
           && bComponent != null
           && sameProjectedType(aComponent, aMap, bComponent, bMap);
     }
+    if (a instanceof IntersectionType aIt && b instanceof IntersectionType bIt) {
+      if (aIt.components().size() != bIt.components().size()) {
+        return false;
+      }
+      for (int i = 0; i < aIt.components().size(); i++) {
+        TypeProjection ac = aIt.components().get(i);
+        TypeProjection bc = bIt.components().get(i);
+        if (!sameProjectedType(ac.type(), ac.substitutions(), bc.type(), bc.substitutions())) {
+          return false;
+        }
+      }
+      return true;
+    }
     return Objects.equals(a, b);
   }
 
@@ -1406,24 +1729,22 @@ public final class ClasspathResolver implements AutoCloseable {
       Type[] declaredBounds = tv.getBounds();
 
       if (exact != null) {
-        Class<?> exactClass = exact.erasedType();
+        if (exact.type() instanceof FreshTypeVar) {
+          continue;
+        }
         for (Class<?> input : direct) {
-          if (!exactClass.isAssignableFrom(input)) {
-            return false;
-          }
-          if (exact.type() instanceof ParameterizedType pt) {
-            var directCheck = typeArgs.fork(exact.substitutions());
-            if (!matchesProjection(
-                    new TypeProjection(input, Map.of()),
-                    pt,
-                    null,
-                    null,
-                    directCheck,
-                    typeArgs.allowUnchecked())
-                || !processWildcards(directCheck)) {
+          if (!isProjectedSubtype(new TypeProjection(input, Map.of()), exact, typeArgs)) {
+            if (exact.type() instanceof ParameterizedType pt && typeArgs.allowUnchecked()) {
+              var directCheck = typeArgs.fork(exact.substitutions());
+              if (!matchesProjection(
+                      new TypeProjection(input, Map.of()), pt, null, null, directCheck, true)
+                  || !processWildcards(directCheck)) {
+                return false;
+              }
+              typeArgs.mergeFrom(directCheck);
+            } else {
               return false;
             }
-            typeArgs.mergeFrom(directCheck);
           }
         }
         for (TypeProjection lower : lowers) {
@@ -1445,8 +1766,9 @@ public final class ClasspathResolver implements AutoCloseable {
           }
           Type subBound = substituteType(bound, typeArgs.substitutions(), new HashSet<>());
           if (mentionsTypeVariable(subBound, tv)) {
-            if (!eraseType(subBound, typeArgs.substitutions(), Object.class, new HashSet<>())
-                .isAssignableFrom(exactClass)) {
+            Class<?> boundClass =
+                eraseType(subBound, typeArgs.substitutions(), Object.class, new HashSet<>());
+            if (!isErasedAssignable(exact, boundClass)) {
               return false;
             }
             if (subBound instanceof ParameterizedType pt) {
@@ -1458,8 +1780,9 @@ public final class ClasspathResolver implements AutoCloseable {
               typeArgs.mergeFrom(boundCheck);
             }
           } else if (subBound instanceof ParameterizedType pt && typeArgs.allowUnchecked()) {
-            if (!eraseType(subBound, typeArgs.substitutions(), Object.class, new HashSet<>())
-                .isAssignableFrom(exactClass)) {
+            Class<?> boundClass =
+                eraseType(subBound, typeArgs.substitutions(), Object.class, new HashSet<>());
+            if (!isErasedAssignable(exact, boundClass)) {
               return false;
             }
             var boundCheck = typeArgs.fork(typeArgs.substitutions());
@@ -1531,10 +1854,40 @@ public final class ClasspathResolver implements AutoCloseable {
           if (!isErasedUpperBoundCompatibleWithAll(selfBound, allUppers, typeArgs)) {
             return false;
           }
+          for (TypeProjection upper : allUppers) {
+            if (!incorporateInvariantUpperBounds(selfBound, upper, typeArgs)) {
+              return false;
+            }
+          }
         }
       }
     }
     return true;
+  }
+
+  private static boolean isErasedAssignable(TypeProjection proj, Class<?> target) {
+    if (proj.type() instanceof IntersectionType it) {
+      for (TypeProjection comp : it.components()) {
+        if (isErasedAssignable(comp, target)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (proj.type() instanceof FreshTypeVar ftv) {
+      for (TypeProjection comp : ftv.properUppers()) {
+        if (isErasedAssignable(comp, target)) {
+          return true;
+        }
+      }
+      for (TypeProjection comp : ftv.nonProperUppers()) {
+        if (isErasedAssignable(comp, target)) {
+          return true;
+        }
+      }
+      return target == Object.class;
+    }
+    return target.isAssignableFrom(proj.erasedType());
   }
 
   private static void propagateUpperBounds(
@@ -1573,7 +1926,9 @@ public final class ClasspathResolver implements AutoCloseable {
           continue;
         }
         Type subBound = substituteType(bound, typeArgs.substitutions(), new HashSet<>());
-        if (mentionsTypeVariable(subBound, cur)) {
+        // Propagate cur's recursive bounds (e.g. Comparable<E>) onto dependent variables F <: E
+        // unless the bound recursively mentions tv itself.
+        if (mentionsTypeVariable(subBound, tv)) {
           continue;
         }
         TypeProjection boundProj = new TypeProjection(subBound, typeArgs.substitutions());
@@ -1594,7 +1949,9 @@ public final class ClasspathResolver implements AutoCloseable {
     Class<?> c1 = bound.erasedType();
     for (TypeProjection upper : allUppers) {
       TypeProjection resolved = resolveProjection(upper, typeArgs);
-      if (resolved.type() instanceof TypeVariable<?> || resolved.type() instanceof WildcardType) {
+      if (resolved.type() instanceof TypeVariable<?>
+          || resolved.type() instanceof WildcardType
+          || resolved.type() instanceof FreshTypeVar) {
         continue;
       }
       Class<?> c2 = resolved.erasedType();
@@ -1619,16 +1976,50 @@ public final class ClasspathResolver implements AutoCloseable {
     if (a.type() instanceof TypeVariable<?>
         || b.type() instanceof TypeVariable<?>
         || a.type() instanceof WildcardType
-        || b.type() instanceof WildcardType) {
+        || b.type() instanceof WildcardType
+        || a.type() instanceof FreshTypeVar
+        || b.type() instanceof FreshTypeVar) {
       return true;
     }
     Class<?> c1 = a.erasedType();
     Class<?> c2 = b.erasedType();
+    boolean aUnresolved = hasUnresolvedProjection(a, typeArgs);
+    boolean bUnresolved = hasUnresolvedProjection(b, typeArgs);
+    if (aUnresolved || bUnresolved) {
+      if (c1.isArray() || c2.isArray()) {
+        if (!c1.isAssignableFrom(c2) && !c2.isAssignableFrom(c1)) {
+          return false;
+        }
+      } else if (!c1.isInterface()
+          && !c2.isInterface()
+          && !c1.isAssignableFrom(c2)
+          && !c2.isAssignableFrom(c1)) {
+        return false;
+      }
+      // JLS §18.3.1: pairs of upper bounds only incorporate equality constraints on non-wildcard
+      // arguments of common generic supertypes; wildcard constraints wait for JLS §18.4 resolution.
+      return incorporateInvariantUpperBounds(a, b, typeArgs);
+    }
     if (c1.isArray() || c2.isArray() || c1.isAssignableFrom(c2) || c2.isAssignableFrom(c1)) {
       return isUpperBoundSubtypeCompatible(a, b, c1, c2, typeArgs);
     }
     if (!c1.isInterface() && !c2.isInterface()) {
       return false;
+    }
+    return areCommonParameterizedSupertypesCompatible(a, b, typeArgs);
+  }
+
+  private static boolean incorporateInvariantUpperBounds(
+      TypeProjection a, TypeProjection b, TypeArguments typeArgs) {
+    a = resolveProjection(a, typeArgs);
+    b = resolveProjection(b, typeArgs);
+    if (a.type() instanceof TypeVariable<?>
+        || b.type() instanceof TypeVariable<?>
+        || a.type() instanceof WildcardType
+        || b.type() instanceof WildcardType
+        || a.type() instanceof FreshTypeVar
+        || b.type() instanceof FreshTypeVar) {
+      return true;
     }
     return areCommonParameterizedSupertypesCompatible(a, b, typeArgs);
   }
@@ -1639,9 +2030,6 @@ public final class ClasspathResolver implements AutoCloseable {
     boolean bCanSubA = c1.isAssignableFrom(c2);
     if (!aCanSubB && !bCanSubA) {
       return false;
-    }
-    if (hasUnresolvedProjection(a, typeArgs) && hasUnresolvedProjection(b, typeArgs)) {
-      return true;
     }
     if (aCanSubB && !bCanSubA) {
       var trial = typeArgs.fork(typeArgs.substitutions());
@@ -1718,8 +2106,12 @@ public final class ClasspathResolver implements AutoCloseable {
         continue;
       }
       ParameterizedType aPt = (ParameterizedType) aSup.type();
-      if (!sameProjectedType(
-          aPt.getOwnerType(), aSup.substitutions(), bPt.getOwnerType(), bSup.substitutions())) {
+      if (!hasUnresolvedProjection(
+              new TypeProjection(aPt.getOwnerType(), aSup.substitutions()), typeArgs)
+          && !hasUnresolvedProjection(
+              new TypeProjection(bPt.getOwnerType(), bSup.substitutions()), typeArgs)
+          && !sameProjectedType(
+              aPt.getOwnerType(), aSup.substitutions(), bPt.getOwnerType(), bSup.substitutions())) {
         return false;
       }
       Type[] aArgs = aPt.getActualTypeArguments();
@@ -1760,22 +2152,26 @@ public final class ClasspathResolver implements AutoCloseable {
       Map<TypeVariable<?>, Type> map,
       TypeArguments typeArgs,
       Set<TypeVariable<?>> seen) {
-    if (type == null) {
+    if (type == null || type instanceof FreshTypeVar) {
       return false;
     }
     if (type instanceof TypeVariable<?> tv) {
       if (!seen.add(tv)) {
         return false;
       }
-      Type mapped = map.get(tv);
-      if (mapped != null) {
-        return hasUnresolvedProjection(mapped, map, typeArgs, seen);
+      try {
+        Type mapped = map.get(tv);
+        if (mapped != null) {
+          return hasUnresolvedProjection(mapped, map, typeArgs, seen);
+        }
+        TypeProjection inferred = typeArgs.inferred().get(tv);
+        if (inferred != null) {
+          return hasUnresolvedProjection(inferred.type(), inferred.substitutions(), typeArgs, seen);
+        }
+        return true;
+      } finally {
+        seen.remove(tv);
       }
-      TypeProjection inferred = typeArgs.inferred().get(tv);
-      if (inferred != null) {
-        return hasUnresolvedProjection(inferred.type(), inferred.substitutions(), typeArgs, seen);
-      }
-      return true;
     }
     if (type instanceof ParameterizedType pt) {
       if (pt.getOwnerType() != null
@@ -1800,6 +2196,12 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     } else if (type instanceof GenericArrayType array) {
       return hasUnresolvedProjection(array.getGenericComponentType(), map, typeArgs, seen);
+    } else if (type instanceof IntersectionType it) {
+      for (TypeProjection comp : it.components()) {
+        if (hasUnresolvedProjection(comp.type(), comp.substitutions(), typeArgs, seen)) {
+          return true;
+        }
+      }
     }
     return false;
   }
@@ -1810,7 +2212,20 @@ public final class ClasspathResolver implements AutoCloseable {
     if (resolved instanceof TypeVariable<?> tv) {
       TypeProjection inferred = typeArgs.inferred().get(tv);
       if (inferred != null) {
-        return inferred;
+        return resolveProjection(inferred, typeArgs);
+      }
+    }
+    if (!typeArgs.inferred().isEmpty()
+        && mentionsAnyTypeVariable(resolved, typeArgs.inferred().keySet())) {
+      Map<TypeVariable<?>, Type> inferredMap = new HashMap<>(typeArgs.inferred().size());
+      for (var entry : typeArgs.inferred().entrySet()) {
+        TypeProjection val = entry.getValue();
+        inferredMap.put(
+            entry.getKey(), substituteType(val.type(), val.substitutions(), new HashSet<>()));
+      }
+      Type applied = substituteType(resolved, inferredMap, new HashSet<>());
+      if (applied != resolved) {
+        return new TypeProjection(applied, Map.of());
       }
     }
     return resolved == projection.type()
@@ -1839,6 +2254,22 @@ public final class ClasspathResolver implements AutoCloseable {
           && isProjectedSubtype(
               subtype, new TypeProjection(lower[0], supertype.substitutions()), typeArgs);
     }
+    if (subtype.type() instanceof CaptureType ct) {
+      Type[] upper = ct.wildcard().getUpperBounds();
+      return isProjectedSubtype(
+          new TypeProjection(upper.length > 0 ? upper[0] : Object.class, subtype.substitutions()),
+          supertype,
+          typeArgs);
+    }
+    if (supertype.type() instanceof CaptureType ct) {
+      if (subtype.type() == ct) {
+        return true;
+      }
+      Type[] lower = ct.wildcard().getLowerBounds();
+      return lower.length > 0
+          && isProjectedSubtype(
+              subtype, new TypeProjection(lower[0], supertype.substitutions()), typeArgs);
+    }
     if (subtype.type() instanceof TypeVariable<?> subTv) {
       if (!typeArgs.isInferrable(subTv, null)) {
         return false;
@@ -1863,6 +2294,51 @@ public final class ClasspathResolver implements AutoCloseable {
       }
       typeArgs.addLowerBound(supTv, subtype);
       return true;
+    }
+    if (supertype.type() == Object.class) {
+      return true;
+    }
+    if (supertype.type() instanceof IntersectionType supIt) {
+      var trial = typeArgs.fork(typeArgs.substitutions());
+      for (TypeProjection comp : supIt.components()) {
+        if (!isProjectedSubtype(subtype, comp, trial) || !processWildcards(trial)) {
+          return false;
+        }
+      }
+      typeArgs.mergeFrom(trial);
+      return true;
+    }
+    if (subtype.type() instanceof IntersectionType subIt) {
+      for (TypeProjection comp : subIt.components()) {
+        var trial = typeArgs.fork(typeArgs.substitutions());
+        if (isProjectedSubtype(comp, supertype, trial) && processWildcards(trial)) {
+          typeArgs.mergeFrom(trial);
+          return true;
+        }
+      }
+      return false;
+    }
+    if (supertype.type() instanceof FreshTypeVar supFtv) {
+      return subtype.type() instanceof FreshTypeVar subFtv
+          && (subFtv.source().equals(supFtv.source())
+              || subFtv.varUppers().contains(supFtv.source()));
+    }
+    if (subtype.type() instanceof FreshTypeVar subFtv) {
+      for (TypeProjection comp : subFtv.properUppers()) {
+        var trial = typeArgs.fork(typeArgs.substitutions());
+        if (isProjectedSubtype(comp, supertype, trial) && processWildcards(trial)) {
+          typeArgs.mergeFrom(trial);
+          return true;
+        }
+      }
+      for (TypeProjection comp : subFtv.nonProperUppers()) {
+        var trial = typeArgs.fork(typeArgs.substitutions());
+        if (isProjectedSubtype(comp, supertype, trial) && processWildcards(trial)) {
+          typeArgs.mergeFrom(trial);
+          return true;
+        }
+      }
+      return false;
     }
     Type superComp = arrayComponent(supertype.type());
     if (superComp != null) {
@@ -1897,180 +2373,586 @@ public final class ClasspathResolver implements AutoCloseable {
     return true;
   }
 
-  private static boolean satisfiesSelfReferentialBounds(
-      TypeVariable<?> tv, Type[] bounds, TypeArguments typeArgs) {
-    List<TypeProjection> lowers = typeArgs.lowerBounds().getOrDefault(tv, List.of());
-    TypeProjection seed = null;
-    for (TypeProjection lower : lowers) {
-      TypeProjection resolved = resolveProjection(lower, typeArgs);
-      if (!(resolved.type() instanceof TypeVariable<?>)) {
-        seed = resolved;
-        break;
+  private static boolean resolveRemainingTypeVariables(TypeArguments typeArgs) {
+    while (true) {
+      List<TypeVariable<?>> unresolved = new ArrayList<>();
+      for (TypeVariable<?> tv : typeArgs.declaration().getTypeParameters()) {
+        if (!typeArgs.inferred().containsKey(tv)) {
+          unresolved.add(tv);
+        }
+      }
+      if (unresolved.isEmpty()) {
+        return true;
+      }
+      List<TypeVariable<?>> scc = findMinimalDependencyScc(unresolved, typeArgs);
+      if (!resolveScc(scc, typeArgs)) {
+        return false;
       }
     }
-    List<TypeProjection> uppers = typeArgs.upperBounds().getOrDefault(tv, List.of());
-    if (seed == null) {
-      return satisfiesUpperOnlySelfReferentialBounds(tv, uppers, bounds, typeArgs);
+  }
+
+  private static List<TypeVariable<?>> findMinimalDependencyScc(
+      List<TypeVariable<?>> unresolved, TypeArguments typeArgs) {
+    Set<TypeVariable<?>> unresolvedSet = new LinkedHashSet<>(unresolved);
+    Map<TypeVariable<?>, Set<TypeVariable<?>>> deps = new LinkedHashMap<>();
+    for (TypeVariable<?> tv : unresolved) {
+      deps.put(tv, new LinkedHashSet<>());
     }
-    for (TypeProjection candidate : collectSupertypes(seed)) {
+    for (TypeVariable<?> tv : unresolved) {
+      for (TypeProjection lower : typeArgs.lowerBounds().getOrDefault(tv, List.of())) {
+        TypeProjection resolved = resolveProjection(lower, typeArgs);
+        collectMentionedVars(resolved.type(), unresolvedSet, deps.get(tv));
+      }
+      for (TypeProjection upper : typeArgs.upperBounds().getOrDefault(tv, List.of())) {
+        TypeProjection resolved = resolveProjection(upper, typeArgs);
+        collectMentionedVars(resolved.type(), unresolvedSet, deps.get(tv));
+        if (resolved.type() instanceof TypeVariable<?> uTv && unresolvedSet.contains(uTv)) {
+          deps.get(uTv).add(tv);
+        }
+      }
+      for (Type bound : tv.getBounds()) {
+        if (bound == Object.class) {
+          continue;
+        }
+        TypeProjection resolved =
+            resolveProjection(new TypeProjection(bound, typeArgs.substitutions()), typeArgs);
+        collectMentionedVars(resolved.type(), unresolvedSet, deps.get(tv));
+        if (resolved.type() instanceof TypeVariable<?> bTv && unresolvedSet.contains(bTv)) {
+          deps.get(bTv).add(tv);
+        }
+      }
+      deps.get(tv).remove(tv);
+    }
+
+    // Find a minimal strongly connected component with no outgoing dependency outside itself.
+    for (TypeVariable<?> start : unresolved) {
+      Set<TypeVariable<?>> reachable = computeReachable(start, deps);
+      boolean closed = true;
+      for (TypeVariable<?> node : reachable) {
+        if (!computeReachable(node, deps).equals(reachable)) {
+          closed = false;
+          break;
+        }
+      }
+      if (closed) {
+        List<TypeVariable<?>> scc = new ArrayList<>();
+        for (TypeVariable<?> tv : unresolved) {
+          if (reachable.contains(tv)) {
+            scc.add(tv);
+          }
+        }
+        return scc;
+      }
+    }
+    return unresolved;
+  }
+
+  private static Set<TypeVariable<?>> computeReachable(
+      TypeVariable<?> start, Map<TypeVariable<?>, Set<TypeVariable<?>>> deps) {
+    Set<TypeVariable<?>> visited = new LinkedHashSet<>();
+    Deque<TypeVariable<?>> queue = new ArrayDeque<>();
+    visited.add(start);
+    queue.add(start);
+    while (!queue.isEmpty()) {
+      TypeVariable<?> cur = queue.remove();
+      for (TypeVariable<?> next : deps.getOrDefault(cur, Set.of())) {
+        if (visited.add(next)) {
+          queue.add(next);
+        }
+      }
+    }
+    return visited;
+  }
+
+  private static void collectMentionedVars(
+      Type type, Set<TypeVariable<?>> candidates, Set<TypeVariable<?>> out) {
+    if (type == null) {
+      return;
+    }
+    if (type instanceof TypeVariable<?> tv) {
+      if (candidates.contains(tv)) {
+        out.add(tv);
+      }
+      return;
+    }
+    if (type instanceof ParameterizedType pt) {
+      collectMentionedVars(pt.getOwnerType(), candidates, out);
+      for (Type arg : pt.getActualTypeArguments()) {
+        collectMentionedVars(arg, candidates, out);
+      }
+    } else if (type instanceof WildcardType wt) {
+      for (Type ub : wt.getUpperBounds()) {
+        collectMentionedVars(ub, candidates, out);
+      }
+      for (Type lb : wt.getLowerBounds()) {
+        collectMentionedVars(lb, candidates, out);
+      }
+    } else if (type instanceof GenericArrayType gat) {
+      collectMentionedVars(gat.getGenericComponentType(), candidates, out);
+    } else if (type instanceof IntersectionType it) {
+      for (TypeProjection comp : it.components()) {
+        collectMentionedVars(
+            substituteType(comp.type(), comp.substitutions(), new HashSet<>()), candidates, out);
+      }
+    }
+  }
+
+  private static boolean resolveScc(List<TypeVariable<?>> scc, TypeArguments typeArgs) {
+    Set<TypeVariable<?>> sccSet = new LinkedHashSet<>(scc);
+
+    // 1. If any variable in the SCC has concrete lower bounds, resolve it via LUB / supertype
+    // search (JLS §18.4 lower-bound resolution).
+    for (TypeVariable<?> tv : scc) {
+      List<TypeProjection> concreteLowers = collectConcreteLowers(tv, typeArgs);
+      if (concreteLowers.isEmpty()) {
+        continue;
+      }
+      List<TypeProjection> candidates = new ArrayList<>();
+      TypeProjection lub = computeLub(concreteLowers, 0);
+      if (lub != null) {
+        candidates.add(lub);
+      }
+      if (hasSelfBound(tv, typeArgs)) {
+        for (TypeProjection sup : collectSupertypes(concreteLowers.get(0))) {
+          if (lub == null
+              || !sameProjectedType(
+                  sup.type(), sup.substitutions(), lub.type(), lub.substitutions())) {
+            candidates.add(sup);
+          }
+        }
+      }
+      for (TypeProjection candidate : candidates) {
+        var trial = typeArgs.fork(typeArgs.substitutions());
+        trial.inferred().put(tv, candidate);
+        if (resolveTypeConstraints(trial) && resolveRemainingTypeVariables(trial)) {
+          typeArgs.mergeFrom(trial);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // 2. Single non-recursive variable with upper bounds only: resolve to glb(proper uppers).
+    if (scc.size() == 1 && !hasSelfBound(scc.get(0), typeArgs)) {
+      TypeVariable<?> tv = scc.get(0);
+      List<TypeProjection> minimal =
+          minimizeUpperBounds(collectProperUppers(tv, sccSet, typeArgs), typeArgs);
+      TypeProjection glb = makeGlb(minimal);
+      typeArgs.inferred().put(tv, glb);
+      return resolveTypeConstraints(typeArgs);
+    }
+
+    // 3. Recursive or mutually dependent upper-only SCC (JLS §18.4):
+    // First attempt proper upper-bound instantiation for variables that have explicit upper bounds.
+    List<TypeVariable<?>> withExplicitUppers = new ArrayList<>();
+    for (TypeVariable<?> tv : scc) {
+      if (hasExplicitProperUpperBound(tv, sccSet, typeArgs)) {
+        withExplicitUppers.add(tv);
+      }
+    }
+    if (!withExplicitUppers.isEmpty()) {
       var trial = typeArgs.fork(typeArgs.substitutions());
-      if (matchesSelfReferentialCandidate(tv, candidate, lowers, uppers, bounds, trial)
-          && resolveTypeConstraints(trial)) {
+      for (TypeVariable<?> tv : withExplicitUppers) {
+        List<TypeProjection> minimal =
+            minimizeUpperBounds(collectProperUppers(tv, sccSet, trial), trial);
+        trial.inferred().put(tv, makeGlb(minimal));
+      }
+      if (resolveTypeConstraints(trial) && resolveRemainingTypeVariables(trial)) {
         typeArgs.mergeFrom(trial);
+        return true;
+      }
+    }
+
+    // Fallback: fresh capture type variables Z_i (JLS §18.4) with intersection well-formedness.
+    Map<TypeVariable<?>, FreshTypeVar> freshVars = new LinkedHashMap<>();
+    for (TypeVariable<?> tv : scc) {
+      List<TypeProjection> minimal =
+          minimizeUpperBounds(collectProperUppers(tv, sccSet, typeArgs), typeArgs);
+      List<TypeVariable<?>> varUppers = collectVarUppersInScc(tv, sccSet, typeArgs);
+      List<TypeProjection> nonProperParamUppers = collectNonProperParamUppers(tv, sccSet, typeArgs);
+
+      // JLS §4.9: an intersection type cannot combine a type-variable bound with a class bound.
+      if (!varUppers.isEmpty()) {
+        for (TypeProjection u : minimal) {
+          Class<?> erased = u.erasedType();
+          if (!erased.isInterface() && erased != Object.class) {
+            return false;
+          }
+        }
+      }
+
+      // Check compatibility of each proper upper bound against every recursive/dependent
+      // parameterized upper bound (e.g. Comparable<E>, Comparable<? super E>).
+      for (TypeProjection paramUpper : nonProperParamUppers) {
+        if (!(paramUpper.type() instanceof ParameterizedType pt)
+            || !(pt.getRawType() instanceof Class<?> raw)) {
+          continue;
+        }
+        boolean selfRecursive = mentionsTypeVariable(paramUpper.type(), tv);
+        for (TypeProjection u : minimal) {
+          if (raw.isAssignableFrom(u.erasedType())) {
+            TypeProjection rawSuper = findParameterizedSupertype(u, raw);
+            if (rawSuper == null) {
+              // Raw supertype inheritance (e.g. RawComp implements Comparable) is unchecked only.
+              if (!typeArgs.allowUnchecked()) {
+                return false;
+              }
+            } else if (isUnboundedParameterized(rawSuper, raw)) {
+              // javac rejects glb(A, G<?>, G<...Z...>) when G<?> is in a multi-bound intersection
+              // of proper bounds on a self-recursive variable (e.g. Number & Comparable<?>).
+              if (selfRecursive && minimal.size() > 1) {
+                return false;
+              }
+            } else {
+              return false;
+            }
+          } else if (sharesNonUnboundedParameterizedSupertype(u, paramUpper)) {
+            return false;
+          }
+        }
+      }
+      freshVars.put(tv, new FreshTypeVar(tv, Set.copyOf(varUppers), minimal, nonProperParamUppers));
+    }
+
+    for (var entry : freshVars.entrySet()) {
+      typeArgs.inferred().put(entry.getKey(), new TypeProjection(entry.getValue(), Map.of()));
+    }
+    return resolveTypeConstraints(typeArgs);
+  }
+
+  private static boolean hasSelfBound(TypeVariable<?> tv, TypeArguments typeArgs) {
+    for (Type bound : tv.getBounds()) {
+      if (bound != Object.class
+          && mentionsTypeVariable(
+              substituteType(bound, typeArgs.substitutions(), new HashSet<>()), tv)) {
         return true;
       }
     }
     return false;
   }
 
-  private static boolean matchesSelfReferentialCandidate(
-      TypeVariable<?> tv,
-      TypeProjection candidate,
-      List<TypeProjection> lowers,
-      List<TypeProjection> uppers,
-      Type[] bounds,
-      TypeArguments trial) {
-    for (TypeProjection lower : lowers) {
-      if (!isProjectedSubtype(lower, candidate, trial)) {
-        return false;
+  private static List<TypeProjection> collectConcreteLowers(
+      TypeVariable<?> tv, TypeArguments typeArgs) {
+    List<TypeProjection> lowers = new ArrayList<>();
+    for (TypeProjection lower : typeArgs.lowerBounds().getOrDefault(tv, List.of())) {
+      TypeProjection resolved = resolveProjection(lower, typeArgs);
+      if (resolved.type() != null && !hasUnresolvedProjection(resolved, typeArgs)) {
+        lowers.add(resolved);
       }
     }
-    for (TypeProjection upper : uppers) {
-      if (!isProjectedSubtype(candidate, upper, trial)) {
-        return false;
+    return lowers;
+  }
+
+  private static boolean hasExplicitProperUpperBound(
+      TypeVariable<?> tv, Set<TypeVariable<?>> sccSet, TypeArguments typeArgs) {
+    for (TypeProjection upper : typeArgs.upperBounds().getOrDefault(tv, List.of())) {
+      TypeProjection resolved = resolveProjection(upper, typeArgs);
+      if (resolved.type() != null && !mentionsAnyTypeVariable(resolved.type(), sccSet)) {
+        return true;
       }
     }
-    for (Type bound : bounds) {
+    for (Type bound : tv.getBounds()) {
       if (bound == Object.class) {
         continue;
       }
-      Type subBound = substituteType(bound, trial.substitutions(), new HashSet<>());
-      if (mentionsTypeVariable(subBound, tv)) {
-        if (!eraseType(subBound, trial.substitutions(), Object.class, new HashSet<>())
-            .isAssignableFrom(candidate.erasedType())) {
-          return false;
-        }
-        if (subBound instanceof ParameterizedType pt
-            && !matchesProjection(candidate, pt, tv, candidate, trial, trial.allowUnchecked())) {
-          return false;
-        }
-      } else if (!isProjectedSubtype(
-          candidate, new TypeProjection(subBound, trial.substitutions()), trial)) {
-        return false;
+      TypeProjection resolved =
+          resolveProjection(new TypeProjection(bound, typeArgs.substitutions()), typeArgs);
+      if (resolved.type() != null
+          && resolved.type() != Object.class
+          && !mentionsAnyTypeVariable(resolved.type(), sccSet)) {
+        return true;
       }
     }
-    return true;
+    return false;
   }
 
-  private static boolean satisfiesUpperOnlySelfReferentialBounds(
-      TypeVariable<?> tv, List<TypeProjection> rawUppers, Type[] bounds, TypeArguments typeArgs) {
-    List<TypeProjection> concreteUppers = collectConcreteUppers(tv, rawUppers, bounds, typeArgs);
-    if (concreteUppers.isEmpty()) {
-      return true;
+  private static List<TypeProjection> collectProperUppers(
+      TypeVariable<?> tv, Set<TypeVariable<?>> sccSet, TypeArguments typeArgs) {
+    List<TypeProjection> proper = new ArrayList<>();
+    for (TypeProjection upper : typeArgs.upperBounds().getOrDefault(tv, List.of())) {
+      TypeProjection resolved = resolveProjection(upper, typeArgs);
+      if (isProperUpperCandidate(resolved, sccSet, typeArgs)) {
+        proper.add(resolved);
+      }
     }
-    for (Type bound : bounds) {
+    for (Type bound : tv.getBounds()) {
       if (bound == Object.class) {
         continue;
       }
-      Type subBound = substituteType(bound, typeArgs.substitutions(), new HashSet<>());
-      if (!mentionsTypeVariable(subBound, tv)
-          || !(subBound instanceof ParameterizedType pt)
-          || !(pt.getRawType() instanceof Class<?> raw)) {
-        continue;
-      }
-      for (TypeProjection u : concreteUppers) {
-        if (!raw.isAssignableFrom(u.erasedType()) || isUnboundedParameterized(u, raw)) {
-          continue;
-        }
-        var trial = typeArgs.fork(typeArgs.substitutions());
-        if (!matchesProjection(u, pt, null, null, trial, typeArgs.allowUnchecked())) {
-          return false;
-        }
-        TypeProjection witness = trial.inferred().get(tv);
-        if (witness != null) {
-          // An invariant self-referential bound (e.g. Comparable<E>) uniquely determines tv.
-          if (matchesSelfReferentialCandidate(tv, witness, List.of(), rawUppers, bounds, trial)
-              && resolveTypeConstraints(trial)) {
-            typeArgs.mergeFrom(trial);
-            return true;
-          }
-          return false;
-        }
-        for (WildcardConstraint check : trial.wildcards()) {
-          if (!satisfiesUpperOnlyWildcard(tv, check, concreteUppers, trial)) {
-            return false;
-          }
-        }
+      TypeProjection resolved =
+          resolveProjection(new TypeProjection(bound, typeArgs.substitutions()), typeArgs);
+      if (isProperUpperCandidate(resolved, sccSet, typeArgs)) {
+        proper.add(resolved);
       }
     }
-    return true;
+    return proper;
   }
 
-  private static List<TypeProjection> collectConcreteUppers(
-      TypeVariable<?> tv, List<TypeProjection> rawUppers, Type[] bounds, TypeArguments typeArgs) {
-    List<TypeProjection> concrete = new ArrayList<>();
-    for (TypeProjection upper : rawUppers) {
-      addConcreteUpper(resolveProjection(upper, typeArgs), concrete);
-    }
-    for (Type bound : bounds) {
-      if (bound == Object.class) {
-        continue;
-      }
-      Type subBound = substituteType(bound, typeArgs.substitutions(), new HashSet<>());
-      if (!mentionsTypeVariable(subBound, tv)) {
-        addConcreteUpper(
-            resolveProjection(new TypeProjection(subBound, typeArgs.substitutions()), typeArgs),
-            concrete);
-      }
-    }
-    return concrete;
-  }
-
-  private static void addConcreteUpper(TypeProjection resolved, List<TypeProjection> target) {
-    if (resolved.type() != null
+  private static boolean isProperUpperCandidate(
+      TypeProjection resolved, Set<TypeVariable<?>> sccSet, TypeArguments typeArgs) {
+    return resolved.type() != null
         && resolved.type() != Object.class
         && !(resolved.type() instanceof TypeVariable<?>)
-        && !(resolved.type() instanceof WildcardType)) {
-      target.add(resolved);
-    }
+        && !(resolved.type() instanceof WildcardType)
+        && !mentionsAnyTypeVariable(resolved.type(), sccSet)
+        && !hasUnresolvedProjection(resolved, typeArgs);
   }
 
-  private static boolean satisfiesUpperOnlyWildcard(
-      TypeVariable<?> tv,
-      WildcardConstraint check,
-      List<TypeProjection> concreteUppers,
-      TypeArguments typeArgs) {
-    Type[] lowers = check.expected().getLowerBounds();
-    Type[] uppers = check.expected().getUpperBounds();
-    if (!mentionsTypeVariable(check.expected(), tv)) {
-      var fork = typeArgs.fork(typeArgs.substitutions());
-      return matchesWildcardBounds(check.actual(), lowers, uppers, null, null, fork)
-          && processWildcards(fork);
+  private static List<TypeVariable<?>> collectVarUppersInScc(
+      TypeVariable<?> tv, Set<TypeVariable<?>> sccSet, TypeArguments typeArgs) {
+    List<TypeVariable<?>> vars = new ArrayList<>();
+    for (TypeProjection upper : typeArgs.upperBounds().getOrDefault(tv, List.of())) {
+      TypeProjection resolved = resolveProjection(upper, typeArgs);
+      if (resolved.type() instanceof TypeVariable<?> uTv
+          && !uTv.equals(tv)
+          && sccSet.contains(uTv)
+          && !vars.contains(uTv)) {
+        vars.add(uTv);
+      }
     }
-    if (lowers.length > 0) {
-      // For Comparable<? super E>, the intersection witness bounded by concreteUppers satisfies
-      // Y <: actual iff at least one upper bound u2 satisfies u2 <: actual.
-      for (TypeProjection u2 : concreteUppers) {
-        var fork = typeArgs.fork(typeArgs.substitutions());
-        fork.inferred().put(tv, u2);
-        if (matchesWildcardBounds(check.actual(), lowers, new Type[0], tv, u2, fork)
-            && processWildcards(fork)) {
-          return true;
+    for (Type bound : tv.getBounds()) {
+      TypeProjection resolved =
+          resolveProjection(new TypeProjection(bound, typeArgs.substitutions()), typeArgs);
+      if (resolved.type() instanceof TypeVariable<?> bTv
+          && !bTv.equals(tv)
+          && sccSet.contains(bTv)
+          && !vars.contains(bTv)) {
+        vars.add(bTv);
+      }
+    }
+    return vars;
+  }
+
+  private static List<TypeProjection> collectNonProperParamUppers(
+      TypeVariable<?> tv, Set<TypeVariable<?>> sccSet, TypeArguments typeArgs) {
+    List<TypeProjection> result = new ArrayList<>();
+    for (TypeProjection upper : typeArgs.upperBounds().getOrDefault(tv, List.of())) {
+      TypeProjection resolved = resolveProjection(upper, typeArgs);
+      if (resolved.type() instanceof ParameterizedType
+          && mentionsAnyTypeVariable(resolved.type(), sccSet)) {
+        result.add(resolved);
+      }
+    }
+    for (Type bound : tv.getBounds()) {
+      if (bound == Object.class) {
+        continue;
+      }
+      TypeProjection resolved =
+          resolveProjection(new TypeProjection(bound, typeArgs.substitutions()), typeArgs);
+      if (resolved.type() instanceof ParameterizedType
+          && mentionsAnyTypeVariable(resolved.type(), sccSet)) {
+        result.add(resolved);
+      }
+    }
+    return result;
+  }
+
+  private static List<TypeProjection> minimizeUpperBounds(
+      List<TypeProjection> uppers, TypeArguments typeArgs) {
+    List<TypeProjection> unique = new ArrayList<>();
+    for (TypeProjection u : uppers) {
+      if (u.type() == null || u.type() == Object.class) {
+        continue;
+      }
+      boolean dup = false;
+      for (TypeProjection existing : unique) {
+        if (sameProjectedType(
+            u.type(), u.substitutions(), existing.type(), existing.substitutions())) {
+          dup = true;
+          break;
         }
       }
-      return false;
-    }
-    // For covariant self-bounds (e.g. Prod<? extends E>), actual <: Y requires actual <: u2 for
-    // every upper bound u2.
-    for (TypeProjection u2 : concreteUppers) {
-      var fork = typeArgs.fork(typeArgs.substitutions());
-      fork.inferred().put(tv, u2);
-      if (!matchesWildcardBounds(check.actual(), new Type[0], uppers, tv, u2, fork)
-          || !processWildcards(fork)) {
-        return false;
+      if (!dup) {
+        unique.add(u);
       }
     }
-    return true;
+    List<TypeProjection> minimal = new ArrayList<>();
+    for (int i = 0; i < unique.size(); i++) {
+      TypeProjection cand = unique.get(i);
+      boolean subsumed = false;
+      for (int j = 0; j < unique.size(); j++) {
+        if (i == j) {
+          continue;
+        }
+        TypeProjection other = unique.get(j);
+        var trial = typeArgs.fork(typeArgs.substitutions());
+        if (isProjectedSubtype(other, cand, trial) && processWildcards(trial)) {
+          subsumed = true;
+          break;
+        }
+      }
+      if (!subsumed) {
+        minimal.add(cand);
+      }
+    }
+    return minimal;
+  }
+
+  private static TypeProjection makeGlb(List<TypeProjection> minimal) {
+    if (minimal.isEmpty()) {
+      return new TypeProjection(Object.class, Map.of());
+    }
+    if (minimal.size() == 1) {
+      return minimal.get(0);
+    }
+    return new TypeProjection(new IntersectionType(List.copyOf(minimal)), Map.of());
+  }
+
+  private static TypeProjection findParameterizedSupertype(TypeProjection proj, Class<?> raw) {
+    for (TypeProjection sup : collectSupertypes(proj)) {
+      if (sup.type() instanceof ParameterizedType pt && raw.equals(pt.getRawType())) {
+        return sup;
+      }
+    }
+    return null;
+  }
+
+  private static boolean sharesNonUnboundedParameterizedSupertype(
+      TypeProjection u, TypeProjection paramUpper) {
+    Map<Class<?>, TypeProjection> pSupers = new HashMap<>();
+    for (TypeProjection sup : collectSupertypes(paramUpper)) {
+      if (sup.type() instanceof ParameterizedType pt && pt.getRawType() instanceof Class<?> raw) {
+        pSupers.putIfAbsent(raw, sup);
+      }
+    }
+    for (TypeProjection uSup : collectSupertypes(u)) {
+      if (uSup.type() instanceof ParameterizedType uPt
+          && uPt.getRawType() instanceof Class<?> raw
+          && pSupers.containsKey(raw)
+          && !isUnboundedParameterized(uSup, raw)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static TypeProjection computeLub(List<TypeProjection> types, int depth) {
+    if (types.isEmpty()) {
+      return null;
+    }
+    if (types.size() == 1) {
+      return types.get(0);
+    }
+    if (depth > 4) {
+      return new TypeProjection(Object.class, Map.of());
+    }
+    // Check if all types are equal.
+    TypeProjection first = types.get(0);
+    boolean allSame = true;
+    for (int i = 1; i < types.size(); i++) {
+      TypeProjection cur = types.get(i);
+      if (!sameProjectedType(
+          first.type(), first.substitutions(), cur.type(), cur.substitutions())) {
+        allSame = false;
+        break;
+      }
+    }
+    if (allSame) {
+      return first;
+    }
+    List<Map<Class<?>, TypeProjection>> superMaps = new ArrayList<>(types.size());
+    Set<Class<?>> commonErased = null;
+    for (TypeProjection tp : types) {
+      Map<Class<?>, TypeProjection> supMap = new LinkedHashMap<>();
+      for (TypeProjection sup : collectSupertypes(tp)) {
+        supMap.putIfAbsent(sup.erasedType(), sup);
+      }
+      superMaps.add(supMap);
+      if (commonErased == null) {
+        commonErased = new LinkedHashSet<>(supMap.keySet());
+      } else {
+        commonErased.retainAll(supMap.keySet());
+      }
+    }
+    if (commonErased == null || commonErased.isEmpty()) {
+      return new TypeProjection(Object.class, Map.of());
+    }
+    List<Class<?>> mec = new ArrayList<>();
+    for (Class<?> cand : commonErased) {
+      boolean hasStrictSub = false;
+      for (Class<?> other : commonErased) {
+        if (!cand.equals(other) && cand.isAssignableFrom(other)) {
+          hasStrictSub = true;
+          break;
+        }
+      }
+      if (!hasStrictSub) {
+        mec.add(cand);
+      }
+    }
+    List<TypeProjection> mecProjections = new ArrayList<>(mec.size());
+    for (Class<?> raw : mec) {
+      mecProjections.add(mergeCommonSupertype(raw, superMaps, depth));
+    }
+    return makeGlb(mecProjections);
+  }
+
+  private static TypeProjection mergeCommonSupertype(
+      Class<?> raw, List<Map<Class<?>, TypeProjection>> superMaps, int depth) {
+    TypeVariable<?>[] tvars = raw.getTypeParameters();
+    if (tvars.length == 0) {
+      return new TypeProjection(raw, Map.of());
+    }
+    List<Type[]> argLists = new ArrayList<>(superMaps.size());
+    List<Map<TypeVariable<?>, Type>> subMaps = new ArrayList<>(superMaps.size());
+    Type owner = null;
+    for (Map<Class<?>, TypeProjection> supMap : superMaps) {
+      TypeProjection sup = supMap.get(raw);
+      if (sup == null || !(sup.type() instanceof ParameterizedType pt)) {
+        return new TypeProjection(raw, Map.of());
+      }
+      Type[] args = pt.getActualTypeArguments();
+      if (args.length != tvars.length) {
+        return new TypeProjection(raw, Map.of());
+      }
+      argLists.add(args);
+      subMaps.add(sup.substitutions());
+      owner = pt.getOwnerType();
+    }
+    List<Type> mergedArgs = new ArrayList<>(tvars.length);
+    for (int i = 0; i < tvars.length; i++) {
+      mergedArgs.add(mergeTypeArgs(argLists, subMaps, i, depth));
+    }
+    return new TypeProjection(new SubstitutedParameterizedType(raw, owner, mergedArgs), Map.of());
+  }
+
+  private static Type mergeTypeArgs(
+      List<Type[]> argLists, List<Map<TypeVariable<?>, Type>> subMaps, int index, int depth) {
+    List<Type> resolvedArgs = new ArrayList<>(argLists.size());
+    for (int j = 0; j < argLists.size(); j++) {
+      resolvedArgs.add(substituteType(argLists.get(j)[index], subMaps.get(j), new HashSet<>()));
+    }
+    boolean allSame = true;
+    Type first = resolvedArgs.get(0);
+    for (int j = 1; j < resolvedArgs.size(); j++) {
+      if (!sameProjectedType(first, Map.of(), resolvedArgs.get(j), Map.of())) {
+        allSame = false;
+        break;
+      }
+    }
+    if (allSame) {
+      return first;
+    }
+    // JLS §4.10.4 lcta: distinct invariant or upper-bounded wildcard args merge to ? extends lub.
+    List<TypeProjection> upperInputs = new ArrayList<>(resolvedArgs.size());
+    for (Type arg : resolvedArgs) {
+      if (arg instanceof WildcardType wt) {
+        Type[] ubs = wt.getUpperBounds();
+        Type ub = ubs.length > 0 ? ubs[0] : Object.class;
+        if (ub == Object.class) {
+          return new SubstitutedWildcardType(List.of(Object.class), List.of());
+        }
+        upperInputs.add(new TypeProjection(ub, Map.of()));
+      } else {
+        upperInputs.add(new TypeProjection(arg, Map.of()));
+      }
+    }
+    TypeProjection lub = computeLub(upperInputs, depth + 1);
+    if (lub == null || lub.type() == Object.class) {
+      return new SubstitutedWildcardType(List.of(Object.class), List.of());
+    }
+    Type lubType = substituteType(lub.type(), lub.substitutions(), new HashSet<>());
+    return new SubstitutedWildcardType(List.of(lubType), List.of());
   }
 
   private static boolean isUnboundedParameterized(TypeProjection u, Class<?> raw) {
@@ -2095,7 +2977,14 @@ public final class ClasspathResolver implements AutoCloseable {
     List<TypeProjection> result = new ArrayList<>();
     Set<Class<?>> visited = new HashSet<>();
     Deque<TypeProjection> queue = new ArrayDeque<>();
-    queue.add(root);
+    if (root.type() instanceof IntersectionType it) {
+      queue.addAll(it.components());
+    } else if (root.type() instanceof FreshTypeVar ftv) {
+      queue.addAll(ftv.properUppers());
+      queue.addAll(ftv.nonProperUppers());
+    } else {
+      queue.add(root);
+    }
     while (!queue.isEmpty()) {
       TypeProjection cur = queue.remove();
       Class<?> raw = cur.erasedType();
@@ -2108,15 +2997,24 @@ public final class ClasspathResolver implements AutoCloseable {
       }
       Map<TypeVariable<?>, Type> nextSubs = cur.substitutions();
       if (cur.type() instanceof ParameterizedType pt) {
+        Type resolved = substituteType(pt, cur.substitutions(), new HashSet<>());
+        ParameterizedType resolvedPt = resolved instanceof ParameterizedType rpt ? rpt : pt;
         Map<TypeVariable<?>, Type> merged = new HashMap<>(cur.substitutions());
         TypeVariable<?>[] tvars = raw.getTypeParameters();
-        Type[] targs = pt.getActualTypeArguments();
+        Type[] targs = resolvedPt.getActualTypeArguments();
         int count = Math.min(tvars.length, targs.length);
         for (int i = 0; i < count; i++) {
           merged.put(tvars[i], substituteType(targs[i], cur.substitutions(), new HashSet<>()));
         }
         nextSubs = merged;
       } else if (hasRawTypeParameters(raw)) {
+        Class<?> superCls = raw.getSuperclass();
+        if (superCls != null) {
+          queue.add(new TypeProjection(superCls, Map.of()));
+        }
+        for (Class<?> iface : raw.getInterfaces()) {
+          queue.add(new TypeProjection(iface, Map.of()));
+        }
         continue;
       }
       Type superCls = raw.getGenericSuperclass();
@@ -2128,6 +3026,25 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
     return result;
+  }
+
+  private static ParameterizedType captureWildcards(ParameterizedType pt) {
+    Type[] args = pt.getActualTypeArguments();
+    boolean hasWildcard = false;
+    for (Type arg : args) {
+      if (arg instanceof WildcardType) {
+        hasWildcard = true;
+        break;
+      }
+    }
+    if (!hasWildcard) {
+      return pt;
+    }
+    List<Type> captured = new ArrayList<>(args.length);
+    for (Type arg : args) {
+      captured.add(arg instanceof WildcardType wt ? new CaptureType(wt) : arg);
+    }
+    return new SubstitutedParameterizedType(pt.getRawType(), pt.getOwnerType(), captured);
   }
 
   private static TypeProjection resolveBoundTypeArg(

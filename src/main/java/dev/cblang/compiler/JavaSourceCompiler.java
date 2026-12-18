@@ -172,7 +172,7 @@ public final class JavaSourceCompiler {
             compiler.getTask(compilerOutput, fileManager, collector, options, null, units);
         ok = Boolean.TRUE.equals(task.call());
       }
-    } catch (IOException e) {
+    } catch (IOException | IllegalArgumentException e) {
       String detail = e.getMessage();
       String message =
           (detail != null && !detail.isBlank()) ? detail : e.getClass().getSimpleName();

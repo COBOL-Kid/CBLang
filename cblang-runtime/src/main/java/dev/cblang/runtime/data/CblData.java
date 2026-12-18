@@ -1,6 +1,7 @@
 package dev.cblang.runtime.data;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.MathContext;
 import java.math.RoundingMode;
 
@@ -207,6 +208,57 @@ public final class CblData {
     return BigDecimal.valueOf(v);
   }
 
+  static final int EXACT_COMPUTE_MAX_DIGITS = 2_048;
+  private static final int FALLBACK_GUARD_DIGITS = 16;
+  private static final BigDecimal MAX_POW_EXPONENT = BigDecimal.valueOf(999_999_999L);
+  private static final MathContext EXACT_DIV_CONTEXT =
+      new MathContext(EXACT_COMPUTE_MAX_DIGITS, RoundingMode.UNNECESSARY);
+
+  private static MathContext fallbackMathContext(int maxOperandPrecision) {
+    if (maxOperandPrecision <= 34 - FALLBACK_GUARD_DIGITS) {
+      return MathContext.DECIMAL128;
+    }
+    int digits = Math.min(EXACT_COMPUTE_MAX_DIGITS, maxOperandPrecision + FALLBACK_GUARD_DIGITS);
+    return new MathContext(digits, RoundingMode.HALF_EVEN);
+  }
+
+  /**
+   * Divides two fixed-point decimals, returning an exact quotient for power-of-10 divisors and
+   * terminating base-10 quotients up to {@link #EXACT_COMPUTE_MAX_DIGITS} significant digits.
+   * Non-terminating or wider quotients round HALF_EVEN to {@code min(2048, max(34,
+   * maxOperandPrecision + 16))} significant digits.
+   */
+  public static BigDecimal div(BigDecimal dividend, BigDecimal divisor) {
+    if (divisor.signum() == 0) {
+      throw new ArithmeticException("Division by zero");
+    }
+    if (dividend.signum() == 0) {
+      return BigDecimal.ZERO;
+    }
+    BigDecimal strippedDivisor = divisor.stripTrailingZeros();
+    if (strippedDivisor.unscaledValue().abs().equals(BigInteger.ONE)) {
+      BigDecimal scaled = dividend.scaleByPowerOfTen(strippedDivisor.scale());
+      return strippedDivisor.signum() < 0 ? scaled.negate() : scaled;
+    }
+    long maxExactDigits = dividend.precision() + (10L * strippedDivisor.precision() + 2L) / 3L;
+    if (maxExactDigits <= EXACT_COMPUTE_MAX_DIGITS) {
+      try {
+        return dividend.divide(strippedDivisor);
+      } catch (ArithmeticException ignored) {
+        // Non-terminating quotient or scale overflow; fall through to bounded rounding.
+      }
+    } else if (dividend.precision() <= EXACT_COMPUTE_MAX_DIGITS
+        && strippedDivisor.precision() <= EXACT_COMPUTE_MAX_DIGITS) {
+      try {
+        return dividend.divide(strippedDivisor, EXACT_DIV_CONTEXT);
+      } catch (ArithmeticException ignored) {
+        // Non-terminating, exceeds exact precision cap, or scale overflow; fall through.
+      }
+    }
+    return dividend.divide(
+        divisor, fallbackMathContext(Math.max(dividend.precision(), divisor.precision())));
+  }
+
   public static double divDouble(double a, double b) {
     if (b == 0.0d) {
       throw new ArithmeticException("Division by zero");
@@ -215,7 +267,19 @@ public final class CblData {
   }
 
   public static BigDecimal pow(BigDecimal base, BigDecimal exp) {
+    return powInternal(base, exp, false);
+  }
+
+  public static BigDecimal powChecked(BigDecimal base, BigDecimal exp) {
+    return powInternal(base, exp, true);
+  }
+
+  private static BigDecimal powInternal(
+      BigDecimal base, BigDecimal exp, boolean sizeErrorOnZeroPowZero) {
     if (exp.signum() == 0) {
+      if (sizeErrorOnZeroPowZero && base.signum() == 0) {
+        throw new ArithmeticException("Zero raised to zero power");
+      }
       return BigDecimal.ONE;
     }
     if (base.signum() == 0) {
@@ -234,10 +298,28 @@ public final class CblData {
             ? BigDecimal.ONE
             : BigDecimal.ONE.negate();
       }
-      if (stripped.abs().compareTo(BigDecimal.valueOf(999_999_999L)) > 0) {
+      if (stripped.abs().compareTo(MAX_POW_EXPONENT) > 0) {
         throw new ArithmeticException("Exponent out of range");
       }
-      return base.pow(stripped.intValueExact(), MathContext.DECIMAL128);
+      int n = stripped.intValueExact();
+      if (n == 1) {
+        return base;
+      }
+      BigDecimal strippedBase = base.stripTrailingZeros();
+      if (strippedBase.unscaledValue().abs().equals(BigInteger.ONE)) {
+        long newScale = (long) strippedBase.scale() * n;
+        if (newScale < Integer.MIN_VALUE || newScale > Integer.MAX_VALUE) {
+          throw new ArithmeticException("Exponentiation scale overflow");
+        }
+        long sign = (strippedBase.signum() < 0 && (n & 1) != 0) ? -1L : 1L;
+        return BigDecimal.valueOf(sign, (int) newScale);
+      }
+      BigDecimal exact =
+          n > 0 ? tryExactPositivePow(strippedBase, n) : tryExactNegativePow(strippedBase, -n);
+      if (exact != null) {
+        return exact;
+      }
+      return strippedBase.pow(n, fallbackMathContext(base.precision()));
     }
     if (base.signum() < 0) {
       throw new ArithmeticException("Negative base with fractional exponent");
@@ -247,6 +329,31 @@ public final class CblData {
       throw new ArithmeticException("Exponentiation overflow");
     }
     return BigDecimal.valueOf(res);
+  }
+
+  private static BigDecimal tryExactPositivePow(BigDecimal strippedBase, int n) {
+    long newScale = (long) strippedBase.scale() * n;
+    if (newScale < Integer.MIN_VALUE || newScale > Integer.MAX_VALUE) {
+      return null;
+    }
+    BigInteger mag = strippedBase.unscaledValue().abs();
+    // 2^(bitLen - 1) <= mag, so (bitLen - 1) * n <= log2(mag^n) < 4 * EXACT_COMPUTE_MAX_DIGITS
+    // for every result within 2048 decimal digits while bounding candidate computation size.
+    if ((long) (mag.bitLength() - 1) * n > 4L * EXACT_COMPUTE_MAX_DIGITS) {
+      return null;
+    }
+    BigDecimal result = strippedBase.pow(n);
+    return result.precision() <= EXACT_COMPUTE_MAX_DIGITS ? result : null;
+  }
+
+  private static BigDecimal tryExactNegativePow(BigDecimal strippedBase, int absN) {
+    BigDecimal reciprocal;
+    try {
+      reciprocal = BigDecimal.ONE.divide(strippedBase, EXACT_DIV_CONTEXT).stripTrailingZeros();
+    } catch (ArithmeticException ignored) {
+      return null;
+    }
+    return tryExactPositivePow(reciprocal, absN);
   }
 
   public static double powDouble(double base, double exp) {
@@ -261,6 +368,13 @@ public final class CblData {
       throw new ArithmeticException("Invalid exponentiation result");
     }
     return res;
+  }
+
+  public static double powDoubleChecked(double base, double exp) {
+    if (base == 0.0d && exp == 0.0d) {
+      throw new ArithmeticException("Zero raised to zero power");
+    }
+    return powDouble(base, exp);
   }
 
   public static long decToLongRound(BigDecimal v, long mod, boolean signed) {

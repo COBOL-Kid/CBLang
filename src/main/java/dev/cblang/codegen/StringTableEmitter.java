@@ -52,14 +52,31 @@ final class StringTableEmitter {
     };
   }
 
+  private String emitStringStmtOperand(Operand op) {
+    if (op instanceof IdentifierRef ref) {
+      ResolvedDataItem item = em.resolve(ref);
+      if (!ref.hasRefMod() && item.isNumeric() && item.effectiveUsage() == Usage.DISPLAY) {
+        if (item.isBufferBacked()) {
+          return em.emitBufferAlphaReadExpr(
+              item.recordBuffer().javaFieldName(),
+              em.emitOffsetExpr(item, ref.subscripts()),
+              Integer.toString(item.byteLength()));
+        }
+        return em.moveArithEmitter.emitPlainNumericRawAlpha(item, em.emitRead(ref));
+      }
+    }
+    return emitStringOperand(op);
+  }
+
   boolean emitString(StringStmt stmt, int indent) {
     em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
     List<String> srcExprs = new ArrayList<>();
     List<String> delimExprs = new ArrayList<>();
     for (StringStmt.SourceGroup group : stmt.sources()) {
-      String delimExpr = group.delimiter() == null ? "null" : emitStringOperand(group.delimiter());
+      String delimExpr =
+          group.delimiter() == null ? "null" : emitStringStmtOperand(group.delimiter());
       for (Operand op : group.operands()) {
-        srcExprs.add(emitStringOperand(op));
+        srcExprs.add(emitStringStmtOperand(op));
         delimExprs.add(delimExpr);
       }
     }

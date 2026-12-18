@@ -2453,6 +2453,294 @@ class ClasspathResolverTest {
     }
   }
 
+  @Test
+  void reconcilesParameterizedSelfBoundsDependentRecursionAndJointWildcards(@TempDir Path tempDir)
+      throws Exception {
+    String source =
+        """
+        package com.acme.bounds;
+        import java.util.ArrayList;
+        import java.util.List;
+        public class JointBounds {
+          public static class Box<T> implements Comparable<Box<T>> {
+            public int compareTo(Box<T> o) { return 0; }
+          }
+          public static class SubBox extends Box<Integer> {}
+          public static class CompNumImpl implements Comparable<Number> {
+            public int compareTo(Number o) { return 0; }
+          }
+          public static class CompSubImpl implements Comparable<SubBox> {
+            public int compareTo(SubBox o) { return 0; }
+          }
+          public static class BoxInts extends ArrayList<Box<Integer>> {}
+          public static class SubBoxes extends ArrayList<SubBox> {}
+          public static class CompBoxInts extends ArrayList<Comparable<Box<Integer>>> {}
+          public static class CompNums extends ArrayList<Comparable<Number>> {}
+          public static class CompObjs extends ArrayList<Comparable<Object>> {}
+          public static class CompWild extends ArrayList<Comparable<?>> {}
+          public static class CompExtStrs extends ArrayList<Comparable<? extends String>> {}
+          public static class CompInts extends ArrayList<Comparable<Integer>> {}
+          public static class CompNumImpls extends ArrayList<CompNumImpl> {}
+          public static class CompSubImpls extends ArrayList<CompSubImpl> {}
+          public static class Runnables extends ArrayList<Runnable> {}
+          public static class Nums extends ArrayList<Number> {}
+          public static class Ints extends ArrayList<Integer> {}
+          public static class Strs extends ArrayList<String> {}
+          public static class ListInts extends ArrayList<List<Integer>> {}
+          public static class ListExtInts extends ArrayList<List<? extends Integer>> {}
+          public static class ListExtNums extends ArrayList<List<? extends Number>> {}
+          public static class ListSuperInts extends ArrayList<List<? super Integer>> {}
+
+          public static <E extends Comparable<E>> int selfOne(List<? super E> a) { return 7; }
+          public static String selfOne(Object a) { return "abc"; }
+          public static <E extends Comparable<E>> int selfTwo(
+              List<? super E> a, List<? super E> b) {
+            return 7;
+          }
+          public static String selfTwo(Object a, Object b) { return "abc"; }
+          public static <E extends Comparable<? super E>> int selfSuperTwo(
+              List<? super E> a, List<? super E> b) {
+            return 7;
+          }
+          public static String selfSuperTwo(Object a, Object b) { return "abc"; }
+          public static <E extends Comparable<? extends E>> int selfExtOne(List<? super E> a) {
+            return 7;
+          }
+          public static String selfExtOne(Object a) { return "abc"; }
+          public static <E extends Comparable<? extends E>> int selfExtTwo(
+              List<? super E> a, List<? super E> b) {
+            return 7;
+          }
+          public static String selfExtTwo(Object a, Object b) { return "abc"; }
+
+          public static <E extends Comparable<E>, F extends E> int depSelf(List<? super F> a) {
+            return 7;
+          }
+          public static String depSelf(Object a) { return "abc"; }
+          public static <E extends Comparable<? super E>, F extends E> int depSelfSuper(
+              List<? super F> a) {
+            return 7;
+          }
+          public static String depSelfSuper(Object a) { return "abc"; }
+          public static <E extends Comparable<? extends E>, F extends E> int depSelfExt(
+              List<? super F> a) {
+            return 7;
+          }
+          public static String depSelfExt(Object a) { return "abc"; }
+
+          public static <E, F extends Comparable<? super E>> int depCompSuper(
+              List<? super E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String depCompSuper(Object a, Object b) { return "abc"; }
+          public static <E, F extends List<E>> int depList(
+              List<? super E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String depList(Object a, Object b) { return "abc"; }
+          public static <E, F extends List<? super E>> int depListSuper(
+              List<? super E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String depListSuper(Object a, Object b) { return "abc"; }
+          public static <E, F extends List<? extends E>> int depListExt(
+              List<? super E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String depListExt(Object a, Object b) { return "abc"; }
+
+          public static int[] javacPicksTyped(
+              BoxInts boxInts,
+              SubBoxes subBoxes,
+              CompBoxInts compBoxInts,
+              CompObjs compObjs,
+              CompWild compWild,
+              CompExtStrs compExtStrs,
+              CompSubImpls compSubImpls,
+              Runnables runnables,
+              Nums nums,
+              Ints ints,
+              ListInts listInts,
+              ListSuperInts listSuperInts) {
+            return new int[] {
+              selfOne(boxInts),
+              selfTwo(boxInts, compBoxInts),
+              selfExtOne(boxInts),
+              selfExtTwo(boxInts, compBoxInts),
+              depSelf(boxInts),
+              depSelf(subBoxes),
+              depSelf(compBoxInts),
+              depSelf(compWild),
+              depSelf(runnables),
+              depSelfSuper(subBoxes),
+              depSelfSuper(compObjs),
+              depSelfSuper(compWild),
+              depSelfSuper(runnables),
+              depSelfExt(subBoxes),
+              depSelfExt(compBoxInts),
+              depSelfExt(compSubImpls),
+              depSelfExt(compExtStrs),
+              depSelfExt(compWild),
+              depSelfExt(runnables),
+              depCompSuper(ints, nums),
+              depCompSuper(nums, compObjs),
+              depList(nums, listInts),
+              depListSuper(nums, listSuperInts),
+              depListExt(nums, listInts)
+            };
+          }
+
+          public static String[] javacPicksFallback(
+              SubBoxes subBoxes,
+              CompBoxInts compBoxInts,
+              CompNums compNums,
+              CompObjs compObjs,
+              CompWild compWild,
+              CompInts compInts,
+              CompNumImpls compNumImpls,
+              CompSubImpls compSubImpls,
+              Nums nums,
+              Ints ints,
+              Strs strs,
+              ListInts listInts,
+              ListExtInts listExtInts,
+              ListExtNums listExtNums,
+              ListSuperInts listSuperInts) {
+            return new String[] {
+              selfOne(subBoxes),
+              selfExtOne(subBoxes),
+              selfTwo(nums, compWild),
+              selfSuperTwo(nums, compWild),
+              selfExtTwo(nums, compWild),
+              depSelf(nums),
+              depSelf(compNums),
+              depSelf(compNumImpls),
+              depSelf(compSubImpls),
+              depSelfSuper(nums),
+              depSelfSuper(compNums),
+              depSelfSuper(compBoxInts),
+              depSelfSuper(compNumImpls),
+              depSelfExt(nums),
+              depSelfExt(compNums),
+              depSelfExt(compObjs),
+              depSelfExt(compNumImpls),
+              depCompSuper(nums, ints),
+              depCompSuper(nums, compInts),
+              depList(nums, listExtInts),
+              depListSuper(strs, listSuperInts),
+              depListSuper(nums, listInts),
+              depListExt(strs, listExtNums)
+            };
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.bounds", "JointBounds", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.bounds.JointBounds").orElseThrow();
+      var boxInts = nestedArg(resolver, "JointBounds.BoxInts");
+      var subBoxes = nestedArg(resolver, "JointBounds.SubBoxes");
+      var compBoxInts = nestedArg(resolver, "JointBounds.CompBoxInts");
+      var compNums = nestedArg(resolver, "JointBounds.CompNums");
+      var compObjs = nestedArg(resolver, "JointBounds.CompObjs");
+      var compWild = nestedArg(resolver, "JointBounds.CompWild");
+      var compExtStrs = nestedArg(resolver, "JointBounds.CompExtStrs");
+      var compInts = nestedArg(resolver, "JointBounds.CompInts");
+      var compNumImpls = nestedArg(resolver, "JointBounds.CompNumImpls");
+      var compSubImpls = nestedArg(resolver, "JointBounds.CompSubImpls");
+      var runnables = nestedArg(resolver, "JointBounds.Runnables");
+      var nums = nestedArg(resolver, "JointBounds.Nums");
+      var ints = nestedArg(resolver, "JointBounds.Ints");
+      var strs = nestedArg(resolver, "JointBounds.Strs");
+      var listInts = nestedArg(resolver, "JointBounds.ListInts");
+      var listExtInts = nestedArg(resolver, "JointBounds.ListExtInts");
+      var listExtNums = nestedArg(resolver, "JointBounds.ListExtNums");
+      var listSuperInts = nestedArg(resolver, "JointBounds.ListSuperInts");
+
+      assertAll(
+          () -> {
+            // Parameterized self-bounds preserve nested substitutions while rejecting subclasses.
+            assertStaticMethod(resolver, api, "selfOne", List.of(boxInts), List.class);
+            assertStaticMethod(resolver, api, "selfOne", List.of(subBoxes), Object.class);
+            assertStaticMethod(
+                resolver, api, "selfTwo", List.of(boxInts, compBoxInts), List.class, List.class);
+            assertStaticMethod(resolver, api, "selfExtOne", List.of(boxInts), List.class);
+            assertStaticMethod(resolver, api, "selfExtOne", List.of(subBoxes), Object.class);
+            assertStaticMethod(
+                resolver, api, "selfExtTwo", List.of(boxInts, compBoxInts), List.class, List.class);
+          },
+          () -> {
+            // Dependent recursive bounds propagate through F extends E and enforce JLS §18.4.
+            for (var ok : List.of(boxInts, subBoxes, compBoxInts, compWild, runnables)) {
+              assertStaticMethod(resolver, api, "depSelf", List.of(ok), List.class);
+            }
+            for (var bad : List.of(nums, compNums, compNumImpls, compSubImpls)) {
+              assertStaticMethod(resolver, api, "depSelf", List.of(bad), Object.class);
+            }
+            for (var ok : List.of(subBoxes, compObjs, compWild, runnables)) {
+              assertStaticMethod(resolver, api, "depSelfSuper", List.of(ok), List.class);
+            }
+            for (var bad : List.of(nums, compNums, compBoxInts, compNumImpls)) {
+              assertStaticMethod(resolver, api, "depSelfSuper", List.of(bad), Object.class);
+            }
+            for (var ok :
+                List.of(subBoxes, compBoxInts, compSubImpls, compExtStrs, compWild, runnables)) {
+              assertStaticMethod(resolver, api, "depSelfExt", List.of(ok), List.class);
+            }
+            for (var bad : List.of(nums, compNums, compObjs, compNumImpls)) {
+              assertStaticMethod(resolver, api, "depSelfExt", List.of(bad), Object.class);
+            }
+          },
+          () -> {
+            // Joint wildcard upper bounds match javac resolution order and intersection checks.
+            for (String name : List.of("selfTwo", "selfSuperTwo", "selfExtTwo")) {
+              assertStaticMethod(
+                  resolver, api, name, List.of(nums, compWild), Object.class, Object.class);
+            }
+            assertStaticMethod(
+                resolver, api, "depCompSuper", List.of(ints, nums), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "depCompSuper", List.of(nums, compObjs), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "depCompSuper", List.of(nums, ints), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "depCompSuper", List.of(nums, compInts), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "depList", List.of(nums, listInts), List.class, List.class);
+            assertStaticMethod(
+                resolver, api, "depList", List.of(nums, listExtInts), Object.class, Object.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "depListSuper",
+                List.of(nums, listSuperInts),
+                List.class,
+                List.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "depListSuper",
+                List.of(strs, listSuperInts),
+                Object.class,
+                Object.class);
+            assertStaticMethod(
+                resolver, api, "depListSuper", List.of(nums, listInts), Object.class, Object.class);
+            assertStaticMethod(
+                resolver, api, "depListExt", List.of(nums, listInts), List.class, List.class);
+            assertStaticMethod(
+                resolver,
+                api,
+                "depListExt",
+                List.of(strs, listExtNums),
+                Object.class,
+                Object.class);
+          });
+    }
+  }
+
   private static ClasspathResolver.CobolArg nestedArg(
       ClasspathResolver resolver, String nestedName) {
     return ClasspathResolver.CobolArg.objectRef(
