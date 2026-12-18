@@ -1637,7 +1637,7 @@ final class ProcedureStatementAnalyzer {
                       + " BY cannot use reference-modified item '"
                       + valItem.cobolName()
                       + "'");
-            } else if (!valItem.isNumeric() && !valItem.isNumericEdited()) {
+            } else if (!valItem.isGroup() && !valItem.isNumeric() && !valItem.isNumericEdited()) {
               sem.diagnostics.error(
                   span,
                   "INITIALIZE REPLACING "
@@ -2133,13 +2133,49 @@ final class ProcedureStatementAnalyzer {
             case SUB -> Math.subtractExact(l, r);
             case MUL -> Math.multiplyExact(l, r);
             case DIV -> (r != 0 && l % r == 0) ? (l / r) : null;
-            case POW -> null;
+            case POW -> powExact(l, r);
           };
         } catch (ArithmeticException ex) {
           yield null;
         }
       }
     };
+  }
+
+  private static Long powExact(long base, long exp) {
+    // Matches runtime unchecked CblData.pow semantics (0 ** 0 = 1) using bounded exact arithmetic.
+    if (exp == 0L) {
+      return 1L;
+    }
+    if (base == 0L) {
+      return exp > 0L ? 0L : null;
+    }
+    if (base == 1L) {
+      return 1L;
+    }
+    if (base == -1L) {
+      return (exp & 1L) == 0L ? 1L : -1L;
+    }
+    if (exp < 0L || exp > 63L) {
+      return null;
+    }
+    long result = 1L;
+    long factor = base;
+    long e = exp;
+    try {
+      while (e > 0L) {
+        if ((e & 1L) != 0L) {
+          result = Math.multiplyExact(result, factor);
+        }
+        e >>>= 1;
+        if (e > 0L) {
+          factor = Math.multiplyExact(factor, factor);
+        }
+      }
+      return result;
+    } catch (ArithmeticException ex) {
+      return null;
+    }
   }
 
   private static boolean hasVariableGroupWidth(ResolvedDataItem item) {
@@ -2225,6 +2261,19 @@ final class ProcedureStatementAnalyzer {
                 "SEARCH VARYING '"
                     + vItem.cobolName()
                     + "' must be an index name, USAGE INDEX, or integer numeric item");
+          }
+          if (primaryIndex != null) {
+            for (Expr sub : stmt.varying().subscripts()) {
+              if (exprReferencesIndex(sub, primaryIndex)) {
+                sem.diagnostics.error(
+                    sub.span(),
+                    "SEARCH VARYING '"
+                        + vItem.cobolName()
+                        + "' cannot be subscripted by primary index '"
+                        + primaryIndex.cobolName()
+                        + "'");
+              }
+            }
           }
         } else if (vRef != null && !(vRef instanceof ResolvedRef.IndexNameRef)) {
           sem.diagnostics.error(

@@ -458,10 +458,14 @@ final class FileInteropAnalyzer {
       case STRING -> ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
       case INT -> ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
       case LONG -> {
-        // COMP-5 uses the full native range, not the PIC digit count.
+        // COMP-5 and buffer-backed binary items can hold their full native binary range
+        // (including trailing-P scaling), not just the declared PIC digit count.
         boolean fitsInt =
-            item.isComp5()
-                ? item.comp5ByteWidth() <= (item.signed() ? Integer.BYTES : Short.BYTES)
+            (item.isComp5()
+                    || (item.isBufferBacked()
+                        && DataLayoutCalculator.isBinaryUsage(item.effectiveUsage())))
+                ? DataLayoutCalculator.binaryFitsInt(
+                    item.storageByteLength(), item.signed(), item.scalingPositions())
                 : item.integerDigits() <= 9;
         yield fitsInt
             ? ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32)

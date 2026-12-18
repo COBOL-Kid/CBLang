@@ -11,6 +11,7 @@ import dev.cblang.ast.FileControlEntry;
 import dev.cblang.ast.FileDescription;
 import dev.cblang.ast.FileOrganization;
 import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.InitializeStmt;
 import dev.cblang.ast.Literal;
 import dev.cblang.ast.MoveStmt;
 import dev.cblang.ast.NumericLiteral;
@@ -279,6 +280,34 @@ final class DataDivisionValidator {
             move.source(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
         collectBufferPromotionTargets(
             move.targets(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+      }
+      case InitializeStmt init -> {
+        boolean hasGroupNumericReplacement = false;
+        for (InitializeStmt.ReplacingClause clause : init.replacing()) {
+          if (clause.category() == DataCategory.NUMERIC
+              && clause.value() instanceof IdentifierRef srcRef
+              && !srcRef.hasRefMod()) {
+            BuildNode srcNode = lookup.resolveUniqueDataNode(srcRef);
+            if (srcNode != null && srcNode.isGroup()) {
+              hasGroupNumericReplacement = true;
+              break;
+            }
+          }
+        }
+        if (hasGroupNumericReplacement) {
+          for (IdentifierRef target : init.targets()) {
+            if (!target.hasRefMod()) {
+              BuildNode targetNode = lookup.resolveUniqueDataNode(target);
+              if (targetNode != null && !targetNode.isGroup()) {
+                rawTransferTargets.add(targetNode);
+              }
+            }
+          }
+        }
+        collectBufferPromotionTargets(
+            init.targets(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+        collectBufferPromotionTargets(
+            init.replacing(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
       }
       case ReadStmt read -> {
         if (read.intoTarget() != null

@@ -138,7 +138,15 @@ public final class ResolvedDataItem {
               + byteLength);
     }
     validateTypeInvariants(
-        ast, javaType, effectiveUsage, group, integerDigits, fractionalDigits, signed, length);
+        ast,
+        javaType,
+        effectiveUsage,
+        storageKind,
+        group,
+        integerDigits,
+        fractionalDigits,
+        signed,
+        length);
 
     this.ast = ast;
     this.javaType = javaType;
@@ -166,6 +174,7 @@ public final class ResolvedDataItem {
       DataItem ast,
       JavaTypeKind javaType,
       Usage usage,
+      StorageKind storageKind,
       boolean group,
       int integerDigits,
       int fractionalDigits,
@@ -258,9 +267,14 @@ public final class ResolvedDataItem {
         if (usage != Usage.COMP_3
             && usage != Usage.PACKED_DECIMAL
             && fractionalDigits == 0
-            && length <= 18) {
+            && length <= 18
+            && !(storageKind == StorageKind.BUFFER
+                && DataLayoutCalculator.isBinaryUsage(usage)
+                && ast.pic().scalingPositions() > 0
+                && !DataLayoutCalculator.bufferedBinaryFitsLong(ast.pic()))) {
           throw new IllegalArgumentException(
-              "BIG_DECIMAL item requires COMP-3/PACKED-DECIMAL, fractional digits, or > 18 digits");
+              "BIG_DECIMAL item requires COMP-3/PACKED-DECIMAL, fractional digits, > 18 digits, "
+                  + "or buffered binary trailing-P scaling exceeding long range");
         }
       }
       case FLOAT -> {
@@ -517,14 +531,7 @@ public final class ResolvedDataItem {
   }
 
   public int comp5ByteWidth() {
-    int d = storageDigits();
-    if (d <= 4) {
-      return 2;
-    }
-    if (d <= 9) {
-      return 4;
-    }
-    return 8;
+    return DataLayoutCalculator.binaryByteWidth(storageDigits());
   }
 
   public int storageByteLength() {

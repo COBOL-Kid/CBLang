@@ -2599,13 +2599,17 @@ final class MoveArithmeticEmitter {
                 + rounded
                 + ")";
       } else if (rounded) {
-        em.useImport(JavaCodeGenerator.IMPORT_ROUNDING_MODE);
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
         val =
-            "("
+            "CblData.fixDecRound("
                 + bdExpr
-                + ").setScale("
+                + ", "
+                + target.ast().pic().integerDigits()
+                + ", "
                 + target.ast().pic().fractionalDigits()
-                + ", RoundingMode.HALF_UP)";
+                + ", "
+                + target.ast().pic().signed()
+                + ")";
       } else {
         val = bdExpr;
       }
@@ -3381,7 +3385,12 @@ final class MoveArithmeticEmitter {
       ReplacingSnapshot snap = replacing.get(item.category());
       if (snap != null) {
         if (snap.srcItem() != null) {
-          emitMoveFromItem(snap.srcItem(), snap.srcExpr(), snap.srcRefMod(), item, offExpr, indent);
+          if (!snap.srcRefMod() && snap.srcItem().isGroup()) {
+            emitMoveGroupAlphaToTargetAtOffset(snap.srcExpr(), item, offExpr, indent);
+          } else {
+            emitMoveFromItem(
+                snap.srcItem(), snap.srcExpr(), snap.srcRefMod(), item, offExpr, indent);
+          }
         } else if (snap.fnNumericExpr() != null) {
           if (item.isNumeric() || item.isNumericEdited()) {
             em.line(

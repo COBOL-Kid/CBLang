@@ -33,6 +33,9 @@ class CblDataTest {
 
     assertEquals(new BigDecimal("23.45"), CblData.fixDec(new BigDecimal("123.459"), 2, 2, true));
     assertEquals(new BigDecimal("0.01"), CblData.fixDecRound(new BigDecimal("0.005"), 2, 2, true));
+    assertEquals(BigDecimal.ZERO, CblData.fixDecRound(new BigDecimal("1E+999999999"), 3, 0, false));
+    assertEquals(BigDecimal.ZERO, CblData.fixDecRound(new BigDecimal("1E-999999999"), 3, 0, false));
+    assertEquals(new BigDecimal("-2"), CblData.fixDecRound(new BigDecimal("-1001.5"), 3, 0, true));
     assertEquals("0042", CblData.fmtLong(42L, 4));
     assertEquals("-0042", CblData.fmtLong(-42L, 4));
     assertEquals(".25", CblData.fmtDec(new BigDecimal("0.25"), 0, 2));

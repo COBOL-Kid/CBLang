@@ -5277,6 +5277,62 @@ class JavaCodeGeneratorTest {
   }
 
   @Test
+  void preservesExactBufferedBinaryTrailingPScalingWithoutLongOverflow() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BUF-BIN-P-SCALE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP-LARGE.
+           02 ORIG-LARGE PIC 9(18) COMP VALUE 999999999999999999.
+        01 NUM-LARGE REDEFINES GRP-LARGE PIC 9(17)P BINARY.
+        01 GRP-SMALL.
+           02 ORIG-SMALL PIC 9(4) COMP VALUE 9999.
+        01 NUM-SMALL REDEFINES GRP-SMALL PIC 9P(16) BINARY.
+        01 GRP-MED.
+           02 ORIG-MED PIC 9(9) COMP VALUE 999999999.
+        01 NUM-MED REDEFINES GRP-MED PIC 9(5)P(13) BINARY.
+        01 RES-LARGE PIC 9(25).
+        01 RES-SMALL PIC 9(25).
+        01 RES-MED PIC 9(25).
+        PROCEDURE DIVISION.
+            MOVE NUM-LARGE TO RES-LARGE.
+            MOVE NUM-SMALL TO RES-SMALL.
+            MOVE NUM-MED TO RES-MED.
+            DISPLAY "L:" ORIG-LARGE ":" NUM-LARGE ":" RES-LARGE.
+            DISPLAY "S:" ORIG-SMALL ":" NUM-SMALL ":" RES-SMALL.
+            DISPLAY "M:" ORIG-MED ":" NUM-MED ":" RES-MED.
+            MOVE 1234567890123456789 TO NUM-LARGE.
+            DISPLAY "W:" ORIG-LARGE ":" NUM-LARGE.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "buf_bin_p_scale.cbl", cobol, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    String expected =
+        String.join(
+                "\n",
+                "L:999999999999999999:9999999999999999990:0000009999999999999999990",
+                "S:9999:99990000000000000000:0000099990000000000000000",
+                "M:999999999:9999999990000000000000:0009999999990000000000000",
+                "W:023456789012345678:234567890123456780")
+            + "\n";
+    assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  @Test
   void preservesExactWideFixedPointComputeAndChecksZeroPowZeroSizeError() throws Exception {
     String cobol =
         """
@@ -5499,5 +5555,150 @@ class JavaCodeGeneratorTest {
                 "WIDE:[0000000000000000012L]|MV:[123 ]")
             + "\n";
     assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void initializeReplacingGroupSendersAndBoundedRoundedNumericEdited() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INIT-GRP-ROUND-ED.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 SRC.
+           05 PARTX PIC X(5) VALUE "12345".
+        01 DEST-AE.
+           05 RES-AE PIC XX/XX.
+        01 DEST-N.
+           05 RES-N PIC 9(5).
+        01 DEST-NE.
+           05 RES-NE PIC ZZZZ9.
+        01 SOLO-N PIC 9(5) VALUE 0.
+        01 SOLO-AE PIC XX/XX VALUE SPACES.
+        01 ODO-CT PIC 9 VALUE 2.
+        01 ODO-SRC.
+           05 ODO-CH PIC X OCCURS 0 TO 5 DEPENDING ON ODO-CT.
+        01 ED-U PIC ZZ9 VALUE 7.
+        01 ED-S PIC -ZZ9 VALUE 7.
+        01 ED-F PIC .99 VALUE 0.
+        PROCEDURE DIVISION.
+            INITIALIZE DEST-AE REPLACING ALPHANUMERIC-EDITED BY SRC.
+            DISPLAY "AE-GRP:[" DEST-AE "]".
+            INITIALIZE DEST-AE REPLACING ALPHANUMERIC-EDITED BY SRC(1:4).
+            DISPLAY "AE-RM:[" DEST-AE "]".
+            INITIALIZE DEST-N REPLACING NUMERIC BY SRC.
+            DISPLAY "N-GRP:[" DEST-N "]".
+            INITIALIZE DEST-NE REPLACING NUMERIC-EDITED BY SRC.
+            DISPLAY "NE-GRP:[" DEST-NE "]".
+            INITIALIZE SOLO-N REPLACING NUMERIC BY SRC.
+            INITIALIZE SOLO-AE REPLACING ALPHANUMERIC-EDITED BY SRC.
+            DISPLAY "SOLO:[" SOLO-N "][" SOLO-AE "]".
+            MOVE "AB" TO ODO-SRC.
+            INITIALIZE DEST-AE REPLACING ALPHANUMERIC-EDITED BY ODO-SRC.
+            DISPLAY "ODO2:[" DEST-AE "]".
+            MOVE 0 TO ODO-CT.
+            INITIALIZE DEST-AE REPLACING ALPHANUMERIC-EDITED BY ODO-SRC.
+            DISPLAY "ODO0:[" DEST-AE "]".
+            COMPUTE ED-U ROUNDED = 10 ** (999999999) END-COMPUTE.
+            DISPLAY "ERP:[" ED-U "]".
+            COMPUTE ED-U ROUNDED = 10 ** (-999999999) END-COMPUTE.
+            DISPLAY "ERM:[" ED-U "]".
+            COMPUTE ED-U ROUNDED = 0.5 END-COMPUTE.
+            COMPUTE ED-S ROUNDED = -0.5 END-COMPUTE.
+            DISPLAY "TIE:[" ED-U "][" ED-S "]".
+            COMPUTE ED-U ROUNDED = -0.5 END-COMPUTE.
+            COMPUTE ED-S ROUNDED = -1001.5 END-COMPUTE.
+            DISPLAY "NEG:[" ED-U "][" ED-S "]".
+            COMPUTE ED-U ROUNDED = 999.5 END-COMPUTE.
+            COMPUTE ED-F ROUNDED = 0.995 END-COMPUTE.
+            DISPLAY "CARRY:[" ED-U "][" ED-F "]".
+            MOVE 7 TO ED-U.
+            COMPUTE ED-U ROUNDED = 10 ** (999999999)
+                ON SIZE ERROR DISPLAY "CRP-ERR"
+            END-COMPUTE.
+            DISPLAY "CRP:[" ED-U "]".
+            COMPUTE ED-U ROUNDED = 10 ** (-999999999)
+                ON SIZE ERROR DISPLAY "CRM-ERR"
+            END-COMPUTE.
+            DISPLAY "CRM:[" ED-U "]".
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "init_grp_round_ed.cbl", cobol, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    String expected =
+        String.join(
+                "\n",
+                "AE-GRP:[12345]",
+                "AE-RM:[12/34]",
+                "N-GRP:[12345]",
+                "NE-GRP:[12345]",
+                "SOLO:[12345][12345]",
+                "ODO2:[AB   ]",
+                "ODO0:[     ]",
+                "ERP:[  0]",
+                "ERM:[  0]",
+                "TIE:[  1][-  1]",
+                "NEG:[  1][-  2]",
+                "CARRY:[  0][.00]",
+                "CRP-ERR",
+                "CRP:[  7]",
+                "CRM:[  0]")
+            + "\n";
+    assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void initializeReplacingNumericGroupPromotesStandaloneBinaryLikeMove() throws Exception {
+    String template =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. %s.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP.
+           02 ORIG PIC 9(18) COMP VALUE 999999999999999999.
+        01 NUM PIC 9(17)P BINARY.
+        01 RES PIC 9(25).
+        PROCEDURE DIVISION.
+            %s
+            MOVE NUM TO RES.
+            DISPLAY NUM ":" RES.
+            STOP RUN.
+        """;
+    String initSrc =
+        template.formatted("INIT-BIN-PROMO", "INITIALIZE NUM REPLACING NUMERIC BY GRP.");
+    String moveSrc = template.formatted("MOVE-BIN-PROMO", "MOVE GRP TO NUM.");
+    String expected = "9999999999999999990:0000009999999999999999990\n";
+    for (String[] pair :
+        new String[][] {
+          {"init_bin_promo.cbl", initSrc},
+          {"move_bin_promo.cbl", moveSrc}
+        }) {
+      DiagnosticBag bag = new DiagnosticBag();
+      AnalyzedProgram analyzed =
+          SemanticAnalyzer.analyze(
+              Parser.parse(
+                  Lexer.tokenize(
+                      SourcePreprocessor.preprocess(pair[0], pair[1], SourceFormat.FREE, bag), bag),
+                  bag),
+              bag);
+      assertFalse(bag.hasErrors(), () -> pair[0] + " errors: " + bag.errors());
+      GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+      assertStandaloneInvariants(gen);
+      assertNoUnusedImports(gen);
+      assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"), pair[0]);
+    }
   }
 }

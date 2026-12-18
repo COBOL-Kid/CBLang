@@ -81,4 +81,84 @@ public final class CblInterop {
   public static BigDecimal nonNullDec(BigDecimal v) {
     return v == null ? BigDecimal.ZERO : v;
   }
+
+  /**
+   * Per-call tracker for multiple {@code BY REFERENCE} {@code byte[]} slices sharing a COBOL record
+   * buffer. Identical slices reuse the same Java array and copy back once; disjoint slices remain
+   * independent; partially overlapping slices are rejected before invocation.
+   */
+  public static final class RefSliceTracker {
+    private byte[][] buffers;
+    private int[] offsets;
+    private int[] lengths;
+    private byte[][] slices;
+    private int size;
+
+    public RefSliceTracker(int initialCapacity) {
+      int cap = Math.max(2, initialCapacity);
+      this.buffers = new byte[cap][];
+      this.offsets = new int[cap];
+      this.lengths = new int[cap];
+      this.slices = new byte[cap][];
+    }
+
+    public byte[] slice(byte[] buf, int off, int len) {
+      if (buf == null) {
+        throw new NullPointerException("Record buffer must not be null");
+      }
+      if (off < 0 || len < 0 || off > buf.length - len) {
+        throw new IndexOutOfBoundsException(
+            "Invalid byte slice ["
+                + off
+                + ", "
+                + ((long) off + len)
+                + ") for buffer length "
+                + buf.length);
+      }
+      long end = (long) off + len;
+      for (int i = 0; i < size; i++) {
+        if (buffers[i] != buf) {
+          continue;
+        }
+        int existingOff = offsets[i];
+        int existingLen = lengths[i];
+        if (existingOff == off && existingLen == len) {
+          return slices[i];
+        }
+        long existingEnd = (long) existingOff + existingLen;
+        if (len > 0 && existingLen > 0 && off < existingEnd && existingOff < end) {
+          throw new IllegalArgumentException(
+              "Partially overlapping BY REFERENCE byte[] arguments are not supported: slice ["
+                  + off
+                  + ", "
+                  + end
+                  + ") overlaps ["
+                  + existingOff
+                  + ", "
+                  + existingEnd
+                  + ")");
+        }
+      }
+      byte[] copy = sliceBytes(buf, off, len);
+      if (size == buffers.length) {
+        int newCap = buffers.length * 2;
+        buffers = Arrays.copyOf(buffers, newCap);
+        offsets = Arrays.copyOf(offsets, newCap);
+        lengths = Arrays.copyOf(lengths, newCap);
+        slices = Arrays.copyOf(slices, newCap);
+      }
+      buffers[size] = buf;
+      offsets[size] = off;
+      lengths[size] = len;
+      slices[size] = copy;
+      size++;
+      return copy;
+    }
+
+    public void copyBackAll() {
+      for (int i = 0; i < size; i++) {
+        copyBackBytes(slices[i], buffers[i], offsets[i], lengths[i]);
+      }
+    }
+  }
 }

@@ -371,6 +371,85 @@ class Milestone34Test {
   }
 
   @Test
+  void invokeSelectsIntegerOverloadsByBufferedBinaryNativeRange(@TempDir Path tempDir)
+      throws IOException {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BUF-BIN-INVOKE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JMATH IS "java.lang.Math".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP-U4.
+           02 ORIG-U4 PIC 9(9) COMP-5 VALUE 4294967295.
+        01 BUF-BIN  REDEFINES GRP-U4 PIC 9(9) BINARY.
+        01 BUF-COMP REDEFINES GRP-U4 PIC 9(9) COMP.
+        01 BUF-C4   REDEFINES GRP-U4 PIC 9(9) COMP-4.
+        01 GRP-S4.
+           02 ORIG-S4 PIC S9(9) COMP-5 VALUE -2147483647.
+        01 BUF-S4   REDEFINES GRP-S4 PIC S9(9) BINARY.
+        01 GRP-U2.
+           02 ORIG-U2 PIC 9(4) COMP-5 VALUE 65535.
+        01 BUF-U2   REDEFINES GRP-U2 PIC 9(4) BINARY.
+        01 BUF-U2P5 REDEFINES GRP-U2 PIC 9(4)P(5) BINARY.
+        01 BUF-U2P4 REDEFINES GRP-U2 PIC 9(4)P(4) BINARY.
+        01 PLAIN-U4 PIC 9(9) BINARY VALUE 999999999.
+        01 WS-RES   PIC 9(10).
+        PROCEDURE DIVISION.
+        INVOKE JMATH "abs" USING BUF-BIN RETURNING WS-RES.
+        DISPLAY WS-RES.
+        INVOKE JMATH "abs" USING BUF-COMP RETURNING WS-RES.
+        DISPLAY WS-RES.
+        INVOKE JMATH "abs" USING BUF-C4 RETURNING WS-RES.
+        DISPLAY WS-RES.
+        INVOKE JMATH "abs" USING BUF-S4 RETURNING WS-RES.
+        DISPLAY WS-RES.
+        INVOKE JMATH "abs" USING BUF-U2 RETURNING WS-RES.
+        DISPLAY WS-RES.
+        INVOKE JMATH "abs" USING BUF-U2P5 RETURNING WS-RES.
+        DISPLAY WS-RES.
+        INVOKE JMATH "abs" USING BUF-U2P4 RETURNING WS-RES.
+        DISPLAY WS-RES.
+        INVOKE JMATH "abs" USING PLAIN-U4 RETURNING WS-RES.
+        DISPLAY WS-RES.
+        STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, List.of(), diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    compileStrictXlint(gen, tempDir, List.of());
+    RunResult run = ProgramRunner.runCapturing(tempDir, gen.fqcn());
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals(
+        String.join(
+                "\n",
+                "4294967295",
+                "4294967295",
+                "4294967295",
+                "2147483647",
+                "0000065535",
+                "6553500000",
+                "0655350000",
+                "0999999999")
+            + "\n",
+        run.stdout().replace("\r\n", "\n"));
+
+    List<String> parameterTypes =
+        analyzed.ast().statements().stream()
+            .filter(InvokeStmt.class::isInstance)
+            .map(
+                stmt -> analyzed.resolvedInvokes().get(stmt).args().getFirst().targetJavaTypeName())
+            .toList();
+    assertEquals(
+        List.of("long", "long", "long", "int", "int", "long", "int", "int"), parameterTypes);
+  }
+
+  @Test
   void rejectsFloatingAndBigDecimalReturnIntoUsageIndex() {
     String cobol =
         """
@@ -1679,5 +1758,237 @@ class Milestone34Test {
                           "Cannot assign Java return type 'java.lang.String' to numeric target 'WS-N'")),
           () -> call + ": " + badDiagnostics.all());
     }
+  }
+
+  @Test
+  void preservesExactLongReturnForGenericOverloadOverDoubleFallback(@TempDir Path tempDir)
+      throws Exception {
+    String helper =
+        """
+        package acme;
+        import java.util.ArrayList;
+        import java.util.List;
+        public class ExactLongApi {
+          public static class Ints extends ArrayList<Integer> {}
+          public static class Strs extends ArrayList<String> {}
+          public static class ListInts extends ArrayList<List<Integer>> {}
+          public static class ListNums extends ArrayList<List<Number>> {}
+
+          public static <E, F extends E> long pick(List<? extends E> a, List<? super F> b) {
+            return 9007199254740993L;
+          }
+          public static double pick(Object a, Object b) { return 1.5; }
+
+          public static <E, F extends List<? super E>> long pickDep(
+              List<? extends F> a, List<? extends F> b) {
+            return 9007199254740995L;
+          }
+          public static double pickDep(Object a, Object b) { return 2.5; }
+        }
+        """;
+    Path cpDir = Files.createDirectory(tempDir.resolve("helpers-long"));
+    CompileResult helperCompile =
+        JavaSourceCompiler.compile(new GeneratedJava("acme", "ExactLongApi", helper), cpDir);
+    assertTrue(
+        helperCompile.success(), () -> "Helper compile failed: " + helperCompile.diagnostics());
+    List<Path> extraCp = List.of(cpDir);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXACT-LONG.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS API IS "acme.ExactLongApi"
+            CLASS INTS IS "acme.ExactLongApi.Ints"
+            CLASS STRS IS "acme.ExactLongApi.Strs"
+            CLASS LIST-INTS IS "acme.ExactLongApi.ListInts"
+            CLASS LIST-NUMS IS "acme.ExactLongApi.ListNums".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-I OBJECT REFERENCE INTS.
+        01 WS-S OBJECT REFERENCE STRS.
+        01 WS-LI OBJECT REFERENCE LIST-INTS.
+        01 WS-LN OBJECT REFERENCE LIST-NUMS.
+        01 WS-R1 PIC 9(16).
+        01 WS-R2 PIC 9(16).
+        PROCEDURE DIVISION.
+            INVOKE INTS "NEW" RETURNING WS-I.
+            INVOKE STRS "NEW" RETURNING WS-S.
+            INVOKE LIST-INTS "NEW" RETURNING WS-LI.
+            INVOKE LIST-NUMS "NEW" RETURNING WS-LN.
+            INVOKE API "pick" USING WS-I WS-S RETURNING WS-R1.
+            INVOKE API "pickDep" USING WS-LI WS-LN RETURNING WS-R2.
+            DISPLAY WS-R1 "|" WS-R2.
+            STOP RUN.
+        """;
+    var diagnostics = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, extraCp, diagnostics);
+    assertFalse(diagnostics.hasErrors(), () -> diagnostics.all().toString());
+    GeneratedJava generated = JavaCodeGenerator.generate(analyzed);
+    assertTrue(
+        generated
+            .sourceCode()
+            .matches("(?s).*\\blong\\s+\\w+\\s*=\\s*acme\\.ExactLongApi\\.pick\\(.*"),
+        generated.sourceCode());
+    assertTrue(
+        generated
+            .sourceCode()
+            .matches("(?s).*\\blong\\s+\\w+\\s*=\\s*acme\\.ExactLongApi\\.pickDep\\(.*"),
+        generated.sourceCode());
+    assertFalse(generated.sourceCode().contains("double "), generated.sourceCode());
+    Path classes = tempDir.resolve("classes-long");
+    compileStrictXlint(generated, classes, extraCp);
+    RunResult run =
+        ProgramRunner.runCapturing(
+            classes,
+            generated.fqcn(),
+            new ProgramRunner.RunOptions(extraCp, java.util.Map.of(), List.of()));
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals("9007199254740993|9007199254740995\n", run.stdout().replace("\r\n", "\n"));
+  }
+
+  @Test
+  void invokeByReferenceByteSlicesShareIdenticalAliasesAndRejectPartialOverlap(
+      @TempDir Path tempDir) throws Exception {
+    String helper =
+        """
+        package acme;
+        public class AliasApi {
+          private static int calls = 0;
+          public static int both(byte[] x, byte[] y) {
+            calls++;
+            x[0] = 'Q';
+            return y[0];
+          }
+          public static int one(byte[] x) {
+            x[0] = 'Q';
+            return x[0];
+          }
+          public static int callCount() {
+            return calls;
+          }
+        }
+        """;
+    Path cpDir = Files.createDirectory(tempDir.resolve("helpers-alias"));
+    CompileResult helperCompile =
+        JavaSourceCompiler.compile(new GeneratedJava("acme", "AliasApi", helper), cpDir);
+    assertTrue(
+        helperCompile.success(), () -> "Helper compile failed: " + helperCompile.diagnostics());
+    List<Path> extraCp = List.of(cpDir);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALIAS-REF.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS API IS "acme.AliasApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP.
+           02 TXT PIC XX VALUE "AB".
+        01 GRP-R REDEFINES GRP PIC XX.
+        01 PAIR.
+           02 P1 PIC XX VALUE "AB".
+           02 P2 PIC XX VALUE "CD".
+        01 TBL.
+           02 ELEM PIC XX OCCURS 2 TIMES.
+        01 S1 PIC XX VALUE "AB".
+        01 S2 PIC XX VALUE "CD".
+        01 I PIC 9 VALUE 2.
+        01 J PIC 9 VALUE 2.
+        01 RES PIC 999.
+        01 CNT-BEFORE PIC 99.
+        01 CNT-AFTER PIC 99.
+        01 CAUGHT PIC X VALUE "N".
+        PROCEDURE DIVISION.
+            INVOKE API "both" USING BY REFERENCE GRP BY REFERENCE GRP RETURNING RES.
+            DISPLAY "1=" RES ":" GRP.
+            MOVE "AB" TO GRP.
+            INVOKE API "both" USING BY REFERENCE GRP BY REFERENCE TXT RETURNING RES.
+            DISPLAY "2=" RES ":" GRP.
+            MOVE "AB" TO GRP.
+            INVOKE API "both" USING BY REFERENCE GRP BY REFERENCE GRP-R RETURNING RES.
+            DISPLAY "3=" RES ":" GRP.
+            MOVE "AB" TO ELEM(1).
+            MOVE "CD" TO ELEM(2).
+            INVOKE API "both" USING BY REFERENCE ELEM(I) BY REFERENCE ELEM(J) RETURNING RES.
+            DISPLAY "4=" RES ":" ELEM(1) ":" ELEM(2).
+            MOVE "AB" TO ELEM(1).
+            MOVE "CD" TO ELEM(2).
+            MOVE 1 TO I.
+            MOVE 2 TO J.
+            INVOKE API "both" USING BY REFERENCE ELEM(I) BY REFERENCE ELEM(J) RETURNING RES.
+            DISPLAY "5=" RES ":" ELEM(1) ":" ELEM(2).
+            INVOKE API "both" USING BY REFERENCE S1 BY REFERENCE S1 RETURNING RES.
+            DISPLAY "6=" RES ":" S1.
+            MOVE "AB" TO S1.
+            INVOKE API "both" USING BY REFERENCE S1 BY REFERENCE S2 RETURNING RES.
+            DISPLAY "7=" RES ":" S1 ":" S2.
+            MOVE "AB" TO GRP.
+            INVOKE API "both" USING BY REFERENCE GRP BY VALUE GRP RETURNING RES.
+            DISPLAY "8=" RES ":" GRP.
+            INVOKE API "callCount" RETURNING CNT-BEFORE.
+            INVOKE API "both" USING BY REFERENCE PAIR BY REFERENCE P1 RETURNING RES
+                ON EXCEPTION
+                    MOVE "Y" TO CAUGHT
+            END-INVOKE.
+            INVOKE API "callCount" RETURNING CNT-AFTER.
+            DISPLAY "9=" CAUGHT ":" PAIR ":" CNT-BEFORE ":" CNT-AFTER.
+            STOP RUN.
+        """;
+    var diagnostics = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(cobol, extraCp, diagnostics);
+    assertFalse(diagnostics.hasErrors(), () -> diagnostics.all().toString());
+    GeneratedJava generated = JavaCodeGenerator.generate(analyzed);
+    Path classes = tempDir.resolve("classes-alias");
+    compileStrictXlint(generated, classes, extraCp);
+    RunResult run =
+        ProgramRunner.runCapturing(
+            classes,
+            generated.fqcn(),
+            new ProgramRunner.RunOptions(extraCp, java.util.Map.of(), List.of()));
+    assertEquals(0, run.exitCode(), run.stderr());
+    assertEquals(
+        """
+        1=081:QB
+        2=081:QB
+        3=081:QB
+        4=081:AB:QD
+        5=067:QB:CD
+        6=081:QB
+        7=067:QB:CD
+        8=065:QB
+        9=Y:ABCD:08:08
+        """,
+        run.stdout().replace("\r\n", "\n"));
+
+    // Single-reference call avoids RefSliceTracker overhead.
+    String singleCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SINGLE-REF.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS API IS "acme.AliasApi".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP.
+           02 TXT PIC XX VALUE "AB".
+        01 RES PIC 999.
+        PROCEDURE DIVISION.
+            INVOKE API "one" USING BY REFERENCE GRP RETURNING RES.
+            DISPLAY RES ":" GRP.
+            STOP RUN.
+        """;
+    var singleDiag = new DiagnosticBag();
+    AnalyzedProgram singleAnalyzed = analyzeFree(singleCobol, extraCp, singleDiag);
+    assertFalse(singleDiag.hasErrors(), () -> singleDiag.all().toString());
+    GeneratedJava singleGen = JavaCodeGenerator.generate(singleAnalyzed);
+    assertFalse(singleGen.sourceCode().contains("RefSliceTracker"), singleGen.sourceCode());
   }
 }

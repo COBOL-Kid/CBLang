@@ -14,6 +14,7 @@ import dev.cblang.compiler.JarPackager;
 import dev.cblang.compiler.JavaSourceCompiler;
 import dev.cblang.compiler.RuntimeClasspath;
 import dev.cblang.runtime.config.CblangConfig;
+import dev.cblang.semantic.ClasspathResolver;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -3028,5 +3029,327 @@ class CliTest {
     CliResult legitRun = spawnJavaJar(legitDir, legitJar);
     assertEquals(0, legitRun.exitCode(), legitRun.stderr());
     assertEquals("OK", legitRun.stdout().trim());
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void protectsDecomposedUnicodeAndRuntimeOnlyDirectoryClasses(@TempDir Path workDir)
+      throws Exception {
+    // 1. URL-to-Path preserves NFD/NFC spelling and unnormalized '..' without NFC normalization.
+    String nfdJarName = "de\u0301p.jar";
+    String nfcJarName = "d\u00e9p.jar";
+    String nfdDirName = "de\u0301p";
+    boolean fsPreservesNfd = Path.of(nfdJarName).toString().equals(nfdJarName);
+
+    Path decodedPercentNfd =
+        ClasspathResolver.toLocalFilePath(URI.create("file:/tmp/de%CC%81p.jar").toURL());
+    Path decodedRawNfd =
+        ClasspathResolver.toLocalFilePath(new URI("file", "", "/tmp/" + nfdJarName, null).toURL());
+    Path decodedNfc =
+        ClasspathResolver.toLocalFilePath(URI.create("file:/tmp/d%C3%A9p.jar").toURL());
+    Path decodedParent =
+        ClasspathResolver.toLocalFilePath(URI.create("file:/tmp/s/%2e%2e/de%CC%81p.jar").toURL());
+    Path decodedLocalhost =
+        ClasspathResolver.toLocalFilePath(
+            URI.create("file://localhost/tmp/de%CC%81p.jar#frag").toURL());
+    assertNotNull(decodedPercentNfd);
+    assertNotNull(decodedRawNfd);
+    assertNotNull(decodedNfc);
+    assertEquals(Path.of("/tmp/s/../" + nfdJarName), decodedParent);
+    assertEquals(decodedPercentNfd, decodedLocalhost);
+    if (fsPreservesNfd) {
+      assertEquals("/tmp/" + nfdJarName, decodedPercentNfd.toString());
+      assertEquals("/tmp/" + nfdJarName, decodedRawNfd.toString());
+      assertEquals("/tmp/" + nfcJarName, decodedNfc.toString());
+    }
+    assertNull(ClasspathResolver.toLocalFilePath(URI.create("file://localhost:123/tmp/a").toURL()));
+    assertNull(ClasspathResolver.toLocalFilePath(URI.create("file://abc@localhost/tmp/a").toURL()));
+
+    // Shared fixture: q.Api calls runtime-only q.Helper.text().
+    Path libDir = Files.createDirectories(workDir.resolve("lib"));
+    CompileResult compiled =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava(
+                    "q",
+                    "Api",
+                    "package q; public class Api { public static String text() { return"
+                        + " Helper.text(); } }"),
+                new GeneratedJava(
+                    "q",
+                    "Helper",
+                    "package q; public class Helper { public static String text() { return"
+                        + " \"OK\"; } }")),
+            libDir,
+            List.of());
+    assertTrue(compiled.success(), () -> "Compile failed: " + compiled.diagnostics());
+    Path apiClass = libDir.resolve("q/Api.class");
+    Path helperClass = libDir.resolve("q/Helper.class");
+    byte[] apiOriginal = Files.readAllBytes(apiClass);
+    byte[] helperOriginal = Files.readAllBytes(helperClass);
+    Path apiOnly = Files.createDirectories(workDir.resolve("api-only"));
+    Files.createDirectories(apiOnly.resolve("q"));
+    Files.copy(apiClass, apiOnly.resolve("q/Api.class"));
+    Path helperOnly = Files.createDirectories(workDir.resolve("helper-only"));
+    Files.createDirectories(helperOnly.resolve("q"));
+    Files.copy(helperClass, helperOnly.resolve("q/Helper.class"));
+
+    String progTemplate =
+        """
+        identification division.
+        program-id. %s.
+        environment division.
+        configuration section.
+        repository.
+         class api-cls is "q.Api".
+        data division.
+        working-storage section.
+        01 res pic xx.
+        procedure division.
+         invoke api-cls "text" returning res
+         display res.
+        """;
+    String progCobol = progTemplate.formatted("prog");
+    Path progSrc = Files.writeString(workDir.resolve("prog.cbl"), progCobol);
+    Path helperProg =
+        Files.writeString(workDir.resolve("helper.cbl"), progTemplate.formatted("helper"));
+    Path secondSrc =
+        Files.writeString(
+            workDir.resolve("second.cbl"),
+            """
+            identification division.
+            program-id. second-prog.
+            procedure division.
+             display "SECOND".
+            """);
+
+    // 2. Manifest NFD archives (percent-encoded & raw NFD) and manifest NFD directory root.
+    for (String token : List.of("de%CC%81p.jar", nfdJarName)) {
+      Path caseDir =
+          Files.createDirectories(workDir.resolve(token.contains("%") ? "pct-nfd" : "raw-nfd"));
+      JarPackager.packageJar(helperOnly, caseDir.resolve(nfdJarName), null, (String) null);
+      JarPackager.packageJar(apiOnly, caseDir.resolve("bundle.jar"), null, token);
+      assertProtectedManifestDep(caseDir, progCobol, "bundle.jar", nfdJarName, token);
+      Path nfcSibling = caseDir.resolve(nfcJarName);
+      if (fsPreservesNfd && !Files.exists(nfcSibling)) {
+        CliResult nfcBuild =
+            runCli(
+                "build",
+                "--free",
+                "-cp",
+                caseDir.resolve("bundle.jar").toString(),
+                "--jar",
+                nfcSibling.toString(),
+                caseDir.resolve("prog.cbl").toString());
+        assertEquals(0, nfcBuild.exitCode(), nfcBuild.stderr());
+      }
+    }
+
+    Path nfdDirCase = Files.createDirectories(workDir.resolve("nfd-dir"));
+    Path nfdRoot = Files.createDirectories(nfdDirCase.resolve(nfdDirName));
+    Files.createDirectories(nfdRoot.resolve("q"));
+    Path nfdApi = Files.copy(apiClass, nfdRoot.resolve("q/Api.class"));
+    Path nfdHelper = Files.copy(helperClass, nfdRoot.resolve("q/Helper.class"));
+    JarPackager.packageJar(apiOnly, nfdDirCase.resolve("bundle.jar"), null, "de%CC%81p/");
+    assertProtectedManifestDep(
+        nfdDirCase, progCobol, "bundle.jar", nfdDirName + "/q/Helper.class", "manifest NFD dir");
+    for (Path target : List.of(nfdApi, nfdHelper)) {
+      Path link = Files.createLink(nfdDirCase.resolve("Prog.java"), target);
+      CliResult res =
+          runCli(
+              "build",
+              "--free",
+              "-cp",
+              nfdRoot.toString(),
+              "-o",
+              nfdDirCase.toString(),
+              progSrc.toString());
+      assertCleanCliError(res, "direct NFD dir hardlink " + target.getFileName());
+      assertTrue(res.stderr().contains("classpath dependency"), res.stderr());
+      Files.delete(link);
+    }
+    assertArrayEquals(apiOriginal, Files.readAllBytes(nfdApi));
+    assertArrayEquals(helperOriginal, Files.readAllBytes(nfdHelper));
+
+    // 3. Explicit & manifest directory roots protect runtime-only Helper.class across all outputs.
+    CliResult runBefore = runCli("run", "--free", "-cp", libDir.toString(), helperProg.toString());
+    assertEquals(0, runBefore.exitCode(), runBefore.stderr());
+    assertEquals("OK", runBefore.stdout().trim());
+
+    CliResult compileDirect =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            libDir.toString(),
+            "--compile",
+            "--package",
+            "q",
+            "-o",
+            libDir.toString(),
+            secondSrc.toString(),
+            helperProg.toString());
+    assertCleanCliError(compileDirect, "direct --compile over runtime-only class");
+    assertTrue(compileDirect.stderr().contains("classpath dependency"), compileDirect.stderr());
+    assertFalse(Files.exists(libDir.resolve("q/SecondProg.class")));
+
+    Path jarSym = Files.createSymbolicLink(workDir.resolve("sym.jar"), helperClass);
+    Path jarHard = Files.createLink(workDir.resolve("hard.jar"), helperClass);
+    for (Path jarOut : List.of(helperClass, jarSym, jarHard)) {
+      CliResult jarRes =
+          runCli(
+              "build",
+              "--free",
+              "-cp",
+              libDir.toString(),
+              "--jar",
+              jarOut.toString(),
+              progSrc.toString());
+      assertCleanCliError(jarRes, "--jar " + jarOut.getFileName());
+      assertTrue(jarRes.stderr().contains("classpath dependency"), jarRes.stderr());
+    }
+
+    for (boolean hard : List.of(false, true)) {
+      String tag = hard ? "hard" : "sym";
+      Path out = Files.createDirectories(workDir.resolve("alias-" + tag));
+      Path javaAlias = out.resolve("Prog.java");
+      Path clsAlias = out.resolve("Prog.class");
+      Path rtAlias = out.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+      if (hard) {
+        Files.createLink(javaAlias, helperClass);
+        Files.createLink(clsAlias, helperClass);
+        Files.createLink(rtAlias, helperClass);
+      } else {
+        Files.createSymbolicLink(javaAlias, helperClass);
+        Files.createSymbolicLink(clsAlias, helperClass);
+        Files.createSymbolicLink(rtAlias, helperClass);
+      }
+      for (String[] extra : new String[][] {{}, {"--compile"}, {"--copy-runtime"}}) {
+        List<String> args = new ArrayList<>(List.of("build", "--free", "-cp", libDir.toString()));
+        args.addAll(List.of(extra));
+        args.addAll(List.of("-o", out.toString(), secondSrc.toString(), progSrc.toString()));
+        CliResult res = runCli(args.toArray(String[]::new));
+        assertCleanCliError(res, tag + " " + Arrays.toString(extra));
+        assertTrue(res.stderr().contains("classpath dependency"), res.stderr());
+      }
+      assertFalse(Files.exists(out.resolve("SecondProg.java")));
+      assertFalse(Files.exists(out.resolve("SecondProg.class")));
+    }
+
+    // Manifest Class-Path directory via encoded parent traversal over symlink.
+    Path travCase = Files.createDirectories(workDir.resolve("manifest-dir-trav"));
+    Files.createDirectories(travCase.resolve("real/sub"));
+    Files.createSymbolicLink(travCase.resolve("s"), Path.of("real/sub"));
+    Path travLib = Files.createDirectories(travCase.resolve("real/lib"));
+    Files.createDirectories(travLib.resolve("q"));
+    Path travHelper = Files.copy(helperClass, travLib.resolve("q/Helper.class"));
+    Path travBundle = travCase.resolve("bundle.jar");
+    JarPackager.packageJar(apiOnly, travBundle, null, "s/%2e%2e/lib/");
+    CliResult travCompile =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            travBundle.toString(),
+            "--compile",
+            "--package",
+            "q",
+            "-o",
+            travLib.toString(),
+            helperProg.toString());
+    assertCleanCliError(travCompile, "manifest traversal dir --compile");
+    assertTrue(travCompile.stderr().contains("classpath dependency"), travCompile.stderr());
+    assertArrayEquals(helperOriginal, Files.readAllBytes(travHelper));
+
+    // Bounded fail-closed check: oversized/uninspectable 0xCAFEBABE output cannot be overwritten.
+    Path hugeClassLike = workDir.resolve("huge.jar");
+    byte[] badClassBytes = new byte[12 + 200 * (3 + 3000)];
+    badClassBytes[0] = (byte) 0xCA;
+    badClassBytes[1] = (byte) 0xFE;
+    badClassBytes[2] = (byte) 0xBA;
+    badClassBytes[3] = (byte) 0xBE;
+    badClassBytes[7] = 65; // major version 65
+    badClassBytes[8] = (byte) (201 >>> 8);
+    badClassBytes[9] = (byte) 201;
+    int off = 10;
+    for (int i = 0; i < 200; i++) {
+      badClassBytes[off++] = 1; // CONSTANT_Utf8
+      badClassBytes[off++] = (byte) (3000 >>> 8);
+      badClassBytes[off++] = (byte) 3000;
+      Arrays.fill(badClassBytes, off, off + 3000, (byte) 'a');
+      off += 3000;
+    }
+    Files.write(hugeClassLike, badClassBytes);
+    assertEquals(
+        ClassFileInspector.Uninspectable.INSTANCE, ClassFileInspector.inspect(hugeClassLike));
+    CliResult hugeJarRes =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            libDir.toString(),
+            "--jar",
+            hugeClassLike.toString(),
+            progSrc.toString());
+    assertCleanCliError(hugeJarRes, "bounded fail-closed on uninspectable class-like output");
+    assertTrue(hugeJarRes.stderr().contains("classpath dependency"), hugeJarRes.stderr());
+    assertEquals(badClassBytes.length, Files.size(hugeClassLike));
+
+    CliResult runAfter = runCli("run", "--free", "-cp", libDir.toString(), helperProg.toString());
+    assertEquals(0, runAfter.exitCode(), runAfter.stderr());
+    assertEquals("OK", runAfter.stdout().trim());
+    assertArrayEquals(helperOriginal, Files.readAllBytes(helperClass));
+
+    // 4. Positive/negative -cp . controls: generated rebuilds pass; aliases & plain classes fail.
+    Path dotWork = Files.createDirectories(workDir.resolve("dot-rebuild"));
+    Files.createDirectories(dotWork.resolve("q"));
+    Files.copy(apiClass, dotWork.resolve("q/Api.class"));
+    Files.copy(helperClass, dotWork.resolve("q/Helper.class"));
+    Files.copy(progSrc, dotWork.resolve("prog.cbl"));
+    for (int round = 1; round <= 2; round++) {
+      for (String[] extra : new String[][] {{"--compile"}, {}, {"--jar", "app.jar"}}) {
+        List<String> args = new ArrayList<>(List.of("build", "--free", "-cp", "."));
+        args.addAll(List.of(extra));
+        args.add("prog.cbl");
+        CliResult res = spawnMainJvm(dotWork, null, args.toArray(String[]::new));
+        assertEquals(0, res.exitCode(), "round " + round + ": " + res.stderr());
+      }
+    }
+
+    Path aliasOut = Files.createDirectories(workDir.resolve("cbl-alias-out"));
+    Files.createLink(aliasOut.resolve("Prog.class"), dotWork.resolve("Prog.class"));
+    CliResult aliasRes =
+        runCli(
+            "build",
+            "--free",
+            "-cp",
+            dotWork.toString(),
+            "--compile",
+            "-o",
+            aliasOut.toString(),
+            dotWork.resolve("prog.cbl").toString());
+    assertCleanCliError(aliasRes, "hardlink alias to prior generated class");
+    assertTrue(aliasRes.stderr().contains("classpath dependency"), aliasRes.stderr());
+
+    CompileResult plainUtil =
+        JavaSourceCompiler.compile(
+            new GeneratedJava(
+                "", "PlainUtil", "public class PlainUtil { public static int v() { return 1; } }"),
+            dotWork);
+    assertTrue(plainUtil.success(), () -> "PlainUtil compile failed: " + plainUtil.diagnostics());
+    byte[] plainOriginal = Files.readAllBytes(dotWork.resolve("PlainUtil.class"));
+    Files.writeString(
+        dotWork.resolve("plain-util.cbl"),
+        """
+        identification division.
+        program-id. plain-util.
+        procedure division.
+         display "PLAIN".
+        """);
+    CliResult overwritePlain =
+        spawnMainJvm(dotWork, null, "build", "--free", "-cp", ".", "--compile", "plain-util.cbl");
+    assertCleanCliError(overwritePlain, "overwrite plain Java class under -cp .");
+    assertTrue(overwritePlain.stderr().contains("classpath dependency"), overwritePlain.stderr());
+    assertArrayEquals(plainOriginal, Files.readAllBytes(dotWork.resolve("PlainUtil.class")));
   }
 }

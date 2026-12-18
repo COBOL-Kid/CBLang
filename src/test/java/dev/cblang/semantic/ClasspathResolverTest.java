@@ -2741,6 +2741,243 @@ class ClasspathResolverTest {
     }
   }
 
+  @Test
+  void resolvesJointSccRecursiveAndDependentWildcardGenericOverloads(@TempDir Path tempDir)
+      throws Exception {
+    String source =
+        """
+        package com.acme.bounds;
+        import java.util.*;
+        public class SccBounds {
+          public static class Box<T> implements Comparable<Box<T>> {
+            public int compareTo(Box<T> other) { return 0; }
+          }
+          public static class SubA extends Box<Integer> {}
+          public static class SubB extends Box<Integer> {}
+          public static class CompSub implements Comparable<SubA> {
+            public int compareTo(SubA other) { return 0; }
+          }
+          public static class CompNumImpl implements Comparable<Number> {
+            public int compareTo(Number other) { return 0; }
+          }
+
+          public static class Ints extends ArrayList<Integer> {}
+          public static class Strs extends ArrayList<String> {}
+          public static class Nums extends ArrayList<Number> {}
+          public static class Objs extends ArrayList<Object> {}
+          public static class SubAs extends ArrayList<SubA> {}
+          public static class SubBs extends ArrayList<SubB> {}
+          public static class CompSubs extends ArrayList<CompSub> {}
+          public static class CompNumImpls extends ArrayList<CompNumImpl> {}
+          public static class ListInts extends ArrayList<List<Integer>> {}
+          public static class ListStrs extends ArrayList<List<String>> {}
+          public static class ListNums extends ArrayList<List<Number>> {}
+          public static class ListSuperInts extends ArrayList<List<? super Integer>> {}
+          public static class ListSuperNums extends ArrayList<List<? super Number>> {}
+
+          public static <E, F extends E> int extSup(List<? extends E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String extSup(Object a, Object b) { return "abc"; }
+
+          public static <E extends Comparable<? super E>, F extends E> int recExtSup(
+              List<? extends E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String recExtSup(Object a, Object b) { return "abc"; }
+
+          public static <E extends Comparable<? extends E>> int selfExtPair(
+              List<? extends E> a, List<? extends E> b) {
+            return 7;
+          }
+          public static String selfExtPair(Object a, Object b) { return "abc"; }
+
+          public static <E extends Comparable<E>, F extends E> int recSupPair(
+              List<? super E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String recSupPair(Object a, Object b) { return "abc"; }
+
+          public static <E extends Comparable<? super E>, F extends E> int recSuperSupPair(
+              List<? super E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String recSuperSupPair(Object a, Object b) { return "abc"; }
+
+          public static <E extends Comparable<? super F>, F extends Comparable<? super E>>
+              int mutualRecSup(List<? super E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String mutualRecSup(Object a, Object b) { return "abc"; }
+
+          public static <E, F extends List<? extends E>> int depListExtPair(
+              List<? extends F> a, List<? extends F> b) {
+            return 7;
+          }
+          public static String depListExtPair(Object a, Object b) { return "abc"; }
+
+          public static <E, F extends List<? super E>> int depListSuperPair(
+              List<? extends F> a, List<? extends F> b) {
+            return 7;
+          }
+          public static String depListSuperPair(Object a, Object b) { return "abc"; }
+
+          public static <E, F extends List<? extends E>> int depListExtSup(
+              List<? extends E> a, List<? super F> b) {
+            return 7;
+          }
+          public static String depListExtSup(Object a, Object b) { return "abc"; }
+
+          public static int[] javacPicksTyped(
+              Ints ints,
+              Strs strs,
+              Nums nums,
+              CompSubs compSubs,
+              CompNumImpls compNumImpls,
+              ListInts listInts,
+              ListStrs listStrs,
+              ListNums listNums,
+              ListSuperInts listSuperInts,
+              ListSuperNums listSuperNums) {
+            return new int[] {
+              extSup(ints, strs),
+              selfExtPair(compSubs, compSubs),
+              recSupPair(nums, nums),
+              recSuperSupPair(nums, nums),
+              mutualRecSup(nums, compNumImpls),
+              depListExtPair(listInts, listStrs),
+              depListSuperPair(listInts, listNums),
+              depListSuperPair(listInts, listSuperNums),
+              depListSuperPair(listSuperInts, listSuperNums)
+            };
+          }
+
+          public static String[] javacPicksFallback(
+              Ints ints,
+              Nums nums,
+              Objs objs,
+              SubAs subAs,
+              SubBs subBs,
+              CompNumImpls compNumImpls,
+              ListNums listNums) {
+            return new String[] {
+              recExtSup(subAs, subBs),
+              recSuperSupPair(nums, ints),
+              mutualRecSup(objs, compNumImpls),
+              depListExtSup(ints, listNums)
+            };
+          }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava("com.acme.bounds", "SccBounds", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> api = resolver.resolveClass("com.acme.bounds.SccBounds").orElseThrow();
+      var ints = nestedArg(resolver, "SccBounds.Ints");
+      var strs = nestedArg(resolver, "SccBounds.Strs");
+      var nums = nestedArg(resolver, "SccBounds.Nums");
+      var objs = nestedArg(resolver, "SccBounds.Objs");
+      var subAs = nestedArg(resolver, "SccBounds.SubAs");
+      var subBs = nestedArg(resolver, "SccBounds.SubBs");
+      var compSubs = nestedArg(resolver, "SccBounds.CompSubs");
+      var compNumImpls = nestedArg(resolver, "SccBounds.CompNumImpls");
+      var listInts = nestedArg(resolver, "SccBounds.ListInts");
+      var listStrs = nestedArg(resolver, "SccBounds.ListStrs");
+      var listNums = nestedArg(resolver, "SccBounds.ListNums");
+      var listSuperInts = nestedArg(resolver, "SccBounds.ListSuperInts");
+      var listSuperNums = nestedArg(resolver, "SccBounds.ListSuperNums");
+
+      assertAll(
+          () ->
+              assertStaticMethod(
+                  resolver, api, "extSup", List.of(ints, strs), List.class, List.class),
+          () ->
+              assertStaticMethod(
+                  resolver,
+                  api,
+                  "selfExtPair",
+                  List.of(compSubs, compSubs),
+                  List.class,
+                  List.class),
+          () ->
+              assertStaticMethod(
+                  resolver, api, "recSupPair", List.of(nums, nums), List.class, List.class),
+          () ->
+              assertStaticMethod(
+                  resolver, api, "recSuperSupPair", List.of(nums, nums), List.class, List.class),
+          () ->
+              assertStaticMethod(
+                  resolver,
+                  api,
+                  "mutualRecSup",
+                  List.of(nums, compNumImpls),
+                  List.class,
+                  List.class),
+          () ->
+              assertStaticMethod(
+                  resolver,
+                  api,
+                  "depListExtPair",
+                  List.of(listInts, listStrs),
+                  List.class,
+                  List.class),
+          () ->
+              assertStaticMethod(
+                  resolver,
+                  api,
+                  "depListSuperPair",
+                  List.of(listInts, listNums),
+                  List.class,
+                  List.class),
+          () ->
+              assertStaticMethod(
+                  resolver,
+                  api,
+                  "depListSuperPair",
+                  List.of(listInts, listSuperNums),
+                  List.class,
+                  List.class),
+          () ->
+              assertStaticMethod(
+                  resolver,
+                  api,
+                  "depListSuperPair",
+                  List.of(listSuperInts, listSuperNums),
+                  List.class,
+                  List.class),
+          () ->
+              assertStaticMethod(
+                  resolver, api, "recExtSup", List.of(subAs, subBs), Object.class, Object.class),
+          () ->
+              assertStaticMethod(
+                  resolver,
+                  api,
+                  "recSuperSupPair",
+                  List.of(nums, ints),
+                  Object.class,
+                  Object.class),
+          () ->
+              assertStaticMethod(
+                  resolver,
+                  api,
+                  "mutualRecSup",
+                  List.of(objs, compNumImpls),
+                  Object.class,
+                  Object.class),
+          () ->
+              assertStaticMethod(
+                  resolver,
+                  api,
+                  "depListExtSup",
+                  List.of(ints, listNums),
+                  Object.class,
+                  Object.class));
+    }
+  }
+
   private static ClasspathResolver.CobolArg nestedArg(
       ClasspathResolver resolver, String nestedName) {
     return ClasspathResolver.CobolArg.objectRef(

@@ -29,7 +29,11 @@ import dev.cblang.semantic.ResolvedInvoke;
 import dev.cblang.semantic.ResolvedRef;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 final class FileIoInteropEmitter {
   private final JavaCodeGenerator.Emitter em;
@@ -117,61 +121,128 @@ final class FileIoInteropEmitter {
     List<String> argExprs = new ArrayList<>(resolved.args().size());
     List<String> copyBackStmts = new ArrayList<>();
 
+    int bufferRefCount = 0;
+    boolean hasSharedRecordBuffer = false;
+    Set<String> seenRecordBuffers = null;
     for (ResolvedInvoke.ResolvedInvokeArg rArg : resolved.args()) {
       if (rArg.copyBackBytes()) {
         IdentifierRef idRef = (IdentifierRef) rArg.astArg().operand();
         ResolvedDataItem item = em.resolve(idRef);
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
-        String arrVar = em.nextTemp();
         if (item.isBufferBacked()) {
-          String offVar = em.nextTemp();
-          em.line(
-              indent, "int " + offVar + " = " + em.emitOffsetExpr(item, idRef.subscripts()) + ";");
-          String lenExpr = em.emitGroupEffectiveByteLengthExpr(item, true);
-          if (em.isDynamicOdoGroup(item)) {
-            String lenVar = em.nextTemp();
-            em.line(indent, "int " + lenVar + " = " + lenExpr + ";");
-            lenExpr = lenVar;
+          bufferRefCount++;
+          if (seenRecordBuffers == null) {
+            seenRecordBuffers = new HashSet<>();
           }
-          em.line(
-              indent,
-              "byte[] "
-                  + arrVar
-                  + " = CblInterop.sliceBytes("
-                  + item.recordBuffer().javaFieldName()
-                  + ", "
-                  + offVar
-                  + ", "
-                  + lenExpr
-                  + ");");
-          copyBackStmts.add(
-              "CblInterop.copyBackBytes("
-                  + arrVar
-                  + ", "
-                  + item.recordBuffer().javaFieldName()
-                  + ", "
-                  + offVar
-                  + ", "
-                  + lenExpr
-                  + ");");
-        } else {
-          em.line(
-              indent,
-              "byte[] " + arrVar + " = CblInterop.stringToBytes(" + em.emitRead(idRef) + ");");
-          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          copyBackStmts.add(
-              em.emitWriteStmt(
-                  idRef,
-                  "CblData.fixAlpha(CblInterop.bytesToString("
-                      + arrVar
-                      + "), "
-                      + item.length()
-                      + ")"));
+          if (!seenRecordBuffers.add(item.recordBuffer().javaFieldName())) {
+            hasSharedRecordBuffer = true;
+          }
         }
-        argExprs.add(arrVar);
+      }
+    }
+
+    String trackerVar = null;
+    if (hasSharedRecordBuffer) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+      trackerVar = em.nextTemp();
+      em.line(
+          indent,
+          "CblInterop.RefSliceTracker "
+              + trackerVar
+              + " = new CblInterop.RefSliceTracker("
+              + bufferRefCount
+              + ");");
+    }
+
+    Map<ResolvedDataItem, String> standaloneRefTemps = null;
+
+    for (ResolvedInvoke.ResolvedInvokeArg rArg : resolved.args()) {
+      if (rArg.copyBackBytes()) {
+        IdentifierRef idRef = (IdentifierRef) rArg.astArg().operand();
+        ResolvedDataItem item = em.resolve(idRef);
+        if (item.isBufferBacked()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+          String arrVar = em.nextTemp();
+          if (trackerVar != null) {
+            em.line(
+                indent,
+                "byte[] "
+                    + arrVar
+                    + " = "
+                    + trackerVar
+                    + ".slice("
+                    + item.recordBuffer().javaFieldName()
+                    + ", "
+                    + em.emitOffsetExpr(item, idRef.subscripts())
+                    + ", "
+                    + em.emitGroupEffectiveByteLengthExpr(item, true)
+                    + ");");
+          } else {
+            String offVar = em.nextTemp();
+            em.line(
+                indent,
+                "int " + offVar + " = " + em.emitOffsetExpr(item, idRef.subscripts()) + ";");
+            String lenExpr = em.emitGroupEffectiveByteLengthExpr(item, true);
+            if (em.isDynamicOdoGroup(item)) {
+              String lenVar = em.nextTemp();
+              em.line(indent, "int " + lenVar + " = " + lenExpr + ";");
+              lenExpr = lenVar;
+            }
+            em.line(
+                indent,
+                "byte[] "
+                    + arrVar
+                    + " = CblInterop.sliceBytes("
+                    + item.recordBuffer().javaFieldName()
+                    + ", "
+                    + offVar
+                    + ", "
+                    + lenExpr
+                    + ");");
+            copyBackStmts.add(
+                "CblInterop.copyBackBytes("
+                    + arrVar
+                    + ", "
+                    + item.recordBuffer().javaFieldName()
+                    + ", "
+                    + offVar
+                    + ", "
+                    + lenExpr
+                    + ");");
+          }
+          argExprs.add(arrVar);
+        } else {
+          String existingArr = standaloneRefTemps == null ? null : standaloneRefTemps.get(item);
+          if (existingArr != null) {
+            argExprs.add(existingArr);
+          } else {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+            String arrVar = em.nextTemp();
+            em.line(
+                indent,
+                "byte[] " + arrVar + " = CblInterop.stringToBytes(" + em.emitRead(idRef) + ");");
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+            copyBackStmts.add(
+                em.emitWriteStmt(
+                    idRef,
+                    "CblData.fixAlpha(CblInterop.bytesToString("
+                        + arrVar
+                        + "), "
+                        + item.length()
+                        + ")"));
+            if (standaloneRefTemps == null) {
+              standaloneRefTemps = new IdentityHashMap<>();
+            }
+            standaloneRefTemps.put(item, arrVar);
+            argExprs.add(arrVar);
+          }
+        }
       } else {
         argExprs.add(emitInvokeArgExpr(rArg));
       }
+    }
+
+    if (trackerVar != null) {
+      copyBackStmts.add(trackerVar + ".copyBackAll();");
     }
 
     String joinedArgs;

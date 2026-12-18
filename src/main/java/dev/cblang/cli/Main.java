@@ -408,7 +408,7 @@ public final class Main {
         mainClass = findEntryClassName(transpiledUnits, config.project().entrypoint());
       }
 
-      List<BuildInput> buildInputs =
+      BuildPreflightInputs buildInputs =
           collectBuildInputs(
               transpiledUnits,
               consumedCopybooks,
@@ -748,7 +748,9 @@ public final class Main {
 
   private record BuildInput(String kind, Path path) {}
 
-  private static List<BuildInput> collectBuildInputs(
+  private record BuildPreflightInputs(List<BuildInput> inputs, Set<Path> classpathDirectories) {}
+
+  private static BuildPreflightInputs collectBuildInputs(
       List<TranspiledUnit> transpiledUnits,
       Set<Path> consumedCopybooks,
       Set<Path> consumedDependencies,
@@ -756,11 +758,12 @@ public final class Main {
       List<Path> extraClasspath,
       RuntimeCopy runtimeCopy,
       PrintStream err) {
-    List<Path> manifestArchives =
-        collectManifestClasspathArchives(extraClasspath, runtimeCopy, err);
-    if (manifestArchives == null) {
+    ManifestClasspath manifestClasspath =
+        collectManifestClasspathEntries(extraClasspath, runtimeCopy, err);
+    if (manifestClasspath == null) {
       return null;
     }
+    List<Path> manifestArchives = manifestClasspath.archives();
     Path runtimeJar = resolveBundledRuntimeJar(runtimeCopy);
     List<BuildInput> inputs =
         new ArrayList<>(
@@ -779,8 +782,13 @@ public final class Main {
     if (loadedConfigPath != null) {
       inputs.add(new BuildInput("config file", toIdentityPath(loadedConfigPath)));
     }
+    Set<Path> classpathDirectories = new LinkedHashSet<>(manifestClasspath.directories());
     for (Path entry : extraClasspath) {
-      inputs.add(new BuildInput("classpath entry", toIdentityPath(entry)));
+      Path entryId = toIdentityPath(entry);
+      inputs.add(new BuildInput("classpath entry", entryId));
+      if (Files.isDirectory(entry)) {
+        classpathDirectories.add(entryId);
+      }
     }
     for (Path archive : manifestArchives) {
       if (runtimeJar != null && isSamePath(archive, runtimeJar)) {
@@ -795,16 +803,19 @@ public final class Main {
       }
       inputs.add(new BuildInput("classpath dependency", depIdentity));
     }
-    return inputs;
+    return new BuildPreflightInputs(inputs, classpathDirectories);
   }
 
   private static final int MAX_MANIFEST_EXPANSIONS = 1024;
 
   private record ManifestQueueEntry(URL jarUrl, List<String> tokens) {}
 
-  private static List<Path> collectManifestClasspathArchives(
+  private record ManifestClasspath(List<Path> archives, Set<Path> directories) {}
+
+  private static ManifestClasspath collectManifestClasspathEntries(
       List<Path> extraClasspath, RuntimeCopy runtimeCopy, PrintStream err) {
-    Set<Path> discovered = new LinkedHashSet<>();
+    Set<Path> discoveredArchives = new LinkedHashSet<>();
+    Set<Path> discoveredDirectories = new LinkedHashSet<>();
     Set<String> visitedUrls = new LinkedHashSet<>();
     Map<Path, List<String>> manifestTokensCache = new LinkedHashMap<>();
     int totalExpansions = 0;
@@ -840,7 +851,14 @@ public final class Main {
           continue;
         }
         Path ref = ClasspathResolver.toLocalFilePath(entryUrl);
-        if (ref == null || !Files.isRegularFile(ref)) {
+        if (ref == null) {
+          continue;
+        }
+        if (Files.isDirectory(ref)) {
+          discoveredDirectories.add(toIdentityPath(ref));
+          continue;
+        }
+        if (!Files.isRegularFile(ref)) {
           continue;
         }
         // Resolve physical identity directly so encoded parent traversals over symlinks match the
@@ -856,7 +874,7 @@ public final class Main {
             // Treat unreadable targets conservatively as protected dependencies.
           }
         }
-        discovered.add(id);
+        discoveredArchives.add(id);
         List<String> childTokens =
             manifestTokensCache.computeIfAbsent(id, Main::readManifestClassPathTokens);
         if (childTokens.isEmpty()) {
@@ -878,7 +896,7 @@ public final class Main {
         }
       }
     }
-    return new ArrayList<>(discovered);
+    return new ManifestClasspath(new ArrayList<>(discoveredArchives), discoveredDirectories);
   }
 
   private static String manifestUrlKey(URL url) {
@@ -931,10 +949,10 @@ public final class Main {
       Path outputJar,
       Path rawJarOption,
       RuntimeCopy runtimeCopy,
-      List<BuildInput> buildInputs,
+      BuildPreflightInputs buildInputs,
       PrintStream err) {
     if (outputJar != null) {
-      for (BuildInput input : buildInputs) {
+      for (BuildInput input : buildInputs.inputs()) {
         if (isSamePath(input.path(), outputJar)) {
           err.println(
               "error: --jar output '"
@@ -947,9 +965,21 @@ public final class Main {
           return false;
         }
       }
+      Path conflictingClass =
+          findConflictingClasspathDirectoryClass(
+              rawJarOption, outputJar, null, buildInputs.classpathDirectories());
+      if (conflictingClass != null) {
+        err.println(
+            "error: --jar output '"
+                + rawJarOption
+                + "' refers to classpath dependency '"
+                + conflictingClass
+                + "'");
+        return false;
+      }
     }
     if (runtimeCopy != null) {
-      for (BuildInput input : buildInputs) {
+      for (BuildInput input : buildInputs.inputs()) {
         if (isRuntimeCopyTarget(runtimeCopy.target(), input.path())) {
           err.println(
               "error: --copy-runtime destination '"
@@ -962,16 +992,32 @@ public final class Main {
           return false;
         }
       }
+      Path conflictingClass =
+          findConflictingClasspathDirectoryClass(
+              runtimeCopy.target(),
+              toIdentityPath(runtimeCopy.target()),
+              null,
+              buildInputs.classpathDirectories());
+      if (conflictingClass != null) {
+        err.println(
+            "error: --copy-runtime destination '"
+                + runtimeCopy.target()
+                + "' conflicts with classpath dependency '"
+                + conflictingClass
+                + "'");
+        return false;
+      }
     }
     return true;
   }
 
   private static boolean checkGeneratedOutputCollisions(
       List<Path> outputFiles,
+      boolean compiledClasses,
       Path outputDir,
       RuntimeCopy runtimeCopy,
       Path runtimeJar,
-      List<BuildInput> buildInputs,
+      BuildPreflightInputs buildInputs,
       PrintStream err) {
     Set<Path> requiredDirs = new LinkedHashSet<>();
     if (!validateRequiredDirectory(outputDir, null, err)) {
@@ -1023,7 +1069,7 @@ public final class Main {
         }
       }
       resolvedOutputs.add(resolvedOutput);
-      for (BuildInput input : buildInputs) {
+      for (BuildInput input : buildInputs.inputs()) {
         if (matchesResolvedOutput(resolvedOutput, outputExists, input.path())) {
           err.println(
               "error: generated output '"
@@ -1035,6 +1081,23 @@ public final class Main {
                   + "'");
           return false;
         }
+      }
+      String emittedInternalName =
+          compiledClasses
+              ? ClassFileInspector.internalNameFromRelativeClassPath(
+                  outputDir.relativize(outputFile))
+              : null;
+      Path conflictingClass =
+          findConflictingClasspathDirectoryClass(
+              outputFile, resolvedOutput, emittedInternalName, buildInputs.classpathDirectories());
+      if (conflictingClass != null) {
+        err.println(
+            "error: generated output '"
+                + outputFile
+                + "' conflicts with classpath dependency '"
+                + conflictingClass
+                + "'");
+        return false;
       }
       if (matchesResolvedOutput(resolvedOutput, outputExists, runtimeJar)) {
         err.println(
@@ -1078,6 +1141,71 @@ public final class Main {
             runtimeCopy.target(),
             requiredDirs,
             err);
+  }
+
+  private static Path findConflictingClasspathDirectoryClass(
+      Path outputFile,
+      Path resolvedOutput,
+      String emittedInternalName,
+      Set<Path> classpathDirectories) {
+    if (classpathDirectories.isEmpty() || !Files.isRegularFile(resolvedOutput)) {
+      return null;
+    }
+    ClassFileInspector.Inspection inspection = ClassFileInspector.inspect(resolvedOutput);
+    if (inspection instanceof ClassFileInspector.Uninspectable) {
+      // Fail closed when an existing class-like or unreadable output cannot be ruled out as an
+      // alias of a protected classpath-root class.
+      return resolvedOutput;
+    }
+    ClassFileInspector.Parsed classInfo =
+        inspection instanceof ClassFileInspector.Parsed parsed ? parsed : null;
+    boolean resolvedHasClassExt = hasClassExtension(resolvedOutput);
+    boolean outputHasClassExt = outputFile != null && hasClassExtension(outputFile);
+    boolean isDirectSymlink = outputFile != null && Files.isSymbolicLink(outputFile);
+
+    for (Path cpDir : classpathDirectories) {
+      Path matchedClassPath = null;
+      if (classInfo != null) {
+        Path candidate =
+            ClassFileInspector.resolveInternalClassPath(cpDir, classInfo.internalName());
+        if (candidate != null
+            && Files.isRegularFile(candidate)
+            && isSamePath(resolvedOutput, candidate)) {
+          matchedClassPath = candidate;
+        }
+      }
+      if (matchedClassPath == null && resolvedHasClassExt && resolvedOutput.startsWith(cpDir)) {
+        matchedClassPath = resolvedOutput;
+      }
+      if (matchedClassPath == null && outputHasClassExt) {
+        Path absOutput = outputFile.toAbsolutePath();
+        if (!containsParentTraversal(absOutput) && absOutput.normalize().startsWith(cpDir)) {
+          matchedClassPath = absOutput.normalize();
+        }
+      }
+      if (matchedClassPath == null) {
+        continue;
+      }
+      Path matchedIdentity = toIdentityPath(matchedClassPath);
+      // Allow in-place --compile rebuilds of a prior CBLang-generated class at the same path
+      // (e.g. under -cp .), while rejecting aliases and unrelated existing .class binaries.
+      boolean allowedRebuild =
+          emittedInternalName != null
+              && !isDirectSymlink
+              && classInfo != null
+              && classInfo.cblangGenerated()
+              && emittedInternalName.equals(classInfo.internalName())
+              && resolvedOutput.equals(matchedIdentity);
+      if (!allowedRebuild) {
+        return matchedIdentity;
+      }
+    }
+    return null;
+  }
+
+  private static boolean hasClassExtension(Path path) {
+    Path name = path.getFileName();
+    return name != null && name.toString().toLowerCase(Locale.ROOT).endsWith(".class");
   }
 
   private static boolean validateJarDestinations(
@@ -1305,7 +1433,7 @@ public final class Main {
       List<Path> extraClasspath,
       Path loadedConfigPath,
       CblangConfig unmergedConfig,
-      List<BuildInput> buildInputs,
+      BuildPreflightInputs buildInputs,
       PrintStream err) {
     Path runtimeJar = resolveBundledRuntimeJar(runtimeCopy);
     if (options.compile()) {
@@ -1332,7 +1460,7 @@ public final class Main {
           actualClassOutputs.add(outputDir.resolve(rel));
         }
         if (!checkGeneratedOutputCollisions(
-            actualClassOutputs, outputDir, runtimeCopy, runtimeJar, buildInputs, err)) {
+            actualClassOutputs, true, outputDir, runtimeCopy, runtimeJar, buildInputs, err)) {
           return EXIT_ERROR;
         }
         Files.createDirectories(outputDir);
@@ -1447,7 +1575,7 @@ public final class Main {
       plannedJavaOutputs.add(outputDir.resolve(generated.relativeJavaPath()));
     }
     if (!checkGeneratedOutputCollisions(
-        plannedJavaOutputs, outputDir, runtimeCopy, runtimeJar, buildInputs, err)) {
+        plannedJavaOutputs, false, outputDir, runtimeCopy, runtimeJar, buildInputs, err)) {
       return EXIT_ERROR;
     }
 

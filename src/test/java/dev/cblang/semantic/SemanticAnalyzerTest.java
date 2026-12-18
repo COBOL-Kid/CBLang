@@ -2000,6 +2000,97 @@ class SemanticAnalyzerTest {
   }
 
   @Test
+  void rejectsSearchVaryingSubscriptReferencingPrimaryIndex() {
+    String ws =
+        """
+        01 WS-TBL.
+           05 TBL-ROW PIC X OCCURS 2 TIMES INDEXED BY T-IDX, T-IDX2.
+        01 WS-OTHER.
+           05 OTHER-ROW PIC X OCCURS 2 TIMES INDEXED BY OTHER-IDX.
+        01 WS-CNT-GRP.
+           05 CNT PIC 9 OCCURS 2 TIMES.
+        """;
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEARCH-VAR-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        """
+            + ws
+            + """
+            PROCEDURE DIVISION.
+                SEARCH TBL-ROW VARYING CNT(1)
+                    WHEN TBL-ROW(T-IDX) = "A" CONTINUE
+                END-SEARCH.
+                SEARCH TBL-ROW VARYING CNT(OTHER-IDX)
+                    WHEN TBL-ROW(T-IDX) = "A" CONTINUE
+                END-SEARCH.
+                SEARCH TBL-ROW VARYING T-IDX
+                    WHEN TBL-ROW(T-IDX) = "A" CONTINUE
+                END-SEARCH.
+                SEARCH TBL-ROW VARYING T-IDX2
+                    WHEN TBL-ROW(T-IDX2) = "A" CONTINUE
+                END-SEARCH.
+                SEARCH TBL-ROW VARYING OTHER-IDX
+                    WHEN TBL-ROW(T-IDX) = "A" CONTINUE
+                END-SEARCH.
+                STOP RUN.
+            """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("search_var_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag);
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEARCH-VAR-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        """
+            + ws
+            + """
+            PROCEDURE DIVISION.
+                SEARCH TBL-ROW VARYING CNT(T-IDX)
+                    WHEN TBL-ROW(T-IDX) = "A" CONTINUE
+                END-SEARCH.
+                SEARCH TBL-ROW VARYING CNT(T-IDX + 0)
+                    WHEN TBL-ROW(T-IDX) = "A" CONTINUE
+                END-SEARCH.
+                SEARCH TBL-ROW VARYING CNT(CNT(T-IDX))
+                    WHEN TBL-ROW(T-IDX) = "A" CONTINUE
+                END-SEARCH.
+                SEARCH TBL-ROW VARYING CNT(FUNCTION MOD(T-IDX, 2) + 1)
+                    WHEN TBL-ROW(T-IDX) = "A" CONTINUE
+                END-SEARCH.
+                STOP RUN.
+            """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "search_var_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    long matchingErrors =
+        badBag.errors().stream()
+            .filter(d ->
+                d.message()
+                    .contains(
+                        "SEARCH VARYING 'CNT' cannot be subscripted by primary index 'T-IDX'"))
+            .count();
+    assertEquals(4, matchingErrors, () -> "Errors: " + badBag.errors());
+  }
+
+  @Test
   void classpathResolverSkipsInaccessibleOverloadParameterTypes(
       @org.junit.jupiter.api.io.TempDir java.nio.file.Path cpDir) throws java.io.IOException {
     java.nio.file.Path pkgDir = cpDir.resolve("p");
@@ -4499,6 +4590,11 @@ class SemanticAnalyzerTest {
             UNSTRING WS-TXT20(13:) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
             UNSTRING WS-TXT20(WS-START:8) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
             STRING "AB" DELIMITED BY SIZE INTO WS-TXT20(1:8) WITH POINTER WS-PTR1 END-STRING.
+            STRING "ABCD" DELIMITED BY SIZE INTO WS-TXT20(1:2 ** 2) WITH POINTER WS-PTR1 END-STRING.
+            UNSTRING WS-TXT20(1:2 ** 3) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            UNSTRING WS-TXT20(0 ** 0:2 ** 2) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            UNSTRING WS-TXT20(2 ** 3 + 5:) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            STRING "A" DELIMITED BY SIZE INTO WS-TXT20(1:(-1) ** 2) WITH POINTER WS-PTR1 END-STRING.
             INSPECT WS-TXT9 TALLYING WS-FRAC FOR ALL "1" WS-FLT FOR ALL "2".
             STOP RUN.
         """;
@@ -4511,6 +4607,50 @@ class SemanticAnalyzerTest {
             okBag),
         okBag);
     assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+
+    String badPowSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STR-PTR-POW-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TXT20  PIC X(20) VALUE SPACES.
+        01 WS-DST    PIC X(9).
+        01 WS-PTR1   PIC 9 VALUE 1.
+        01 WS-LEN    PIC 9 VALUE 2.
+        PROCEDURE DIVISION.
+            STRING "A" DELIMITED BY SIZE INTO WS-TXT20(1:3 ** 2) WITH POINTER WS-PTR1 END-STRING.
+            UNSTRING WS-TXT20(1:2 ** 100) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            UNSTRING WS-TXT20(1:2 ** (-1)) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            UNSTRING WS-TXT20(1:0 ** (-1)) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            UNSTRING WS-TXT20(1:2 ** WS-LEN) INTO WS-DST WITH POINTER WS-PTR1 END-UNSTRING.
+            STOP RUN.
+        """;
+    DiagnosticBag badPowBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "str_ptr_pow_bad.cbl", badPowSrc, SourceFormat.FREE, badPowBag),
+                badPowBag),
+            badPowBag),
+        badPowBag);
+    assertEquals(
+        1,
+        badPowBag.errors().stream()
+            .filter(d ->
+                d.message()
+                    .contains("STRING POINTER 'WS-PTR1' cannot hold receiver length + 1 (10)"))
+            .count(),
+        () -> "Errors: " + badPowBag.errors());
+    assertEquals(
+        4,
+        badPowBag.errors().stream()
+            .filter(d ->
+                d.message()
+                    .contains("UNSTRING POINTER 'WS-PTR1' cannot hold source length + 1 (21)"))
+            .count(),
+        () -> "Errors: " + badPowBag.errors());
   }
 
   @Test
@@ -4688,5 +4828,176 @@ class SemanticAnalyzerTest {
             okBag),
         okBag);
     assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+  }
+
+  @Test
+  void promotesBufferedBinaryTrailingPItemsToBigDecimalWhenScaledNativeRangeExceedsLong() {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BUF-BIN-P-TYPES.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP-8.
+           02 RAW-8 PIC 9(18) COMP VALUE 0.
+        01 OVR-8-U REDEFINES GRP-8 PIC 9(17)P BINARY.
+        01 OVR-8-S REDEFINES GRP-8 PIC S9(17)P COMP.
+        01 GRP-4.
+           02 RAW-4 PIC 9(9) COMP VALUE 0.
+        01 OVR-4-BIG REDEFINES GRP-4 PIC 9(5)P(13) BINARY.
+        01 OVR-4-S10 REDEFINES GRP-4 PIC S9(5)P(10) COMP-4.
+        01 OVR-4-FIT REDEFINES GRP-4 PIC 9(5)P(9) BINARY.
+        01 GRP-2.
+           02 RAW-2 PIC 9(4) COMP VALUE 0.
+        01 OVR-2-BIG REDEFINES GRP-2 PIC 9P(16) BINARY.
+        01 OVR-2-FIT REDEFINES GRP-2 PIC 9(4)P(14) BINARY.
+        01 PLAIN-8-P PIC 9(17)P BINARY VALUE 0.
+        01 PLAIN-2-P PIC 9P(16) BINARY VALUE 0.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram prog =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "buf_bin_p_types.cbl", cobol, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    SymbolTable syms = prog.symbols();
+    assertEquals(JavaTypeKind.BIG_DECIMAL, syms.lookup("OVR-8-U").orElseThrow().javaType());
+    assertEquals(JavaTypeKind.BIG_DECIMAL, syms.lookup("OVR-8-S").orElseThrow().javaType());
+    assertEquals(JavaTypeKind.BIG_DECIMAL, syms.lookup("OVR-4-BIG").orElseThrow().javaType());
+    assertEquals(JavaTypeKind.BIG_DECIMAL, syms.lookup("OVR-4-S10").orElseThrow().javaType());
+    assertEquals(JavaTypeKind.LONG, syms.lookup("OVR-4-FIT").orElseThrow().javaType());
+    assertEquals(JavaTypeKind.BIG_DECIMAL, syms.lookup("OVR-2-BIG").orElseThrow().javaType());
+    assertEquals(JavaTypeKind.LONG, syms.lookup("OVR-2-FIT").orElseThrow().javaType());
+    assertEquals(JavaTypeKind.LONG, syms.lookup("PLAIN-8-P").orElseThrow().javaType());
+    assertEquals(JavaTypeKind.LONG, syms.lookup("PLAIN-2-P").orElseThrow().javaType());
+  }
+
+  @Test
+  void initializeReplacingGroupSenderRules() {
+    String validCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INIT-GRP-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 SRC.
+           05 PARTX PIC X(5) VALUE "12345".
+        01 DEST.
+           05 D-A PIC A(5).
+           05 D-X PIC X(5).
+           05 D-AE PIC XX/XX.
+           05 D-N PIC 9(5).
+           05 D-NE PIC ZZZZ9.
+        PROCEDURE DIVISION.
+            INITIALIZE DEST REPLACING
+                ALPHABETIC BY SRC
+                ALPHANUMERIC BY SRC
+                ALPHANUMERIC-EDITED BY SRC
+                NUMERIC BY SRC
+                NUMERIC-EDITED BY SRC.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "init_grp_ok.cbl", validCobol, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+
+    String invalidCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INIT-GRP-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 SRC.
+           05 PARTX PIC X(5) VALUE "12345".
+        01 ELEM-X PIC X(5) VALUE "12345".
+        01 ELEM-AE PIC XX/XX VALUE "12/34".
+        01 DEST.
+           05 D-N PIC 9(5).
+           05 D-NE PIC ZZZZ9.
+        PROCEDURE DIVISION.
+            INITIALIZE DEST REPLACING NUMERIC BY SRC(1:3).
+            INITIALIZE DEST REPLACING NUMERIC-EDITED BY SRC(1:3).
+            INITIALIZE DEST REPLACING NUMERIC BY ELEM-X.
+            INITIALIZE DEST REPLACING NUMERIC-EDITED BY ELEM-AE.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "init_grp_bad.cbl", invalidCobol, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    assertEquals(4, badBag.errors().size(), () -> "Errors: " + badBag.errors());
+    assertTrue(hasErrorContaining(badBag, "cannot use reference-modified item 'SRC'"));
+    assertTrue(hasErrorContaining(badBag, "requires a numeric operand, found 'ELEM-X'"));
+    assertTrue(hasErrorContaining(badBag, "requires a numeric operand, found 'ELEM-AE'"));
+
+    String promoCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INIT-GRP-PROMO.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 SRC.
+           05 ORIG PIC 9(18) COMP VALUE 999999999999999999.
+        01 NUM-PROMO PIC 9(17)P BINARY VALUE 0.
+        01 NUM-PLAIN PIC 9(17)P BINARY VALUE 0.
+        01 NUM-LIT PIC 9(17)P BINARY VALUE 0.
+        01 NUM-ALPHA PIC 9(17)P BINARY VALUE 0.
+        01 DUP PIC 9(17)P BINARY VALUE 0.
+        01 OTHER-GRP.
+           05 DUP PIC 9(17)P BINARY VALUE 0.
+        PROCEDURE DIVISION.
+            INITIALIZE NUM-PROMO REPLACING NUMERIC BY SRC.
+            INITIALIZE NUM-PLAIN.
+            INITIALIZE NUM-LIT REPLACING NUMERIC BY 1.
+            INITIALIZE NUM-ALPHA REPLACING ALPHANUMERIC BY SRC.
+            INITIALIZE DUP OF OTHER-GRP REPLACING NUMERIC BY SRC.
+            STOP RUN.
+        """;
+    DiagnosticBag promoBag = new DiagnosticBag();
+    AnalyzedProgram promoProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "init_grp_promo.cbl", promoCobol, SourceFormat.FREE, promoBag),
+                    promoBag),
+                promoBag),
+            promoBag);
+    assertFalse(promoBag.hasErrors(), () -> "Unexpected errors: " + promoBag.errors());
+    SymbolTable syms = promoProg.symbols();
+    ResolvedDataItem numPromo = syms.lookup("NUM-PROMO").orElseThrow();
+    assertTrue(numPromo.isBufferBacked());
+    assertEquals(JavaTypeKind.BIG_DECIMAL, numPromo.javaType());
+    for (String plainName : List.of("NUM-PLAIN", "NUM-LIT", "NUM-ALPHA")) {
+      ResolvedDataItem item = syms.lookup(plainName).orElseThrow();
+      assertFalse(item.isBufferBacked(), plainName + " should stay plain");
+      assertEquals(JavaTypeKind.LONG, item.javaType(), plainName + " should stay LONG");
+    }
+    ResolvedDataItem standaloneDup =
+        syms.rootItems().stream()
+            .filter(i -> i.cobolName().equals("DUP"))
+            .findFirst()
+            .orElseThrow();
+    assertFalse(standaloneDup.isBufferBacked(), "unrelated same-name standalone DUP");
+    assertEquals(JavaTypeKind.LONG, standaloneDup.javaType());
   }
 }

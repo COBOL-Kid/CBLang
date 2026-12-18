@@ -624,14 +624,8 @@ final class DataLayoutCalculator {
       case COMP_3, PACKED_DECIMAL -> (pic.storageDigits() / 2) + 1;
       case COMP, COMP_4, COMP_5, BINARY -> {
         int digits = pic.storageDigits();
-        if (digits <= 4) {
-          yield 2;
-        }
-        if (digits <= 9) {
-          yield 4;
-        }
         if (digits <= 18) {
-          yield 8;
+          yield binaryByteWidth(digits);
         }
         diagnostics.error(
             pic.span(),
@@ -668,7 +662,7 @@ final class DataLayoutCalculator {
     Usage usage = node.effectiveUsage;
     PicClause pic = node.ast.pic();
     JavaTypeKind javaType =
-        isGroup ? JavaTypeKind.STRING : resolveJavaType(usage, pic, node.ast.blankWhenZero());
+        isGroup ? JavaTypeKind.STRING : resolveJavaType(usage, pic, node.ast.blankWhenZero(), true);
     String fieldName =
         node.ast.filler() || node.ast.name() == null
             ? "_filler"
@@ -788,7 +782,70 @@ final class DataLayoutCalculator {
     }
   }
 
+  static boolean isBinaryUsage(Usage usage) {
+    return usage == Usage.COMP
+        || usage == Usage.COMP_4
+        || usage == Usage.COMP_5
+        || usage == Usage.BINARY;
+  }
+
+  static int binaryByteWidth(int storageDigits) {
+    if (storageDigits <= 4) {
+      return 2;
+    }
+    if (storageDigits <= 9) {
+      return 4;
+    }
+    return 8;
+  }
+
+  private static boolean binaryFitsSignedRange(
+      int byteWidth, boolean signed, int trailingPScale, long minBound, long maxBound) {
+    if (trailingPScale < 0 || trailingPScale > 18) {
+      return false;
+    }
+    long minRaw =
+        switch (byteWidth) {
+          case 2 -> signed ? Short.MIN_VALUE : 0L;
+          case 4 -> signed ? Integer.MIN_VALUE : 0L;
+          default -> signed ? Long.MIN_VALUE : 0L;
+        };
+    long maxRaw =
+        switch (byteWidth) {
+          case 2 -> signed ? Short.MAX_VALUE : 0xFFFFL;
+          case 4 -> signed ? Integer.MAX_VALUE : 0xFFFFFFFFL;
+          default -> Long.MAX_VALUE;
+        };
+    if (trailingPScale == 0) {
+      return minRaw >= minBound && maxRaw <= maxBound;
+    }
+    long factor = 1L;
+    for (int i = 0; i < trailingPScale; i++) {
+      factor *= 10L;
+    }
+    return minRaw >= minBound / factor && maxRaw <= maxBound / factor;
+  }
+
+  static boolean bufferedBinaryFitsLong(PicClause pic) {
+    return binaryFitsSignedRange(
+        binaryByteWidth(pic.storageDigits()),
+        pic.signed(),
+        pic.scalingPositions(),
+        Long.MIN_VALUE,
+        Long.MAX_VALUE);
+  }
+
+  static boolean binaryFitsInt(int byteWidth, boolean signed, int trailingPScale) {
+    return binaryFitsSignedRange(
+        byteWidth, signed, trailingPScale, Integer.MIN_VALUE, Integer.MAX_VALUE);
+  }
+
   static JavaTypeKind resolveJavaType(Usage usage, PicClause pic, boolean blankWhenZero) {
+    return resolveJavaType(usage, pic, blankWhenZero, false);
+  }
+
+  private static JavaTypeKind resolveJavaType(
+      Usage usage, PicClause pic, boolean blankWhenZero, boolean bufferBacked) {
     return switch (usage) {
       case COMP_1 -> JavaTypeKind.FLOAT;
       case COMP_2 -> JavaTypeKind.DOUBLE;
@@ -802,7 +859,12 @@ final class DataLayoutCalculator {
         if (usage == Usage.DISPLAY && blankWhenZero) {
           yield JavaTypeKind.STRING;
         }
-        if (pic.fractionalDigits() > 0 || pic.totalDigits() > 18) {
+        if (pic.fractionalDigits() > 0
+            || pic.totalDigits() > 18
+            || (bufferBacked
+                && isBinaryUsage(usage)
+                && pic.scalingPositions() > 0
+                && !bufferedBinaryFitsLong(pic))) {
           yield JavaTypeKind.BIG_DECIMAL;
         }
         yield JavaTypeKind.LONG;
