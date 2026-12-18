@@ -791,14 +791,14 @@ public final class Main {
       }
     }
     for (Path archive : manifestArchives) {
-      if (runtimeJar != null && isSamePath(archive, runtimeJar)) {
+      if (isSamePath(archive, runtimeJar)) {
         continue;
       }
       inputs.add(new BuildInput("classpath dependency", archive));
     }
     for (Path dependency : consumedDependencies) {
       Path depIdentity = toIdentityPath(dependency);
-      if (runtimeJar != null && isSamePath(depIdentity, runtimeJar)) {
+      if (isSamePath(depIdentity, runtimeJar)) {
         continue;
       }
       inputs.add(new BuildInput("classpath dependency", depIdentity));

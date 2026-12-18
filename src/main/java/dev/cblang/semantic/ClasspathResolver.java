@@ -2071,7 +2071,7 @@ public final class ClasspathResolver implements AutoCloseable {
       typeArgs.mergeFrom(trial);
       return true;
     }
-    if (bCanSubA && !aCanSubB) {
+    if (!aCanSubB) {
       var trial = typeArgs.fork(typeArgs.substitutions());
       if (!isProjectedSubtype(b, a, trial) || !processWildcards(trial)) {
         return false;
@@ -2088,7 +2088,7 @@ public final class ClasspathResolver implements AutoCloseable {
     }
     if (ab && !ba) {
       typeArgs.mergeFrom(abTrial);
-    } else if (ba && !ab) {
+    } else if (!ab) {
       typeArgs.mergeFrom(baTrial);
     } else if (abTrial.inferred().size() > typeArgs.inferred().size()
         && abTrial.inferred().keySet().equals(baTrial.inferred().keySet())) {
@@ -2287,6 +2287,9 @@ public final class ClasspathResolver implements AutoCloseable {
               subtype, new TypeProjection(lower[0], supertype.substitutions()), typeArgs);
     }
     if (subtype.type() instanceof CaptureType ct) {
+      if (supertype.type() == ct) {
+        return true;
+      }
       Type[] upper = ct.wildcard().getUpperBounds();
       return isProjectedSubtype(
           new TypeProjection(upper.length > 0 ? upper[0] : Object.class, subtype.substitutions()),
@@ -2294,9 +2297,6 @@ public final class ClasspathResolver implements AutoCloseable {
           typeArgs);
     }
     if (supertype.type() instanceof CaptureType ct) {
-      if (subtype.type() == ct) {
-        return true;
-      }
       Type[] lower = ct.wildcard().getLowerBounds();
       return lower.length > 0
           && isProjectedSubtype(

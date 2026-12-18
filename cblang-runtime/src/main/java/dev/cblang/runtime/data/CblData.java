@@ -240,14 +240,7 @@ public final class CblData {
       BigDecimal scaled = dividend.scaleByPowerOfTen(strippedDivisor.scale());
       return strippedDivisor.signum() < 0 ? scaled.negate() : scaled;
     }
-    long maxExactDigits = dividend.precision() + (10L * strippedDivisor.precision() + 2L) / 3L;
-    if (maxExactDigits <= EXACT_COMPUTE_MAX_DIGITS) {
-      try {
-        return dividend.divide(strippedDivisor);
-      } catch (ArithmeticException ignored) {
-        // Non-terminating quotient or scale overflow; fall through to bounded rounding.
-      }
-    } else if (dividend.precision() <= EXACT_COMPUTE_MAX_DIGITS
+    if (dividend.precision() <= EXACT_COMPUTE_MAX_DIGITS
         && strippedDivisor.precision() <= EXACT_COMPUTE_MAX_DIGITS) {
       try {
         return dividend.divide(strippedDivisor, EXACT_DIV_CONTEXT);

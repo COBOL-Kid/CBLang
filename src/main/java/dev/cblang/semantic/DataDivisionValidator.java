@@ -204,8 +204,7 @@ final class DataDivisionValidator {
       FileDescription fd = fdsByKey.get(fileKey);
       boolean isVariableLength = fd != null && fd.recordVarying() != null;
       boolean multiOrGroupRecord =
-          fdGroup.roots().size() != 1
-              || (!fdGroup.roots().isEmpty() && fdGroup.roots().getFirst().isGroup());
+          fdGroup.roots().size() != 1 || fdGroup.roots().getFirst().isGroup();
       if (isVariableLength || multiOrGroupRecord) {
         rawSendFileKeys.add(fileKey);
       }

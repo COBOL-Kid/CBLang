@@ -2055,9 +2055,7 @@ final class ProcedureStatementAnalyzer {
       ResolvedDataItem areaItem,
       String areaKind) {
     ResolvedDataItem ptrItem = validateUnscaledIntegerWrite(ptrRef, role);
-    if (ptrItem != null
-        && areaItem != null
-        && SemanticAnalyzer.isAlphanumericLikeRef(areaRef, areaItem)) {
+    if (ptrItem != null && SemanticAnalyzer.isAlphanumericLikeRef(areaRef, areaItem)) {
       long required = (long) maxPointerAreaLength(areaRef, areaItem) + 1L;
       if (!DataDivisionValidator.canHoldRecordLength(ptrItem, required)) {
         sem.diagnostics.error(
