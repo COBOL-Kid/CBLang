@@ -3,6 +3,7 @@ package dev.cblang.cli;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -25,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1102,6 +1104,120 @@ class CliTest {
   }
 
   @Test
+  void handlesCaseOnlyRuntimeCopyCollisionsAccordingToFilesystemCaseSensitivity() throws Exception {
+    Path source = writeJarBuildSource();
+    boolean caseInsensitive = isDirectoryCaseInsensitive(tempDir);
+
+    // 1. Fresh output directory with case-only filename difference.
+    Path freshDist = tempDir.resolve("dist");
+    Path casedAppJar = freshDist.resolve("CBLang-Runtime.jar");
+    CliResult sameDirResult =
+        runCli(
+            "build",
+            "--free",
+            "--no-config",
+            "--jar",
+            casedAppJar.toString(),
+            "--copy-runtime",
+            source.toString());
+    if (caseInsensitive) {
+      assertRuntimeCopyCollision(sameDirResult);
+      assertFalse(Files.exists(freshDist));
+    } else {
+      assertEquals(0, sameDirResult.exitCode(), sameDirResult.stderr());
+      Path runtimeJar = freshDist.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+      assertTrue(Files.isRegularFile(casedAppJar));
+      assertTrue(Files.isRegularFile(runtimeJar));
+      assertFalse(Files.isSameFile(casedAppJar, runtimeJar));
+      assertEquals(-1, Files.mismatch(RuntimeClasspath.runtimeJar(), runtimeJar));
+      assertNotEquals(-1, Files.mismatch(RuntimeClasspath.runtimeJar(), casedAppJar));
+    }
+
+    // 2. Explicit -o with case-only difference in not-yet-created directory names.
+    Path explicitParent = Files.createDirectory(tempDir.resolve("explicit-parent"));
+    Path lowerDir = explicitParent.resolve("dist");
+    Path upperDir = explicitParent.resolve("DIST");
+    Path lowerJar = lowerDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+    CliResult dirCaseResult =
+        runCli(
+            "build",
+            "--free",
+            "--no-config",
+            "--jar",
+            lowerJar.toString(),
+            "--copy-runtime",
+            "-o",
+            upperDir.toString(),
+            source.toString());
+    if (caseInsensitive) {
+      assertRuntimeCopyCollision(dirCaseResult);
+      assertFalse(Files.exists(lowerDir));
+      assertFalse(Files.exists(upperDir));
+    } else {
+      assertEquals(0, dirCaseResult.exitCode(), dirCaseResult.stderr());
+      Path runtimeJar = upperDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+      assertTrue(Files.isRegularFile(lowerJar));
+      assertTrue(Files.isRegularFile(runtimeJar));
+      assertFalse(Files.isSameFile(lowerJar, runtimeJar));
+    }
+
+    // 3. Resolved parent symlink alias with -o and case-only differences in absent directories.
+    if (!OS.WINDOWS.isCurrentOs()) {
+      Path realParent = Files.createDirectory(tempDir.resolve("real-parent"));
+      Path parentAlias = Files.createSymbolicLink(tempDir.resolve("parent-alias"), realParent);
+      Path aliasJar = parentAlias.resolve("dist").resolve("CBLang-Runtime.jar");
+      Path runtimeOutDir = realParent.resolve("DIST");
+      CliResult aliasResult =
+          runCli(
+              "build",
+              "--free",
+              "--no-config",
+              "--jar",
+              aliasJar.toString(),
+              "--copy-runtime",
+              "-o",
+              runtimeOutDir.toString(),
+              source.toString());
+      if (caseInsensitive) {
+        assertRuntimeCopyCollision(aliasResult);
+        assertFalse(Files.exists(realParent.resolve("dist")));
+        assertFalse(Files.exists(runtimeOutDir));
+      } else {
+        assertEquals(0, aliasResult.exitCode(), aliasResult.stderr());
+        Path expectedAppJar = realParent.resolve("dist").resolve("CBLang-Runtime.jar");
+        Path runtimeJar = runtimeOutDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
+        assertTrue(Files.isRegularFile(expectedAppJar));
+        assertTrue(Files.isRegularFile(runtimeJar));
+        assertFalse(Files.isSameFile(expectedAppJar, runtimeJar));
+      }
+      assertNoCaseProbeFiles(realParent);
+    }
+
+    assertNoCaseProbeFiles(tempDir);
+    assertNoCaseProbeFiles(explicitParent);
+  }
+
+  private static boolean isDirectoryCaseInsensitive(Path dir) throws IOException {
+    Path probe = Files.createTempFile(dir, "case-check-", ".tmp");
+    try {
+      Path alt = dir.resolve(probe.getFileName().toString().toUpperCase(Locale.ROOT));
+      return Files.exists(alt, LinkOption.NOFOLLOW_LINKS) && Files.isSameFile(probe, alt);
+    } finally {
+      Files.deleteIfExists(probe);
+    }
+  }
+
+  private static void assertNoCaseProbeFiles(Path dir) throws IOException {
+    try (Stream<Path> entries = Files.list(dir)) {
+      List<Path> leftover =
+          entries
+              .filter(p -> p.getFileName().toString().startsWith(".cblang-case-probe-"))
+              .toList();
+      assertEquals(List.of(), leftover, "temporary case probe files should be cleaned up");
+    }
+  }
+
+  @Test
   @DisabledOnOs(OS.WINDOWS)
   void rejectsRuntimeCopyAliasesWithExplicitOutputDirectory() throws Exception {
     Path source = writeJarBuildSource();
@@ -1678,17 +1794,55 @@ class CliTest {
 
     Path outJar = libsDir.resolve("app.jar");
     Path runtimeCopy = libsDir.resolve(JarPackager.DEFAULT_RUNTIME_CLASS_PATH);
-    for (int build = 1; build <= 2; build++) {
-      CliResult res =
-          spawnMainJvm(tempDir, null, "build", "--jar", outJar.toString(), "--copy-runtime");
-      final int buildNum = build;
-      assertEquals(0, res.exitCode(), () -> "Build " + buildNum + " failed: " + res.stderr());
-      assertEquals(-1, Files.mismatch(RuntimeClasspath.runtimeJar(), runtimeCopy));
-      try (JarFile jf = new JarFile(outJar.toFile())) {
+    List<String> jarArgs = new ArrayList<>(List.of(outJar.toString(), "libs/unused/../app.jar"));
+    if (!OS.WINDOWS.isCurrentOs()) {
+      Files.createSymbolicLink(tempDir.resolve("libs-alias"), libsDir);
+      jarArgs.add("libs-alias/app.jar");
+      jarArgs.add("libs-alias/unused/../app.jar");
+    }
+    for (int i = 0; i < jarArgs.size(); i++) {
+      String jarArg = jarArgs.get(i);
+      for (int build = 1; build <= (i == 0 ? 2 : 1); build++) {
+        CliResult res = spawnMainJvm(tempDir, null, "build", "--jar", jarArg, "--copy-runtime");
+        final int buildNum = build;
         assertEquals(
-            JarPackager.DEFAULT_RUNTIME_CLASS_PATH,
-            jf.getManifest().getMainAttributes().getValue(Attributes.Name.CLASS_PATH));
+            0,
+            res.exitCode(),
+            () -> "Build " + buildNum + " (" + jarArg + ") failed: " + res.stderr());
+        assertEquals(-1, Files.mismatch(RuntimeClasspath.runtimeJar(), runtimeCopy));
+        try (JarFile jf = new JarFile(outJar.toFile())) {
+          assertEquals(
+              JarPackager.DEFAULT_RUNTIME_CLASS_PATH,
+              jf.getManifest().getMainAttributes().getValue(Attributes.Name.CLASS_PATH));
+        }
       }
+    }
+    if (!OS.WINDOWS.isCurrentOs()) {
+      // Distinct leaf aliases in libs/ and explicit -cp aliases must still be rejected.
+      Path symAlias =
+          Files.createSymbolicLink(libsDir.resolve("other-sym.jar"), Path.of("app.jar"));
+      assertJarClasspathCollision(
+          spawnMainJvm(tempDir, null, "build", "--jar", "libs-alias/app.jar", "--copy-runtime"),
+          "libraries.lib-dirs");
+      Files.delete(symAlias);
+
+      Path hardAlias = Files.createLink(libsDir.resolve("other-hard.jar"), outJar);
+      assertJarClasspathCollision(
+          spawnMainJvm(tempDir, null, "build", "--jar", "libs-alias/app.jar", "--copy-runtime"),
+          "libraries.lib-dirs");
+      Files.delete(hardAlias);
+
+      assertJarClasspathCollision(
+          spawnMainJvm(
+              tempDir,
+              null,
+              "build",
+              "-cp",
+              "libs/app.jar",
+              "--jar",
+              "libs-alias/app.jar",
+              "--copy-runtime"),
+          "-cp/--classpath");
     }
   }
 
@@ -3351,5 +3505,192 @@ class CliTest {
     assertCleanCliError(overwritePlain, "overwrite plain Java class under -cp .");
     assertTrue(overwritePlain.stderr().contains("classpath dependency"), overwritePlain.stderr());
     assertArrayEquals(plainOriginal, Files.readAllBytes(dotWork.resolve("PlainUtil.class")));
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void preservesSymlinkedClasspathUrlContextAcrossPackagingPreflightAndLibDirs(
+      @TempDir Path workDir) throws Exception {
+    Path realDir = Files.createDirectories(workDir.resolve("real"));
+    Path libDir = Files.createDirectories(workDir.resolve("lib"));
+    Path projIncDir = Files.createDirectories(workDir.resolve("proj/inc"));
+    Path projLibDir = Files.createDirectories(workDir.resolve("proj/lib"));
+
+    Path emptyClasses = Files.createDirectories(workDir.resolve("empty-classes"));
+    JarPackager.packageJar(emptyClasses, realDir.resolve("base.jar"), null, "sub/dep.jar");
+
+    Path realDepJar = Files.createDirectories(realDir.resolve("sub")).resolve("dep.jar");
+    Path libDepJar = Files.createDirectories(libDir.resolve("sub")).resolve("dep.jar");
+    Path projDepJar = Files.createDirectories(projLibDir.resolve("sub")).resolve("dep.jar");
+    packageApiValJar(workDir.resolve("build-77"), realDepJar, 77);
+    packageApiValJar(workDir.resolve("build-42"), libDepJar, 42);
+    packageApiValJar(workDir.resolve("build-99"), projDepJar, 99);
+
+    Files.createSymbolicLink(libDir.resolve("base.jar"), Path.of("../real/base.jar"));
+    Files.createSymbolicLink(projLibDir.resolve("base.jar"), Path.of("../../real/base.jar"));
+    Files.createSymbolicLink(workDir.resolve("link"), projIncDir);
+
+    Files.writeString(
+        workDir.resolve("prog.cbl"),
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SYM-CP-PROG.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS API IS "p.Api".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-V PIC 99.
+        PROCEDURE DIVISION.
+            INVOKE API "val" RETURNING WS-V.
+            DISPLAY WS-V.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    // 1. Explicit -cp preserves symlink URL context in manifest and executes 42 (not 77).
+    assertSymlinkedJarBuildAndRun(
+        workDir,
+        "dist/explicit.jar",
+        "../lib/base.jar",
+        "42",
+        "build",
+        "--free",
+        "--no-config",
+        "-cp",
+        "lib/base.jar",
+        "--jar",
+        "dist/explicit.jar",
+        "--copy-runtime",
+        "prog.cbl");
+    CliResult directRunDual =
+        spawnMainJvm(
+            workDir, null, "run", "--free", "--no-config", "-cp", "lib/base.jar", "prog.cbl");
+    assertEquals(0, directRunDual.exitCode(), () -> "direct run failed: " + directRunDual.stderr());
+    assertEquals("42", directRunDual.stdout().trim());
+
+    // Preflight protects lib/sub/dep.jar reached via lib/base.jar's relative manifest Class-Path.
+    byte[] libDepBytes = Files.readAllBytes(libDepJar);
+    CliResult depCollision =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--free",
+            "--no-config",
+            "-cp",
+            "lib/base.jar",
+            "--jar",
+            "lib/sub/dep.jar",
+            "prog.cbl");
+    assertCleanCliError(depCollision, "symlinked manifest dep collision");
+    assertTrue(depCollision.stderr().contains("classpath dependency"), depCollision.stderr());
+    assertArrayEquals(libDepBytes, Files.readAllBytes(libDepJar));
+
+    // 2. Scanned libraries.lib-dirs preserves symlink URL context for packaging and execution.
+    Files.writeString(
+        workDir.resolve("cblang.toml"),
+        """
+        [project]
+        name = "sym-libdirs"
+        sources = ["prog.cbl"]
+        entrypoint = "prog.cbl"
+
+        [compiler]
+        format = "free"
+
+        [libraries]
+        lib-dirs = ["lib"]
+        """,
+        StandardCharsets.UTF_8);
+    assertSymlinkedJarBuildAndRun(
+        workDir,
+        "dist/libdirs.jar",
+        "../lib/base.jar",
+        "42",
+        "build",
+        "--jar",
+        "dist/libdirs.jar",
+        "--copy-runtime");
+
+    // 3. Symlink/.. (including a missing canceled component) resolves link/.. physically to proj/
+    // without dereferencing proj/lib/base.jar to real/base.jar (99 vs 42 vs 77).
+    assertSymlinkedJarBuildAndRun(
+        workDir,
+        "dist/link.jar",
+        "../proj/lib/base.jar",
+        "99",
+        "build",
+        "--free",
+        "--no-config",
+        "-cp",
+        "link/../unused/../lib/base.jar",
+        "--jar",
+        "dist/link.jar",
+        "--copy-runtime",
+        "prog.cbl");
+
+    // 4. Removing real/sub/dep.jar still builds and runs cleanly via lib/base.jar ->
+    // lib/sub/dep.jar.
+    Files.delete(realDepJar);
+    assertSymlinkedJarBuildAndRun(
+        workDir,
+        "dist/only-lib.jar",
+        "../lib/base.jar",
+        "42",
+        "build",
+        "--free",
+        "--no-config",
+        "-cp",
+        "lib/base.jar",
+        "--jar",
+        "dist/only-lib.jar",
+        "--copy-runtime",
+        "prog.cbl");
+    CliResult directRunOnlyLib =
+        spawnMainJvm(
+            workDir, null, "run", "--free", "--no-config", "-cp", "lib/base.jar", "prog.cbl");
+    assertEquals(
+        0, directRunOnlyLib.exitCode(), () -> "direct run failed: " + directRunOnlyLib.stderr());
+    assertEquals("42", directRunOnlyLib.stdout().trim());
+  }
+
+  private static void assertSymlinkedJarBuildAndRun(
+      Path workDir,
+      String outJarRel,
+      String expectedCpEntry,
+      String expectedStdout,
+      String... buildArgs)
+      throws Exception {
+    CliResult build = spawnMainJvm(workDir, null, buildArgs);
+    assertEquals(0, build.exitCode(), () -> outJarRel + " build failed: " + build.stderr());
+    Path outJar = workDir.resolve(outJarRel);
+    try (JarFile jf = new JarFile(outJar.toFile())) {
+      String cp = jf.getManifest().getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
+      assertTrue(
+          cp != null && cp.contains(expectedCpEntry),
+          () -> outJarRel + " unexpected Class-Path: " + cp);
+      assertFalse(
+          cp.contains("../real/base.jar"),
+          () -> outJarRel + " unexpected real path in Class-Path: " + cp);
+    }
+    CliResult exec = spawnJavaJar(workDir, outJar);
+    assertEquals(0, exec.exitCode(), () -> outJarRel + " java -jar failed: " + exec.stderr());
+    assertEquals(expectedStdout, exec.stdout().trim());
+  }
+
+  private static void packageApiValJar(Path classesDir, Path jarPath, int value) throws Exception {
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            new GeneratedJava(
+                "p",
+                "Api",
+                "package p;\npublic class Api { public static int val() { return "
+                    + value
+                    + "; } }\n"),
+            classesDir);
+    assertTrue(cr.success(), () -> "Api compile failed: " + cr.diagnostics());
+    JarPackager.packageJar(classesDir, jarPath, null, null);
   }
 }

@@ -426,7 +426,7 @@ public final class ClasspathResolver implements AutoCloseable {
             "Class '" + targetClass.getCanonicalName() + "' has no public constructors");
       }
       return selectBestOverload(
-          candidates, Map.of(), args, "constructor", targetClass.getCanonicalName());
+          candidates, candidates, Map.of(), args, "constructor", targetClass.getCanonicalName());
     } catch (LinkageError | TypeNotPresentException e) {
       return new ResolveResult.NotFound(
           "Cannot inspect constructors of '"
@@ -446,111 +446,32 @@ public final class ClasspathResolver implements AutoCloseable {
 
     try {
       Method[] allMethods = targetClass.getMethods();
-      Map<TypeVariable<?>, Type> superTypeMap =
-          !staticCall && !hasRawTypeParameters(targetClass)
-              ? collectSupertypeTypeArgs(targetClass)
-              : Map.of();
       List<Method> matchingNameMethods = new ArrayList<>();
-      boolean existsOppositeStaticness = false;
+      List<Method> oppositeNameMethods = new ArrayList<>();
       for (Method m : allMethods) {
         if (!m.getName().equals(methodName)) {
           continue;
         }
-        boolean isStatic = Modifier.isStatic(m.getModifiers());
-        if (isStatic != staticCall) {
-          existsOppositeStaticness = true;
-          continue;
-        }
-        matchingNameMethods.add(m);
-      }
-
-      // Step 1: Filter generic override parameter bridges and collapse overrides / visibility
-      // bridges by erased parameter signature.
-      Map<List<Class<?>>, ErasedCandidate> byErasedParams = new LinkedHashMap<>();
-      for (Method m : matchingNameMethods) {
-        Method declaration = m;
-        if (!staticCall && m.isBridge()) {
-          Method visibilityTarget = findVisibilityBridgeTarget(m);
-          if (isGenericOverrideParameterBridge(m, visibilityTarget, targetClass, allMethods)) {
-            continue;
-          }
-          if (visibilityTarget != null) {
-            declaration = visibilityTarget;
-          }
-        }
-        List<Class<?>> erasedKey = List.of(m.getParameterTypes());
-        ErasedCandidate existingEntry = byErasedParams.get(erasedKey);
-        if (existingEntry == null) {
-          byErasedParams.put(erasedKey, new ErasedCandidate(m, declaration, m.isVarArgs()));
+        if (Modifier.isStatic(m.getModifiers()) == staticCall) {
+          matchingNameMethods.add(m);
         } else {
-          Method existing = existingEntry.method();
-          Method chosen = existing;
-          boolean chosenVarArgs = existingEntry.varArgs();
-          if (staticCall) {
-            Class<?> existingDecl = existing.getDeclaringClass();
-            Class<?> currentDecl = m.getDeclaringClass();
-            if (!existingDecl.equals(currentDecl) && existingDecl.isAssignableFrom(currentDecl)) {
-              chosen = m;
-              chosenVarArgs = m.isVarArgs();
-            }
-          } else {
-            // Prefer publicly accessible return types regardless of reflection order so accessible
-            // bridge methods are retained when a covariant override returns an inaccessible
-            // subtype.
-            boolean existingAccessible = isAccessibleReturnType(existing.getReturnType());
-            boolean currentAccessible = isAccessibleReturnType(m.getReturnType());
-            if (!existingAccessible && currentAccessible) {
-              chosen = m;
-            } else if (existingAccessible == currentAccessible) {
-              boolean existingBridge = existing.isBridge() || existing.isSynthetic();
-              boolean currentBridge = m.isBridge() || m.isSynthetic();
-              if (existingBridge && !currentBridge) {
-                chosen = m;
-              } else if (existingBridge == currentBridge
-                  && existing.getReturnType().isAssignableFrom(m.getReturnType())
-                  && !m.getReturnType().equals(existing.getReturnType())) {
-                chosen = m;
-              }
-            }
-            // javac omits ACC_VARARGS on synthetic bridge methods; preserve varargs across bridges
-            // while letting a non-bridge override/hiding method control its own varargs bit.
-            boolean anyBridge =
-                existing.isBridge() || existing.isSynthetic() || m.isBridge() || m.isSynthetic();
-            chosenVarArgs =
-                anyBridge ? (existingEntry.varArgs() || m.isVarArgs()) : chosen.isVarArgs();
-          }
-          byErasedParams.put(
-              erasedKey,
-              new ErasedCandidate(
-                  chosen, chosen == m ? declaration : existingEntry.declaration(), chosenVarArgs));
+          oppositeNameMethods.add(m);
         }
       }
-      if (targetClass.isInterface() && !staticCall) {
-        for (Method m : Object.class.getMethods()) {
-          if (!m.getName().equals(methodName) || Modifier.isStatic(m.getModifiers())) {
-            continue;
-          }
-          byErasedParams.putIfAbsent(
-              List.of(m.getParameterTypes()), new ErasedCandidate(m, m, m.isVarArgs()));
-        }
-      }
+      boolean existsOppositeStaticness = !oppositeNameMethods.isEmpty();
+      Map<TypeVariable<?>, Type> superTypeMap =
+          (!staticCall || existsOppositeStaticness) && !hasRawTypeParameters(targetClass)
+              ? collectSupertypeTypeArgs(targetClass)
+              : Map.of();
 
-      // Step 2: Substitute generic supertypes on every surviving erased candidate and score all
-      // surviving candidates together so erased-distinct generic collisions are detected.
-      List<CandidateExecutable> matching = new ArrayList<>(byErasedParams.size());
-      for (ErasedCandidate erased : byErasedParams.values()) {
-        Method chosen = erased.method();
-        Method declaration = erased.declaration();
-        Class<?>[] resolvedParams = resolveExecutableParamTypes(declaration, superTypeMap);
-        Class<?> resolvedReturn = resolveMethodReturnType(declaration, superTypeMap);
-        matching.add(
-            new CandidateExecutable(
-                chosen,
-                declaration,
-                erased.varArgs() || declaration.isVarArgs(),
-                resolvedParams,
-                resolvedReturn));
-      }
+      List<CandidateExecutable> matching =
+          buildMethodCandidates(
+              targetClass,
+              methodName,
+              staticCall,
+              allMethods,
+              matchingNameMethods,
+              staticCall ? Map.of() : superTypeMap);
       if (matching.isEmpty()) {
         if (existsOppositeStaticness) {
           String expected = staticCall ? "static" : "instance";
@@ -575,8 +496,27 @@ public final class ClasspathResolver implements AutoCloseable {
                 + targetClass.getCanonicalName()
                 + "'");
       }
+      // Include opposite-staticness overloads in javac call-shape checks because JLS §15.12.2
+      // selects across both before checking static/instance context.
+      List<CandidateExecutable> javaCandidates = matching;
+      if (existsOppositeStaticness || (targetClass.isInterface() && staticCall)) {
+        List<CandidateExecutable> opposite =
+            buildMethodCandidates(
+                targetClass,
+                methodName,
+                !staticCall,
+                allMethods,
+                oppositeNameMethods,
+                !staticCall ? Map.of() : superTypeMap);
+        if (!opposite.isEmpty()) {
+          javaCandidates = new ArrayList<>(matching.size() + opposite.size());
+          javaCandidates.addAll(matching);
+          javaCandidates.addAll(opposite);
+        }
+      }
       return selectBestOverload(
           matching,
+          javaCandidates,
           superTypeMap,
           args,
           "method '" + methodName + "'",
@@ -589,6 +529,103 @@ public final class ClasspathResolver implements AutoCloseable {
               + e.getMessage()
               + ")");
     }
+  }
+
+  private static List<CandidateExecutable> buildMethodCandidates(
+      Class<?> targetClass,
+      String methodName,
+      boolean staticMethods,
+      Method[] allMethods,
+      List<Method> matchingNameMethods,
+      Map<TypeVariable<?>, Type> superTypeMap) {
+    // Step 1: Filter generic override parameter bridges and collapse overrides / visibility
+    // bridges by erased parameter signature.
+    Map<List<Class<?>>, ErasedCandidate> byErasedParams = new LinkedHashMap<>();
+    for (Method m : matchingNameMethods) {
+      Method declaration = m;
+      if (!staticMethods && m.isBridge()) {
+        Method visibilityTarget = findVisibilityBridgeTarget(m);
+        if (isGenericOverrideParameterBridge(m, visibilityTarget, targetClass, allMethods)) {
+          continue;
+        }
+        if (visibilityTarget != null) {
+          declaration = visibilityTarget;
+        }
+      }
+      List<Class<?>> erasedKey = List.of(m.getParameterTypes());
+      ErasedCandidate existingEntry = byErasedParams.get(erasedKey);
+      if (existingEntry == null) {
+        byErasedParams.put(erasedKey, new ErasedCandidate(m, declaration, m.isVarArgs()));
+      } else {
+        Method existing = existingEntry.method();
+        Method chosen = existing;
+        boolean chosenVarArgs = existingEntry.varArgs();
+        if (staticMethods) {
+          Class<?> existingDecl = existing.getDeclaringClass();
+          Class<?> currentDecl = m.getDeclaringClass();
+          if (!existingDecl.equals(currentDecl) && existingDecl.isAssignableFrom(currentDecl)) {
+            chosen = m;
+            chosenVarArgs = m.isVarArgs();
+          }
+        } else {
+          // Prefer publicly accessible return types regardless of reflection order so accessible
+          // bridge methods are retained when a covariant override returns an inaccessible
+          // subtype.
+          boolean existingAccessible = isAccessibleReturnType(existing.getReturnType());
+          boolean currentAccessible = isAccessibleReturnType(m.getReturnType());
+          if (!existingAccessible && currentAccessible) {
+            chosen = m;
+          } else if (existingAccessible == currentAccessible) {
+            boolean existingBridge = existing.isBridge() || existing.isSynthetic();
+            boolean currentBridge = m.isBridge() || m.isSynthetic();
+            if (existingBridge && !currentBridge) {
+              chosen = m;
+            } else if (existingBridge == currentBridge
+                && existing.getReturnType().isAssignableFrom(m.getReturnType())
+                && !m.getReturnType().equals(existing.getReturnType())) {
+              chosen = m;
+            }
+          }
+          // javac omits ACC_VARARGS on synthetic bridge methods; preserve varargs across bridges
+          // while letting a non-bridge override/hiding method control its own varargs bit.
+          boolean anyBridge =
+              existing.isBridge() || existing.isSynthetic() || m.isBridge() || m.isSynthetic();
+          chosenVarArgs =
+              anyBridge ? (existingEntry.varArgs() || m.isVarArgs()) : chosen.isVarArgs();
+        }
+        byErasedParams.put(
+            erasedKey,
+            new ErasedCandidate(
+                chosen, chosen == m ? declaration : existingEntry.declaration(), chosenVarArgs));
+      }
+    }
+    if (targetClass.isInterface() && !staticMethods) {
+      for (Method m : Object.class.getMethods()) {
+        if (!m.getName().equals(methodName) || Modifier.isStatic(m.getModifiers())) {
+          continue;
+        }
+        byErasedParams.putIfAbsent(
+            List.of(m.getParameterTypes()), new ErasedCandidate(m, m, m.isVarArgs()));
+      }
+    }
+
+    // Step 2: Substitute generic supertypes on every surviving erased candidate and score all
+    // surviving candidates together so erased-distinct generic collisions are detected.
+    List<CandidateExecutable> matching = new ArrayList<>(byErasedParams.size());
+    for (ErasedCandidate erased : byErasedParams.values()) {
+      Method chosen = erased.method();
+      Method declaration = erased.declaration();
+      Class<?>[] resolvedParams = resolveExecutableParamTypes(declaration, superTypeMap);
+      Class<?> resolvedReturn = resolveMethodReturnType(declaration, superTypeMap);
+      matching.add(
+          new CandidateExecutable(
+              chosen,
+              declaration,
+              erased.varArgs() || declaration.isVarArgs(),
+              resolvedParams,
+              resolvedReturn));
+    }
+    return matching;
   }
 
   private static String safeTypeName(Class<?> type) {
@@ -3290,6 +3327,7 @@ public final class ClasspathResolver implements AutoCloseable {
 
   private ResolveResult selectBestOverload(
       List<CandidateExecutable> candidates,
+      List<CandidateExecutable> javaCandidates,
       Map<TypeVariable<?>, Type> superTypeMap,
       List<CobolArg> args,
       String memberLabel,
@@ -3319,11 +3357,10 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
     if (!phase1.isEmpty()) {
-      return resolvePhase1(candidates, phase1, superTypeMap, args, memberLabel, ownerName);
+      return resolvePhase1(javaCandidates, phase1, superTypeMap, args, memberLabel, ownerName);
     }
 
     // Phase 2: Varargs match (only if Phase 1 yielded 0 compatible candidates)
-    List<CandidateExecutable> allVarArgs = new ArrayList<>();
     List<ScoredCandidate> phase2 = new ArrayList<>();
     for (CandidateExecutable cand : candidates) {
       if (!cand.varArgs()) {
@@ -3336,7 +3373,6 @@ public final class ClasspathResolver implements AutoCloseable {
         continue;
       }
       anyArityMatched = true;
-      allVarArgs.add(cand);
       Class<?> varArgComponent = params[fixed].getComponentType();
       Class<?>[] effective = new Class<?>[args.size()];
       int total = 0;
@@ -3361,7 +3397,7 @@ public final class ClasspathResolver implements AutoCloseable {
     }
     if (!phase2.isEmpty()) {
       return resolvePhase2VarArgs(
-          candidates, allVarArgs, phase2, superTypeMap, args, memberLabel, ownerName);
+          javaCandidates, phase2, superTypeMap, args, memberLabel, ownerName);
     }
 
     if (!anyArityMatched) {
@@ -3383,8 +3419,7 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   private ResolveResult resolvePhase2VarArgs(
-      List<CandidateExecutable> candidates,
-      List<CandidateExecutable> allVarArgs,
+      List<CandidateExecutable> javaCandidates,
       List<ScoredCandidate> phase2,
       Map<TypeVariable<?>, Type> superTypeMap,
       List<CobolArg> args,
@@ -3400,10 +3435,16 @@ public final class ClasspathResolver implements AutoCloseable {
     // the actual Java argument types emitted for initialWinner.
     Class<?>[] emittedArgTypes = emittedJavaArgTypes(args, initialWinner.effectiveParamTypes);
     List<ScoredCandidate> javaApplicable = new ArrayList<>();
-    for (CandidateExecutable cand : allVarArgs) {
+    for (CandidateExecutable cand : javaCandidates) {
+      if (!cand.varArgs()) {
+        continue;
+      }
       Executable exec = cand.executable();
       Class<?>[] params = cand.resolvedParamTypes();
       int fixed = params.length - 1;
+      if (args.size() < fixed) {
+        continue;
+      }
       Class<?> varArgComp = params[fixed].getComponentType();
       Class<?>[] effective = new Class<?>[args.size()];
       boolean applicable = true;
@@ -3429,16 +3470,19 @@ public final class ClasspathResolver implements AutoCloseable {
     if (finalWinner == null) {
       return new ResolveResult.Ambiguous(formatSignatures(javaApplicable));
     }
-    // An unchecked overload can shadow the scored varargs call, but cannot replace it.
+    // An opposite-staticness or unchecked overload can shadow the scored varargs call, but cannot
+    // replace it.
     if (finalWinner != initialWinner
-        && !satisfiesGenericParameters(
-            finalWinner.candidate.declaration(),
-            superTypeMap,
-            emittedArgTypes,
-            null,
-            true,
-            finalWinner.fixedParamCount,
-            false)) {
+        && (Modifier.isStatic(finalWinner.executable.getModifiers())
+                != Modifier.isStatic(initialWinner.executable.getModifiers())
+            || !satisfiesGenericParameters(
+                finalWinner.candidate.declaration(),
+                superTypeMap,
+                emittedArgTypes,
+                null,
+                true,
+                finalWinner.fixedParamCount,
+                false))) {
       return shadowedOverload(
           initialWinner.executable, finalWinner.executable, memberLabel, ownerName);
     }
@@ -3463,7 +3507,7 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
 
-    for (CandidateExecutable cand : candidates) {
+    for (CandidateExecutable cand : javaCandidates) {
       if (cand.varArgs()) {
         continue;
       }
@@ -3613,7 +3657,7 @@ public final class ClasspathResolver implements AutoCloseable {
 
     List<ScoredCandidate> javaApplicable =
         !strictApplicable.isEmpty() ? strictApplicable : looseApplicable;
-    if (javaApplicable.size() > 1) {
+    if (!javaApplicable.isEmpty()) {
       ScoredCandidate finalWinner = pickMostSpecific(javaApplicable);
       if (finalWinner == null) {
         return new ResolveResult.Ambiguous(formatSignatures(javaApplicable));

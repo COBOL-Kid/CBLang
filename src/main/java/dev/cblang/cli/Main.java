@@ -26,6 +26,7 @@ import dev.cblang.semantic.ClasspathResolver;
 import dev.cblang.semantic.SemanticAnalyzer;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.net.MalformedURLException;
 import java.net.URL;
@@ -50,6 +51,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.jar.Attributes;
 import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 import java.util.stream.Stream;
 
@@ -270,7 +272,7 @@ public final class Main {
       }
     }
 
-    List<Path> extraClasspath =
+    ResolvedClasspath extraClasspath =
         resolveExtraClasspath(
             config, options.classpathEntries(), rawOutputJar, outputJar, runtimeCopy, err);
     if (extraClasspath == null) {
@@ -279,7 +281,7 @@ public final class Main {
 
     // Build 5-tier CopybookResolver.
     CopybookResolver copybookResolver =
-        buildCopybookResolver(options.copybookPaths(), config, extraClasspath, err);
+        buildCopybookResolver(options.copybookPaths(), config, extraClasspath.lookupPaths(), err);
     if (copybookResolver == null) {
       return EXIT_ERROR;
     }
@@ -340,7 +342,7 @@ public final class Main {
               sourceFile,
               effectiveFormat,
               copybookResolver,
-              extraClasspath,
+              extraClasspath.lookupPaths(),
               effectivePackage,
               consumedCopybooks,
               consumedDependencies,
@@ -414,7 +416,7 @@ public final class Main {
               consumedCopybooks,
               consumedDependencies,
               loadedConfigPath,
-              extraClasspath,
+              extraClasspath.entries(),
               runtimeCopy,
               err);
       if (buildInputs == null) {
@@ -428,7 +430,7 @@ public final class Main {
           outputJar,
           runtimeCopy,
           mainClass,
-          extraClasspath,
+          extraClasspath.lookupPaths(),
           loadedConfigPath,
           unmergedConfig,
           buildInputs,
@@ -450,9 +452,17 @@ public final class Main {
       forwardedProps.put("cblang.profile", options.profile());
     }
     ProgramRunner.RunOptions runOptions =
-        new ProgramRunner.RunOptions(extraClasspath, forwardedProps, options.programArgs());
+        new ProgramRunner.RunOptions(
+            extraClasspath.lookupPaths(), forwardedProps, options.programArgs());
 
-    return executeRun(generatedUnits, entryClassName, runOptions, out, err, inheritStdIo);
+    return executeRun(
+        generatedUnits,
+        entryClassName,
+        extraClasspath.entries(),
+        runOptions,
+        out,
+        err,
+        inheritStdIo);
   }
 
   private record ExistingSource(Path realPath, int outIndex) {}
@@ -528,17 +538,29 @@ public final class Main {
 
   private record RuntimeCopy(Path source, Path target) {}
 
-  private static List<Path> resolveExtraClasspath(
+  private record ClasspathEntry(Path lookupPath, Path identityPath) {}
+
+  private record ResolvedClasspath(List<ClasspathEntry> entries, List<Path> lookupPaths) {}
+
+  private static ResolvedClasspath resolveExtraClasspath(
       CblangConfig config,
       List<Path> cliClasspath,
       Path rawOutputJar,
       Path outputJar,
       RuntimeCopy runtimeCopy,
       PrintStream err) {
-    Set<Path> entries = new LinkedHashSet<>();
+    List<ClasspathEntry> entries = new ArrayList<>();
+    Set<Path> seenLookupPaths = new LinkedHashSet<>();
     for (Path entry : cliClasspath) {
       if (!addExplicitClasspathEntry(
-          entries, entry, rawOutputJar, outputJar, runtimeCopy, "-cp/--classpath", err)) {
+          entries,
+          seenLookupPaths,
+          entry,
+          rawOutputJar,
+          outputJar,
+          runtimeCopy,
+          "-cp/--classpath",
+          err)) {
         return null;
       }
     }
@@ -546,6 +568,7 @@ public final class Main {
       try {
         if (!addExplicitClasspathEntry(
             entries,
+            seenLookupPaths,
             Path.of(raw),
             rawOutputJar,
             outputJar,
@@ -559,7 +582,7 @@ public final class Main {
         return null;
       }
     }
-    Path lexicalOutputJar = rawOutputJar != null ? rawOutputJar.normalize() : null;
+    Path resolvedOutputParent = resolveOutputParent(rawOutputJar);
     for (String rawDir : config.libraries().libDirs()) {
       Path dir;
       try {
@@ -579,11 +602,10 @@ public final class Main {
                 .sorted(Comparator.comparing(p -> p.getFileName().toString()))
                 .toList();
         for (Path jar : jars) {
-          Path normalizedJar = jar.toAbsolutePath().normalize();
-          if (normalizedJar.equals(lexicalOutputJar) && isSamePath(jar, outputJar)) {
-            continue;
-          }
           if (isSamePath(jar, outputJar)) {
+            if (isSameScannedOutputJar(jar, rawOutputJar, resolvedOutputParent)) {
+              continue;
+            }
             reportJarClasspathCollision(rawOutputJar, jar, "libraries.lib-dirs", err);
             return null;
           }
@@ -596,7 +618,10 @@ public final class Main {
             reportRuntimeClasspathCollision(runtimeCopy, jar, "libraries.lib-dirs", err);
             return null;
           }
-          entries.add(resolvedJar);
+          Path lookupPath = resolveClasspathLookupPath(jar, resolvedJar);
+          if (seenLookupPaths.add(lookupPath)) {
+            entries.add(new ClasspathEntry(lookupPath, resolvedJar));
+          }
         }
       } catch (IOException e) {
         err.println(
@@ -604,11 +629,16 @@ public final class Main {
         return null;
       }
     }
-    return new ArrayList<>(entries);
+    List<Path> lookupPaths = new ArrayList<>(entries.size());
+    for (ClasspathEntry entry : entries) {
+      lookupPaths.add(entry.lookupPath());
+    }
+    return new ResolvedClasspath(entries, lookupPaths);
   }
 
   private static boolean addExplicitClasspathEntry(
-      Set<Path> entries,
+      List<ClasspathEntry> entries,
+      Set<Path> seenLookupPaths,
       Path entry,
       Path rawOutputJar,
       Path outputJar,
@@ -630,8 +660,63 @@ public final class Main {
       reportRuntimeClasspathCollision(runtimeCopy, entry, source, err);
       return false;
     }
-    entries.add(resolved);
+    Path lookupPath = resolveClasspathLookupPath(entry, resolved);
+    if (seenLookupPaths.add(lookupPath)) {
+      entries.add(new ClasspathEntry(lookupPath, resolved));
+    }
     return true;
+  }
+
+  private static Path resolveOutputParent(Path rawOutputJar) {
+    if (rawOutputJar == null || rawOutputJar.getParent() == null) {
+      return null;
+    }
+    try {
+      return resolveJarPath(rawOutputJar.getParent());
+    } catch (IOException ignored) {
+      return rawOutputJar.getParent();
+    }
+  }
+
+  private static boolean isSameScannedOutputJar(
+      Path jar, Path rawOutputJar, Path resolvedOutputParent) {
+    if (rawOutputJar == null || resolvedOutputParent == null) {
+      return false;
+    }
+    Path jarParent = jar.toAbsolutePath().getParent();
+    return jarParent != null
+        && Objects.equals(jar.getFileName(), rawOutputJar.getFileName())
+        && isSamePath(jarParent, resolvedOutputParent);
+  }
+
+  private static Path resolveClasspathLookupPath(Path entry, Path identity) {
+    Path abs = entry.toAbsolutePath();
+    int nameCount = abs.getNameCount();
+    int lastParentTraversal = -1;
+    for (int i = nameCount - 1; i >= 0; i--) {
+      if ("..".equals(abs.getName(i).toString())) {
+        lastParentTraversal = i;
+        break;
+      }
+    }
+    if (lastParentTraversal < 0) {
+      return abs.normalize();
+    }
+    Path root = abs.getRoot();
+    if (root == null) {
+      return identity;
+    }
+    // Resolve up to the last '..' physically so downstream normalize() cannot collapse across
+    // symlinks, while preserving any symlinked suffix for relative manifest Class-Path resolution.
+    Path resolvedPrefix;
+    try {
+      resolvedPrefix = resolveJarPath(root.resolve(abs.subpath(0, lastParentTraversal + 1)));
+    } catch (IOException ignored) {
+      return identity;
+    }
+    return lastParentTraversal + 1 < nameCount
+        ? resolvedPrefix.resolve(abs.subpath(lastParentTraversal + 1, nameCount)).normalize()
+        : resolvedPrefix;
   }
 
   private static void reportJarClasspathCollision(
@@ -685,6 +770,101 @@ public final class Main {
           || isSamePath(copyPath, resolveJarPath(other));
     } catch (IOException ignored) {
       return false;
+    }
+  }
+
+  private static boolean isRuntimeCopyJarCollision(Path runtimeJarTarget, Path outputJar) {
+    if (isRuntimeCopyTarget(runtimeJarTarget, outputJar)) {
+      return true;
+    }
+    Path copyPath = resolveCopyEntryPath(runtimeJarTarget);
+    Path jarPath = resolveCopyEntryPath(outputJar);
+    if (copyPath == null || jarPath == null) {
+      return false;
+    }
+    Path commonPrefix = commonPrefixForCaseOnlyDifference(copyPath, jarPath);
+    if (commonPrefix == null) {
+      return false;
+    }
+    return isCaseInsensitiveDirectory(findNearestExistingDirectory(commonPrefix));
+  }
+
+  private static Path resolveCopyEntryPath(Path path) {
+    if (path == null || path.getParent() == null || path.getFileName() == null) {
+      return null;
+    }
+    try {
+      return resolveJarPath(path.getParent()).resolve(path.getFileName()).normalize();
+    } catch (IOException ignored) {
+      return path.toAbsolutePath().normalize();
+    }
+  }
+
+  private static Path commonPrefixForCaseOnlyDifference(Path first, Path second) {
+    Path firstRoot = first.getRoot();
+    Path secondRoot = second.getRoot();
+    if (firstRoot == null
+        || secondRoot == null
+        || !firstRoot.toString().equalsIgnoreCase(secondRoot.toString())) {
+      return null;
+    }
+    int count = first.getNameCount();
+    if (count != second.getNameCount()) {
+      return null;
+    }
+    int firstDiffIndex = -1;
+    for (int i = 0; i < count; i++) {
+      String firstName = first.getName(i).toString();
+      String secondName = second.getName(i).toString();
+      if (!firstName.equalsIgnoreCase(secondName)) {
+        return null;
+      }
+      if (firstDiffIndex < 0 && !firstName.equals(secondName)) {
+        firstDiffIndex = i;
+      }
+    }
+    if (firstDiffIndex < 0) {
+      return firstRoot.equals(secondRoot) ? null : firstRoot;
+    }
+    return firstDiffIndex == 0 ? firstRoot : firstRoot.resolve(first.subpath(0, firstDiffIndex));
+  }
+
+  private static Path findNearestExistingDirectory(Path path) {
+    Path cur = path;
+    while (cur != null) {
+      if (Files.isDirectory(cur)) {
+        return cur;
+      }
+      cur = cur.getParent();
+    }
+    return null;
+  }
+
+  private static boolean isCaseInsensitiveDirectory(Path directory) {
+    if (directory == null) {
+      return true;
+    }
+    Path probe = null;
+    try {
+      probe = Files.createTempFile(directory, ".cblang-case-probe-", ".tmp");
+      String probeName = probe.getFileName().toString();
+      String altName = probeName.toUpperCase(Locale.ROOT);
+      if (altName.equals(probeName)) {
+        return true;
+      }
+      Path altPath = directory.resolve(altName);
+      return Files.exists(altPath, LinkOption.NOFOLLOW_LINKS) && Files.isSameFile(probe, altPath);
+    } catch (IOException | SecurityException ignored) {
+      // Fail safely if the target volume cannot be probed (e.g., read-only ancestor).
+      return true;
+    } finally {
+      if (probe != null) {
+        try {
+          Files.deleteIfExists(probe);
+        } catch (IOException ignored) {
+          // Best-effort cleanup of the temporary probe file.
+        }
+      }
     }
   }
 
@@ -755,7 +935,7 @@ public final class Main {
       Set<Path> consumedCopybooks,
       Set<Path> consumedDependencies,
       Path loadedConfigPath,
-      List<Path> extraClasspath,
+      List<ClasspathEntry> extraClasspath,
       RuntimeCopy runtimeCopy,
       PrintStream err) {
     ManifestClasspath manifestClasspath =
@@ -783,10 +963,10 @@ public final class Main {
       inputs.add(new BuildInput("config file", toIdentityPath(loadedConfigPath)));
     }
     Set<Path> classpathDirectories = new LinkedHashSet<>(manifestClasspath.directories());
-    for (Path entry : extraClasspath) {
-      Path entryId = toIdentityPath(entry);
+    for (ClasspathEntry entry : extraClasspath) {
+      Path entryId = entry.identityPath();
       inputs.add(new BuildInput("classpath entry", entryId));
-      if (Files.isDirectory(entry)) {
+      if (Files.isDirectory(entryId)) {
         classpathDirectories.add(entryId);
       }
     }
@@ -813,18 +993,19 @@ public final class Main {
   private record ManifestClasspath(List<Path> archives, Set<Path> directories) {}
 
   private static ManifestClasspath collectManifestClasspathEntries(
-      List<Path> extraClasspath, RuntimeCopy runtimeCopy, PrintStream err) {
+      List<ClasspathEntry> extraClasspath, RuntimeCopy runtimeCopy, PrintStream err) {
     Set<Path> discoveredArchives = new LinkedHashSet<>();
     Set<Path> discoveredDirectories = new LinkedHashSet<>();
     Set<String> visitedUrls = new LinkedHashSet<>();
     Map<Path, List<String>> manifestTokensCache = new LinkedHashMap<>();
     int totalExpansions = 0;
     Deque<ManifestQueueEntry> queue = new ArrayDeque<>();
-    for (Path entry : extraClasspath) {
-      if (Files.isRegularFile(entry)) {
+    for (ClasspathEntry entry : extraClasspath) {
+      Path lookup = entry.lookupPath();
+      if (Files.isRegularFile(lookup)) {
         try {
-          URL entryUrl = entry.toAbsolutePath().toUri().toURL();
-          Path id = toIdentityPath(entry);
+          URL entryUrl = lookup.toAbsolutePath().toUri().toURL();
+          Path id = entry.identityPath();
           if (visitedUrls.add(manifestUrlKey(entryUrl))) {
             List<String> tokens =
                 manifestTokensCache.computeIfAbsent(id, Main::readManifestClassPathTokens);
@@ -1490,7 +1671,7 @@ public final class Main {
       }
       Path jarParent = outputJar.getParent();
       Path runtimeJarTarget = runtimeCopy != null ? runtimeCopy.target() : null;
-      if (runtimeJarTarget != null && isRuntimeCopyTarget(runtimeJarTarget, outputJar)) {
+      if (runtimeJarTarget != null && isRuntimeCopyJarCollision(runtimeJarTarget, outputJar)) {
         err.println(
             "error: --copy-runtime destination '"
                 + runtimeJarTarget
@@ -1623,6 +1804,7 @@ public final class Main {
   private static int executeRun(
       List<GeneratedJava> generatedUnits,
       String entryClassName,
+      List<ClasspathEntry> extraClasspathEntries,
       ProgramRunner.RunOptions runOptions,
       PrintStream out,
       PrintStream err,
@@ -1630,8 +1812,11 @@ public final class Main {
     Path tempDir = null;
     try {
       tempDir = Files.createTempDirectory("cblang-run-");
+      boolean useClasspathJar = hasAliasJar(extraClasspathEntries);
+      Path classesDir =
+          useClasspathJar ? Files.createDirectory(tempDir.resolve("classes")) : tempDir;
       CompileResult compileResult =
-          JavaSourceCompiler.compile(generatedUnits, tempDir, runOptions.extraClasspath());
+          JavaSourceCompiler.compile(generatedUnits, classesDir, runOptions.extraClasspath());
       for (Diagnostic diagnostic : compileResult.diagnostics()) {
         err.println(diagnostic.format());
       }
@@ -1642,14 +1827,25 @@ public final class Main {
         return EXIT_ERROR;
       }
 
+      ProgramRunner.RunOptions effectiveRunOptions = runOptions;
+      if (useClasspathJar) {
+        // The java launcher canonicalizes -cp entries, which loses symlink URL contexts for
+        // relative manifest Class-Path resolution; route extras through a manifest-only JAR
+        // instead.
+        Path classpathJar = writeRunClasspathJar(tempDir, extraClasspathEntries);
+        effectiveRunOptions =
+            new ProgramRunner.RunOptions(
+                List.of(classpathJar), runOptions.systemProperties(), runOptions.programArgs());
+      }
+
       // Flush before child JVM launch so COBOL warnings on stderr precede child output.
       err.flush();
       out.flush();
 
       if (inheritStdIo) {
-        return ProgramRunner.run(tempDir, entryClassName, runOptions);
+        return ProgramRunner.run(classesDir, entryClassName, effectiveRunOptions);
       }
-      return ProgramRunner.run(tempDir, entryClassName, runOptions, out, err);
+      return ProgramRunner.run(classesDir, entryClassName, effectiveRunOptions, out, err);
     } catch (InterruptedIOException e) {
       err.println("error: program execution interrupted");
       return EXIT_ERROR;
@@ -1659,6 +1855,42 @@ public final class Main {
     } finally {
       TempDirectories.deleteRecursively(tempDir);
     }
+  }
+
+  private static boolean hasAliasJar(List<ClasspathEntry> entries) {
+    for (ClasspathEntry entry : entries) {
+      if (Files.isRegularFile(entry.lookupPath())
+          && !entry.lookupPath().equals(entry.identityPath())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static Path writeRunClasspathJar(Path tempDir, List<ClasspathEntry> entries)
+      throws IOException {
+    List<String> classPathTokens = new ArrayList<>(entries.size());
+    for (ClasspathEntry entry : entries) {
+      Path lookup = entry.lookupPath();
+      String token = lookup.toUri().toASCIIString();
+      if (Files.isDirectory(lookup) && !token.endsWith("/")) {
+        token = token + "/";
+      }
+      if (!classPathTokens.contains(token)) {
+        classPathTokens.add(token);
+      }
+    }
+    Manifest manifest = new Manifest();
+    Attributes attrs = manifest.getMainAttributes();
+    attrs.put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    attrs.put(Attributes.Name.CLASS_PATH, String.join(" ", classPathTokens));
+
+    Path classpathJar = tempDir.resolve("cblang-run-classpath.jar");
+    try (OutputStream out = Files.newOutputStream(classpathJar);
+        JarOutputStream jarOut = new JarOutputStream(out, manifest)) {
+      // Manifest-only JAR; JarOutputStream emits META-INF/MANIFEST.MF on construction.
+    }
+    return classpathJar;
   }
 
   private static String encodeRelativeClassPathUri(Path relPath) {

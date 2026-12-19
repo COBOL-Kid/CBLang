@@ -1991,4 +1991,117 @@ class Milestone34Test {
     GeneratedJava singleGen = JavaCodeGenerator.generate(singleAnalyzed);
     assertFalse(singleGen.sourceCode().contains("RefSliceTracker"), singleGen.sourceCode());
   }
+
+  @Test
+  void rejectsOppositeStaticnessShadowedInvokesAndRunsUnshadowedMixedCalls(@TempDir Path tempDir)
+      throws Exception {
+    String helper =
+        """
+        package q;
+        public class Mix {
+          public int pick(CharSequence s) { return 1; }
+          public static int pick(String s) { return 2; }
+          public static int rev(CharSequence s) { return 3; }
+          public int rev(String s) { return 4; }
+          public static CharSequence asCharSeq(String s) { return s; }
+        }
+        """;
+    Path cpDir = Files.createDirectory(tempDir.resolve("helpers-mix"));
+    CompileResult helperCompile =
+        JavaSourceCompiler.compile(new GeneratedJava("q", "Mix", helper), cpDir);
+    assertTrue(
+        helperCompile.success(), () -> "Helper compile failed: " + helperCompile.diagnostics());
+    List<Path> extraCp = List.of(cpDir);
+
+    String pickShadowCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIX-PICK.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS HELPER IS "q.Mix".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 99.
+        01 WS-OBJ USAGE OBJECT REFERENCE HELPER.
+        PROCEDURE DIVISION.
+            INVOKE HELPER "NEW" RETURNING WS-OBJ.
+            INVOKE WS-OBJ "pick" USING "ABC" RETURNING WS-N.
+            STOP RUN.
+        """;
+    var pickDiag = new DiagnosticBag();
+    analyzeFree(pickShadowCobol, extraCp, pickDiag);
+    assertTrue(
+        pickDiag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("shadowed in Java")
+                    && d.message().contains("pick(java.lang.String)")),
+        () -> "Expected shadowed pick error, got: " + pickDiag.all());
+
+    String revShadowCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIX-REV.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS HELPER IS "q.Mix".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 99.
+        PROCEDURE DIVISION.
+            INVOKE HELPER "rev" USING "ABC" RETURNING WS-N.
+            STOP RUN.
+        """;
+    var revDiag = new DiagnosticBag();
+    analyzeFree(revShadowCobol, extraCp, revDiag);
+    assertTrue(
+        revDiag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("shadowed in Java")
+                    && d.message().contains("rev(java.lang.String)")),
+        () -> "Expected shadowed rev error, got: " + revDiag.all());
+
+    String okCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIX-OK.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS HELPER IS "q.Mix"
+            CLASS CS IS "java.lang.CharSequence".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N1 PIC 99.
+        01 WS-N2 PIC 99.
+        01 WS-N3 PIC 99.
+        01 WS-N4 PIC 99.
+        01 WS-OBJ USAGE OBJECT REFERENCE HELPER.
+        01 WS-CS USAGE OBJECT REFERENCE CS.
+        PROCEDURE DIVISION.
+            INVOKE HELPER "NEW" RETURNING WS-OBJ.
+            INVOKE HELPER "asCharSeq" USING "ABC" RETURNING WS-CS.
+            INVOKE WS-OBJ "pick" USING WS-CS RETURNING WS-N1.
+            INVOKE HELPER "pick" USING "ABC" RETURNING WS-N2.
+            INVOKE HELPER "rev" USING WS-CS RETURNING WS-N3.
+            INVOKE WS-OBJ "rev" USING "ABC" RETURNING WS-N4.
+            DISPLAY WS-N1 "|" WS-N2 "|" WS-N3 "|" WS-N4.
+            STOP RUN.
+        """;
+    var okDiag = new DiagnosticBag();
+    AnalyzedProgram okAnalyzed = analyzeFree(okCobol, extraCp, okDiag);
+    assertFalse(okDiag.hasErrors(), () -> "Unexpected errors: " + okDiag.all());
+    GeneratedJava okGen = JavaCodeGenerator.generate(okAnalyzed);
+    Path clsDir = Files.createDirectory(tempDir.resolve("mix-cls"));
+    compileStrictXlint(okGen, clsDir, extraCp);
+    RunResult rr =
+        ProgramRunner.runCapturing(
+            clsDir,
+            okGen.fqcn(),
+            new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()));
+    assertEquals(0, rr.exitCode(), rr.stderr());
+    assertEquals("01|02|03|04\n", rr.stdout().replace("\r\n", "\n"));
+  }
 }

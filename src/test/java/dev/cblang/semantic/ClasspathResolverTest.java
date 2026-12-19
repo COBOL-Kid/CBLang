@@ -2978,6 +2978,149 @@ class ClasspathResolverTest {
     }
   }
 
+  @Test
+  void rejectsOppositeStaticnessJavaShadowingAndAmbiguityWhileAllowingUnshadowedCalls(
+      @TempDir Path tempDir) throws Exception {
+    String source =
+        """
+        package q;
+        import java.io.Serializable;
+        public class Mix {
+          public int pick(CharSequence s) { return 1; }
+          public static int pick(String s) { return 2; }
+          public static int rev(CharSequence s) { return 3; }
+          public int rev(String s) { return 4; }
+          public int strictVsLoose(Number n) { return 5; }
+          public static int strictVsLoose(int n) { return 6; }
+          public int ambig(CharSequence s) { return 7; }
+          public static int ambig(Serializable s) { return 8; }
+          public int varPick(CharSequence... s) { return 9; }
+          public static int varPick(String... s) { return 10; }
+          public static int varRev(CharSequence... s) { return 11; }
+          public int varRev(String... s) { return 12; }
+          public int varFixed(String... s) { return 13; }
+          public static int varFixed(String s) { return 14; }
+        }
+        """;
+    CompileResult cr = JavaSourceCompiler.compile(new GeneratedJava("q", "Mix", source), tempDir);
+    assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> mix = resolver.resolveClass("q.Mix").orElseThrow();
+      var alpha = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      var int32 = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+      var charSeq = ClasspathResolver.CobolArg.objectRef(CharSequence.class);
+      var strRef = ClasspathResolver.CobolArg.objectRef(String.class);
+
+      var pickShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "pick", false, List.of(alpha)));
+      assertTrue(
+          pickShadow.reason().contains("shadowed in Java")
+              && pickShadow.reason().contains("pick(java.lang.String)"),
+          pickShadow.reason());
+
+      var revShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "rev", true, List.of(alpha)));
+      assertTrue(
+          revShadow.reason().contains("shadowed in Java")
+              && revShadow.reason().contains("rev(java.lang.String)"),
+          revShadow.reason());
+
+      var pickStatic =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "pick", true, List.of(alpha)));
+      assertEquals(mix.getMethod("pick", String.class), pickStatic.executable());
+
+      var pickInstanceUnshadowed =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "pick", false, List.of(charSeq)));
+      assertEquals(mix.getMethod("pick", CharSequence.class), pickInstanceUnshadowed.executable());
+
+      var revInstance =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "rev", false, List.of(alpha)));
+      assertEquals(mix.getMethod("rev", String.class), revInstance.executable());
+
+      var revStaticUnshadowed =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "rev", true, List.of(charSeq)));
+      assertEquals(mix.getMethod("rev", CharSequence.class), revStaticUnshadowed.executable());
+
+      // Single strict opposite-staticness winner shadows a loose required-staticness winner.
+      var strictShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "strictVsLoose", false, List.of(int32)));
+      assertTrue(
+          strictShadow.reason().contains("shadowed in Java")
+              && strictShadow.reason().contains("strictVsLoose(int)"),
+          strictShadow.reason());
+      var strictStatic =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "strictVsLoose", true, List.of(int32)));
+      assertEquals(mix.getMethod("strictVsLoose", int.class), strictStatic.executable());
+
+      // Incomparable opposite-staticness overloads are ambiguous in javac in both directions.
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Ambiguous.class,
+          resolver.resolveMethod(mix, "ambig", false, List.of(alpha)));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Ambiguous.class,
+          resolver.resolveMethod(mix, "ambig", true, List.of(strRef)));
+
+      // Varargs opposite-staticness overloads cannot silently switch staticness.
+      var varPickShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "varPick", false, List.of(alpha, alpha)));
+      assertTrue(varPickShadow.reason().contains("shadowed in Java"), varPickShadow.reason());
+      var varPickStatic =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "varPick", true, List.of(alpha, alpha)));
+      assertEquals(mix.getMethod("varPick", String[].class), varPickStatic.executable());
+      var varPickUnshadowed =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "varPick", false, List.of(charSeq, charSeq)));
+      assertEquals(mix.getMethod("varPick", CharSequence[].class), varPickUnshadowed.executable());
+
+      var varRevShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "varRev", true, List.of(alpha, alpha)));
+      assertTrue(varRevShadow.reason().contains("shadowed in Java"), varRevShadow.reason());
+      var varRevInstance =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "varRev", false, List.of(alpha, alpha)));
+      assertEquals(mix.getMethod("varRev", String[].class), varRevInstance.executable());
+
+      // Opposite-staticness fixed-arity overload shadows a direct varargs call.
+      var varFixedShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "varFixed", false, List.of(alpha)));
+      assertTrue(
+          varFixedShadow.reason().contains("shadowed in Java by fixed-arity overload"),
+          varFixedShadow.reason());
+      var varFixedUnshadowed =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "varFixed", false, List.of(alpha, alpha)));
+      assertEquals(mix.getMethod("varFixed", String[].class), varFixedUnshadowed.executable());
+    }
+  }
+
   private static ClasspathResolver.CobolArg nestedArg(
       ClasspathResolver resolver, String nestedName) {
     return ClasspathResolver.CobolArg.objectRef(
