@@ -499,13 +499,22 @@ class ClasspathResolverTest {
           ClasspathResolver.ResolveResult.Found.class,
           resolver.resolveMethod(api, "compVsVar", true, List.of(alphaArg, alphaArg)));
 
-      // Fixed-arity shadowing with NULL_LITERAL respects !params[i].isPrimitive()
+      // Fixed-arity shadowing with typed NULL follows Java's emitted argument types:
+      // ((String) null) matches String, while ((Integer) null) unboxes to int ahead of varargs.
       assertInstanceOf(
           ClasspathResolver.ResolveResult.NotFound.class,
           resolver.resolveMethod(api, "compNullRef", true, List.of(alphaArg, nullArg, alphaArg)));
+      var compNullPrimShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(
+                  api, "compNullPrim", true, List.of(alphaArg, nullArg, intArg)));
+      assertTrue(
+          compNullPrimShadow.reason().contains("shadowed in Java"), compNullPrimShadow.reason());
+      // Packed single NULL does not match the 3-arg fixed overload.
       assertInstanceOf(
           ClasspathResolver.ResolveResult.Found.class,
-          resolver.resolveMethod(api, "compNullPrim", true, List.of(alphaArg, nullArg, intArg)));
+          resolver.resolveMethod(api, "compNullPrim", true, List.of(alphaArg, nullArg)));
       ClasspathResolver.ResolveResult hiddenNullRes =
           resolver.resolveMethod(api, "hiddenNull", true, List.of(nullArg));
       assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, hiddenNullRes);
@@ -806,6 +815,20 @@ class ClasspathResolverTest {
           public static <U extends CharSequence & Comparable<U>> U firstMulti(U... xs) {
             return xs[0];
           }
+          public static <T extends Number & Comparable<T>> int countMulti(T first, T... rest) {
+            return first.intValue() + rest.length;
+          }
+          public static <T extends CharSequence & java.io.Serializable> int takeMulti(
+              T first, T... rest) {
+            return first.length() + rest.length;
+          }
+          public static <T extends CharSequence & java.io.Serializable> int unrelatedMulti(
+              String prefix, T... rest) {
+            return prefix.length() + rest.length;
+          }
+          public static <T extends CharSequence & java.io.Serializable> int sizeMulti(T... rest) {
+            return 42 + rest.length;
+          }
           public static <T extends Comparable<T>> T pickMax(T a, T b) {
             return a.compareTo(b) >= 0 ? a : b;
           }
@@ -905,7 +928,8 @@ class ClasspathResolverTest {
           resolver.resolveMethod(charSeqDual, "pick", false, List.of(alphaArg, alphaArg)));
 
       // 4. Multi-bound <U extends CharSequence & Comparable<U>> U... rejects 0 args & single NULL,
-      //    accepts non-empty args with directVarArgs = true.
+      //    accepts non-empty args with directVarArgs = true, and accepts an empty tail when fixed
+      //    non-null arguments establish the type variable within its bounds.
       Class<?> api = resolver.resolveClass("com.acme.step2.Step2Api").orElseThrow();
       assertInstanceOf(
           ClasspathResolver.ResolveResult.NotFound.class,
@@ -919,6 +943,41 @@ class ClasspathResolverTest {
           assertInstanceOf(ClasspathResolver.ResolveResult.Found.class, multiOk);
       assertTrue(multiFound.usedVarArgs());
       assertTrue(multiFound.directVarArgs());
+
+      var countFound =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(api, "countMulti", true, List.of(intArg)));
+      assertTrue(countFound.usedVarArgs());
+      assertTrue(countFound.directVarArgs());
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "countMulti", true, List.of(alphaArg)));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "countMulti", true, List.of(intArg, nullArg)));
+
+      var takeFound =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(api, "takeMulti", true, List.of(alphaArg)));
+      assertTrue(takeFound.usedVarArgs());
+      assertTrue(takeFound.directVarArgs());
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "takeMulti", true, List.of(intArg)));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "takeMulti", true, List.of(nullArg)));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "takeMulti", true, List.of(alphaArg, nullArg)));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "unrelatedMulti", true, List.of(alphaArg)));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "sizeMulti", true, List.of()));
 
       // 5. Repeated <T> unification & self-referential <T extends Comparable<T>> checks.
       ClasspathResolver.CobolArg strObjArg = ClasspathResolver.CobolArg.objectRef(String.class);
@@ -3190,6 +3249,16 @@ class ClasspathResolverTest {
           @Override
           public int genericOver(String x) { return 22; }
           public static int hiddenStatic(String x) { return 23; }
+          public static int takeWide(Integer i, String... rest) { return 43; }
+          static int takeWide(long i) { return 98; }
+          public static int takePacked(Integer i, String... rest) { return 45; }
+          static int takePacked(int i, String[] rest) { return 96; }
+          public static int takeLoosePacked(Integer i, Object o, String... rest) { return 46; }
+          static int takeLoosePacked(int i, int o, String[] rest) { return 95; }
+          public static int takeFixed(Integer i) { return 47; }
+          static int takeFixed(int i) { return 94; }
+          public static int takeFixedLoose(Integer i, Object o) { return 48; }
+          static int takeFixedLoose(int i, int o) { return 93; }
         }
         """;
     String crossSubSrc =
@@ -3351,6 +3420,43 @@ class ClasspathResolverTest {
               ClasspathResolver.ResolveResult.Found.class,
               resolver.resolveConstructor(mix, List.of(boolRef), "q"));
       assertEquals(mix.getConstructor(Object.class), ctorPrivOk.executable());
+
+      // Typed NULL ((Integer) null) unboxes/widens ahead of direct varargs, while
+      // strict-before-loose holds on packed/fixed calls and loose ties fail.
+      var nullArg = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.NULL_LITERAL);
+      var intArg = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+      var takeWideShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "takeWide", true, List.of(nullArg), "q"));
+      assertTrue(
+          takeWideShadow.reason().contains("shadowed in Java")
+              && takeWideShadow.reason().contains("takeWide(long)"),
+          takeWideShadow.reason());
+      var takePackedOk =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "takePacked", true, List.of(nullArg, nullArg), "q"));
+      assertFalse(takePackedOk.directVarArgs());
+      var takeLoosePackedShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(
+                  mix, "takeLoosePacked", true, List.of(nullArg, intArg, nullArg), "q"));
+      assertTrue(
+          takeLoosePackedShadow.reason().contains("shadowed in Java")
+              && takeLoosePackedShadow
+                  .reason()
+                  .contains("takeLoosePacked(int, int, java.lang.String[])"),
+          takeLoosePackedShadow.reason());
+      var takeFixedOk =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "takeFixed", true, List.of(nullArg), "q"));
+      assertEquals(mix.getMethod("takeFixed", Integer.class), takeFixedOk.executable());
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Ambiguous.class,
+          resolver.resolveMethod(mix, "takeFixedLoose", true, List.of(nullArg, intArg), "q"));
     }
   }
 

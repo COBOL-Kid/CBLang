@@ -14,6 +14,8 @@ import dev.cblang.compiler.ClassFileInspector;
 import dev.cblang.compiler.CompileResult;
 import dev.cblang.compiler.JarPackager;
 import dev.cblang.compiler.JavaSourceCompiler;
+import dev.cblang.compiler.ProgramRunner;
+import dev.cblang.compiler.RunResult;
 import dev.cblang.compiler.RuntimeClasspath;
 import dev.cblang.runtime.config.CblangConfig;
 import dev.cblang.semantic.ClasspathResolver;
@@ -3750,6 +3752,65 @@ class CliTest {
 
   @Test
   @DisabledOnOs(OS.WINDOWS)
+  void rebuildsLargeGeneratedClassWithDirectoryClasspaths(@TempDir Path workDir) throws Exception {
+    Path libDir = Files.createDirectories(workDir.resolve("lib"));
+    Path outDir = Files.createDirectories(workDir.resolve("out"));
+    Path src = workDir.resolve("demo.cbl");
+
+    StringBuilder cbl =
+        new StringBuilder(
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. DEMO.
+            PROCEDURE DIVISION.
+                DISPLAY "Demo".
+                DISPLAY "java/lang/Object".
+                DISPLAY "run".
+                DISPLAY "()V".
+            """);
+    String padding = "x".repeat(3500);
+    for (int i = 0; i < 160; i++) {
+      cbl.append("    DISPLAY \"").append(i).append(padding).append("\".\n");
+    }
+    cbl.append("    STOP RUN.\n");
+    Files.writeString(src, cbl.toString(), StandardCharsets.UTF_8);
+
+    Path demoClass = outDir.resolve("Demo.class");
+    for (Path cpDir : List.of(libDir, libDir, outDir)) {
+      CliResult res =
+          runCli(
+              "build",
+              "--free",
+              "--compile",
+              "-cp",
+              cpDir.toString(),
+              "-o",
+              outDir.toString(),
+              src.toString());
+      assertEquals(0, res.exitCode(), res.stderr());
+      assertTrue(Files.size(demoClass) > 512 * 1024, "expected >512 KiB class file");
+      assertEquals(
+          new ClassFileInspector.Parsed("Demo", true), ClassFileInspector.inspect(demoClass));
+    }
+
+    Path aliasOut = Files.createDirectories(workDir.resolve("alias-out"));
+    Files.createLink(aliasOut.resolve("Demo.class"), demoClass);
+    CliResult aliasRes =
+        runCli(
+            "build",
+            "--free",
+            "--compile",
+            "-cp",
+            outDir.toString(),
+            "-o",
+            aliasOut.toString(),
+            src.toString());
+    assertCleanCliError(aliasRes, "hardlink alias to large generated class");
+    assertTrue(aliasRes.stderr().contains("classpath dependency"), aliasRes.stderr());
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
   void preservesSymlinkedClasspathUrlContextAcrossPackagingPreflightAndLibDirs(
       @TempDir Path workDir) throws Exception {
     Path realDir = Files.createDirectories(workDir.resolve("real"));
@@ -4391,6 +4452,124 @@ class CliTest {
           0, compileRes.exitCode(), () -> tc[0] + " --compile failed: " + compileRes.stderr());
       assertTrue(Files.isRegularFile(workDir.resolve("classes/" + tc[0] + "/AliasReplay.class")));
     }
+  }
+
+  @Test
+  void alignsManifestClasspathTrailingSlashInterpretationWithJvm(@TempDir Path workDir)
+      throws Exception {
+    Path emptyClasses = Files.createDirectories(workDir.resolve("empty-classes"));
+    Path goodClasses = Files.createDirectories(workDir.resolve("good-classes"));
+    Path badDir = Files.createDirectories(workDir.resolve("bad"));
+
+    // Competing return descriptors (int vs short) fail with NoSuchMethodError on compiler/runtime
+    // manifest interpretation mismatch.
+    CompileResult goodCompile =
+        JavaSourceCompiler.compile(
+            new GeneratedJava(
+                "q",
+                "Api",
+                "package q;\npublic class Api { public static int val() { return 42; } }\n"),
+            goodClasses);
+    assertTrue(
+        goodCompile.success(), () -> "good Api compile failed: " + goodCompile.diagnostics());
+    Path goodJar = workDir.resolve("good.jar");
+    JarPackager.packageJar(goodClasses, goodJar, null, null);
+
+    CompileResult badCompile =
+        JavaSourceCompiler.compile(
+            new GeneratedJava(
+                "q",
+                "Api",
+                "package q;\npublic class Api { public static short val() { return 99; } }\n"),
+            badDir);
+    assertTrue(badCompile.success(), () -> "bad Api compile failed: " + badCompile.diagnostics());
+    JarPackager.packageJar(badDir, workDir.resolve("bad.jar"), null, null);
+
+    Files.writeString(
+        workDir.resolve("test.cbl"),
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MANIFEST-URL-TEST.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS API IS "q.Api".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-V PIC 99.
+        PROCEDURE DIVISION.
+            INVOKE API "val" RETURNING WS-V.
+            DISPLAY WS-V.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    Path topJar = workDir.resolve("top.jar");
+    String cp = "top.jar" + File.pathSeparator + "good.jar";
+    List<String[]> cases =
+        List.of(
+            new String[] {"bad", "42"},
+            new String[] {"bad%2F", "42"},
+            new String[] {"bad.jar/", "42"},
+            new String[] {"bad/", "99"},
+            new String[] {"bad.jar", "99"});
+
+    for (String[] tc : cases) {
+      String token = tc[0];
+      String expected = tc[1];
+      JarPackager.packageJar(emptyClasses, topJar, null, token);
+
+      CliResult runRes =
+          spawnMainJvm(workDir, null, "run", "--free", "--no-config", "-cp", cp, "test.cbl");
+      assertEquals(0, runRes.exitCode(), () -> token + " run failed: " + runRes.stderr());
+      assertEquals(expected, runRes.stdout().trim(), token + " run stdout");
+    }
+
+    // Also verify build --compile and build --jar share the same manifest URL handling.
+    JarPackager.packageJar(emptyClasses, topJar, null, "bad");
+    Path outDir = workDir.resolve("classes-dir-no-slash");
+    CliResult compileRes =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--free",
+            "--no-config",
+            "--compile",
+            "-cp",
+            cp,
+            "-o",
+            outDir.getFileName().toString(),
+            "test.cbl");
+    assertEquals(0, compileRes.exitCode(), () -> "bad --compile failed: " + compileRes.stderr());
+    RunResult compiledRun =
+        ProgramRunner.runCapturing(
+            outDir,
+            "ManifestUrlTest",
+            new ProgramRunner.RunOptions(List.of(topJar, goodJar), Map.of(), List.of()));
+    assertEquals(
+        0, compiledRun.exitCode(), () -> "bad compiled exec failed: " + compiledRun.stderr());
+    assertEquals("42", compiledRun.stdout().trim(), "bad compiled stdout");
+
+    JarPackager.packageJar(emptyClasses, topJar, null, "bad.jar/");
+    String outJarRel = "dist-jar-with-slash.jar";
+    CliResult jarBuild =
+        spawnMainJvm(
+            workDir,
+            null,
+            "build",
+            "--free",
+            "--no-config",
+            "-cp",
+            cp,
+            "--jar",
+            outJarRel,
+            "--copy-runtime",
+            "test.cbl");
+    assertEquals(0, jarBuild.exitCode(), () -> "bad.jar/ jar build failed: " + jarBuild.stderr());
+    CliResult jarRun = spawnJavaJar(workDir, workDir.resolve(outJarRel));
+    assertEquals(0, jarRun.exitCode(), () -> "bad.jar/ java -jar failed: " + jarRun.stderr());
+    assertEquals("42", jarRun.stdout().trim(), "bad.jar/ java -jar stdout");
   }
 
   private static void assertSymlinkedJarBuildAndRun(

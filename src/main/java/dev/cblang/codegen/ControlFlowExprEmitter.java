@@ -1277,6 +1277,12 @@ final class ControlFlowExprEmitter {
     return raw;
   }
 
+  private String emitFloatingIntegerArg(Expr arg) {
+    return exprContainsDouble(arg)
+        ? emitDoubleExpr(arg)
+        : "((double) (" + emitFloatExpr(arg) + "))";
+  }
+
   String emitNumericFunctionAsLong(FunctionCall fn) {
     em.useImport(JavaCodeGenerator.IMPORT_CBL_FUNCTIONS);
     String name = fn.name().toUpperCase(Locale.ROOT);
@@ -1289,11 +1295,7 @@ final class ControlFlowExprEmitter {
           yield "CblFunctions.integer(" + exactLong + ")";
         }
         if (exprContainsFloatingPoint(arg)) {
-          String fpArg =
-              exprContainsDouble(arg)
-                  ? emitDoubleExpr(arg)
-                  : "((double) (" + emitFloatExpr(arg) + "))";
-          yield "CblFunctions.integer(" + fpArg + ")";
+          yield "CblFunctions.integer(" + emitFloatingIntegerArg(arg) + ")";
         }
         if (isLongRangeIntegerFunctionCall(fn)) {
           yield "CblFunctions.integer(" + emitBigDecimalExpr(arg) + ")";
@@ -1361,6 +1363,9 @@ final class ControlFlowExprEmitter {
         if (exactLong != null) {
           em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
           yield "BigDecimal.valueOf(CblFunctions.integer(" + exactLong + "))";
+        }
+        if (exprContainsFloatingPoint(arg)) {
+          yield "CblFunctions.integerDec(" + emitFloatingIntegerArg(arg) + ")";
         }
         yield "CblFunctions.integerDec(" + emitBigDecimalExpr(arg) + ")";
       }

@@ -1149,10 +1149,16 @@ public final class Main {
         if (ref == null) {
           continue;
         }
+        // URLClassPath checks raw getFile().endsWith("/") before decoding to pick dir vs JAR.
+        boolean expectsDirectory = entryUrl.getFile().endsWith("/");
         if (Files.isDirectory(ref)) {
           Path dirId = toIdentityPath(ref);
           discoveredDirectories.add(dirId);
-          orderedLookupPaths.add(resolveClasspathLookupPath(ref, dirId));
+          if (expectsDirectory) {
+            orderedLookupPaths.add(resolveClasspathLookupPath(ref, dirId));
+          } else {
+            useOrderedCompileClasspath = true;
+          }
           continue;
         }
         if (!Files.isRegularFile(ref)) {
@@ -1165,6 +1171,9 @@ public final class Main {
           // Allow rebuilding when another JAR's manifest points at a genuine runtime copy.
           try {
             if (Files.mismatch(runtimeCopy.source(), id) == -1) {
+              if (expectsDirectory) {
+                useOrderedCompileClasspath = true;
+              }
               continue;
             }
           } catch (IOException ignored) {
@@ -1172,6 +1181,10 @@ public final class Main {
           }
         }
         discoveredArchives.add(id);
+        if (expectsDirectory) {
+          useOrderedCompileClasspath = true;
+          continue;
+        }
         orderedLookupPaths.add(resolveClasspathLookupPath(ref, id));
         List<String> childTokens =
             manifestTokensCache.computeIfAbsent(id, Main::readManifestClassPathTokens);

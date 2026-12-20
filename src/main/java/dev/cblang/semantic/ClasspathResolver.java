@@ -969,13 +969,7 @@ public final class ClasspathResolver implements AutoCloseable {
       Class<?>[] params = found.resolvedParamTypes();
       if (!found.usedVarArgs()) {
         Class<?>[] emitted = emittedJavaArgTypes(args, params);
-        boolean strict = true;
-        for (int i = 0; i < args.size(); i++) {
-          if (!isSubtype(emitted[i], params[i])) {
-            strict = false;
-            break;
-          }
-        }
+        boolean strict = emittedCallApplicability(emitted, params) == EmittedApplicability.STRICT;
         boolean[] nulls = new boolean[args.size()];
         if (strict) {
           for (int i = 0; i < args.size(); i++) {
@@ -1601,6 +1595,7 @@ public final class ClasspathResolver implements AutoCloseable {
 
     // Rechecks have no sourceArgs: they use the actual types, including any NULL casts or packing.
     Type varArgCompType = null;
+    TypeVariable<?> multiBoundEmptyVarArgTv = null;
     if (usedVarArgs && fixedParamCount < genericParams.length) {
       varArgCompType = arrayComponent(genericParams[fixedParamCount]);
       if (sourceArgs != null
@@ -1608,9 +1603,8 @@ public final class ClasspathResolver implements AutoCloseable {
           && exec.equals(tv.getGenericDeclaration())
           && tv.getBounds().length > 1) {
         if (sourceArgs.size() == fixedParamCount) {
-          return false;
-        }
-        if (sourceArgs.size() == fixedParamCount + 1
+          multiBoundEmptyVarArgTv = tv;
+        } else if (sourceArgs.size() == fixedParamCount + 1
             && sourceArgs.get(fixedParamCount).kind() == CobolArgKind.NULL_LITERAL) {
           return false;
         }
@@ -1696,6 +1690,13 @@ public final class ClasspathResolver implements AutoCloseable {
         }
         tvArgs.computeIfAbsent(tv, k -> new ArrayList<>()).add(refType);
       }
+    }
+
+    if (multiBoundEmptyVarArgTv != null
+        && !tvArgs.containsKey(multiBoundEmptyVarArgTv)
+        && !typeArgs.inferred().containsKey(multiBoundEmptyVarArgTv)
+        && !typeArgs.lowerBounds().containsKey(multiBoundEmptyVarArgTv)) {
+      return false;
     }
 
     for (Map.Entry<TypeVariable<?>, List<Class<?>>> entry : tvArgs.entrySet()) {
@@ -4098,21 +4099,11 @@ public final class ClasspathResolver implements AutoCloseable {
       if (params.length != emittedCallTypes.length) {
         continue;
       }
-      boolean strict = true;
-      boolean applicable = true;
-      for (int i = 0; i < params.length; i++) {
-        boolean nullLiteral =
-            (direct || i < fixed) && args.get(i).kind() == CobolArgKind.NULL_LITERAL;
-        if ((nullLiteral && params[i].isPrimitive())
-            || !isJavaVarArgsArgApplicable(emittedCallTypes[i], params[i])) {
-          applicable = false;
-          break;
-        }
-        strict &= isSubtype(emittedCallTypes[i], params[i]);
-      }
+      EmittedApplicability applicability = emittedCallApplicability(emittedCallTypes, params);
+      boolean strict = applicability == EmittedApplicability.STRICT;
       // A direct call loses to any applicable fixed overload. A packed call competes
       // as fixed arity itself, first by strict/loose applicability and then specificity.
-      if (!applicable
+      if (applicability == EmittedApplicability.NONE
           || (!direct && winnerStrict && !strict)
           || !satisfiesGenericParameters(
               cand.declaration(),
@@ -4201,28 +4192,11 @@ public final class ClasspathResolver implements AutoCloseable {
       if (params.length != args.size()) {
         continue;
       }
-      boolean strictOk = true;
-      boolean looseOk = true;
-      for (int i = 0; i < args.size(); i++) {
-        boolean isNull = args.get(i).kind() == CobolArgKind.NULL_LITERAL;
-        boolean sOk =
-            isNull
-                ? !params[i].isPrimitive() && params[i].isAssignableFrom(emittedArgTypes[i])
-                : isSubtype(emittedArgTypes[i], params[i]);
-        if (!sOk) {
-          strictOk = false;
-        }
-        boolean lOk =
-            isNull
-                ? !params[i].isPrimitive() && params[i].isAssignableFrom(emittedArgTypes[i])
-                : isJavaVarArgsArgApplicable(emittedArgTypes[i], params[i]);
-        if (!lOk) {
-          looseOk = false;
-          break;
-        }
+      EmittedApplicability applicability = emittedCallApplicability(emittedArgTypes, params);
+      if (applicability == EmittedApplicability.NONE) {
+        continue;
       }
-      if (looseOk
-          && exec != initialWinner.executable
+      if (exec != initialWinner.executable
           && !satisfiesGenericParameters(
               cand.declaration(),
               superTypeMap,
@@ -4233,18 +4207,14 @@ public final class ClasspathResolver implements AutoCloseable {
               true)) {
         continue;
       }
-      if (strictOk) {
-        strictApplicable.add(
-            exec == initialWinner.executable
-                ? initialWinner
-                : new ScoredCandidate(cand, exec, false, params.length, 0, params));
+      ScoredCandidate scored =
+          exec == initialWinner.executable
+              ? initialWinner
+              : new ScoredCandidate(cand, exec, false, params.length, 0, params);
+      if (applicability == EmittedApplicability.STRICT) {
+        strictApplicable.add(scored);
       }
-      if (looseOk) {
-        looseApplicable.add(
-            exec == initialWinner.executable
-                ? initialWinner
-                : new ScoredCandidate(cand, exec, false, params.length, 0, params));
-      }
+      looseApplicable.add(scored);
     }
 
     List<ScoredCandidate> javaApplicable =
@@ -4447,6 +4417,26 @@ public final class ClasspathResolver implements AutoCloseable {
       case DOUBLE -> double.class;
       default -> targetParamType;
     };
+  }
+
+  private enum EmittedApplicability {
+    NONE,
+    LOOSE,
+    STRICT
+  }
+
+  private static EmittedApplicability emittedCallApplicability(
+      Class<?>[] emittedTypes, Class<?>[] paramTypes) {
+    boolean strict = true;
+    for (int i = 0; i < paramTypes.length; i++) {
+      if (!isJavaVarArgsArgApplicable(emittedTypes[i], paramTypes[i])) {
+        return EmittedApplicability.NONE;
+      }
+      if (strict && !isSubtype(emittedTypes[i], paramTypes[i])) {
+        strict = false;
+      }
+    }
+    return strict ? EmittedApplicability.STRICT : EmittedApplicability.LOOSE;
   }
 
   private static boolean isJavaVarArgsArgApplicable(Class<?> argType, Class<?> paramType) {

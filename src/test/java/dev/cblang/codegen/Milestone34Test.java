@@ -1546,6 +1546,17 @@ class Milestone34Test {
             return items.length == 0 ? "NONE" : items[0].toString() + ":" + items.length;
           }
 
+          @SafeVarargs
+          public static <T extends Number & Comparable<T>> int countBound(T first, T... rest) {
+            return first.intValue() + rest.length;
+          }
+
+          @SafeVarargs
+          public static <T extends CharSequence & java.io.Serializable> int takeBound(
+              T first, T... rest) {
+            return first.length() + rest.length;
+          }
+
           public static String joinTags(String prefix, String... tags) {
             return prefix + ":" + tags.length + ":" + String.join(",", tags);
           }
@@ -1618,6 +1629,10 @@ class Milestone34Test {
         PROCEDURE DIVISION.
             INVOKE HELPER "firstBound" USING "ALPHA" "BETA" RETURNING WS-RES.
             DISPLAY "FB:" FUNCTION TRIM(WS-RES).
+            INVOKE HELPER "countBound" USING 42 RETURNING WS-N.
+            DISPLAY "CT:" WS-N.
+            INVOKE HELPER "takeBound" USING "A" RETURNING WS-N.
+            DISPLAY "TK:" WS-N.
             INVOKE HELPER "joinTags" USING "K" RETURNING WS-RES.
             DISPLAY "JT0:" FUNCTION TRIM(WS-RES).
             INVOKE HELPER "countObjs" USING NULL RETURNING WS-RES.
@@ -1644,6 +1659,11 @@ class Milestone34Test {
     assertTrue(
         gen.sourceCode().contains("acme.VarArgsOdoHelper.firstBound(\"ALPHA\", \"BETA\")"),
         gen.sourceCode());
+    assertTrue(
+        gen.sourceCode().contains("acme.VarArgsOdoHelper.countBound(((int) (42L)))"),
+        gen.sourceCode());
+    assertTrue(
+        gen.sourceCode().contains("acme.VarArgsOdoHelper.takeBound(\"A\")"), gen.sourceCode());
     // Single NULL trailing vararg packs into Object[] {(Object) null}
     assertTrue(
         gen.sourceCode()
@@ -1663,7 +1683,7 @@ class Milestone34Test {
             new ProgramRunner.RunOptions(List.of(extraCp), java.util.Map.of(), List.of()));
     assertEquals(0, run.exitCode(), run.stderr());
     assertEquals(
-        "FB:ALPHA:2\nJT0:K:0:\nCN:1:true\nBL:0008\nCB:ZB111222\nMA:0001\n",
+        "FB:ALPHA:2\nCT:0042\nTK:0001\nJT0:K:0:\nCN:1:true\nBL:0008\nCB:ZB111222\nMA:0001\n",
         run.stdout().replace("\r\n", "\n"));
   }
 
@@ -2017,6 +2037,8 @@ class Milestone34Test {
           public static int pickBytes(byte[] a, byte... b) { return 6; }
           public int local(CharSequence x) { return 3; }
           static int local(String x) { return 4; }
+          public static int take(Integer i, String... rest) { return 42; }
+          static int take(int i) { return 99; }
           public static CharSequence asCharSeq(String s) { return s; }
         }
         """;
@@ -2240,5 +2262,51 @@ class Milestone34Test {
             new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()));
     assertEquals(0, ctorOtherRr.exitCode(), ctorOtherRr.stderr());
     assertEquals("01\n", ctorOtherRr.stdout().replace("\r\n", "\n"));
+
+    String typedNullCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIX-TYPED-NULL.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS HELPER IS "q.Mix".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 99.
+        PROCEDURE DIVISION.
+            INVOKE HELPER "take" USING NULL RETURNING WS-N.
+            DISPLAY WS-N.
+            STOP RUN.
+        """;
+    var typedNullSamePkgDiag = new DiagnosticBag();
+    analyzeFree(typedNullCobol, extraCp, "q", typedNullSamePkgDiag);
+    assertTrue(
+        typedNullSamePkgDiag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("shadowed in Java")
+                    && d.message().contains("take(int)")
+                    && d.position().line() == 11),
+        () ->
+            "Expected same-package typed-null shadow error on line 11, got: "
+                + typedNullSamePkgDiag.all());
+
+    var typedNullOtherPkgDiag = new DiagnosticBag();
+    AnalyzedProgram typedNullOtherPkgAnalyzed =
+        analyzeFree(typedNullCobol, extraCp, "other", typedNullOtherPkgDiag);
+    assertFalse(
+        typedNullOtherPkgDiag.hasErrors(),
+        () -> "Unexpected errors: " + typedNullOtherPkgDiag.all());
+    GeneratedJava typedNullOtherPkgGen =
+        JavaCodeGenerator.generate(typedNullOtherPkgAnalyzed, "other");
+    Path typedNullOtherClsDir = Files.createDirectory(tempDir.resolve("mix-typed-null-other-cls"));
+    compileStrictXlint(typedNullOtherPkgGen, typedNullOtherClsDir, extraCp);
+    RunResult typedNullOtherRr =
+        ProgramRunner.runCapturing(
+            typedNullOtherClsDir,
+            typedNullOtherPkgGen.fqcn(),
+            new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()));
+    assertEquals(0, typedNullOtherRr.exitCode(), typedNullOtherRr.stderr());
+    assertEquals("42\n", typedNullOtherRr.stdout().replace("\r\n", "\n"));
   }
 }

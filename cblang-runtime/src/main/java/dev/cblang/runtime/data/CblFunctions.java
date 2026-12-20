@@ -206,11 +206,21 @@ public final class CblFunctions {
     return integerDec(v).longValueExact();
   }
 
-  public static long integer(double v) {
+  private static double floorFiniteDouble(double v) {
     if (!Double.isFinite(v)) {
       throw new ArithmeticException("Non-finite argument to FUNCTION INTEGER");
     }
-    double floored = Math.floor(v);
+    return Math.floor(v);
+  }
+
+  public static BigDecimal integerDec(double v) {
+    double floored = floorFiniteDouble(v);
+    // Avoid BigDecimal(-0.0) and expand exact integer binary value, not Double.toString().
+    return floored == 0.0d ? BigDecimal.ZERO : new BigDecimal(floored);
+  }
+
+  public static long integer(double v) {
+    double floored = floorFiniteDouble(v);
     if (floored < -0x1.0p63d || floored >= 0x1.0p63d) {
       throw new ArithmeticException("Overflow in FUNCTION INTEGER: " + v);
     }

@@ -3,11 +3,14 @@ package dev.cblang.compiler;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.constant.MethodTypeDesc;
-import java.nio.file.Files;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 
@@ -62,36 +65,53 @@ public final class ClassFileInspector {
   }
 
   private record ClassHeader(
-      String[] utf8, int accessFlags, String internalName, String superName, int interfacesCount) {}
+      String[] utf8,
+      int[] utf8Offsets,
+      FileChannel channel,
+      int[] retainedUtf8Bytes,
+      int accessFlags,
+      String internalName,
+      String superName,
+      int interfacesCount) {
+    // Only ASCII names/descriptors are passed here, so UTF-8 byte length equals expected.length().
+    boolean matches(int index, String expected) throws IOException {
+      return expected.equals(
+          resolveUtf8(index, expected.length(), utf8, utf8Offsets, channel, retainedUtf8Bytes));
+    }
+  }
 
   private ClassFileInspector() {}
 
   public static Inspection inspect(Path path) {
-    try (InputStream raw = Files.newInputStream(path);
-        BufferedInputStream buffered = new BufferedInputStream(raw)) {
-      byte[] header = buffered.readNBytes(4);
+    try (FileChannel channel = FileChannel.open(path)) {
+      // Bound above BufferedInputStream so remaining tracks the logical file offset while
+      // positional FileChannel reads leave the stream position untouched.
+      BoundedInputStream bounded =
+          new BoundedInputStream(
+              new BufferedInputStream(Channels.newInputStream(channel)), MAX_INSPECTED_CLASS_BYTES);
+      byte[] header = bounded.readNBytes(4);
       if (!hasClassFileMagic(header)) {
         return NotClassFile.INSTANCE;
       }
-      if (Files.size(path) > MAX_INSPECTED_CLASS_BYTES) {
+      if (channel.size() > MAX_INSPECTED_CLASS_BYTES) {
         return Uninspectable.INSTANCE;
       }
-      DataInputStream in = new DataInputStream(buffered);
-      ClassHeader classHeader = readClassHeader(in);
+      DataInputStream in = new DataInputStream(bounded);
+      ClassHeader classHeader = readClassHeader(in, channel, bounded);
       if (classHeader == null) {
         return Uninspectable.INSTANCE;
       }
-      String[] utf8 = classHeader.utf8();
 
       boolean hasCtxField = false;
       int fieldsCount = in.readUnsignedShort();
       for (int i = 0; i < fieldsCount; i++) {
         int flags = in.readUnsignedShort();
-        String name = resolveUtf8Constant(in.readUnsignedShort(), utf8);
-        String desc = resolveUtf8Constant(in.readUnsignedShort(), utf8);
-        if ((flags & (ACC_PRIVATE | ACC_FINAL | ACC_STATIC)) == (ACC_PRIVATE | ACC_FINAL)
-            && "_cblCtx".equals(name)
-            && CBL_CTX_DESC.equals(desc)) {
+        int nameIndex = in.readUnsignedShort();
+        int descIndex = in.readUnsignedShort();
+        if (!hasCtxField
+            && (flags & (ACC_PRIVATE | ACC_FINAL | ACC_STATIC)) == (ACC_PRIVATE | ACC_FINAL)
+            && classHeader.matches(nameIndex, "_cblCtx")
+            && classHeader.matches(descIndex, CBL_CTX_DESC)) {
           hasCtxField = true;
         }
         skipAttributes(in);
@@ -104,17 +124,29 @@ public final class ClassFileInspector {
       int methodsCount = in.readUnsignedShort();
       for (int i = 0; i < methodsCount; i++) {
         int flags = in.readUnsignedShort();
-        String name = resolveUtf8Constant(in.readUnsignedShort(), utf8);
-        String desc = resolveUtf8Constant(in.readUnsignedShort(), utf8);
+        int nameIndex = in.readUnsignedShort();
+        int descIndex = in.readUnsignedShort();
         boolean isPublicInstance = (flags & (ACC_PUBLIC | ACC_STATIC)) == ACC_PUBLIC;
         boolean isPublicStatic = (flags & (ACC_PUBLIC | ACC_STATIC)) == (ACC_PUBLIC | ACC_STATIC);
-        if (isPublicInstance && "<init>".equals(name) && CBL_CTX_INIT_DESC.equals(desc)) {
+        if (isPublicInstance
+            && !hasCtxCtor
+            && classHeader.matches(nameIndex, "<init>")
+            && classHeader.matches(descIndex, CBL_CTX_INIT_DESC)) {
           hasCtxCtor = true;
-        } else if (isPublicInstance && "run".equals(name) && "()V".equals(desc)) {
+        } else if (isPublicInstance
+            && !hasRunMethod
+            && classHeader.matches(nameIndex, "run")
+            && classHeader.matches(descIndex, "()V")) {
           hasRunMethod = true;
-        } else if (isPublicInstance && "getReturnCode".equals(name) && "()I".equals(desc)) {
+        } else if (isPublicInstance
+            && !hasReturnCodeMethod
+            && classHeader.matches(nameIndex, "getReturnCode")
+            && classHeader.matches(descIndex, "()I")) {
           hasReturnCodeMethod = true;
-        } else if (isPublicStatic && "main".equals(name) && "([Ljava/lang/String;)V".equals(desc)) {
+        } else if (isPublicStatic
+            && !hasMainMethod
+            && classHeader.matches(nameIndex, "main")
+            && classHeader.matches(descIndex, "([Ljava/lang/String;)V")) {
           hasMainMethod = true;
         }
         skipAttributes(in);
@@ -180,7 +212,7 @@ public final class ClassFileInspector {
         return MemberMatch.UNINSPECTABLE;
       }
       DataInputStream in = new DataInputStream(buffered);
-      ClassHeader classHeader = readClassHeader(in);
+      ClassHeader classHeader = readClassHeader(in, null, null);
       if (classHeader == null || !expectedInternalName.equals(classHeader.internalName())) {
         return MemberMatch.UNINSPECTABLE;
       }
@@ -294,7 +326,8 @@ public final class ClassFileInspector {
             == CLASS_FILE_MAGIC;
   }
 
-  private static ClassHeader readClassHeader(DataInputStream in) throws IOException {
+  private static ClassHeader readClassHeader(
+      DataInputStream in, FileChannel channel, BoundedInputStream bounded) throws IOException {
     in.readUnsignedShort(); // minor_version
     in.readUnsignedShort(); // major_version
     int cpCount = in.readUnsignedShort();
@@ -302,18 +335,24 @@ public final class ClassFileInspector {
       return null;
     }
     String[] utf8 = new String[cpCount];
+    int[] utf8Offsets = channel == null ? null : new int[cpCount];
     int[] classNameIndices = new int[cpCount];
-    int retainedUtf8Bytes = 0;
+    int[] retained = new int[1];
     for (int i = 1; i < cpCount; i++) {
       int tag = in.readUnsignedByte();
       switch (tag) {
         case 1 -> { // CONSTANT_Utf8
+          if (channel != null) {
+            utf8Offsets[i] = (int) (MAX_INSPECTED_CLASS_BYTES - bounded.remaining);
+            in.skipNBytes(in.readUnsignedShort());
+            continue;
+          }
           int len = in.readUnsignedShort();
           if (len > MAX_UTF8_ENTRY_BYTES) {
             in.skipNBytes(len);
           } else {
-            retainedUtf8Bytes += len;
-            if (retainedUtf8Bytes > MAX_TOTAL_UTF8_BYTES) {
+            retained[0] += len;
+            if (retained[0] > MAX_TOTAL_UTF8_BYTES) {
               return null;
             }
             byte[] framed = new byte[len + 2];
@@ -343,15 +382,70 @@ public final class ClassFileInspector {
     int accessFlags = in.readUnsignedShort();
     int thisClass = in.readUnsignedShort();
     int superClass = in.readUnsignedShort();
-    String internalName = resolveClassConstant(thisClass, classNameIndices, utf8);
+    String internalName =
+        resolveClassConstant(thisClass, classNameIndices, utf8, utf8Offsets, channel, retained);
     if (internalName == null) {
       return null;
     }
     String superName =
-        superClass == 0 ? null : resolveClassConstant(superClass, classNameIndices, utf8);
+        superClass == 0
+            ? null
+            : resolveClassConstant(
+                superClass, classNameIndices, utf8, utf8Offsets, channel, retained);
     int interfacesCount = in.readUnsignedShort();
     in.skipNBytes((long) interfacesCount * 2L);
-    return new ClassHeader(utf8, accessFlags, internalName, superName, interfacesCount);
+    return new ClassHeader(
+        utf8,
+        utf8Offsets,
+        channel,
+        retained,
+        accessFlags,
+        internalName,
+        superName,
+        interfacesCount);
+  }
+
+  private static String resolveUtf8(
+      int index,
+      int expectedLen,
+      String[] utf8,
+      int[] utf8Offsets,
+      FileChannel channel,
+      int[] retained)
+      throws IOException {
+    if (index <= 0 || index >= utf8.length) {
+      return null;
+    }
+    if (utf8[index] != null || channel == null || utf8Offsets[index] == 0) {
+      return utf8[index];
+    }
+    long offset = utf8Offsets[index];
+    ByteBuffer lenBuf = ByteBuffer.allocate(2);
+    readFullyAt(channel, lenBuf, offset);
+    int len = Short.toUnsignedInt(lenBuf.flip().getShort());
+    if ((expectedLen >= 0 && len != expectedLen) || len > MAX_UTF8_ENTRY_BYTES) {
+      return null;
+    }
+    if (retained[0] + len > MAX_TOTAL_UTF8_BYTES) {
+      throw new IOException("Class file UTF-8 budget exceeded");
+    }
+    retained[0] += len;
+    byte[] framed = new byte[len + 2];
+    framed[0] = (byte) (len >>> 8);
+    framed[1] = (byte) len;
+    readFullyAt(channel, ByteBuffer.wrap(framed, 2, len), offset + 2);
+    return utf8[index] = new DataInputStream(new ByteArrayInputStream(framed)).readUTF();
+  }
+
+  private static void readFullyAt(FileChannel channel, ByteBuffer dst, long position)
+      throws IOException {
+    for (long pos = position; dst.hasRemaining(); ) {
+      int n = channel.read(dst, pos);
+      if (n < 0) {
+        throw new EOFException("Unexpected end of class file");
+      }
+      pos += n;
+    }
   }
 
   private static void skipAttributes(DataInputStream in) throws IOException {
@@ -362,11 +456,18 @@ public final class ClassFileInspector {
     }
   }
 
-  private static String resolveClassConstant(int index, int[] classNameIndices, String[] utf8) {
+  private static String resolveClassConstant(
+      int index,
+      int[] classNameIndices,
+      String[] utf8,
+      int[] utf8Offsets,
+      FileChannel channel,
+      int[] retained)
+      throws IOException {
     if (index <= 0 || index >= classNameIndices.length) {
       return null;
     }
-    return resolveUtf8Constant(classNameIndices[index], utf8);
+    return resolveUtf8(classNameIndices[index], -1, utf8, utf8Offsets, channel, retained);
   }
 
   private static String resolveUtf8Constant(int index, String[] utf8) {

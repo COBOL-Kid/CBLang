@@ -2149,4 +2149,51 @@ class Milestone33Test {
     assertEquals(
         "S2-MIN\nS2-MAX\nF2-MIN\nF2-MAX\nU8-MAX\nTP-MAX\nLP-MAX\n", compileAndRun(cobol).stdout());
   }
+
+  @Test
+  void floatingPointIntegerFunctionFloorsExactBinaryValueAndPreservesPrecision() throws Exception {
+    String cobol =
+        """
+               >>SOURCE FORMAT FREE
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FP-INT-EXACT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-ONE   USAGE COMP-1 VALUE 1073741824.
+        01 WS-TWO   USAGE COMP-2 VALUE 1152921504606846976.
+        01 WS-D03   USAGE COMP-2 VALUE 0.3.
+        01 WS-D01   USAGE COMP-2 VALUE 0.1.
+        01 WS-F24   USAGE COMP-1 VALUE 16777216.
+        01 WS-BIG   USAGE COMP-2 VALUE 18446744073709551616.
+        01 WS-A     PIC 9(10).
+        01 WS-B     PIC 9(19).
+        01 WS-DIV-A PIC 9.
+        01 WS-DIV-B PIC 9.
+        01 WS-FADD  PIC 9(8).
+        01 WS-WIDE  PIC 9(20).
+        PROCEDURE DIVISION.
+            COMPUTE WS-A = FUNCTION INTEGER(WS-ONE).
+            COMPUTE WS-B = FUNCTION INTEGER(WS-TWO).
+            DISPLAY WS-A ":" WS-B.
+            DISPLAY FUNCTION INTEGER(WS-ONE) ":" FUNCTION INTEGER(WS-TWO).
+            COMPUTE WS-DIV-A = WS-D03 / WS-D01.
+            COMPUTE WS-DIV-B = FUNCTION INTEGER(WS-D03 / WS-D01).
+            DISPLAY WS-DIV-A ":" WS-DIV-B ":" FUNCTION INTEGER(WS-D03 / WS-D01).
+            COMPUTE WS-FADD = FUNCTION INTEGER(WS-F24 + 1).
+            DISPLAY WS-FADD ":" FUNCTION INTEGER(WS-F24 + 1).
+            COMPUTE WS-WIDE = FUNCTION INTEGER(WS-BIG).
+            DISPLAY WS-WIDE ":" FUNCTION INTEGER(WS-BIG).
+            STOP RUN.
+        """;
+    assertEquals(
+        String.join(
+            "\n",
+            "1073741824:1152921504606846976",
+            "1073741824:1152921504606846976",
+            "2:2:2",
+            "16777216:16777216",
+            "18446744073709551616:18446744073709551616",
+            ""),
+        compileAndRun(cobol).stdout());
+  }
 }
