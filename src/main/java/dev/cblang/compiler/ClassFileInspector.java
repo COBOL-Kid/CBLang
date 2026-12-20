@@ -1,0 +1,392 @@
+package dev.cblang.compiler;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+
+/**
+ * Bounded JVMS §4.1 class-file inspector used by build preflight to identify existing {@code
+ * .class} files (including hard-link aliases) and distinguish prior CBLang-generated program
+ * classes from unrelated Java binaries, and by interop resolution as a linkage-failure fallback.
+ */
+public final class ClassFileInspector {
+  private static final int CLASS_FILE_MAGIC = 0xCAFEBABE;
+  private static final long MAX_INSPECTED_CLASS_BYTES = 16L * 1024 * 1024;
+  private static final int MAX_UTF8_ENTRY_BYTES = 4096;
+  private static final int MAX_TOTAL_UTF8_BYTES = 512 * 1024;
+
+  private static final int ACC_PUBLIC = 0x0001;
+  private static final int ACC_PRIVATE = 0x0002;
+  private static final int ACC_PROTECTED = 0x0004;
+  private static final int ACC_STATIC = 0x0008;
+  private static final int ACC_FINAL = 0x0010;
+  private static final int ACC_BRIDGE = 0x0040;
+  private static final int ACC_INTERFACE = 0x0200;
+  private static final int ACC_ABSTRACT = 0x0400;
+  private static final int ACC_SYNTHETIC = 0x1000;
+  private static final int ACC_ANNOTATION = 0x2000;
+  private static final int ACC_ENUM = 0x4000;
+  private static final int ACC_MODULE = 0x8000;
+  private static final String CBL_CTX_DESC = "Ldev/cblang/runtime/config/CblRuntimeContext;";
+  private static final String CBL_CTX_INIT_DESC = "(" + CBL_CTX_DESC + ")V";
+
+  public sealed interface Inspection permits NotClassFile, Parsed, Uninspectable {}
+
+  public enum NotClassFile implements Inspection {
+    INSTANCE
+  }
+
+  public record Parsed(String internalName, boolean cblangGenerated) implements Inspection {}
+
+  public enum Uninspectable implements Inspection {
+    INSTANCE
+  }
+
+  public enum MemberMatch {
+    ABSENT,
+    PRESENT,
+    UNINSPECTABLE
+  }
+
+  private record ClassHeader(
+      String[] utf8, int accessFlags, String internalName, String superName, int interfacesCount) {}
+
+  private ClassFileInspector() {}
+
+  public static Inspection inspect(Path path) {
+    try (InputStream raw = Files.newInputStream(path);
+        BufferedInputStream buffered = new BufferedInputStream(raw)) {
+      byte[] header = buffered.readNBytes(4);
+      if (!hasClassFileMagic(header)) {
+        return NotClassFile.INSTANCE;
+      }
+      if (Files.size(path) > MAX_INSPECTED_CLASS_BYTES) {
+        return Uninspectable.INSTANCE;
+      }
+      DataInputStream in = new DataInputStream(buffered);
+      ClassHeader classHeader = readClassHeader(in);
+      if (classHeader == null) {
+        return Uninspectable.INSTANCE;
+      }
+      String[] utf8 = classHeader.utf8();
+
+      boolean hasCtxField = false;
+      int fieldsCount = in.readUnsignedShort();
+      for (int i = 0; i < fieldsCount; i++) {
+        int flags = in.readUnsignedShort();
+        String name = resolveUtf8Constant(in.readUnsignedShort(), utf8);
+        String desc = resolveUtf8Constant(in.readUnsignedShort(), utf8);
+        if ((flags & (ACC_PRIVATE | ACC_FINAL | ACC_STATIC)) == (ACC_PRIVATE | ACC_FINAL)
+            && "_cblCtx".equals(name)
+            && CBL_CTX_DESC.equals(desc)) {
+          hasCtxField = true;
+        }
+        skipAttributes(in);
+      }
+
+      boolean hasCtxCtor = false;
+      boolean hasRunMethod = false;
+      boolean hasReturnCodeMethod = false;
+      boolean hasMainMethod = false;
+      int methodsCount = in.readUnsignedShort();
+      for (int i = 0; i < methodsCount; i++) {
+        int flags = in.readUnsignedShort();
+        String name = resolveUtf8Constant(in.readUnsignedShort(), utf8);
+        String desc = resolveUtf8Constant(in.readUnsignedShort(), utf8);
+        boolean isPublicInstance = (flags & (ACC_PUBLIC | ACC_STATIC)) == ACC_PUBLIC;
+        boolean isPublicStatic = (flags & (ACC_PUBLIC | ACC_STATIC)) == (ACC_PUBLIC | ACC_STATIC);
+        if (isPublicInstance && "<init>".equals(name) && CBL_CTX_INIT_DESC.equals(desc)) {
+          hasCtxCtor = true;
+        } else if (isPublicInstance && "run".equals(name) && "()V".equals(desc)) {
+          hasRunMethod = true;
+        } else if (isPublicInstance && "getReturnCode".equals(name) && "()I".equals(desc)) {
+          hasReturnCodeMethod = true;
+        } else if (isPublicStatic && "main".equals(name) && "([Ljava/lang/String;)V".equals(desc)) {
+          hasMainMethod = true;
+        }
+        skipAttributes(in);
+      }
+
+      int accessFlags = classHeader.accessFlags();
+      boolean isPlainPublicClass =
+          (accessFlags & ACC_PUBLIC) != 0
+              && (accessFlags
+                      & (ACC_INTERFACE
+                          | ACC_ABSTRACT
+                          | ACC_SYNTHETIC
+                          | ACC_ANNOTATION
+                          | ACC_ENUM
+                          | ACC_MODULE))
+                  == 0;
+      boolean cblangGenerated =
+          isPlainPublicClass
+              && "java/lang/Object".equals(classHeader.superName())
+              && classHeader.interfacesCount() == 0
+              && hasCtxField
+              && hasCtxCtor
+              && hasRunMethod
+              && hasReturnCodeMethod
+              && hasMainMethod;
+      return new Parsed(classHeader.internalName(), cblangGenerated);
+    } catch (IOException e) {
+      return Uninspectable.INSTANCE;
+    }
+  }
+
+  /**
+   * Checks whether a class declares any non-synthetic, non-bridge accessible non-public method (or
+   * {@code <init>} constructor) with the given name without loading referenced signature types.
+   */
+  public static MemberMatch inspectAccessibleNonPublicMember(
+      InputStream raw,
+      String expectedInternalName,
+      String memberName,
+      boolean includePackagePrivate) {
+    if (raw == null || expectedInternalName == null || memberName == null) {
+      return MemberMatch.UNINSPECTABLE;
+    }
+    try (BufferedInputStream buffered =
+        new BufferedInputStream(new BoundedInputStream(raw, MAX_INSPECTED_CLASS_BYTES))) {
+      byte[] magic = buffered.readNBytes(4);
+      if (!hasClassFileMagic(magic)) {
+        return MemberMatch.UNINSPECTABLE;
+      }
+      DataInputStream in = new DataInputStream(buffered);
+      ClassHeader classHeader = readClassHeader(in);
+      if (classHeader == null || !expectedInternalName.equals(classHeader.internalName())) {
+        return MemberMatch.UNINSPECTABLE;
+      }
+      String[] utf8 = classHeader.utf8();
+
+      int fieldsCount = in.readUnsignedShort();
+      for (int i = 0; i < fieldsCount; i++) {
+        in.readUnsignedShort(); // access_flags
+        in.readUnsignedShort(); // name_index
+        in.readUnsignedShort(); // descriptor_index
+        skipAttributes(in);
+      }
+
+      int methodsCount = in.readUnsignedShort();
+      for (int i = 0; i < methodsCount; i++) {
+        int flags = in.readUnsignedShort();
+        int nameIndex = in.readUnsignedShort();
+        int descIndex = in.readUnsignedShort();
+        boolean relevant =
+            (flags & (ACC_PUBLIC | ACC_PRIVATE | ACC_SYNTHETIC | ACC_BRIDGE)) == 0
+                && ((flags & ACC_PROTECTED) != 0 || includePackagePrivate);
+        if (relevant) {
+          String name = resolveUtf8Constant(nameIndex, utf8);
+          if (name == null || descIndex <= 0 || descIndex >= utf8.length) {
+            return MemberMatch.UNINSPECTABLE;
+          }
+          if (memberName.equals(name)) {
+            return MemberMatch.PRESENT;
+          }
+        }
+        skipAttributes(in);
+      }
+      return MemberMatch.ABSENT;
+    } catch (IOException e) {
+      return MemberMatch.UNINSPECTABLE;
+    }
+  }
+
+  public static Path resolveInternalClassPath(Path cpDir, String internalName) {
+    if (internalName == null
+        || internalName.isEmpty()
+        || internalName.startsWith("/")
+        || internalName.endsWith("/")) {
+      return null;
+    }
+    String[] parts = internalName.split("/", -1);
+    Path cur = cpDir;
+    try {
+      for (int i = 0; i < parts.length; i++) {
+        String seg = parts[i];
+        if (seg.isEmpty()
+            || seg.equals(".")
+            || seg.equals("..")
+            || seg.indexOf('\\') >= 0
+            || seg.indexOf('\0') >= 0
+            || seg.indexOf(':') >= 0) {
+          return null;
+        }
+        cur = cur.resolve(i == parts.length - 1 ? seg + ".class" : seg);
+      }
+      return cur;
+    } catch (InvalidPathException e) {
+      return null;
+    }
+  }
+
+  public static String internalNameFromRelativeClassPath(Path relativeClassPath) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < relativeClassPath.getNameCount(); i++) {
+      if (i > 0) {
+        sb.append('/');
+      }
+      sb.append(relativeClassPath.getName(i));
+    }
+    String path = sb.toString();
+    return path.endsWith(".class") ? path.substring(0, path.length() - ".class".length()) : null;
+  }
+
+  private static boolean hasClassFileMagic(byte[] header) {
+    return header.length == 4
+        && ((header[0] & 0xFF) << 24
+                | (header[1] & 0xFF) << 16
+                | (header[2] & 0xFF) << 8
+                | (header[3] & 0xFF))
+            == CLASS_FILE_MAGIC;
+  }
+
+  private static ClassHeader readClassHeader(DataInputStream in) throws IOException {
+    in.readUnsignedShort(); // minor_version
+    in.readUnsignedShort(); // major_version
+    int cpCount = in.readUnsignedShort();
+    if (cpCount < 1) {
+      return null;
+    }
+    String[] utf8 = new String[cpCount];
+    int[] classNameIndices = new int[cpCount];
+    int retainedUtf8Bytes = 0;
+    for (int i = 1; i < cpCount; i++) {
+      int tag = in.readUnsignedByte();
+      switch (tag) {
+        case 1 -> { // CONSTANT_Utf8
+          int len = in.readUnsignedShort();
+          if (len > MAX_UTF8_ENTRY_BYTES) {
+            in.skipNBytes(len);
+          } else {
+            retainedUtf8Bytes += len;
+            if (retainedUtf8Bytes > MAX_TOTAL_UTF8_BYTES) {
+              return null;
+            }
+            byte[] framed = new byte[len + 2];
+            framed[0] = (byte) (len >>> 8);
+            framed[1] = (byte) len;
+            in.readFully(framed, 2, len);
+            utf8[i] = new DataInputStream(new ByteArrayInputStream(framed)).readUTF();
+          }
+        }
+        case 7 -> classNameIndices[i] = in.readUnsignedShort(); // CONSTANT_Class
+        case 8, 16, 19, 20 -> in.skipNBytes(2); // String, MethodType, Module, Package
+        case 15 -> in.skipNBytes(3); // MethodHandle
+        case 3, 4, 9, 10, 11, 12, 17, 18 ->
+            in.skipNBytes(4); // Int, Float, Refs, NameAndType, Dynamic, InvokeDynamic
+        case 5, 6 -> { // Long, Double occupy two constant pool slots
+          if (i + 1 >= cpCount) {
+            return null;
+          }
+          in.skipNBytes(8);
+          i++;
+        }
+        default -> {
+          return null;
+        }
+      }
+    }
+    int accessFlags = in.readUnsignedShort();
+    int thisClass = in.readUnsignedShort();
+    int superClass = in.readUnsignedShort();
+    String internalName = resolveClassConstant(thisClass, classNameIndices, utf8);
+    if (internalName == null) {
+      return null;
+    }
+    String superName =
+        superClass == 0 ? null : resolveClassConstant(superClass, classNameIndices, utf8);
+    int interfacesCount = in.readUnsignedShort();
+    in.skipNBytes((long) interfacesCount * 2L);
+    return new ClassHeader(utf8, accessFlags, internalName, superName, interfacesCount);
+  }
+
+  private static void skipAttributes(DataInputStream in) throws IOException {
+    int attrCount = in.readUnsignedShort();
+    for (int i = 0; i < attrCount; i++) {
+      in.readUnsignedShort(); // attribute_name_index
+      in.skipNBytes(Integer.toUnsignedLong(in.readInt()));
+    }
+  }
+
+  private static String resolveClassConstant(int index, int[] classNameIndices, String[] utf8) {
+    if (index <= 0 || index >= classNameIndices.length) {
+      return null;
+    }
+    return resolveUtf8Constant(classNameIndices[index], utf8);
+  }
+
+  private static String resolveUtf8Constant(int index, String[] utf8) {
+    if (index <= 0 || index >= utf8.length) {
+      return null;
+    }
+    return utf8[index];
+  }
+
+  private static final class BoundedInputStream extends FilterInputStream {
+    private long remaining;
+
+    BoundedInputStream(InputStream in, long limit) {
+      super(in);
+      this.remaining = limit;
+    }
+
+    private void consume(long count) throws IOException {
+      if (count > remaining) {
+        throw new IOException("Class file exceeds maximum inspected size");
+      }
+      remaining -= count;
+    }
+
+    @Override
+    public int read() throws IOException {
+      if (remaining <= 0) {
+        if (super.read() == -1) {
+          return -1;
+        }
+        throw new IOException("Class file exceeds maximum inspected size");
+      }
+      int b = super.read();
+      if (b != -1) {
+        remaining--;
+      }
+      return b;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) throws IOException {
+      if (len == 0) {
+        return 0;
+      }
+      if (remaining <= 0) {
+        if (super.read(b, off, 1) == -1) {
+          return -1;
+        }
+        throw new IOException("Class file exceeds maximum inspected size");
+      }
+      int toRead = (int) Math.min(len, remaining);
+      int n = super.read(b, off, toRead);
+      if (n > 0) {
+        remaining -= n;
+      }
+      return n;
+    }
+
+    @Override
+    public long skip(long n) throws IOException {
+      if (n <= 0) {
+        return 0;
+      }
+      long skipped = super.skip(Math.min(n, remaining + 1));
+      if (skipped > 0) {
+        consume(skipped);
+      }
+      return skipped;
+    }
+  }
+}

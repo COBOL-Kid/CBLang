@@ -326,6 +326,73 @@ class LocalFileBackendTest {
   }
 
   @Test
+  void legacyFixedRelativeShortSlotFromMainReadsSpacePaddedFollowedByFullWidth()
+      throws IOException {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path path = tempDir.resolve("legacy-fixed-short.rrds");
+    // Exact CBLR v1 bytes produced by main for a 3-byte record ("ABC") in an 8-byte slot
+    // followed by a full-width 8-byte record ("DEFGHIJK").
+    try (var out = new DataOutputStream(Files.newOutputStream(path))) {
+      out.writeBytes("CBLR");
+      out.writeInt(1);
+      out.writeInt(8);
+      out.writeInt(0);
+      out.writeByte(1);
+      out.writeInt(3);
+      out.writeBytes("ABC");
+      out.write(new byte[5]);
+      out.writeByte(1);
+      out.writeInt(8);
+      out.writeBytes("DEFGHIJK");
+    }
+    byte[] original = Files.readAllBytes(path);
+    byte[] buf = new byte[8];
+    CblFile file = new CblFile(ctx, relativeSpec(0, 0), buf);
+
+    assertEquals("00", file.open(CblOpenMode.INPUT, path.toString(), false));
+    CblCodec.putAlpha(buf, 0, 8, "XXXXXXXX");
+    assertEquals("00", file.readRelative(1L));
+    assertEquals(1L, file.lastRelativeKey());
+    assertEquals(3, file.lastReadLength());
+    assertEquals("ABC     ", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", file.readRelative(2L));
+    assertEquals(2L, file.lastRelativeKey());
+    assertEquals(8, file.lastReadLength());
+    assertEquals("DEFGHIJK", CblCodec.getAlpha(buf, 0, 8));
+
+    assertEquals("00", file.startRelative(1L, CblStartOp.EQUAL));
+    CblCodec.putAlpha(buf, 0, 8, "YYYYYYYY");
+    assertEquals("00", file.read());
+    assertEquals(1L, file.lastRelativeKey());
+    assertEquals(3, file.lastReadLength());
+    assertEquals("ABC     ", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", file.read());
+    assertEquals(2L, file.lastRelativeKey());
+    assertEquals(8, file.lastReadLength());
+    assertEquals("DEFGHIJK", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("10", file.read());
+    assertEquals("00", file.close());
+    assertArrayEquals(original, Files.readAllBytes(path));
+
+    // Rewriting a short record still writes a full-width space-padded slot on disk.
+    assertEquals("00", file.open(CblOpenMode.IO, path.toString(), false));
+    CblCodec.putAlpha(buf, 0, 8, "XYZ     ");
+    assertEquals("00", file.rewriteRelative(3, 1L));
+    assertEquals("00", file.close());
+    try (var in = new DataInputStream(Files.newInputStream(path))) {
+      in.skipNBytes(16);
+      assertEquals(1, in.readByte());
+      assertEquals(8, in.readInt());
+      byte[] slot1 = in.readNBytes(8);
+      assertEquals("XYZ     ", new String(slot1, StandardCharsets.ISO_8859_1));
+      assertEquals(1, in.readByte());
+      assertEquals(8, in.readInt());
+      byte[] slot2 = in.readNBytes(8);
+      assertEquals("DEFGHIJK", new String(slot2, StandardCharsets.ISO_8859_1));
+    }
+  }
+
+  @Test
   void legacyRelativeHeaderAllowsNonzeroMinimumWithoutRewriting() throws IOException {
     CblRuntimeContext ctx = CblRuntimeContext.builder().build();
     Path legacy = tempDir.resolve("legacy.rrds");
@@ -3233,7 +3300,7 @@ class LocalFileBackendTest {
       assertEquals("00", relHandle.close());
     }
 
-    // Bad slot occupancy (2) and fixed-width actualLen != slotRecLen both return "30".
+    // Bad slot occupancy (2) and negative fixed-width actualLen both return "30".
     byte[] relBytes = Files.readAllBytes(relStatePath);
     byte[] badOcc = relBytes.clone();
     badOcc[16] = 2;
@@ -3248,7 +3315,10 @@ class LocalFileBackendTest {
     assertEquals("00", badOccFile.close());
 
     byte[] badWidth = relBytes.clone();
-    badWidth[20] = 2; // actualLen = 2 != slotRecLen 4
+    badWidth[17] = (byte) 0xFF;
+    badWidth[18] = (byte) 0xFF;
+    badWidth[19] = (byte) 0xFF;
+    badWidth[20] = (byte) 0xFF; // actualLen = -1 < 0
     Path badWidthPath = tempDir.resolve("rel-bad-width.dat");
     Files.write(badWidthPath, badWidth);
     CblFile badWidthFile = new CblFile(ctx, relFixedSpec, relBuf);

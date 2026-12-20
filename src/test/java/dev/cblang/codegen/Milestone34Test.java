@@ -37,13 +37,18 @@ class Milestone34Test {
 
   private static AnalyzedProgram analyzeFree(
       String cobol, List<Path> extraCp, DiagnosticBag diagnostics) {
+    return analyzeFree(cobol, extraCp, "", diagnostics);
+  }
+
+  private static AnalyzedProgram analyzeFree(
+      String cobol, List<Path> extraCp, String targetPackage, DiagnosticBag diagnostics) {
     PreprocessedSource pre =
         SourcePreprocessor.preprocess("test.cbl", cobol, SourceFormat.FREE, diagnostics);
     Program ast = Parser.parse(Lexer.tokenize(pre, diagnostics), diagnostics);
     if (diagnostics.hasErrors()) {
       return null;
     }
-    return SemanticAnalyzer.analyze(ast, diagnostics, extraCp);
+    return SemanticAnalyzer.analyze(ast, diagnostics, extraCp, targetPackage);
   }
 
   private static void compileStrictXlint(GeneratedJava gen, Path tempDir, List<Path> extraCp)
@@ -1999,10 +2004,19 @@ class Milestone34Test {
         """
         package q;
         public class Mix {
+          private final int value;
+          public Mix() { this.value = 0; }
+          public Mix(CharSequence s) { this.value = 1; }
+          Mix(String s) { this.value = 2; }
+          public int getValue() { return value; }
           public int pick(CharSequence s) { return 1; }
           public static int pick(String s) { return 2; }
           public static int rev(CharSequence s) { return 3; }
           public int rev(String s) { return 4; }
+          public int pickBytes(byte[]... x) { return 5; }
+          public static int pickBytes(byte[] a, byte... b) { return 6; }
+          public int local(CharSequence x) { return 3; }
+          static int local(String x) { return 4; }
           public static CharSequence asCharSeq(String s) { return s; }
         }
         """;
@@ -2063,6 +2077,35 @@ class Milestone34Test {
                     && d.message().contains("rev(java.lang.String)")),
         () -> "Expected shadowed rev error, got: " + revDiag.all());
 
+    String varBytesShadowCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIX-VARBYTES.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS HELPER IS "q.Mix".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 99.
+        01 WS-G.
+           05 WS-A PIC X(2) VALUE "AB".
+        01 WS-OBJ USAGE OBJECT REFERENCE HELPER.
+        PROCEDURE DIVISION.
+            INVOKE HELPER "NEW" RETURNING WS-OBJ.
+            INVOKE WS-OBJ "pickBytes" USING BY VALUE WS-G WS-G RETURNING WS-N.
+            STOP RUN.
+        """;
+    var varBytesDiag = new DiagnosticBag();
+    analyzeFree(varBytesShadowCobol, extraCp, varBytesDiag);
+    assertTrue(
+        varBytesDiag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("shadowed in Java")
+                    && d.message().contains("pickBytes(byte[], byte[])")
+                    && d.position().line() == 15),
+        () -> "Expected shadowed varargs pickBytes error on line 15, got: " + varBytesDiag.all());
+
     String okCobol =
         """
         IDENTIFICATION DIVISION.
@@ -2078,6 +2121,11 @@ class Milestone34Test {
         01 WS-N2 PIC 99.
         01 WS-N3 PIC 99.
         01 WS-N4 PIC 99.
+        01 WS-N5 PIC 99.
+        01 WS-N6 PIC 99.
+        01 WS-N7 PIC 99.
+        01 WS-G.
+           05 WS-A PIC X(2) VALUE "AB".
         01 WS-OBJ USAGE OBJECT REFERENCE HELPER.
         01 WS-CS USAGE OBJECT REFERENCE CS.
         PROCEDURE DIVISION.
@@ -2087,7 +2135,10 @@ class Milestone34Test {
             INVOKE HELPER "pick" USING "ABC" RETURNING WS-N2.
             INVOKE HELPER "rev" USING WS-CS RETURNING WS-N3.
             INVOKE WS-OBJ "rev" USING "ABC" RETURNING WS-N4.
-            DISPLAY WS-N1 "|" WS-N2 "|" WS-N3 "|" WS-N4.
+            INVOKE WS-OBJ "pickBytes" USING BY VALUE WS-G RETURNING WS-N5.
+            INVOKE WS-OBJ "pickBytes" USING BY VALUE WS-G WS-G WS-G RETURNING WS-N6.
+            INVOKE HELPER "pickBytes" USING BY VALUE WS-G WS-G RETURNING WS-N7.
+            DISPLAY WS-N1 "|" WS-N2 "|" WS-N3 "|" WS-N4 "|" WS-N5 "|" WS-N6 "|" WS-N7.
             STOP RUN.
         """;
     var okDiag = new DiagnosticBag();
@@ -2102,6 +2153,92 @@ class Milestone34Test {
             okGen.fqcn(),
             new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()));
     assertEquals(0, rr.exitCode(), rr.stderr());
-    assertEquals("01|02|03|04\n", rr.stdout().replace("\r\n", "\n"));
+    assertEquals("01|02|03|04|05|05|06\n", rr.stdout().replace("\r\n", "\n"));
+
+    String localCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIX-LOCAL.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS HELPER IS "q.Mix".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 99.
+        01 WS-OBJ USAGE OBJECT REFERENCE HELPER.
+        PROCEDURE DIVISION.
+            INVOKE HELPER "NEW" RETURNING WS-OBJ.
+            INVOKE WS-OBJ "local" USING "ABC" RETURNING WS-N.
+            DISPLAY WS-N.
+            STOP RUN.
+        """;
+    var samePkgDiag = new DiagnosticBag();
+    analyzeFree(localCobol, extraCp, "q", samePkgDiag);
+    assertTrue(
+        samePkgDiag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("shadowed in Java")
+                    && d.message().contains("local(java.lang.String)")
+                    && d.position().line() == 13),
+        () -> "Expected same-package shadowed local error on line 13, got: " + samePkgDiag.all());
+
+    var otherPkgDiag = new DiagnosticBag();
+    AnalyzedProgram otherPkgAnalyzed = analyzeFree(localCobol, extraCp, "other", otherPkgDiag);
+    assertFalse(otherPkgDiag.hasErrors(), () -> "Unexpected errors: " + otherPkgDiag.all());
+    GeneratedJava otherPkgGen = JavaCodeGenerator.generate(otherPkgAnalyzed, "other");
+    Path otherClsDir = Files.createDirectory(tempDir.resolve("mix-other-cls"));
+    compileStrictXlint(otherPkgGen, otherClsDir, extraCp);
+    RunResult otherRr =
+        ProgramRunner.runCapturing(
+            otherClsDir,
+            otherPkgGen.fqcn(),
+            new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()));
+    assertEquals(0, otherRr.exitCode(), otherRr.stderr());
+    assertEquals("03\n", otherRr.stdout().replace("\r\n", "\n"));
+
+    String ctorShadowCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIX-CTOR.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS HELPER IS "q.Mix".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 99.
+        01 WS-OBJ USAGE OBJECT REFERENCE HELPER.
+        PROCEDURE DIVISION.
+            INVOKE HELPER "NEW" USING "ABC" RETURNING WS-OBJ.
+            INVOKE WS-OBJ "getValue" RETURNING WS-N.
+            DISPLAY WS-N.
+            STOP RUN.
+        """;
+    var ctorSamePkgDiag = new DiagnosticBag();
+    analyzeFree(ctorShadowCobol, extraCp, "q", ctorSamePkgDiag);
+    assertTrue(
+        ctorSamePkgDiag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("shadowed in Java")
+                    && d.message().contains("NEW(java.lang.String)")
+                    && d.position().line() == 12),
+        () ->
+            "Expected same-package shadowed ctor error on line 12, got: " + ctorSamePkgDiag.all());
+
+    var ctorOtherPkgDiag = new DiagnosticBag();
+    AnalyzedProgram ctorOtherPkgAnalyzed =
+        analyzeFree(ctorShadowCobol, extraCp, "other", ctorOtherPkgDiag);
+    assertFalse(ctorOtherPkgDiag.hasErrors(), () -> "Unexpected errors: " + ctorOtherPkgDiag.all());
+    GeneratedJava ctorOtherPkgGen = JavaCodeGenerator.generate(ctorOtherPkgAnalyzed, "other");
+    Path ctorOtherClsDir = Files.createDirectory(tempDir.resolve("mix-ctor-other-cls"));
+    compileStrictXlint(ctorOtherPkgGen, ctorOtherClsDir, extraCp);
+    RunResult ctorOtherRr =
+        ProgramRunner.runCapturing(
+            ctorOtherClsDir,
+            ctorOtherPkgGen.fqcn(),
+            new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()));
+    assertEquals(0, ctorOtherRr.exitCode(), ctorOtherRr.stderr());
+    assertEquals("01\n", ctorOtherRr.stdout().replace("\r\n", "\n"));
   }
 }

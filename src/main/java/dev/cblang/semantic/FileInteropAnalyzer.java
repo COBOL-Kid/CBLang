@@ -176,9 +176,13 @@ final class FileInteropAnalyzer {
         ClasspathResolver resolver = sem.resolverSupplier.get();
         ClasspathResolver.ResolveResult res =
             isConstructor
-                ? resolver.resolveConstructor(ownerClass, cobolArgs)
+                ? resolver.resolveConstructor(ownerClass, cobolArgs, sem.effectivePackage)
                 : resolver.resolveMethod(
-                    ownerClass, stmt.methodName(), isClassAliasTarget, cobolArgs);
+                    ownerClass,
+                    stmt.methodName(),
+                    isClassAliasTarget,
+                    cobolArgs,
+                    sem.effectivePackage);
         switch (res) {
           case ClasspathResolver.ResolveResult.NotFound(String reason) ->
               sem.diagnostics.error(stmt.methodNameSpan(), reason);

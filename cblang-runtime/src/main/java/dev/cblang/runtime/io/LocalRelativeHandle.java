@@ -73,10 +73,11 @@ final class LocalRelativeHandle implements CblFileHandle {
     long offset = slotOffset(slot);
     raf.seek(offset + 1L);
     int actualLen = raf.readInt();
+    // Fixed-length CBLR v1 files from earlier versions may store bounded shorter payload lengths;
+    // keep reading them space-padded while still rejecting negative, oversized, or truncated slots.
     if (actualLen < 0
         || actualLen > slotRecLen
         || (enforceMinLength && actualLen < spec.minRecordLength())
-        || (!spec.isVariableLength() && actualLen != slotRecLen)
         || offset + 5L + actualLen > raf.length()) {
       return "30";
     }

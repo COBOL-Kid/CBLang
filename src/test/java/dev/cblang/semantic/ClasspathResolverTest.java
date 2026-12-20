@@ -3000,6 +3000,8 @@ class ClasspathResolverTest {
           public int varRev(String... s) { return 12; }
           public int varFixed(String... s) { return 13; }
           public static int varFixed(String s) { return 14; }
+          public int varBytes(byte[]... x) { return 15; }
+          public static int varBytes(byte[] a, byte... b) { return 16; }
         }
         """;
     CompileResult cr = JavaSourceCompiler.compile(new GeneratedJava("q", "Mix", source), tempDir);
@@ -3118,6 +3120,394 @@ class ClasspathResolverTest {
               ClasspathResolver.ResolveResult.Found.class,
               resolver.resolveMethod(mix, "varFixed", false, List.of(alpha, alpha)));
       assertEquals(mix.getMethod("varFixed", String[].class), varFixedUnshadowed.executable());
+
+      // Opposite-staticness varargs overload shadows at its declared fixed arity.
+      var group = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.GROUP);
+      var varBytesShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "varBytes", false, List.of(group, group)));
+      assertTrue(
+          varBytesShadow.reason().contains("shadowed in Java by fixed-arity overload")
+              && varBytesShadow.reason().contains("varBytes(byte[], byte[])"),
+          varBytesShadow.reason());
+      var varBytesSingle =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "varBytes", false, List.of(group)));
+      assertEquals(mix.getMethod("varBytes", byte[][].class), varBytesSingle.executable());
+      assertFalse(varBytesSingle.directVarArgs());
+      var varBytesThree =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "varBytes", false, List.of(group, group, group)));
+      assertEquals(mix.getMethod("varBytes", byte[][].class), varBytesThree.executable());
+      assertTrue(varBytesThree.directVarArgs());
+      var varBytesStatic =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "varBytes", true, List.of(group, group)));
+      assertEquals(
+          mix.getMethod("varBytes", byte[].class, byte[].class), varBytesStatic.executable());
+    }
+  }
+
+  @Test
+  void samePackageNonPublicOverloadsShadowOnlyInSamePackage(@TempDir Path tempDir)
+      throws Exception {
+    String baseSrc =
+        """
+        package q;
+        public class Base<T> {
+          protected int genericOver(T x) { return 10; }
+          static int hiddenStatic(String x) { return 11; }
+          int pkgOnly(String x) { return 12; }
+          protected int protOnly(String x) { return 13; }
+        }
+        """;
+    String mixSrc =
+        """
+        package q;
+        public class Mix extends Base<String> {
+          public Mix() {}
+          public Mix(CharSequence x) {}
+          Mix(String x) {}
+          public Mix(Number x) {}
+          protected Mix(Integer x) {}
+          public Mix(CharSequence a, CharSequence... b) {}
+          Mix(String a, String... b) {}
+          public Mix(Object x) {}
+          private Mix(Boolean x) {}
+          public int local(CharSequence x) { return 3; }
+          static int local(String x) { return 4; }
+          public int instLocal(CharSequence x) { return 5; }
+          int instLocal(String x) { return 6; }
+          int pkgUnreachable(String x) { return 7; }
+          public int varLocal(CharSequence... x) { return 8; }
+          int varLocal(String... x) { return 9; }
+          public int priv(CharSequence x) { return 20; }
+          private static int priv(String x) { return 21; }
+          @Override
+          public int genericOver(String x) { return 22; }
+          public static int hiddenStatic(String x) { return 23; }
+        }
+        """;
+    String crossSubSrc =
+        """
+        package r;
+        public class CrossSub extends q.Base<String> {
+          public int pkgOnly(CharSequence x) { return 30; }
+          public int protOnly(CharSequence x) { return 31; }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava("q", "Base", baseSrc),
+                new GeneratedJava("q", "Mix", mixSrc),
+                new GeneratedJava("r", "CrossSub", crossSubSrc)),
+            tempDir,
+            List.of());
+    assertTrue(cr.success(), () -> "Compile failed: " + cr.diagnostics());
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> mix = resolver.resolveClass("q.Mix").orElseThrow();
+      Class<?> crossSub = resolver.resolveClass("r.CrossSub").orElseThrow();
+      var alpha = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+
+      // Package-private static overload shadows public instance overload in same package only.
+      var localShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "local", false, List.of(alpha), "q"));
+      assertTrue(
+          localShadow.reason().contains("shadowed in Java")
+              && localShadow.reason().contains("local(java.lang.String)"),
+          localShadow.reason());
+      var localOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "local", false, List.of(alpha), "other"));
+      assertEquals(mix.getMethod("local", CharSequence.class), localOtherPkg.executable());
+
+      // Same-staticness package-private overload shadows in same package, never becomes selectable.
+      var instShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "instLocal", false, List.of(alpha), "q"));
+      assertTrue(instShadow.reason().contains("shadowed in Java"), instShadow.reason());
+      var pkgOnlyNotFound =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "pkgUnreachable", false, List.of(alpha), "q"));
+      assertTrue(
+          pkgOnlyNotFound.reason().contains("No public instance method"), pkgOnlyNotFound.reason());
+
+      // Non-public varargs overload shadows rather than replacing the public varargs winner.
+      var varShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "varLocal", false, List.of(alpha, alpha), "q"));
+      assertTrue(
+          varShadow.reason().contains("shadowed in Java")
+              && varShadow.reason().contains("varLocal(java.lang.String[])"),
+          varShadow.reason());
+      var varOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "varLocal", false, List.of(alpha, alpha), "other"));
+      assertEquals(mix.getMethod("varLocal", CharSequence[].class), varOtherPkg.executable());
+
+      // Private, overridden generic, and hidden static methods do not shadow in same package.
+      var privOk =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "priv", false, List.of(alpha), "q"));
+      assertEquals(mix.getMethod("priv", CharSequence.class), privOk.executable());
+      var overOk =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "genericOver", false, List.of(alpha), "q"));
+      assertEquals(mix.getMethod("genericOver", String.class), overOk.executable());
+      var hidOk =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "hiddenStatic", true, List.of(alpha), "q"));
+      assertEquals(mix.getMethod("hiddenStatic", String.class), hidOk.executable());
+
+      // Cross-package subclass inherits protected (accessible from Base's package) but not
+      // package-private methods from q.Base.
+      var crossPkgOk =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(crossSub, "pkgOnly", false, List.of(alpha), "q"));
+      assertEquals(crossSub.getMethod("pkgOnly", CharSequence.class), crossPkgOk.executable());
+      var crossProtShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(crossSub, "protOnly", false, List.of(alpha), "q"));
+      assertTrue(
+          crossProtShadow.reason().contains("shadowed in Java")
+              && crossProtShadow.reason().contains("protOnly(java.lang.String)"),
+          crossProtShadow.reason());
+      var crossProtOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(crossSub, "protOnly", false, List.of(alpha), "r"));
+      assertEquals(
+          crossSub.getMethod("protOnly", CharSequence.class), crossProtOtherPkg.executable());
+
+      // Same-package package-private, protected, and varargs constructors shadow public ones.
+      var int32 = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+      var boolRef = ClasspathResolver.CobolArg.objectRef(Boolean.class);
+      var ctorPkgShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveConstructor(mix, List.of(alpha), "q"));
+      assertTrue(
+          ctorPkgShadow.reason().contains("shadowed in Java")
+              && ctorPkgShadow.reason().contains("NEW(java.lang.String)"),
+          ctorPkgShadow.reason());
+      var ctorOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveConstructor(mix, List.of(alpha), "other"));
+      assertEquals(mix.getConstructor(CharSequence.class), ctorOtherPkg.executable());
+      var ctorDefaultPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveConstructor(mix, List.of(alpha)));
+      assertEquals(mix.getConstructor(CharSequence.class), ctorDefaultPkg.executable());
+      var ctorProtShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveConstructor(mix, List.of(int32), "q"));
+      assertTrue(
+          ctorProtShadow.reason().contains("shadowed in Java")
+              && ctorProtShadow.reason().contains("NEW(java.lang.Integer)"),
+          ctorProtShadow.reason());
+      var ctorProtOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveConstructor(mix, List.of(int32), "other"));
+      assertEquals(mix.getConstructor(Number.class), ctorProtOtherPkg.executable());
+      var ctorVarShadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveConstructor(mix, List.of(alpha, alpha, alpha), "q"));
+      assertTrue(
+          ctorVarShadow.reason().contains("shadowed in Java")
+              && ctorVarShadow.reason().contains("NEW(java.lang.String, java.lang.String[])"),
+          ctorVarShadow.reason());
+      var ctorVarOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveConstructor(mix, List.of(alpha, alpha, alpha), "other"));
+      assertEquals(
+          mix.getConstructor(CharSequence.class, CharSequence[].class),
+          ctorVarOtherPkg.executable());
+      var ctorPrivOk =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveConstructor(mix, List.of(boolRef), "q"));
+      assertEquals(mix.getConstructor(Object.class), ctorPrivOk.executable());
+    }
+  }
+
+  @Test
+  void missingDependencyInUnrelatedNonPublicMemberDoesNotBlockPublicCall(@TempDir Path tempDir)
+      throws Exception {
+    String optSrc =
+        """
+        package q;
+        class Optional {}
+        """;
+    String mixSrc =
+        """
+        package q;
+        public class Mix {
+          private static void unrelated(Optional x) {}
+          private Mix(Optional x) {}
+          public Mix() {}
+          public int pick(String s) { return 5; }
+        }
+        """;
+    String uncheckedPkgSrc =
+        """
+        package q;
+        public class UncheckedPkg {
+          void pick(Optional x) {}
+          public int pick(String s) { return 5; }
+        }
+        """;
+    String uncheckedCtorSrc =
+        """
+        package q;
+        public class UncheckedCtor {
+          UncheckedCtor(Optional x) {}
+          public UncheckedCtor(String s) {}
+        }
+        """;
+    String nonInheritedBaseSrc =
+        """
+        package q;
+        public class NonInheritedBase {
+          void pkgPick(Optional x) {}
+          protected void protPick(Optional x) {}
+        }
+        """;
+    String crossSubSrc =
+        """
+        package r;
+        public class CrossMissingSub extends q.NonInheritedBase {
+          public int pkgPick(String s) { return 1; }
+          public int protPick(String s) { return 2; }
+        }
+        """;
+    CompileResult cr =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava("q", "Optional", optSrc),
+                new GeneratedJava("q", "Mix", mixSrc),
+                new GeneratedJava("q", "UncheckedPkg", uncheckedPkgSrc),
+                new GeneratedJava("q", "UncheckedCtor", uncheckedCtorSrc),
+                new GeneratedJava("q", "NonInheritedBase", nonInheritedBaseSrc),
+                new GeneratedJava("r", "CrossMissingSub", crossSubSrc)),
+            tempDir,
+            List.of());
+    assertTrue(cr.success(), () -> "Compile failed: " + cr.diagnostics());
+    Files.delete(tempDir.resolve("q/Optional.class"));
+
+    try (ClasspathResolver resolver = ClasspathResolver.create(List.of(tempDir))) {
+      Class<?> mix = resolver.resolveClass("q.Mix").orElseThrow();
+      Class<?> uncheckedPkg = resolver.resolveClass("q.UncheckedPkg").orElseThrow();
+      Class<?> uncheckedCtor = resolver.resolveClass("q.UncheckedCtor").orElseThrow();
+      Class<?> crossSub = resolver.resolveClass("r.CrossMissingSub").orElseThrow();
+      var alpha = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+
+      // Absent private signature type does not block public pick(String) or public NEW().
+      var mixSamePkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "pick", false, List.of(alpha), "q"));
+      assertEquals(mix.getMethod("pick", String.class), mixSamePkg.executable());
+      var mixOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(mix, "pick", false, List.of(alpha), "other"));
+      assertEquals(mix.getMethod("pick", String.class), mixOtherPkg.executable());
+      var mixCtorSamePkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveConstructor(mix, List.of(), "q"));
+      assertEquals(mix.getConstructor(), mixCtorSamePkg.executable());
+      var mixCtorOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveConstructor(mix, List.of(), "other"));
+      assertEquals(mix.getConstructor(), mixCtorOtherPkg.executable());
+
+      // Accessible non-public overload with matching name fails closed with diagnostic.
+      var pkgFail =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(uncheckedPkg, "pick", false, List.of(alpha), "q"));
+      assertTrue(
+          pkgFail.reason().contains("missing dependency")
+              && pkgFail.reason().contains("q/Optional"),
+          pkgFail.reason());
+      var pkgOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(uncheckedPkg, "pick", false, List.of(alpha), "other"));
+      assertEquals(uncheckedPkg.getMethod("pick", String.class), pkgOtherPkg.executable());
+      var ctorFail =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveConstructor(uncheckedCtor, List.of(alpha), "q"));
+      assertTrue(
+          ctorFail.reason().contains("missing dependency")
+              && ctorFail.reason().contains("q/Optional"),
+          ctorFail.reason());
+      var ctorOtherPkg =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveConstructor(uncheckedCtor, List.of(alpha), "other"));
+      assertEquals(uncheckedCtor.getConstructor(String.class), ctorOtherPkg.executable());
+
+      // Non-inherited package-private overload is excluded; protected overload still fails closed.
+      var nonInheritedOk =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(crossSub, "pkgPick", false, List.of(alpha), "q"));
+      assertEquals(crossSub.getMethod("pkgPick", String.class), nonInheritedOk.executable());
+      var protFail =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(crossSub, "protPick", false, List.of(alpha), "q"));
+      assertTrue(
+          protFail.reason().contains("missing dependency")
+              && protFail.reason().contains("q/Optional"),
+          protFail.reason());
+
+      // Uninspectable class bytes fail closed rather than silently skipping possible shadows.
+      Files.delete(tempDir.resolve("q/Mix.class"));
+      var missingBytes =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(mix, "pick", false, List.of(alpha), "q"));
+      assertTrue(
+          missingBytes.reason().contains("missing dependency")
+              && missingBytes.reason().contains("q/Optional"),
+          missingBytes.reason());
+      var missingCtorBytes =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveConstructor(mix, List.of(), "q"));
+      assertTrue(
+          missingCtorBytes.reason().contains("missing dependency")
+              && missingCtorBytes.reason().contains("q/Optional"),
+          missingCtorBytes.reason());
     }
   }
 

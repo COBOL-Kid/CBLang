@@ -1,8 +1,10 @@
 package dev.cblang.semantic;
 
+import dev.cblang.compiler.ClassFileInspector;
 import dev.cblang.compiler.RuntimeClasspath;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
@@ -396,9 +398,15 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   public ResolveResult resolveConstructor(Class<?> targetClass, List<CobolArg> args) {
+    return resolveConstructor(targetClass, args, "");
+  }
+
+  public ResolveResult resolveConstructor(
+      Class<?> targetClass, List<CobolArg> args, String callerPackage) {
     ensureOpen();
     Objects.requireNonNull(targetClass, "targetClass");
     Objects.requireNonNull(args, "args");
+    String effectiveCallerPackage = callerPackage == null ? "" : callerPackage;
     try {
       if (targetClass.isInterface()) {
         return new ResolveResult.NotFound(
@@ -425,8 +433,27 @@ public final class ClasspathResolver implements AutoCloseable {
         return new ResolveResult.NotFound(
             "Class '" + targetClass.getCanonicalName() + "' has no public constructors");
       }
+      // Include Java-accessible same-package non-public constructors in javac call-shape checks
+      // while keeping COBOL selection restricted to public constructors.
+      List<CandidateExecutable> javaCandidates = candidates;
+      List<Constructor<?>> nonPublicCtors =
+          collectAccessibleNonPublicConstructors(targetClass, effectiveCallerPackage);
+      if (!nonPublicCtors.isEmpty()) {
+        List<CandidateExecutable> nonPublicCandidates =
+            buildNonPublicShadowCandidates(nonPublicCtors, javaCandidates, Map.of());
+        if (!nonPublicCandidates.isEmpty()) {
+          javaCandidates = new ArrayList<>(candidates.size() + nonPublicCandidates.size());
+          javaCandidates.addAll(candidates);
+          javaCandidates.addAll(nonPublicCandidates);
+        }
+      }
       return selectBestOverload(
-          candidates, candidates, Map.of(), args, "constructor", targetClass.getCanonicalName());
+          candidates,
+          javaCandidates,
+          Map.of(),
+          args,
+          "constructor",
+          targetClass.getCanonicalName());
     } catch (LinkageError | TypeNotPresentException e) {
       return new ResolveResult.NotFound(
           "Cannot inspect constructors of '"
@@ -439,10 +466,20 @@ public final class ClasspathResolver implements AutoCloseable {
 
   public ResolveResult resolveMethod(
       Class<?> targetClass, String methodName, boolean staticCall, List<CobolArg> args) {
+    return resolveMethod(targetClass, methodName, staticCall, args, "");
+  }
+
+  public ResolveResult resolveMethod(
+      Class<?> targetClass,
+      String methodName,
+      boolean staticCall,
+      List<CobolArg> args,
+      String callerPackage) {
     ensureOpen();
     Objects.requireNonNull(targetClass, "targetClass");
     Objects.requireNonNull(methodName, "methodName");
     Objects.requireNonNull(args, "args");
+    String effectiveCallerPackage = callerPackage == null ? "" : callerPackage;
 
     try {
       Method[] allMethods = targetClass.getMethods();
@@ -496,8 +533,9 @@ public final class ClasspathResolver implements AutoCloseable {
                 + targetClass.getCanonicalName()
                 + "'");
       }
-      // Include opposite-staticness overloads in javac call-shape checks because JLS §15.12.2
-      // selects across both before checking static/instance context.
+      // Include opposite-staticness overloads and Java-accessible same-package non-public
+      // overloads in javac call-shape checks because JLS §15.12.2 considers all accessible
+      // declarations before checking static/instance context.
       List<CandidateExecutable> javaCandidates = matching;
       if (existsOppositeStaticness || (targetClass.isInterface() && staticCall)) {
         List<CandidateExecutable> opposite =
@@ -512,6 +550,27 @@ public final class ClasspathResolver implements AutoCloseable {
           javaCandidates = new ArrayList<>(matching.size() + opposite.size());
           javaCandidates.addAll(matching);
           javaCandidates.addAll(opposite);
+        }
+      }
+      List<Method> nonPublicMethods =
+          collectAccessibleNonPublicMethods(targetClass, methodName, effectiveCallerPackage);
+      if (!nonPublicMethods.isEmpty()) {
+        if (superTypeMap.isEmpty() && !hasRawTypeParameters(targetClass)) {
+          for (Method m : nonPublicMethods) {
+            if (!Modifier.isStatic(m.getModifiers())) {
+              superTypeMap = collectSupertypeTypeArgs(targetClass);
+              break;
+            }
+          }
+        }
+        List<CandidateExecutable> nonPublicCandidates =
+            buildNonPublicShadowCandidates(nonPublicMethods, javaCandidates, superTypeMap);
+        if (!nonPublicCandidates.isEmpty()) {
+          if (javaCandidates == matching) {
+            javaCandidates = new ArrayList<>(matching.size() + nonPublicCandidates.size());
+            javaCandidates.addAll(matching);
+          }
+          javaCandidates.addAll(nonPublicCandidates);
         }
       }
       return selectBestOverload(
@@ -529,6 +588,140 @@ public final class ClasspathResolver implements AutoCloseable {
               + e.getMessage()
               + ")");
     }
+  }
+
+  private static List<Constructor<?>> collectAccessibleNonPublicConstructors(
+      Class<?> targetClass, String callerPackage) {
+    if (!targetClass.getPackageName().equals(callerPackage)) {
+      return List.of();
+    }
+    Constructor<?>[] declared;
+    try {
+      declared = targetClass.getDeclaredConstructors();
+    } catch (LinkageError | TypeNotPresentException e) {
+      if (hasNoAccessibleNonPublicMember(targetClass, "<init>", true)) {
+        return List.of();
+      }
+      throw e;
+    }
+    List<Constructor<?>> discovered = null;
+    for (Constructor<?> c : declared) {
+      if (c.isSynthetic()) {
+        continue;
+      }
+      int mod = c.getModifiers();
+      if (Modifier.isPublic(mod) || Modifier.isPrivate(mod)) {
+        continue;
+      }
+      if (discovered == null) {
+        discovered = new ArrayList<>();
+      }
+      discovered.add(c);
+    }
+    return discovered == null ? List.of() : discovered;
+  }
+
+  private static List<Method> collectAccessibleNonPublicMethods(
+      Class<?> targetClass, String methodName, String callerPackage) {
+    if (targetClass.isInterface() || targetClass.isArray() || targetClass.isPrimitive()) {
+      return List.of();
+    }
+    List<Method> discovered = null;
+    boolean packagePrivateInherited = true;
+    String targetPackage = targetClass.getPackageName();
+    for (Class<?> cur = targetClass; cur != null; cur = cur.getSuperclass()) {
+      if (cur != targetClass && !cur.getPackageName().equals(targetPackage)) {
+        packagePrivateInherited = false;
+      }
+      // Only inspect classes in the generated caller's package so unrelated packages never trigger
+      // unnecessary reflection or linkage of non-public signatures.
+      if (!cur.getPackageName().equals(callerPackage)) {
+        continue;
+      }
+      Method[] declared;
+      try {
+        declared = cur.getDeclaredMethods();
+      } catch (LinkageError | TypeNotPresentException e) {
+        if (hasNoAccessibleNonPublicMember(cur, methodName, packagePrivateInherited)) {
+          continue;
+        }
+        throw e;
+      }
+      for (Method m : declared) {
+        if (!m.getName().equals(methodName) || m.isBridge() || m.isSynthetic()) {
+          continue;
+        }
+        int mod = m.getModifiers();
+        if (Modifier.isPublic(mod) || Modifier.isPrivate(mod)) {
+          continue;
+        }
+        if (!Modifier.isProtected(mod) && !packagePrivateInherited) {
+          continue;
+        }
+        if (discovered == null) {
+          discovered = new ArrayList<>();
+        }
+        discovered.add(m);
+      }
+    }
+    return discovered == null ? List.of() : discovered;
+  }
+
+  // Reusable bytecode check for both methods and constructors (<init>) when reflection hits a
+  // missing signature type; fails closed unless the class file cleanly proves no match exists.
+  private static boolean hasNoAccessibleNonPublicMember(
+      Class<?> declaringClass, String memberName, boolean includePackagePrivate) {
+    String internalName = declaringClass.getName().replace('.', '/');
+    try (InputStream in = declaringClass.getResourceAsStream("/" + internalName + ".class")) {
+      return ClassFileInspector.inspectAccessibleNonPublicMember(
+              in, internalName, memberName, includePackagePrivate)
+          == ClassFileInspector.MemberMatch.ABSENT;
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  private static List<CandidateExecutable> buildNonPublicShadowCandidates(
+      List<? extends Executable> nonPublicMembers,
+      List<CandidateExecutable> publicCandidates,
+      Map<TypeVariable<?>, Type> superTypeMap) {
+    Set<List<Class<?>>> seenInstanceErased = new HashSet<>();
+    Set<List<Class<?>>> seenInstanceResolved = new HashSet<>();
+    Set<List<Class<?>>> seenStaticErased = new HashSet<>();
+    for (CandidateExecutable pub : publicCandidates) {
+      Executable exec = pub.executable();
+      List<Class<?>> erased = List.of(exec.getParameterTypes());
+      if (Modifier.isStatic(exec.getModifiers())) {
+        seenStaticErased.add(erased);
+      } else {
+        seenInstanceErased.add(erased);
+        seenInstanceResolved.add(List.of(pub.resolvedParamTypes()));
+      }
+    }
+    List<CandidateExecutable> result = new ArrayList<>(nonPublicMembers.size());
+    for (Executable exec : nonPublicMembers) {
+      List<Class<?>> erased = List.of(exec.getParameterTypes());
+      Class<?> returnType = exec instanceof Method m ? m.getReturnType() : exec.getDeclaringClass();
+      if (Modifier.isStatic(exec.getModifiers())) {
+        if (!seenStaticErased.add(erased)) {
+          continue;
+        }
+        result.add(
+            new CandidateExecutable(
+                exec, exec, exec.isVarArgs(), exec.getParameterTypes(), returnType));
+      } else {
+        Class<?>[] resolvedParams = resolveExecutableParamTypes(exec, superTypeMap);
+        List<Class<?>> resolved = List.of(resolvedParams);
+        if (seenInstanceErased.contains(erased) || seenInstanceResolved.contains(resolved)) {
+          continue;
+        }
+        seenInstanceErased.add(erased);
+        seenInstanceResolved.add(resolved);
+        result.add(
+            new CandidateExecutable(exec, exec, exec.isVarArgs(), resolvedParams, returnType));
+      }
+    }
+    return result;
   }
 
   private static List<CandidateExecutable> buildMethodCandidates(
@@ -3431,70 +3624,71 @@ public final class ClasspathResolver implements AutoCloseable {
       return new ResolveResult.Ambiguous(formatSignatures(tied));
     }
 
-    // Re-check JLS §15.12.2.5 specificity across every varargs overload applicable in javac to
-    // the actual Java argument types emitted for initialWinner.
     Class<?>[] emittedArgTypes = emittedJavaArgTypes(args, initialWinner.effectiveParamTypes);
-    List<ScoredCandidate> javaApplicable = new ArrayList<>();
-    for (CandidateExecutable cand : javaCandidates) {
-      if (!cand.varArgs()) {
-        continue;
-      }
-      Executable exec = cand.executable();
-      Class<?>[] params = cand.resolvedParamTypes();
-      int fixed = params.length - 1;
-      if (args.size() < fixed) {
-        continue;
-      }
-      Class<?> varArgComp = params[fixed].getComponentType();
-      Class<?>[] effective = new Class<?>[args.size()];
-      boolean applicable = true;
-      for (int i = 0; i < emittedArgTypes.length; i++) {
-        Class<?> targetType = i < fixed ? params[i] : varArgComp;
-        effective[i] = targetType;
-        if (!isJavaVarArgsArgApplicable(emittedArgTypes[i], targetType)) {
-          applicable = false;
-          break;
-        }
-      }
-      if (applicable) {
-        if (exec == initialWinner.executable) {
-          javaApplicable.add(initialWinner);
-        } else if (satisfiesGenericParameters(
-            cand.declaration(), superTypeMap, emittedArgTypes, null, true, fixed, true)) {
-          javaApplicable.add(new ScoredCandidate(cand, exec, true, fixed, 0, effective));
-        }
-      }
-    }
+    boolean initialDirect = isDirectVarArgsCall(initialWinner, args, emittedArgTypes);
 
-    ScoredCandidate finalWinner = pickMostSpecific(javaApplicable);
-    if (finalWinner == null) {
-      return new ResolveResult.Ambiguous(formatSignatures(javaApplicable));
-    }
-    // An opposite-staticness or unchecked overload can shadow the scored varargs call, but cannot
-    // replace it.
-    if (finalWinner != initialWinner
-        && (Modifier.isStatic(finalWinner.executable.getModifiers())
-                != Modifier.isStatic(initialWinner.executable.getModifiers())
-            || !satisfiesGenericParameters(
-                finalWinner.candidate.declaration(),
-                superTypeMap,
-                emittedArgTypes,
-                null,
-                true,
-                finalWinner.fixedParamCount,
-                false))) {
-      return shadowedOverload(
-          initialWinner.executable, finalWinner.executable, memberLabel, ownerName);
+    ScoredCandidate finalWinner = initialWinner;
+    if (initialDirect) {
+      // Re-check JLS §15.12.2.5 specificity across every varargs overload applicable in javac to
+      // the actual Java argument types emitted for initialWinner.
+      List<ScoredCandidate> javaApplicable = new ArrayList<>();
+      for (CandidateExecutable cand : javaCandidates) {
+        if (!cand.varArgs()) {
+          continue;
+        }
+        Executable exec = cand.executable();
+        Class<?>[] params = cand.resolvedParamTypes();
+        int fixed = params.length - 1;
+        if (args.size() < fixed) {
+          continue;
+        }
+        Class<?> varArgComp = params[fixed].getComponentType();
+        Class<?>[] effective = new Class<?>[args.size()];
+        boolean applicable = true;
+        for (int i = 0; i < emittedArgTypes.length; i++) {
+          Class<?> targetType = i < fixed ? params[i] : varArgComp;
+          effective[i] = targetType;
+          if (!isJavaVarArgsArgApplicable(emittedArgTypes[i], targetType)) {
+            applicable = false;
+            break;
+          }
+        }
+        if (applicable) {
+          if (exec == initialWinner.executable) {
+            javaApplicable.add(initialWinner);
+          } else if (satisfiesGenericParameters(
+              cand.declaration(), superTypeMap, emittedArgTypes, null, true, fixed, true)) {
+            javaApplicable.add(new ScoredCandidate(cand, exec, true, fixed, 0, effective));
+          }
+        }
+      }
+
+      finalWinner = pickMostSpecific(javaApplicable);
+      if (finalWinner == null) {
+        return new ResolveResult.Ambiguous(formatSignatures(javaApplicable));
+      }
+      // A non-public, opposite-staticness, or unchecked overload can shadow the scored varargs
+      // call, but cannot replace it.
+      if (finalWinner != initialWinner
+          && (!Modifier.isPublic(finalWinner.executable.getModifiers())
+              || Modifier.isStatic(finalWinner.executable.getModifiers())
+                  != Modifier.isStatic(initialWinner.executable.getModifiers())
+              || !satisfiesGenericParameters(
+                  finalWinner.candidate.declaration(),
+                  superTypeMap,
+                  emittedArgTypes,
+                  null,
+                  true,
+                  finalWinner.fixedParamCount,
+                  false))) {
+        return shadowedOverload(
+            initialWinner.executable, finalWinner.executable, memberLabel, ownerName);
+      }
     }
     Class<?>[] finalEmittedArgTypes = emittedJavaArgTypes(args, finalWinner.effectiveParamTypes);
     int fixed = finalWinner.fixedParamCount;
     Class<?>[] winnerParams = finalWinner.candidate.resolvedParamTypes();
-    // A single NULL or array must be passed as one element, not as the varargs array.
-    boolean direct =
-        finalWinner.candidate.declaration().isVarArgs()
-            && !(args.size() == fixed + 1
-                && (args.get(fixed).kind() == CobolArgKind.NULL_LITERAL
-                    || finalEmittedArgTypes[fixed].isArray()));
+    boolean direct = isDirectVarArgsCall(finalWinner, args, finalEmittedArgTypes);
     Class<?>[] emittedCallTypes = finalEmittedArgTypes;
     boolean winnerStrict = true;
     if (!direct) {
@@ -3507,11 +3701,13 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
 
+    // JLS §15.12.2.2–§15.12.2.3 consider every declaration (including varargs) at its declared
+    // fixed arity before variable arity.
     for (CandidateExecutable cand : javaCandidates) {
-      if (cand.varArgs()) {
+      Executable exec = cand.executable();
+      if (exec == finalWinner.executable) {
         continue;
       }
-      Executable exec = cand.executable();
       Class<?>[] params = cand.resolvedParamTypes();
       if (params.length != emittedCallTypes.length) {
         continue;
@@ -3572,6 +3768,16 @@ public final class ClasspathResolver implements AutoCloseable {
         finalWinner.candidate.resolvedParamTypes(),
         finalWinner.candidate.resolvedReturnType(),
         direct);
+  }
+
+  private static boolean isDirectVarArgsCall(
+      ScoredCandidate winner, List<CobolArg> args, Class<?>[] emittedArgTypes) {
+    int fixed = winner.fixedParamCount;
+    // A single NULL or array must be passed as one element, not as the varargs array.
+    return winner.candidate.declaration().isVarArgs()
+        && !(args.size() == fixed + 1
+            && (args.get(fixed).kind() == CobolArgKind.NULL_LITERAL
+                || emittedArgTypes[fixed].isArray()));
   }
 
   static Class<?> varArgComponentType(Class<?>[] params, int fixed, List<CobolArg> args) {

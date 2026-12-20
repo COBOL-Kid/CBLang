@@ -5296,6 +5296,9 @@ class JavaCodeGeneratorTest {
         01 RES-LARGE PIC 9(25).
         01 RES-SMALL PIC 9(25).
         01 RES-MED PIC 9(25).
+        01 INT-LARGE PIC 9(25).
+        01 INT-SMALL PIC 9(25).
+        01 INT-MED PIC 9(25).
         PROCEDURE DIVISION.
             MOVE NUM-LARGE TO RES-LARGE.
             MOVE NUM-SMALL TO RES-SMALL.
@@ -5303,6 +5306,27 @@ class JavaCodeGeneratorTest {
             DISPLAY "L:" ORIG-LARGE ":" NUM-LARGE ":" RES-LARGE.
             DISPLAY "S:" ORIG-SMALL ":" NUM-SMALL ":" RES-SMALL.
             DISPLAY "M:" ORIG-MED ":" NUM-MED ":" RES-MED.
+            MOVE FUNCTION INTEGER(NUM-LARGE) TO INT-LARGE.
+            MOVE FUNCTION INTEGER(NUM-SMALL) TO INT-SMALL.
+            MOVE FUNCTION INTEGER(NUM-MED) TO INT-MED.
+            DISPLAY "IL:" INT-LARGE ":" FUNCTION INTEGER(NUM-LARGE).
+            DISPLAY "IS:" INT-SMALL ":" FUNCTION INTEGER(NUM-SMALL).
+            DISPLAY "IM:" INT-MED ":" FUNCTION INTEGER(NUM-MED).
+            IF FUNCTION INTEGER(NUM-LARGE) = 9999999999999999990
+                DISPLAY "IFL:EQ"
+            ELSE
+                DISPLAY "IFL:BAD"
+            END-IF.
+            IF FUNCTION INTEGER(NUM-SMALL) = 99990000000000000000
+                DISPLAY "IFS:EQ"
+            ELSE
+                DISPLAY "IFS:BAD"
+            END-IF.
+            IF FUNCTION INTEGER(NUM-MED) = 9999999990000000000000
+                DISPLAY "IFM:EQ"
+            ELSE
+                DISPLAY "IFM:BAD"
+            END-IF.
             MOVE 1234567890123456789 TO NUM-LARGE.
             DISPLAY "W:" ORIG-LARGE ":" NUM-LARGE.
             STOP RUN.
@@ -5327,6 +5351,12 @@ class JavaCodeGeneratorTest {
                 "L:999999999999999999:9999999999999999990:0000009999999999999999990",
                 "S:9999:99990000000000000000:0000099990000000000000000",
                 "M:999999999:9999999990000000000000:0009999999990000000000000",
+                "IL:0000009999999999999999990:9999999999999999990",
+                "IS:0000099990000000000000000:99990000000000000000",
+                "IM:0009999999990000000000000:9999999990000000000000",
+                "IFL:EQ",
+                "IFS:EQ",
+                "IFM:EQ",
                 "W:023456789012345678:234567890123456780")
             + "\n";
     assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));

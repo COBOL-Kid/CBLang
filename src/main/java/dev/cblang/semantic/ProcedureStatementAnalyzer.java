@@ -57,7 +57,6 @@ import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.UnaryOp;
 import dev.cblang.ast.UnstringStmt;
-import dev.cblang.ast.Usage;
 import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.SourceSpan;
 import java.math.RoundingMode;
@@ -2894,11 +2893,14 @@ final class ProcedureStatementAnalyzer {
       return false;
     }
     if (item.storageKind() == StorageKind.BUFFER
-        && item.byteLength() == 8
-        && (item.effectiveUsage() == Usage.COMP
-            || item.effectiveUsage() == Usage.COMP_4
-            || item.effectiveUsage() == Usage.BINARY)) {
-      return false;
+        && DataLayoutCalculator.isBinaryUsage(item.effectiveUsage())) {
+      if (item.byteLength() == 8 && !item.isComp5()) {
+        return false;
+      }
+      if (item.scalingPositions() > 0
+          && !DataLayoutCalculator.bufferedBinaryFitsLong(item.ast().pic())) {
+        return false;
+      }
     }
     return true;
   }

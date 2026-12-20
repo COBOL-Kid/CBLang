@@ -4,16 +4,20 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Per-context console I/O helper for COBOL {@code ACCEPT} / {@code DISPLAY} and static {@code
  * ACCEPT FROM} date/time helpers.
  */
 public final class CblConsole {
-  private static final Object SYS_IN_LOCK = new Object();
+  private static final Object PENDING_LF_LOCK = new Object();
+  private static final List<WeakReference<InputStream>> PENDING_LF_STREAMS = new ArrayList<>();
 
   private final InputStream inOverride;
   private final PrintStream outOverride;
@@ -76,18 +80,15 @@ public final class CblConsole {
 
   /**
    * Reads a single UTF-8 line from stdin or the injected {@link InputStream} without buffering past
-   * the newline, preventing read-ahead contention on shared {@code System.in}. Returns {@code ""}
-   * on EOF or {@link IOException}.
+   * the line terminator, preventing read-ahead contention on shared {@code System.in}. Recognizes
+   * CR, LF, and CRLF endings without blocking after CR. Returns {@code ""} on EOF or {@link
+   * IOException}.
    */
   public String readLine() {
     try {
-      if (inOverride != null) {
-        synchronized (this) {
-          return readLineFromStream(inOverride);
-        }
-      }
-      synchronized (SYS_IN_LOCK) {
-        return readLineFromStream(System.in);
+      InputStream stream = inOverride != null ? inOverride : System.in;
+      synchronized (stream) {
+        return readLineFromStream(stream);
       }
     } catch (IOException e) {
       return "";
@@ -95,21 +96,54 @@ public final class CblConsole {
   }
 
   private static String readLineFromStream(InputStream stream) throws IOException {
+    boolean skipPendingLf = consumePendingLf(stream);
     int b = stream.read();
+    if (skipPendingLf && b == '\n') {
+      b = stream.read();
+    }
     if (b < 0) {
       return "";
     }
     ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
-    while (b >= 0 && b != '\n') {
+    while (b >= 0 && b != '\n' && b != '\r') {
       baos.write(b);
       b = stream.read();
     }
-    byte[] bytes = baos.toByteArray();
-    int len = bytes.length;
-    if (len > 0 && bytes[len - 1] == '\r') {
-      len--;
+    if (b == '\r') {
+      if (stream.markSupported() && stream.available() > 0) {
+        stream.mark(1);
+        int next = stream.read();
+        if (next >= 0 && next != '\n') {
+          stream.reset();
+        }
+      } else {
+        // Defer optional LF so non-markable or currently-empty streams never block after CR.
+        recordPendingLf(stream);
+      }
     }
-    return len == 0 ? "" : new String(bytes, 0, len, StandardCharsets.UTF_8);
+    return baos.size() == 0 ? "" : new String(baos.toByteArray(), StandardCharsets.UTF_8);
+  }
+
+  private static boolean consumePendingLf(InputStream stream) {
+    synchronized (PENDING_LF_LOCK) {
+      boolean found = false;
+      for (int i = PENDING_LF_STREAMS.size() - 1; i >= 0; i--) {
+        InputStream ref = PENDING_LF_STREAMS.get(i).get();
+        if (ref == null) {
+          PENDING_LF_STREAMS.remove(i);
+        } else if (ref == stream) {
+          PENDING_LF_STREAMS.remove(i);
+          found = true;
+        }
+      }
+      return found;
+    }
+  }
+
+  private static void recordPendingLf(InputStream stream) {
+    synchronized (PENDING_LF_LOCK) {
+      PENDING_LF_STREAMS.add(new WeakReference<>(stream));
+    }
   }
 
   public static long acceptDate() {

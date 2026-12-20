@@ -3,6 +3,7 @@ package dev.cblang.cli;
 import dev.cblang.ast.Program;
 import dev.cblang.codegen.GeneratedJava;
 import dev.cblang.codegen.JavaCodeGenerator;
+import dev.cblang.compiler.ClassFileInspector;
 import dev.cblang.compiler.CompileResult;
 import dev.cblang.compiler.JarPackager;
 import dev.cblang.compiler.JavaSourceCompiler;
@@ -652,7 +653,7 @@ public final class Main {
       err.println("error: invalid " + source + " entry '" + entry + "': " + describeIoError(e));
       return false;
     }
-    if (isSamePath(resolved, outputJar)) {
+    if (isSamePlannedPath(resolved, outputJar)) {
       reportJarClasspathCollision(rawOutputJar, entry, source, err);
       return false;
     }
@@ -758,49 +759,100 @@ public final class Main {
     }
   }
 
-  private static boolean isRuntimeCopyTarget(Path target, Path other) {
-    if (isSamePath(target, other)) {
-      return true;
-    }
-    try {
-      // Classpath reads and JAR creation follow symlinks; the copy replaces the destination entry.
-      Path copyPath = resolveJarPath(target.getParent()).resolve(target.getFileName()).normalize();
-      return (other.getParent() != null
-              && copyPath.equals(resolveJarPath(other.getParent()).resolve(other.getFileName())))
-          || isSamePath(copyPath, resolveJarPath(other));
-    } catch (IOException ignored) {
-      return false;
-    }
+  private static boolean isSamePlannedPath(Path first, Path second) {
+    return isSamePlannedPath(first, second, true);
   }
 
-  private static boolean isRuntimeCopyJarCollision(Path runtimeJarTarget, Path outputJar) {
-    if (isRuntimeCopyTarget(runtimeJarTarget, outputJar)) {
-      return true;
-    }
-    Path copyPath = resolveCopyEntryPath(runtimeJarTarget);
-    Path jarPath = resolveCopyEntryPath(outputJar);
-    if (copyPath == null || jarPath == null) {
+  private static boolean isSamePlannedPath(Path first, Path second, boolean checkFileIdentity) {
+    if (first == null || second == null) {
       return false;
     }
-    Path commonPrefix = commonPrefixForCaseOnlyDifference(copyPath, jarPath);
+    if (first.equals(second)) {
+      return true;
+    }
+    if (checkFileIdentity && isSamePath(first, second)) {
+      return true;
+    }
+    return isCaseOnlyAliasOnInsensitiveVolume(first, second);
+  }
+
+  private static boolean isCaseOnlyAliasOnInsensitiveVolume(Path first, Path second) {
+    Path commonPrefix =
+        commonPrefixForCaseOnlyDifference(
+            first.toAbsolutePath().normalize(), second.toAbsolutePath().normalize());
     if (commonPrefix == null) {
       return false;
     }
     return isCaseInsensitiveDirectory(findNearestExistingDirectory(commonPrefix));
   }
 
+  private static boolean outputReachesRuntimeCopyTarget(
+      Path runtimeTarget, Path requestedOutput, Path resolvedOutput) {
+    if (isRuntimeCopyTarget(runtimeTarget, resolvedOutput)) {
+      return true;
+    }
+    Path copyPath = resolveCopyEntryPath(runtimeTarget);
+    if (copyPath == null || requestedOutput == null) {
+      return false;
+    }
+    List<Path> traversed = new ArrayList<>();
+    try {
+      Path resolved = resolvePathFollowingAncestors(requestedOutput.toAbsolutePath(), 0, traversed);
+      if (isSamePlannedPath(copyPath, resolved)) {
+        return true;
+      }
+    } catch (IOException ignored) {
+      // Destination errors are reported by caller validation.
+    }
+    for (Path step : traversed) {
+      if (isSamePlannedPath(copyPath, step)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isRuntimeCopyTarget(Path target, Path other) {
+    if (isSamePath(target, other)) {
+      return true;
+    }
+    // Classpath reads and output writes follow symlinks; the copy replaces the destination entry.
+    Path copyPath = resolveCopyEntryPath(target);
+    if (copyPath == null) {
+      return false;
+    }
+    Path otherEntryPath = resolveCopyEntryPath(other);
+    if (otherEntryPath != null && isSamePlannedPath(copyPath, otherEntryPath)) {
+      return true;
+    }
+    try {
+      return isSamePlannedPath(copyPath, resolveJarPath(other));
+    } catch (IOException ignored) {
+      return false;
+    }
+  }
+
   private static Path resolveCopyEntryPath(Path path) {
-    if (path == null || path.getParent() == null || path.getFileName() == null) {
+    if (path == null) {
+      return null;
+    }
+    Path abs = path.toAbsolutePath();
+    if (abs.getParent() == null || abs.getFileName() == null) {
       return null;
     }
     try {
-      return resolveJarPath(path.getParent()).resolve(path.getFileName()).normalize();
+      return resolveJarPath(abs.getParent()).resolve(abs.getFileName()).normalize();
     } catch (IOException ignored) {
-      return path.toAbsolutePath().normalize();
+      return abs.normalize();
     }
   }
 
   private static Path commonPrefixForCaseOnlyDifference(Path first, Path second) {
+    String firstStr = first.toString();
+    String secondStr = second.toString();
+    if (!firstStr.equalsIgnoreCase(secondStr) || firstStr.equals(secondStr)) {
+      return null;
+    }
     Path firstRoot = first.getRoot();
     Path secondRoot = second.getRoot();
     if (firstRoot == null
@@ -869,13 +921,30 @@ public final class Main {
   }
 
   private static Path resolveJarPath(Path path) throws IOException {
-    return resolvePathFollowingAncestors(path.toAbsolutePath(), 0);
+    return resolvePathFollowingAncestors(path.toAbsolutePath(), 0, null);
   }
 
-  private static Path resolvePathFollowingAncestors(Path path, int symlinkDepth)
-      throws IOException {
+  private static Path resolvePathFollowingAncestors(
+      Path path, int symlinkDepth, List<Path> traversedSymlinks) throws IOException {
     if (symlinkDepth > 40) {
       throw new IOException("Too many levels of symbolic links: " + path);
+    }
+    Path fileName = path.getFileName();
+    if (traversedSymlinks != null
+        && path.getParent() != null
+        && fileName != null
+        && !".".equals(fileName.toString())
+        && !"..".equals(fileName.toString())) {
+      // Walk symlink steps explicitly even when the final target exists so intermediate entries
+      // that --copy-runtime would replace are captured.
+      Path parent = resolvePathFollowingAncestors(path.getParent(), symlinkDepth, null);
+      Path resolved = parent.resolve(fileName);
+      if (Files.isSymbolicLink(resolved)) {
+        traversedSymlinks.add(resolved);
+        return resolvePathFollowingAncestors(
+            parent.resolve(Files.readSymbolicLink(resolved)), symlinkDepth + 1, traversedSymlinks);
+      }
+      return resolved;
     }
     try {
       return path.toRealPath();
@@ -884,12 +953,17 @@ public final class Main {
         throw e;
       }
       // Resolve existing ancestors even when the destination does not exist yet.
-      Path parent = resolvePathFollowingAncestors(path.getParent(), symlinkDepth);
+      Path parent =
+          resolvePathFollowingAncestors(path.getParent(), symlinkDepth, traversedSymlinks);
       Path resolved = parent.resolve(path.getFileName()).normalize();
-      return Files.isSymbolicLink(resolved)
-          ? resolvePathFollowingAncestors(
-              parent.resolve(Files.readSymbolicLink(resolved)), symlinkDepth + 1)
-          : resolved;
+      if (Files.isSymbolicLink(resolved)) {
+        if (traversedSymlinks != null) {
+          traversedSymlinks.add(resolved);
+        }
+        return resolvePathFollowingAncestors(
+            parent.resolve(Files.readSymbolicLink(resolved)), symlinkDepth + 1, traversedSymlinks);
+      }
+      return resolved;
     }
   }
 
@@ -1090,6 +1164,11 @@ public final class Main {
   }
 
   private static List<String> readManifestClassPathTokens(Path jarPath) {
+    List<String> tokens = readManifestClassPathTokensOrNull(jarPath);
+    return tokens != null ? tokens : List.of();
+  }
+
+  private static List<String> readManifestClassPathTokensOrNull(Path jarPath) {
     try (JarFile jarFile = new JarFile(jarPath.toFile())) {
       Manifest manifest = jarFile.getManifest();
       if (manifest == null) {
@@ -1107,7 +1186,7 @@ public final class Main {
       }
       return tokens;
     } catch (IOException ignored) {
-      return List.of();
+      return null;
     }
   }
 
@@ -1134,7 +1213,7 @@ public final class Main {
       PrintStream err) {
     if (outputJar != null) {
       for (BuildInput input : buildInputs.inputs()) {
-        if (isSamePath(input.path(), outputJar)) {
+        if (isSamePlannedPath(input.path(), outputJar)) {
           err.println(
               "error: --jar output '"
                   + rawJarOption
@@ -1239,7 +1318,7 @@ public final class Main {
       }
       boolean outputExists = Files.exists(resolvedOutput);
       for (int prev = 0; prev < resolvedOutputs.size(); prev++) {
-        if (matchesResolvedOutput(resolvedOutput, outputExists, resolvedOutputs.get(prev))) {
+        if (isSamePlannedPath(resolvedOutput, resolvedOutputs.get(prev), outputExists)) {
           err.println(
               "error: generated output '"
                   + outputFile
@@ -1251,7 +1330,7 @@ public final class Main {
       }
       resolvedOutputs.add(resolvedOutput);
       for (BuildInput input : buildInputs.inputs()) {
-        if (matchesResolvedOutput(resolvedOutput, outputExists, input.path())) {
+        if (isSamePlannedPath(resolvedOutput, input.path(), outputExists)) {
           err.println(
               "error: generated output '"
                   + outputFile
@@ -1280,12 +1359,13 @@ public final class Main {
                 + "'");
         return false;
       }
-      if (matchesResolvedOutput(resolvedOutput, outputExists, runtimeJar)) {
+      if (isSamePlannedPath(resolvedOutput, runtimeJar, outputExists)) {
         err.println(
             "error: generated output '" + outputFile + "' refers to the bundled runtime JAR");
         return false;
       }
-      if (runtimeCopy != null && isRuntimeCopyTarget(runtimeCopy.target(), resolvedOutput)) {
+      if (runtimeCopy != null
+          && outputReachesRuntimeCopyTarget(runtimeCopy.target(), outputFile, resolvedOutput)) {
         err.println(
             "error: generated output '"
                 + outputFile
@@ -1476,8 +1556,8 @@ public final class Main {
       Path linkPath,
       Set<Path> requiredDirs,
       PrintStream err) {
-    if ((resolvedPath != null && requiredDirs.contains(resolvedPath))
-        || (linkPath != null && requiredDirs.contains(linkPath))) {
+    if (matchesAnyPlannedPath(resolvedPath, requiredDirs)
+        || matchesAnyPlannedPath(linkPath, requiredDirs)) {
       err.println(
           "error: " + label + " '" + displayPath + "' conflicts with a required output directory");
       return false;
@@ -1485,15 +1565,19 @@ public final class Main {
     return true;
   }
 
-  private static boolean matchesResolvedOutput(
-      Path resolvedOutput, boolean outputExists, Path other) {
-    if (other == null) {
+  private static boolean matchesAnyPlannedPath(Path candidate, Set<Path> plannedPaths) {
+    if (candidate == null || plannedPaths.isEmpty()) {
       return false;
     }
-    if (resolvedOutput.equals(other)) {
+    if (plannedPaths.contains(candidate)) {
       return true;
     }
-    return outputExists && isSamePath(resolvedOutput, other);
+    for (Path planned : plannedPaths) {
+      if (isSamePlannedPath(candidate, planned, false)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static Path resolveBundledRuntimeJar(RuntimeCopy runtimeCopy) {
@@ -1664,14 +1748,16 @@ public final class Main {
     }
 
     if (options.jarFile() != null) {
-      if (runtimeJar != null && isSamePath(runtimeJar, outputJar)) {
+      if (runtimeJar != null && isSamePlannedPath(runtimeJar, outputJar)) {
         err.println(
             "error: --jar output '" + options.jarFile() + "' refers to the bundled runtime JAR");
         return EXIT_ERROR;
       }
       Path jarParent = outputJar.getParent();
       Path runtimeJarTarget = runtimeCopy != null ? runtimeCopy.target() : null;
-      if (runtimeJarTarget != null && isRuntimeCopyJarCollision(runtimeJarTarget, outputJar)) {
+      if (runtimeJarTarget != null
+          && outputReachesRuntimeCopyTarget(
+              runtimeJarTarget, options.jarFile().toAbsolutePath(), outputJar)) {
         err.println(
             "error: --copy-runtime destination '"
                 + runtimeJarTarget
@@ -1696,18 +1782,21 @@ public final class Main {
         }
       }
       String runtimeCpEntry = computeRuntimeClassPath(jarParent, runtimeJarTarget);
+      Path rawJarParent = resolveJarLookupParent(options.jarFile().toAbsolutePath(), jarParent);
       List<String> jarClassPathEntries = new ArrayList<>();
       jarClassPathEntries.add(runtimeCpEntry);
       for (Path absEntry : extraClasspath) {
+        Path manifestEntry =
+            rebaseManifestEntryForSharedOutputAlias(rawJarParent, jarParent, absEntry);
         String formatted;
         if (jarParent != null) {
           try {
-            formatted = encodeRelativeClassPathUri(jarParent.relativize(absEntry));
+            formatted = encodeRelativeClassPathUri(jarParent.relativize(manifestEntry));
           } catch (IllegalArgumentException ignored) {
-            formatted = absEntry.toUri().toASCIIString();
+            formatted = manifestEntry.toUri().toASCIIString();
           }
         } else {
-          formatted = absEntry.toUri().toASCIIString();
+          formatted = manifestEntry.toUri().toASCIIString();
         }
         if (formatted.isEmpty()) {
           formatted = "./";
@@ -1893,6 +1982,197 @@ public final class Main {
     return classpathJar;
   }
 
+  private static Path resolveJarLookupParent(Path rawOutputJar, Path jarParent) {
+    if (rawOutputJar == null || jarParent == null) {
+      return null;
+    }
+    Path rawParent = rawOutputJar.getParent();
+    return rawParent != null ? resolveClasspathLookupPath(rawParent, jarParent) : null;
+  }
+
+  private static Path rebaseManifestEntryForSharedOutputAlias(
+      Path rawJarParent, Path jarParent, Path absEntry) {
+    if (rawJarParent == null || jarParent == null) {
+      return absEntry;
+    }
+    Path commonPrefix = commonPathPrefix(rawJarParent, absEntry);
+    if (commonPrefix == null || commonPrefix.getNameCount() == 0) {
+      return absEntry;
+    }
+    Path commonReal;
+    try {
+      commonReal = resolveJarPath(commonPrefix);
+    } catch (IOException ignored) {
+      return absEntry;
+    }
+    if (commonReal.equals(commonPrefix)) {
+      return absEntry;
+    }
+    // Only strip a shared alias when the remaining output-parent suffix stays physically aligned
+    // with jarParent; output file symlinks and symlinked subdirs keep absEntry intact.
+    if (commonPrefix.equals(rawJarParent)) {
+      if (!commonReal.equals(jarParent)) {
+        return absEntry;
+      }
+    } else {
+      Path jarSuffix = commonPrefix.relativize(rawJarParent);
+      if (hasSymlinkSegment(commonReal, jarSuffix)) {
+        return absEntry;
+      }
+      Path candidateParent = commonReal.resolve(jarSuffix);
+      if (!candidateParent.equals(jarParent) && !isSamePath(candidateParent, jarParent)) {
+        return absEntry;
+      }
+    }
+    Path rebased =
+        commonPrefix.equals(absEntry)
+            ? commonReal
+            : commonReal.resolve(commonPrefix.relativize(absEntry));
+    if (Files.isDirectory(absEntry)) {
+      return rebased;
+    }
+    if (!Files.isRegularFile(absEntry)
+        || !manifestClassPathPreservesResolution(absEntry, rebased)) {
+      return absEntry;
+    }
+    return rebased;
+  }
+
+  private record ManifestUrlPair(String originalKey, String rebasedKey) {}
+
+  private record ManifestPairQueueEntry(URL originalUrl, URL rebasedUrl, List<String> tokens) {}
+
+  private static boolean manifestClassPathPreservesResolution(
+      Path originalEntry, Path rebasedEntry) {
+    Path rootId;
+    try {
+      rootId = resolveJarPath(originalEntry);
+      if (!rootId.equals(resolveJarPath(rebasedEntry))) {
+        return false;
+      }
+    } catch (IOException ignored) {
+      return false;
+    }
+    Map<Path, List<String>> manifestTokensCache = new LinkedHashMap<>();
+    List<String> rootTokens =
+        manifestTokensCache.computeIfAbsent(rootId, Main::readManifestClassPathTokensOrNull);
+    if (rootTokens == null) {
+      return false;
+    }
+    if (rootTokens.isEmpty()) {
+      return true;
+    }
+    URL origRootUrl;
+    URL rebasedRootUrl;
+    try {
+      origRootUrl = originalEntry.toAbsolutePath().toUri().toURL();
+      rebasedRootUrl = rebasedEntry.toAbsolutePath().toUri().toURL();
+    } catch (MalformedURLException ignored) {
+      return false;
+    }
+    Set<ManifestUrlPair> visitedPairs = new LinkedHashSet<>();
+    Deque<ManifestPairQueueEntry> queue = new ArrayDeque<>();
+    visitedPairs.add(
+        new ManifestUrlPair(manifestUrlKey(origRootUrl), manifestUrlKey(rebasedRootUrl)));
+    queue.add(new ManifestPairQueueEntry(origRootUrl, rebasedRootUrl, rootTokens));
+    int totalExpansions = 0;
+    while (!queue.isEmpty()) {
+      ManifestPairQueueEntry current = queue.removeFirst();
+      for (String token : current.tokens()) {
+        URL origChildUrl;
+        URL rebasedChildUrl;
+        boolean origMalformed = false;
+        boolean rebasedMalformed = false;
+        try {
+          origChildUrl = resolveManifestUrl(current.originalUrl(), token);
+        } catch (MalformedURLException ignored) {
+          origChildUrl = null;
+          origMalformed = true;
+        }
+        try {
+          rebasedChildUrl = resolveManifestUrl(current.rebasedUrl(), token);
+        } catch (MalformedURLException ignored) {
+          rebasedChildUrl = null;
+          rebasedMalformed = true;
+        }
+        if (origMalformed || rebasedMalformed) {
+          if (origMalformed && rebasedMalformed) {
+            continue;
+          }
+          return false;
+        }
+        boolean origFile = "file".equalsIgnoreCase(origChildUrl.getProtocol());
+        boolean rebasedFile = "file".equalsIgnoreCase(rebasedChildUrl.getProtocol());
+        if (!origFile || !rebasedFile) {
+          if (!origFile
+              && !rebasedFile
+              && origChildUrl.toExternalForm().equals(rebasedChildUrl.toExternalForm())) {
+            continue;
+          }
+          return false;
+        }
+        Path origRef = ClasspathResolver.toLocalFilePath(origChildUrl);
+        Path rebasedRef = ClasspathResolver.toLocalFilePath(rebasedChildUrl);
+        if (origRef == null || rebasedRef == null) {
+          return false;
+        }
+        // Resolve existing ancestors too so diverging nonexisting targets (e.g. ../dep.jar or
+        // ../cblang-runtime.jar) keep the original lookup path.
+        Path origId;
+        Path rebasedId;
+        try {
+          origId = resolveJarPath(origRef);
+          rebasedId = resolveJarPath(rebasedRef);
+        } catch (IOException ignored) {
+          return false;
+        }
+        if (!origId.equals(rebasedId)) {
+          return false;
+        }
+        boolean origIsFile = Files.isRegularFile(origRef);
+        if (origIsFile != Files.isRegularFile(rebasedRef)
+            || Files.isDirectory(origRef) != Files.isDirectory(rebasedRef)) {
+          return false;
+        }
+        if (!origIsFile) {
+          continue;
+        }
+        List<String> childTokens =
+            manifestTokensCache.computeIfAbsent(origId, Main::readManifestClassPathTokensOrNull);
+        if (childTokens == null) {
+          return false;
+        }
+        if (childTokens.isEmpty()) {
+          continue;
+        }
+        ManifestUrlPair pair =
+            new ManifestUrlPair(manifestUrlKey(origChildUrl), manifestUrlKey(rebasedChildUrl));
+        if (visitedPairs.add(pair)) {
+          if (totalExpansions >= MAX_MANIFEST_EXPANSIONS) {
+            return false;
+          }
+          totalExpansions++;
+          queue.add(new ManifestPairQueueEntry(origChildUrl, rebasedChildUrl, childTokens));
+        }
+      }
+    }
+    return true;
+  }
+
+  private static Path commonPathPrefix(Path first, Path second) {
+    Path firstRoot = first.getRoot();
+    Path secondRoot = second.getRoot();
+    if (firstRoot == null || !firstRoot.equals(secondRoot)) {
+      return null;
+    }
+    int limit = Math.min(first.getNameCount(), second.getNameCount());
+    int matched = 0;
+    while (matched < limit && first.getName(matched).equals(second.getName(matched))) {
+      matched++;
+    }
+    return matched == 0 ? firstRoot : firstRoot.resolve(first.subpath(0, matched));
+  }
+
   private static String encodeRelativeClassPathUri(Path relPath) {
     StringBuilder sb = new StringBuilder();
     int count = relPath.getNameCount();
@@ -1969,9 +2249,23 @@ public final class Main {
     }
     Path cwdAbs = buildCwd.toAbsolutePath().normalize();
     Path parentAbs = rawParent.normalize();
-    if (parentAbs.startsWith(cwdAbs) && !parentAbs.equals(cwdAbs)) {
+    if (parentAbs.startsWith(cwdAbs)) {
+      if (parentAbs.equals(cwdAbs)) {
+        return null;
+      }
       Path relPrefix = cwdAbs.relativize(parentAbs);
       return new RebasePrefix(relPrefix, !hasSymlinkSegment(cwdAbs, relPrefix));
+    }
+    if (isSamePath(parentAbs, cwdAbs)) {
+      return null;
+    }
+    // On lexical miss (e.g. external symlink to project root or /var vs /private/var), rebase only
+    // the suffix below the ancestor identifying buildCwd.
+    for (Path ancestor = parentAbs.getParent(); ancestor != null; ancestor = ancestor.getParent()) {
+      if (isSamePath(ancestor, cwdAbs)) {
+        Path relPrefix = ancestor.relativize(parentAbs);
+        return new RebasePrefix(relPrefix, !hasSymlinkSegment(ancestor, relPrefix));
+      }
     }
     return null;
   }
