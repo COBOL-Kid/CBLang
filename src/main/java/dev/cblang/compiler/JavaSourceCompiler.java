@@ -16,7 +16,10 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import javax.tools.DiagnosticCollector;
+import javax.tools.FileObject;
+import javax.tools.ForwardingJavaFileManager;
 import javax.tools.JavaCompiler;
+import javax.tools.JavaFileManager;
 import javax.tools.JavaFileObject;
 import javax.tools.SimpleJavaFileObject;
 import javax.tools.StandardJavaFileManager;
@@ -24,6 +27,8 @@ import javax.tools.StandardLocation;
 import javax.tools.ToolProvider;
 
 public final class JavaSourceCompiler {
+  public static final int TARGET_RELEASE = 21;
+
   // JLS 21 reserved keywords (51 incl. '_') plus boolean/null literals.
   private static final Set<String> JAVA_KEYWORDS =
       Set.of(
@@ -86,6 +91,21 @@ public final class JavaSourceCompiler {
   static final Set<String> RESTRICTED_TYPE_NAMES =
       Set.of("var", "yield", "record", "sealed", "permits");
 
+  // Custom non-standard location avoids javac auto-expanding manifest Class-Path entries and
+  // deduplicating symlinked JAR aliases when the caller already expanded the classpath in order.
+  private static final JavaFileManager.Location ORDERED_CLASS_PATH =
+      new JavaFileManager.Location() {
+        @Override
+        public String getName() {
+          return "CBLANG_ORDERED_CLASS_PATH";
+        }
+
+        @Override
+        public boolean isOutputLocation() {
+          return false;
+        }
+      };
+
   private JavaSourceCompiler() {}
 
   public static CompileResult compile(GeneratedJava source, Path outputDir) {
@@ -95,14 +115,20 @@ public final class JavaSourceCompiler {
 
   public static CompileResult compile(
       List<GeneratedJava> sources, Path outputDir, List<Path> extraClasspath) {
-    return compile(sources, outputDir, extraClasspath, ToolProvider.getSystemJavaCompiler());
+    return compile(sources, outputDir, extraClasspath, ToolProvider.getSystemJavaCompiler(), true);
+  }
+
+  public static CompileResult compileOrdered(
+      List<GeneratedJava> sources, Path outputDir, List<Path> orderedClasspath) {
+    return compile(
+        sources, outputDir, orderedClasspath, ToolProvider.getSystemJavaCompiler(), false);
   }
 
   // Package-private overload enables deterministic unit testing of compiler == null and synthetic
   // tasks.
   static CompileResult compile(GeneratedJava source, Path outputDir, JavaCompiler compiler) {
     Objects.requireNonNull(source, "source");
-    return compile(List.of(source), outputDir, List.of(), compiler);
+    return compile(List.of(source), outputDir, List.of(), compiler, true);
   }
 
   static CompileResult compile(
@@ -110,6 +136,15 @@ public final class JavaSourceCompiler {
       Path outputDir,
       List<Path> extraClasspath,
       JavaCompiler compiler) {
+    return compile(sources, outputDir, extraClasspath, compiler, true);
+  }
+
+  private static CompileResult compile(
+      List<GeneratedJava> sources,
+      Path outputDir,
+      List<Path> extraClasspath,
+      JavaCompiler compiler,
+      boolean expandManifestClassPath) {
     Objects.requireNonNull(sources, "sources");
     Objects.requireNonNull(outputDir, "outputDir");
     Objects.requireNonNull(extraClasspath, "extraClasspath");
@@ -159,17 +194,31 @@ public final class JavaSourceCompiler {
         // Bind CLASS_PATH strictly to :cblang-runtime + explicit user entries (never host
         // java.class.path and never outputDir) so transpiler internals stay isolated.
         fileManager.setLocationFromPaths(StandardLocation.CLASS_OUTPUT, List.of(outputDir));
-        fileManager.setLocationFromPaths(StandardLocation.CLASS_PATH, classPath);
         fileManager.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
+        JavaFileManager taskFileManager;
+        if (expandManifestClassPath) {
+          fileManager.setLocationFromPaths(StandardLocation.CLASS_PATH, classPath);
+          taskFileManager = fileManager;
+        } else {
+          fileManager.setLocationFromPaths(StandardLocation.CLASS_PATH, List.of());
+          fileManager.setLocationFromPaths(ORDERED_CLASS_PATH, classPath);
+          taskFileManager = new OrderedClassPathFileManager(fileManager);
+        }
 
         List<String> options =
-            List.of("--release", "21", "-encoding", "UTF-8", "-proc:none", "-implicit:none");
+            List.of(
+                "--release",
+                Integer.toString(TARGET_RELEASE),
+                "-encoding",
+                "UTF-8",
+                "-proc:none",
+                "-implicit:none");
         List<JavaFileObject> units = new ArrayList<>(sources.size());
         for (GeneratedJava source : sources) {
           units.add(new InMemoryJavaSource(source.relativeJavaPath(), source.sourceCode()));
         }
         JavaCompiler.CompilationTask task =
-            compiler.getTask(compilerOutput, fileManager, collector, options, null, units);
+            compiler.getTask(compilerOutput, taskFileManager, collector, options, null, units);
         ok = Boolean.TRUE.equals(task.call());
       }
     } catch (IOException | IllegalArgumentException e) {
@@ -302,6 +351,56 @@ public final class JavaSourceCompiler {
         false,
         outputDir,
         List.of(new Diagnostic(Severity.ERROR, new SourcePosition(fileName, 1, 1), message)));
+  }
+
+  private static final class OrderedClassPathFileManager
+      extends ForwardingJavaFileManager<StandardJavaFileManager> {
+    OrderedClassPathFileManager(StandardJavaFileManager fileManager) {
+      super(fileManager);
+    }
+
+    private static Location redirect(Location location) {
+      return location == StandardLocation.CLASS_PATH ? ORDERED_CLASS_PATH : location;
+    }
+
+    @Override
+    public ClassLoader getClassLoader(Location location) {
+      return super.getClassLoader(redirect(location));
+    }
+
+    @Override
+    public Iterable<JavaFileObject> list(
+        Location location, String packageName, Set<JavaFileObject.Kind> kinds, boolean recurse)
+        throws IOException {
+      return super.list(redirect(location), packageName, kinds, recurse);
+    }
+
+    @Override
+    public String inferBinaryName(Location location, JavaFileObject file) {
+      return super.inferBinaryName(redirect(location), file);
+    }
+
+    @Override
+    public boolean hasLocation(Location location) {
+      return super.hasLocation(redirect(location));
+    }
+
+    @Override
+    public JavaFileObject getJavaFileForInput(
+        Location location, String className, JavaFileObject.Kind kind) throws IOException {
+      return super.getJavaFileForInput(redirect(location), className, kind);
+    }
+
+    @Override
+    public FileObject getFileForInput(Location location, String packageName, String relativeName)
+        throws IOException {
+      return super.getFileForInput(redirect(location), packageName, relativeName);
+    }
+
+    @Override
+    public boolean contains(Location location, FileObject fo) throws IOException {
+      return super.contains(redirect(location), fo);
+    }
   }
 
   private static final class InMemoryJavaSource extends SimpleJavaFileObject {

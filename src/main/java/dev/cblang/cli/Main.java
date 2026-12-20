@@ -337,6 +337,12 @@ public final class Main {
     Set<Path> consumedCopybooks = new LinkedHashSet<>();
     Set<Path> consumedDependencies = new LinkedHashSet<>();
     Map<String, TranspiledUnit> seenClasses = new LinkedHashMap<>();
+    int targetRelease =
+        (options.command() == CliOptions.Command.RUN
+                || options.compile()
+                || options.jarFile() != null)
+            ? JavaSourceCompiler.TARGET_RELEASE
+            : 0;
     for (String sourceFile : sourceFiles) {
       TranspiledUnit unit =
           transpileSource(
@@ -345,6 +351,7 @@ public final class Main {
               copybookResolver,
               extraClasspath.lookupPaths(),
               effectivePackage,
+              targetRelease,
               consumedCopybooks,
               consumedDependencies,
               err);
@@ -1002,7 +1009,11 @@ public final class Main {
 
   private record BuildInput(String kind, Path path) {}
 
-  private record BuildPreflightInputs(List<BuildInput> inputs, Set<Path> classpathDirectories) {}
+  private record BuildPreflightInputs(
+      List<BuildInput> inputs,
+      Set<Path> classpathDirectories,
+      List<Path> compileClasspath,
+      boolean useOrderedCompileClasspath) {}
 
   private static BuildPreflightInputs collectBuildInputs(
       List<TranspiledUnit> transpiledUnits,
@@ -1057,44 +1068,73 @@ public final class Main {
       }
       inputs.add(new BuildInput("classpath dependency", depIdentity));
     }
-    return new BuildPreflightInputs(inputs, classpathDirectories);
+    return new BuildPreflightInputs(
+        inputs,
+        classpathDirectories,
+        manifestClasspath.orderedLookupPaths(),
+        manifestClasspath.useOrderedCompileClasspath());
   }
 
   private static final int MAX_MANIFEST_EXPANSIONS = 1024;
 
-  private record ManifestQueueEntry(URL jarUrl, List<String> tokens) {}
+  private record ManifestStackEntry(URL jarUrl, List<String> tokens, int nextIndex) {}
 
-  private record ManifestClasspath(List<Path> archives, Set<Path> directories) {}
+  private record ManifestClasspath(
+      List<Path> orderedLookupPaths,
+      List<Path> archives,
+      Set<Path> directories,
+      boolean useOrderedCompileClasspath) {}
 
   private static ManifestClasspath collectManifestClasspathEntries(
       List<ClasspathEntry> extraClasspath, RuntimeCopy runtimeCopy, PrintStream err) {
+    Set<Path> orderedLookupPaths = new LinkedHashSet<>();
     Set<Path> discoveredArchives = new LinkedHashSet<>();
     Set<Path> discoveredDirectories = new LinkedHashSet<>();
     Set<String> visitedUrls = new LinkedHashSet<>();
+    // javac deduplicates JAR manifest expansions by real file identity; when the same physical
+    // archive is expanded under multiple URL contexts, pass the DFS-flattened list directly.
+    Set<Path> expandedManifestIdentities = new LinkedHashSet<>();
+    boolean useOrderedCompileClasspath = false;
     Map<Path, List<String>> manifestTokensCache = new LinkedHashMap<>();
     int totalExpansions = 0;
-    Deque<ManifestQueueEntry> queue = new ArrayDeque<>();
+    Deque<ManifestStackEntry> stack = new ArrayDeque<>();
     for (ClasspathEntry entry : extraClasspath) {
       Path lookup = entry.lookupPath();
-      if (Files.isRegularFile(lookup)) {
-        try {
-          URL entryUrl = lookup.toAbsolutePath().toUri().toURL();
-          Path id = entry.identityPath();
-          if (visitedUrls.add(manifestUrlKey(entryUrl))) {
-            List<String> tokens =
-                manifestTokensCache.computeIfAbsent(id, Main::readManifestClassPathTokens);
-            if (!tokens.isEmpty()) {
-              queue.add(new ManifestQueueEntry(entryUrl, tokens));
-            }
-          }
-        } catch (MalformedURLException ignored) {
-          // Ignore entries that cannot be represented as a URL.
-        }
+      orderedLookupPaths.add(lookup);
+      if (!Files.isRegularFile(lookup)) {
+        continue;
       }
-    }
-    while (!queue.isEmpty()) {
-      ManifestQueueEntry current = queue.removeFirst();
-      for (String token : current.tokens()) {
+      URL rootUrl;
+      try {
+        rootUrl = lookup.toAbsolutePath().toUri().toURL();
+      } catch (MalformedURLException ignored) {
+        // Ignore entries that cannot be represented as a URL.
+        continue;
+      }
+      if (!visitedUrls.add(manifestUrlKey(rootUrl))) {
+        continue;
+      }
+      Path rootId = entry.identityPath();
+      List<String> rootTokens =
+          manifestTokensCache.computeIfAbsent(rootId, Main::readManifestClassPathTokens);
+      if (rootTokens.isEmpty()) {
+        continue;
+      }
+      if (!expandedManifestIdentities.add(rootId)) {
+        useOrderedCompileClasspath = true;
+      }
+      // Expand depth-first per root to match URLClassLoader / executable JAR manifest order.
+      stack.addFirst(new ManifestStackEntry(rootUrl, rootTokens, 0));
+      while (!stack.isEmpty()) {
+        ManifestStackEntry current = stack.removeFirst();
+        int i = current.nextIndex();
+        if (i >= current.tokens().size()) {
+          continue;
+        }
+        if (i + 1 < current.tokens().size()) {
+          stack.addFirst(new ManifestStackEntry(current.jarUrl(), current.tokens(), i + 1));
+        }
+        String token = current.tokens().get(i);
         URL entryUrl;
         try {
           entryUrl = resolveManifestUrl(current.jarUrl(), token);
@@ -1110,7 +1150,9 @@ public final class Main {
           continue;
         }
         if (Files.isDirectory(ref)) {
-          discoveredDirectories.add(toIdentityPath(ref));
+          Path dirId = toIdentityPath(ref);
+          discoveredDirectories.add(dirId);
+          orderedLookupPaths.add(resolveClasspathLookupPath(ref, dirId));
           continue;
         }
         if (!Files.isRegularFile(ref)) {
@@ -1130,6 +1172,7 @@ public final class Main {
           }
         }
         discoveredArchives.add(id);
+        orderedLookupPaths.add(resolveClasspathLookupPath(ref, id));
         List<String> childTokens =
             manifestTokensCache.computeIfAbsent(id, Main::readManifestClassPathTokens);
         if (childTokens.isEmpty()) {
@@ -1147,11 +1190,18 @@ public final class Main {
             return null;
           }
           totalExpansions++;
-          queue.add(new ManifestQueueEntry(entryUrl, childTokens));
+          if (!expandedManifestIdentities.add(id)) {
+            useOrderedCompileClasspath = true;
+          }
+          stack.addFirst(new ManifestStackEntry(entryUrl, childTokens, 0));
         }
       }
     }
-    return new ManifestClasspath(new ArrayList<>(discoveredArchives), discoveredDirectories);
+    return new ManifestClasspath(
+        new ArrayList<>(orderedLookupPaths),
+        new ArrayList<>(discoveredArchives),
+        discoveredDirectories,
+        useOrderedCompileClasspath);
   }
 
   private static String manifestUrlKey(URL url) {
@@ -1613,6 +1663,7 @@ public final class Main {
       CopybookResolver copybookResolver,
       List<Path> extraClasspath,
       String packageName,
+      int targetRelease,
       Set<Path> consumedCopybooks,
       Set<Path> consumedDependencies,
       PrintStream err) {
@@ -1673,7 +1724,12 @@ public final class Main {
     if (!diagnostics.hasErrors()) {
       analyzed =
           SemanticAnalyzer.analyze(
-              ast, diagnostics, extraClasspath, packageName, consumedDependencies::add);
+              ast,
+              diagnostics,
+              extraClasspath,
+              packageName,
+              consumedDependencies::add,
+              targetRelease);
     }
 
     diagnostics.printTo(err);
@@ -1709,7 +1765,11 @@ public final class Main {
       try {
         tempDir = Files.createTempDirectory("cblang-compile-");
         CompileResult compileResult =
-            JavaSourceCompiler.compile(generatedUnits, tempDir, extraClasspath);
+            buildInputs.useOrderedCompileClasspath()
+                ? JavaSourceCompiler.compileOrdered(
+                    generatedUnits, tempDir, buildInputs.compileClasspath())
+                : JavaSourceCompiler.compile(
+                    generatedUnits, tempDir, buildInputs.compileClasspath());
         for (Diagnostic diagnostic : compileResult.diagnostics()) {
           err.println(diagnostic.format());
         }
@@ -1813,7 +1873,11 @@ public final class Main {
       try {
         tempDir = Files.createTempDirectory("cblang-jar-");
         CompileResult compileResult =
-            JavaSourceCompiler.compile(generatedUnits, tempDir, extraClasspath);
+            buildInputs.useOrderedCompileClasspath()
+                ? JavaSourceCompiler.compileOrdered(
+                    generatedUnits, tempDir, buildInputs.compileClasspath())
+                : JavaSourceCompiler.compile(
+                    generatedUnits, tempDir, buildInputs.compileClasspath());
         for (Diagnostic diagnostic : compileResult.diagnostics()) {
           err.println(diagnostic.format());
         }
@@ -1900,12 +1964,21 @@ public final class Main {
       boolean inheritStdIo) {
     Path tempDir = null;
     try {
+      ManifestClasspath manifestClasspath =
+          collectManifestClasspathEntries(extraClasspathEntries, null, err);
+      if (manifestClasspath == null) {
+        return EXIT_ERROR;
+      }
       tempDir = Files.createTempDirectory("cblang-run-");
       boolean useClasspathJar = hasAliasJar(extraClasspathEntries);
       Path classesDir =
           useClasspathJar ? Files.createDirectory(tempDir.resolve("classes")) : tempDir;
       CompileResult compileResult =
-          JavaSourceCompiler.compile(generatedUnits, classesDir, runOptions.extraClasspath());
+          manifestClasspath.useOrderedCompileClasspath()
+              ? JavaSourceCompiler.compileOrdered(
+                  generatedUnits, classesDir, manifestClasspath.orderedLookupPaths())
+              : JavaSourceCompiler.compile(
+                  generatedUnits, classesDir, manifestClasspath.orderedLookupPaths());
       for (Diagnostic diagnostic : compileResult.diagnostics()) {
         err.println(diagnostic.format());
       }

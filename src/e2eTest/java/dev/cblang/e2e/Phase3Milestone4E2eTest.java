@@ -842,4 +842,214 @@ class Phase3Milestone4E2eTest {
             StandardCharsets.UTF_8);
     CblangCliHarness.assertSourceErrorOnBuildAndRun(acmeSrc, acmeDir);
   }
+
+  @Test
+  void multiReleaseJarOverloadValidationMatchesJava21(@TempDir Path tempDir) throws IOException {
+    int hostFeature = Runtime.version().feature();
+    String javac = CblangCliHarness.resolveJdkTool("javac").toString();
+    String jarTool = CblangCliHarness.resolveJdkTool("jar").toString();
+    String javaTool = CblangCliHarness.resolveJdkTool("java").toString();
+
+    Path baseCls =
+        compileMrSources(
+            tempDir,
+            javac,
+            "base",
+            21,
+            Map.of(
+                "q/Mix.java",
+                "package q; public class Mix { public int pick(CharSequence s) { return 1; } int pick(String s) { return 2; } }",
+                "q/Harmless.java",
+                "package q; public class Harmless { public int ok() { return 42; } }"));
+
+    Path mixJar = tempDir.resolve("mix.jar");
+    List<String> jarCmd =
+        new java.util.ArrayList<>(
+            List.of(
+                jarTool, "--create", "--file", mixJar.toString(), "-C", baseCls.toString(), "."));
+    if (hostFeature > 21) {
+      Path newerCls =
+          compileMrSources(
+              tempDir,
+              javac,
+              "newer",
+              hostFeature,
+              Map.of(
+                  "q/Mix.java",
+                  "package q; public class Mix { public int pick(CharSequence s) { return 1; } }"));
+      jarCmd.addAll(
+          List.of("--release", Integer.toString(hostFeature), "-C", newerCls.toString(), "."));
+    }
+    for (List<String> cmd :
+        List.of(jarCmd, List.of(jarTool, "--validate", "--file", mixJar.toString()))) {
+      var res =
+          CblangCliHarness.exec(cmd, tempDir, Map.of(), true, CblangCliHarness.DEFAULT_TIMEOUT);
+      assertEquals(0, res.exitCode(), res.stderr());
+    }
+
+    Path pickCbl =
+        Files.writeString(
+            tempDir.resolve("pick.cbl"),
+            mrInvokeCobol("DEMO", "MIX", "q.Mix", "pick", "USING \"ABC\"", "WS-OUT"),
+            StandardCharsets.UTF_8);
+
+    Path clsOut = tempDir.resolve("cls-out");
+    Path appJar = tempDir.resolve("app.jar");
+    String cp = mixJar.toString();
+    String src = pickCbl.toString();
+    // Compiled modes must all match Java 21 shadowing diagnostics without publishing outputs.
+    for (String[] args :
+        List.of(
+            new String[] {"run", "--free", "-cp", cp, "--package", "q", src},
+            new String[] {
+              "build",
+              "--free",
+              "--compile",
+              "-o",
+              clsOut.toString(),
+              "-cp",
+              cp,
+              "--package",
+              "q",
+              src
+            },
+            new String[] {
+              "build",
+              "--free",
+              "--jar",
+              appJar.toString(),
+              "--copy-runtime",
+              "-cp",
+              cp,
+              "--package",
+              "q",
+              src
+            })) {
+      var res = CblangCliHarness.runRawCli(tempDir, args);
+      assertNotEquals(0, res.exitCode(), String.join(" ", args));
+      assertTrue(res.stderr().contains("shadowed in Java"), res.stderr());
+    }
+    assertFalse(Files.exists(clsOut.resolve("q/Demo.class")));
+    assertFalse(Files.exists(appJar));
+
+    // Source-only build preserves documented host JDK validation behavior.
+    var srcOnly =
+        CblangCliHarness.runRawCli(
+            tempDir,
+            "build",
+            "--free",
+            "-o",
+            tempDir.resolve("src-out").toString(),
+            "-cp",
+            cp,
+            "--package",
+            "q",
+            src);
+    if (hostFeature > 21) {
+      assertEquals(0, srcOnly.exitCode(), srcOnly.stderr());
+    } else {
+      assertNotEquals(0, srcOnly.exitCode());
+      assertTrue(srcOnly.stderr().contains("shadowed in Java"), srcOnly.stderr());
+    }
+
+    // Outside package q, package-private pick(String) is inaccessible; prints 01.
+    var runOther =
+        CblangCliHarness.runRawCli(tempDir, "run", "--free", "-cp", cp, "--package", "other", src);
+    assertEquals(0, runOther.exitCode(), runOther.stderr());
+    assertEquals("01", runOther.stdout().trim());
+
+    // Non-shadowed class in the same MR JAR compiles to major version 65 and runs cleanly.
+    Path harmlessCbl =
+        Files.writeString(
+            tempDir.resolve("harmless.cbl"),
+            mrInvokeCobol("HARMLESS-DEMO", "HARMLESS", "q.Harmless", "ok", "", "WS-OUT"),
+            StandardCharsets.UTF_8);
+    Path harmlessJar = tempDir.resolve("harmless.jar");
+    var harmlessBuild =
+        CblangCliHarness.runRawCli(
+            tempDir,
+            "build",
+            "--free",
+            "--jar",
+            harmlessJar.toString(),
+            "--copy-runtime",
+            "-cp",
+            cp,
+            "--package",
+            "q",
+            harmlessCbl.toString());
+    assertEquals(0, harmlessBuild.exitCode(), harmlessBuild.stderr());
+    try (var jf = new java.util.jar.JarFile(harmlessJar.toFile());
+        var dis =
+            new java.io.DataInputStream(
+                jf.getInputStream(jf.getJarEntry("q/HarmlessDemo.class")))) {
+      dis.skipNBytes(6);
+      assertEquals(65, dis.readUnsignedShort());
+    }
+    var harmlessRun =
+        CblangCliHarness.exec(
+            List.of(
+                javaTool,
+                "-cp",
+                harmlessJar
+                    + java.io.File.pathSeparator
+                    + harmlessJar.resolveSibling("cblang-runtime.jar")
+                    + java.io.File.pathSeparator
+                    + mixJar,
+                "q.HarmlessDemo"),
+            tempDir,
+            Map.of(),
+            true,
+            CblangCliHarness.DEFAULT_TIMEOUT);
+    assertEquals(0, harmlessRun.exitCode(), harmlessRun.stderr());
+    assertEquals("42", harmlessRun.stdout().trim());
+  }
+
+  private static Path compileMrSources(
+      Path tempDir, String javac, String label, int release, Map<String, String> sources)
+      throws IOException {
+    Path srcDir = tempDir.resolve("mr-" + label + "-src");
+    Path clsDir = Files.createDirectories(tempDir.resolve("mr-" + label + "-cls"));
+    List<String> cmd =
+        new java.util.ArrayList<>(
+            List.of(
+                javac,
+                "--release",
+                Integer.toString(release),
+                "-encoding",
+                "UTF-8",
+                "-d",
+                clsDir.toString()));
+    for (var entry : sources.entrySet()) {
+      Path src = srcDir.resolve(entry.getKey());
+      Files.createDirectories(src.getParent());
+      Files.writeString(src, entry.getValue(), StandardCharsets.UTF_8);
+      cmd.add(src.toString());
+    }
+    var res = CblangCliHarness.exec(cmd, tempDir, Map.of(), true, CblangCliHarness.DEFAULT_TIMEOUT);
+    assertEquals(0, res.exitCode(), res.stderr());
+    return clsDir;
+  }
+
+  private static String mrInvokeCobol(
+      String programId, String alias, String className, String method, String using, String out) {
+    return """
+    IDENTIFICATION DIVISION.
+    PROGRAM-ID. %s.
+    ENVIRONMENT DIVISION.
+    CONFIGURATION SECTION.
+    REPOSITORY.
+        CLASS %s IS "%s".
+    DATA DIVISION.
+    WORKING-STORAGE SECTION.
+    01 WS-OBJ USAGE OBJECT REFERENCE %s.
+    01 %s PIC 99.
+    PROCEDURE DIVISION.
+        INVOKE %s "NEW" RETURNING WS-OBJ.
+        INVOKE WS-OBJ "%s" %s RETURNING %s.
+        DISPLAY %s.
+        STOP RUN.
+    """
+        .formatted(programId, alias, className, alias, out, alias, method, using, out, out);
+  }
 }

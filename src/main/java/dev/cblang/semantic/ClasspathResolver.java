@@ -5,6 +5,9 @@ import dev.cblang.compiler.RuntimeClasspath;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
@@ -16,6 +19,7 @@ import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
 import java.math.BigDecimal;
+import java.net.JarURLConnection;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -28,12 +32,14 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.CodeSigner;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -43,6 +49,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.Manifest;
+import java.util.zip.ZipFile;
 
 /**
  * Isolated compile-time classpath resolver for OO COBOL {@code REPOSITORY} and {@code INVOKE}.
@@ -141,28 +152,39 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   private final List<Path> extraClasspath;
+  private final int targetRelease;
   private final Set<Path> loadedDependencyPaths;
   private URLClassLoader classLoader;
   private boolean closed;
 
   private ClasspathResolver(URLClassLoader classLoader, Set<Path> loadedDependencyPaths) {
     this.extraClasspath = null;
+    this.targetRelease = 0;
     this.loadedDependencyPaths = loadedDependencyPaths;
     this.classLoader = classLoader;
   }
 
-  private ClasspathResolver(List<Path> extraClasspath) {
+  private ClasspathResolver(List<Path> extraClasspath, int targetRelease) {
     this.extraClasspath = List.copyOf(extraClasspath);
+    this.targetRelease = targetRelease;
     this.loadedDependencyPaths = new LinkedHashSet<>();
   }
 
   public static ClasspathResolver create(List<Path> extraClasspath) {
+    return create(extraClasspath, 0);
+  }
+
+  public static ClasspathResolver create(List<Path> extraClasspath, int targetRelease) {
     Objects.requireNonNull(extraClasspath, "extraClasspath");
     Set<Path> loaded = new LinkedHashSet<>();
-    return new ClasspathResolver(buildClassLoader(extraClasspath, loaded), loaded);
+    return new ClasspathResolver(buildClassLoader(extraClasspath, loaded, targetRelease), loaded);
   }
 
   public static ClasspathResolver createLazy(List<Path> extraClasspath) {
+    return createLazy(extraClasspath, 0);
+  }
+
+  public static ClasspathResolver createLazy(List<Path> extraClasspath, int targetRelease) {
     Objects.requireNonNull(extraClasspath, "extraClasspath");
     List<Path> filtered = new ArrayList<>(extraClasspath.size());
     for (Path p : extraClasspath) {
@@ -170,7 +192,7 @@ public final class ClasspathResolver implements AutoCloseable {
         filtered.add(p);
       }
     }
-    return new ClasspathResolver(filtered);
+    return new ClasspathResolver(filtered, targetRelease);
   }
 
   public Set<Path> loadedDependencyPaths() {
@@ -188,13 +210,13 @@ public final class ClasspathResolver implements AutoCloseable {
   private URLClassLoader ensureClassLoader() {
     ensureOpen();
     if (classLoader == null) {
-      classLoader = buildClassLoader(extraClasspath, loadedDependencyPaths);
+      classLoader = buildClassLoader(extraClasspath, loadedDependencyPaths, targetRelease);
     }
     return classLoader;
   }
 
   private static URLClassLoader buildClassLoader(
-      List<Path> extraClasspath, Set<Path> loadedDependencyPaths) {
+      List<Path> extraClasspath, Set<Path> loadedDependencyPaths, int targetRelease) {
     List<URL> urls = new ArrayList<>(1 + extraClasspath.size());
     try {
       urls.add(RuntimeClasspath.runtimeEntry().toUri().toURL());
@@ -206,8 +228,15 @@ public final class ClasspathResolver implements AutoCloseable {
     } catch (MalformedURLException e) {
       throw new IllegalArgumentException("Invalid classpath entry URL: " + e.getMessage(), e);
     }
+    Runtime.Version targetVersion =
+        targetRelease > 0 && targetRelease < Runtime.version().feature()
+            ? Runtime.Version.parse(Integer.toString(targetRelease))
+            : null;
     return new TrackingURLClassLoader(
-        urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader(), loadedDependencyPaths);
+        urls.toArray(URL[]::new),
+        ClassLoader.getPlatformClassLoader(),
+        loadedDependencyPaths,
+        targetVersion);
   }
 
   public static Path toLocalFilePath(URL url) {
@@ -290,18 +319,230 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   private static final class TrackingURLClassLoader extends URLClassLoader {
-    private final Set<Path> loadedDependencyPaths;
+    private static final String META_INF_VERSIONS_PREFIX = "META-INF/versions/";
+    private static final TargetEntry MISSING = new TargetEntry(null, null, null, null);
 
-    TrackingURLClassLoader(URL[] urls, ClassLoader parent, Set<Path> loadedDependencyPaths) {
+    private final Set<Path> loadedDependencyPaths;
+    private final Runtime.Version targetVersion;
+    private final Map<Path, JarFile> targetJars = new HashMap<>();
+
+    TrackingURLClassLoader(
+        URL[] urls,
+        ClassLoader parent,
+        Set<Path> loadedDependencyPaths,
+        Runtime.Version targetVersion) {
       super(urls, parent);
       this.loadedDependencyPaths = loadedDependencyPaths;
+      this.targetVersion = targetVersion;
     }
 
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
-      Class<?> cls = super.findClass(name);
+      Class<?> cls = targetVersion == null ? super.findClass(name) : findClassForTarget(name);
       recordOrigin(cls, name);
       return cls;
+    }
+
+    private Class<?> findClassForTarget(String name) throws ClassNotFoundException {
+      String resourcePath = name.replace('.', '/').concat(".class");
+      TargetEntry target;
+      try {
+        target = resolveTarget(resourcePath);
+      } catch (IOException e) {
+        throw new ClassNotFoundException(name, e);
+      }
+      if (target == null) {
+        return super.findClass(name);
+      }
+      if (target == MISSING) {
+        throw new ClassNotFoundException(name);
+      }
+      try {
+        byte[] bytes;
+        try (InputStream in = target.openStream()) {
+          bytes = in.readAllBytes();
+        }
+        boolean fromJar = target.jar() != null;
+        CodeSigner[] signers = fromJar ? target.entry().getCodeSigners() : null;
+        Manifest manifest = fromJar ? target.jar().getManifest() : null;
+        URL codeSourceUrl =
+            fromJar
+                ? target.baseUrl()
+                : directoryCodeSourceUrl(target.candidateUrl(), resourcePath);
+        defineAndVerifyPackage(name, manifest, codeSourceUrl);
+        return defineClass(name, bytes, 0, bytes.length, new CodeSource(codeSourceUrl, signers));
+      } catch (IOException e) {
+        throw new ClassNotFoundException(name, e);
+      }
+    }
+
+    @Override
+    public InputStream getResourceAsStream(String name) {
+      if (targetVersion == null) {
+        return super.getResourceAsStream(name);
+      }
+      Objects.requireNonNull(name, "name");
+      ClassLoader parent = getParent();
+      if (parent != null) {
+        InputStream parentStream = parent.getResourceAsStream(name);
+        if (parentStream != null) {
+          return parentStream;
+        }
+      }
+      try {
+        TargetEntry target = resolveTarget(name);
+        if (target == null) {
+          return super.getResourceAsStream(name);
+        }
+        return target == MISSING ? null : target.openStream();
+      } catch (IOException e) {
+        return null;
+      }
+    }
+
+    private TargetEntry resolveTarget(String name) throws IOException {
+      Enumeration<URL> candidates = super.findResources(name);
+      boolean skipped = false;
+      while (candidates.hasMoreElements()) {
+        URL candidate = candidates.nextElement();
+        JarURLConnection conn =
+            "jar".equalsIgnoreCase(candidate.getProtocol())
+                    && candidate.openConnection() instanceof JarURLConnection jc
+                ? jc
+                : null;
+        if (conn != null && isNewerMultiReleaseEntry(conn.getEntryName(), name)) {
+          TargetEntry target = openTargetJarEntry(conn, name);
+          if (target != null) {
+            return target;
+          }
+          skipped = true;
+        } else if (!skipped) {
+          return null;
+        } else if (conn != null) {
+          TargetEntry target = openTargetJarEntry(conn, name);
+          if (target != null) {
+            return target;
+          }
+        } else {
+          return new TargetEntry(null, candidate, null, null);
+        }
+      }
+      return skipped ? MISSING : null;
+    }
+
+    private TargetEntry openTargetJarEntry(JarURLConnection conn, String name) throws IOException {
+      URL jarUrl = conn.getJarFileURL();
+      Path jarPath = toLocalFilePath(jarUrl);
+      if (jarPath == null || !Files.isRegularFile(jarPath)) {
+        return null;
+      }
+      JarFile jar;
+      synchronized (targetJars) {
+        jar = targetJars.get(jarPath);
+        if (jar == null) {
+          jar = new JarFile(jarPath.toFile(), true, ZipFile.OPEN_READ, targetVersion);
+          targetJars.put(jarPath, jar);
+        }
+      }
+      JarEntry entry = jar.getJarEntry(name);
+      return entry == null ? null : new TargetEntry(jarUrl, null, jar, entry);
+    }
+
+    private void defineAndVerifyPackage(String binaryName, Manifest manifest, URL url) {
+      int dot = binaryName.lastIndexOf('.');
+      if (dot <= 0) {
+        return;
+      }
+      String pkgName = binaryName.substring(0, dot);
+      Package pkg = getDefinedPackage(pkgName);
+      if (pkg == null) {
+        try {
+          if (manifest != null) {
+            definePackage(pkgName, manifest, url);
+          } else {
+            definePackage(pkgName, null, null, null, null, null, null, null);
+          }
+          return;
+        } catch (IllegalArgumentException e) {
+          pkg = getDefinedPackage(pkgName);
+        }
+      }
+      if (pkg.isSealed() ? !pkg.isSealed(url) : manifest != null && isSealed(pkgName, manifest)) {
+        throw new SecurityException("sealing violation: package " + pkgName);
+      }
+    }
+
+    private static boolean isSealed(String pkgName, Manifest manifest) {
+      Attributes attr = manifest.getAttributes(pkgName.replace('.', '/') + "/");
+      String sealed = attr != null ? attr.getValue(Attributes.Name.SEALED) : null;
+      if (sealed == null && manifest.getMainAttributes() != null) {
+        sealed = manifest.getMainAttributes().getValue(Attributes.Name.SEALED);
+      }
+      return "true".equalsIgnoreCase(sealed);
+    }
+
+    private boolean isNewerMultiReleaseEntry(String entryName, String resourcePath) {
+      if (entryName == null || !entryName.startsWith(META_INF_VERSIONS_PREFIX)) {
+        return false;
+      }
+      int slash = entryName.indexOf('/', META_INF_VERSIONS_PREFIX.length());
+      if (slash < 0
+          || slash + 1 + resourcePath.length() != entryName.length()
+          || !entryName.regionMatches(slash + 1, resourcePath, 0, resourcePath.length())) {
+        return false;
+      }
+      try {
+        return Integer.parseInt(entryName, META_INF_VERSIONS_PREFIX.length(), slash, 10)
+            > targetVersion.feature();
+      } catch (NumberFormatException e) {
+        return false;
+      }
+    }
+
+    private static URL directoryCodeSourceUrl(URL classResourceUrl, String resourcePath) {
+      Path root = toLocalFilePath(classResourceUrl);
+      for (int i = 0; i >= 0 && root != null; i = resourcePath.indexOf('/', i + 1)) {
+        root = root.getParent();
+      }
+      if (root == null) {
+        return classResourceUrl;
+      }
+      try {
+        return root.toUri().toURL();
+      } catch (MalformedURLException e) {
+        return classResourceUrl;
+      }
+    }
+
+    @Override
+    public void close() throws IOException {
+      IOException firstError = null;
+      try {
+        super.close();
+      } catch (IOException e) {
+        firstError = e;
+      }
+      synchronized (targetJars) {
+        for (JarFile jar : targetJars.values()) {
+          try {
+            jar.close();
+          } catch (IOException e) {
+            if (firstError == null) {
+              firstError = e;
+            }
+          }
+        }
+        targetJars.clear();
+      }
+      if (firstError != null) {
+        throw firstError;
+      }
+    }
+
+    private record TargetEntry(URL baseUrl, URL candidateUrl, JarFile jar, JarEntry entry) {
+      InputStream openStream() throws IOException {
+        return jar != null ? jar.getInputStream(entry) : candidateUrl.openStream();
+      }
     }
 
     private void recordOrigin(Class<?> cls, String binaryName) {
@@ -433,20 +674,37 @@ public final class ClasspathResolver implements AutoCloseable {
         return new ResolveResult.NotFound(
             "Class '" + targetClass.getCanonicalName() + "' has no public constructors");
       }
+      // Determine the emitted Java call shape from public constructors before inspecting
+      // non-public declarations so the linkage-failure fallback can dismiss provably inapplicable
+      // overloads.
+      ResolveResult publicResult =
+          selectBestOverload(
+              candidates,
+              candidates,
+              Map.of(),
+              args,
+              "constructor",
+              targetClass.getCanonicalName());
+      if (!(publicResult instanceof ResolveResult.Found publicFound)) {
+        return publicResult;
+      }
       // Include Java-accessible same-package non-public constructors in javac call-shape checks
       // while keeping COBOL selection restricted to public constructors.
-      List<CandidateExecutable> javaCandidates = candidates;
       List<Constructor<?>> nonPublicCtors =
-          collectAccessibleNonPublicConstructors(targetClass, effectiveCallerPackage);
-      if (!nonPublicCtors.isEmpty()) {
-        List<CandidateExecutable> nonPublicCandidates =
-            buildNonPublicShadowCandidates(nonPublicCtors, javaCandidates, Map.of());
-        if (!nonPublicCandidates.isEmpty()) {
-          javaCandidates = new ArrayList<>(candidates.size() + nonPublicCandidates.size());
-          javaCandidates.addAll(candidates);
-          javaCandidates.addAll(nonPublicCandidates);
-        }
+          collectAccessibleNonPublicConstructors(
+              targetClass, effectiveCallerPackage, CallShape.from(publicFound, args));
+      if (nonPublicCtors.isEmpty()) {
+        return publicResult;
       }
+      List<CandidateExecutable> nonPublicCandidates =
+          buildNonPublicShadowCandidates(nonPublicCtors, candidates, Map.of());
+      if (nonPublicCandidates.isEmpty()) {
+        return publicResult;
+      }
+      List<CandidateExecutable> javaCandidates =
+          new ArrayList<>(candidates.size() + nonPublicCandidates.size());
+      javaCandidates.addAll(candidates);
+      javaCandidates.addAll(nonPublicCandidates);
       return selectBestOverload(
           candidates,
           javaCandidates,
@@ -552,27 +810,43 @@ public final class ClasspathResolver implements AutoCloseable {
           javaCandidates.addAll(opposite);
         }
       }
+      // Determine the emitted Java call shape from public candidates before inspecting non-public
+      // declarations so the linkage-failure fallback can dismiss provably inapplicable overloads.
+      ResolveResult publicResult =
+          selectBestOverload(
+              matching,
+              javaCandidates,
+              superTypeMap,
+              args,
+              "method '" + methodName + "'",
+              targetClass.getCanonicalName());
+      if (!(publicResult instanceof ResolveResult.Found publicFound)) {
+        return publicResult;
+      }
       List<Method> nonPublicMethods =
-          collectAccessibleNonPublicMethods(targetClass, methodName, effectiveCallerPackage);
-      if (!nonPublicMethods.isEmpty()) {
-        if (superTypeMap.isEmpty() && !hasRawTypeParameters(targetClass)) {
-          for (Method m : nonPublicMethods) {
-            if (!Modifier.isStatic(m.getModifiers())) {
-              superTypeMap = collectSupertypeTypeArgs(targetClass);
-              break;
-            }
+          collectAccessibleNonPublicMethods(
+              targetClass, methodName, effectiveCallerPackage, CallShape.from(publicFound, args));
+      if (nonPublicMethods.isEmpty()) {
+        return publicResult;
+      }
+      if (superTypeMap.isEmpty() && !hasRawTypeParameters(targetClass)) {
+        for (Method m : nonPublicMethods) {
+          if (!Modifier.isStatic(m.getModifiers())) {
+            superTypeMap = collectSupertypeTypeArgs(targetClass);
+            break;
           }
-        }
-        List<CandidateExecutable> nonPublicCandidates =
-            buildNonPublicShadowCandidates(nonPublicMethods, javaCandidates, superTypeMap);
-        if (!nonPublicCandidates.isEmpty()) {
-          if (javaCandidates == matching) {
-            javaCandidates = new ArrayList<>(matching.size() + nonPublicCandidates.size());
-            javaCandidates.addAll(matching);
-          }
-          javaCandidates.addAll(nonPublicCandidates);
         }
       }
+      List<CandidateExecutable> nonPublicCandidates =
+          buildNonPublicShadowCandidates(nonPublicMethods, javaCandidates, superTypeMap);
+      if (nonPublicCandidates.isEmpty()) {
+        return publicResult;
+      }
+      if (javaCandidates == matching) {
+        javaCandidates = new ArrayList<>(matching.size() + nonPublicCandidates.size());
+        javaCandidates.addAll(matching);
+      }
+      javaCandidates.addAll(nonPublicCandidates);
       return selectBestOverload(
           matching,
           javaCandidates,
@@ -591,7 +865,7 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   private static List<Constructor<?>> collectAccessibleNonPublicConstructors(
-      Class<?> targetClass, String callerPackage) {
+      Class<?> targetClass, String callerPackage, CallShape callShape) {
     if (!targetClass.getPackageName().equals(callerPackage)) {
       return List.of();
     }
@@ -599,7 +873,7 @@ public final class ClasspathResolver implements AutoCloseable {
     try {
       declared = targetClass.getDeclaredConstructors();
     } catch (LinkageError | TypeNotPresentException e) {
-      if (hasNoAccessibleNonPublicMember(targetClass, "<init>", true)) {
+      if (hasNoAccessibleNonPublicMember(targetClass, "<init>", true, callShape)) {
         return List.of();
       }
       throw e;
@@ -622,7 +896,7 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   private static List<Method> collectAccessibleNonPublicMethods(
-      Class<?> targetClass, String methodName, String callerPackage) {
+      Class<?> targetClass, String methodName, String callerPackage, CallShape callShape) {
     if (targetClass.isInterface() || targetClass.isArray() || targetClass.isPrimitive()) {
       return List.of();
     }
@@ -642,7 +916,7 @@ public final class ClasspathResolver implements AutoCloseable {
       try {
         declared = cur.getDeclaredMethods();
       } catch (LinkageError | TypeNotPresentException e) {
-        if (hasNoAccessibleNonPublicMember(cur, methodName, packagePrivateInherited)) {
+        if (hasNoAccessibleNonPublicMember(cur, methodName, packagePrivateInherited, callShape)) {
           continue;
         }
         throw e;
@@ -668,16 +942,128 @@ public final class ClasspathResolver implements AutoCloseable {
   }
 
   // Reusable bytecode check for both methods and constructors (<init>) when reflection hits a
-  // missing signature type; fails closed unless the class file cleanly proves no match exists.
+  // missing signature type; fails closed unless the class file cleanly proves no potentially
+  // applicable match exists for the emitted Java call shape.
   private static boolean hasNoAccessibleNonPublicMember(
-      Class<?> declaringClass, String memberName, boolean includePackagePrivate) {
+      Class<?> declaringClass,
+      String memberName,
+      boolean includePackagePrivate,
+      CallShape callShape) {
     String internalName = declaringClass.getName().replace('.', '/');
+    ClassLoader loader = declaringClass.getClassLoader();
     try (InputStream in = declaringClass.getResourceAsStream("/" + internalName + ".class")) {
       return ClassFileInspector.inspectAccessibleNonPublicMember(
-              in, internalName, memberName, includePackagePrivate)
+              in,
+              internalName,
+              memberName,
+              includePackagePrivate,
+              (desc, varArgs) -> callShape.couldBeApplicable(desc, varArgs, loader))
           == ClassFileInspector.MemberMatch.ABSENT;
     } catch (IOException e) {
       return false;
+    }
+  }
+
+  private record CallShape(Class<?>[] emittedCallTypes, boolean[] nullMask, boolean directVarArgs) {
+    static CallShape from(ResolveResult.Found found, List<CobolArg> args) {
+      Class<?>[] params = found.resolvedParamTypes();
+      if (!found.usedVarArgs()) {
+        Class<?>[] emitted = emittedJavaArgTypes(args, params);
+        boolean strict = true;
+        for (int i = 0; i < args.size(); i++) {
+          if (!isSubtype(emitted[i], params[i])) {
+            strict = false;
+            break;
+          }
+        }
+        boolean[] nulls = new boolean[args.size()];
+        if (strict) {
+          for (int i = 0; i < args.size(); i++) {
+            nulls[i] = args.get(i).kind() == CobolArgKind.NULL_LITERAL;
+          }
+        }
+        return new CallShape(emitted, nulls, false);
+      }
+      int fixed = found.fixedParamCount();
+      Class<?> varArgComp = params[fixed].getComponentType();
+      Class<?>[] effective = new Class<?>[args.size()];
+      for (int i = 0; i < args.size(); i++) {
+        effective[i] = i < fixed ? params[i] : varArgComp;
+      }
+      Class<?>[] emitted = emittedJavaArgTypes(args, effective);
+      boolean direct = found.directVarArgs();
+      Class<?>[] callTypes;
+      if (direct) {
+        callTypes = emitted;
+      } else {
+        callTypes = Arrays.copyOf(emitted, fixed + 1);
+        callTypes[fixed] = varArgComponentType(params, fixed, args).arrayType();
+      }
+      // Do not dismiss primitive competitors via nullMask for varargs calls: emitted casts like
+      // ((Integer) null) are unboxable in Phase 2 ahead of Phase 3 varargs resolution.
+      return new CallShape(callTypes, new boolean[callTypes.length], direct);
+    }
+
+    boolean couldBeApplicable(MethodTypeDesc descriptor, boolean varArgs, ClassLoader loader) {
+      int paramCount = descriptor.parameterCount();
+      int argCount = emittedCallTypes.length;
+      if (paramCount == argCount && allParamsCompatible(descriptor, paramCount, false, loader)) {
+        return true;
+      }
+      if (directVarArgs && varArgs && paramCount >= 1 && argCount >= paramCount - 1) {
+        return allParamsCompatible(descriptor, paramCount - 1, true, loader);
+      }
+      return false;
+    }
+
+    private boolean allParamsCompatible(
+        MethodTypeDesc descriptor, int fixedCount, boolean expandLast, ClassLoader loader) {
+      ClassDesc varArgComp =
+          expandLast ? descriptor.parameterType(fixedCount).componentType() : null;
+      for (int i = 0; i < emittedCallTypes.length; i++) {
+        ClassDesc paramDesc = i < fixedCount ? descriptor.parameterType(i) : varArgComp;
+        if (!isDescriptorParamPotentiallyCompatible(
+            emittedCallTypes[i], nullMask[i], paramDesc, loader)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  private static boolean isDescriptorParamPotentiallyCompatible(
+      Class<?> argType, boolean nullLiteral, ClassDesc paramDesc, ClassLoader loader) {
+    if (paramDesc.isArray() && !argType.isArray()) {
+      return false;
+    }
+    Class<?> paramClass = tryResolveDescriptorType(paramDesc, loader);
+    if (paramClass == null) {
+      if (!paramDesc.isArray()) {
+        // Be conservative on unresolvable non-array class/interface descriptors.
+        return true;
+      }
+      ClassDesc elem = paramDesc;
+      Class<?> argElem = argType;
+      while (elem.isArray() && argElem.isArray()) {
+        elem = elem.componentType();
+        argElem = argElem.getComponentType();
+      }
+      return !elem.isArray() && !elem.isPrimitive() && !argElem.isPrimitive();
+    }
+    return nullLiteral
+        ? !paramClass.isPrimitive() && paramClass.isAssignableFrom(argType)
+        : isJavaVarArgsArgApplicable(argType, paramClass);
+  }
+
+  private static Class<?> tryResolveDescriptorType(ClassDesc desc, ClassLoader loader) {
+    try {
+      // Avoid defaulting null (bootstrap class loader) to the system class loader.
+      ClassLoader effectiveLoader = loader != null ? loader : ClassLoader.getPlatformClassLoader();
+      return MethodType.fromMethodDescriptorString(
+              "(" + desc.descriptorString() + ")V", effectiveLoader)
+          .parameterType(0);
+    } catch (TypeNotPresentException | LinkageError | IllegalArgumentException e) {
+      return null;
     }
   }
 

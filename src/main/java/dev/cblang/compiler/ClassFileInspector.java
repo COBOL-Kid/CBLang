@@ -6,6 +6,7 @@ import java.io.DataInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.constant.MethodTypeDesc;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -27,6 +28,7 @@ public final class ClassFileInspector {
   private static final int ACC_STATIC = 0x0008;
   private static final int ACC_FINAL = 0x0010;
   private static final int ACC_BRIDGE = 0x0040;
+  private static final int ACC_VARARGS = 0x0080;
   private static final int ACC_INTERFACE = 0x0200;
   private static final int ACC_ABSTRACT = 0x0400;
   private static final int ACC_SYNTHETIC = 0x1000;
@@ -52,6 +54,11 @@ public final class ClassFileInspector {
     ABSENT,
     PRESENT,
     UNINSPECTABLE
+  }
+
+  @FunctionalInterface
+  public interface MemberCandidateMatcher {
+    boolean couldBeApplicable(MethodTypeDesc descriptor, boolean varArgs);
   }
 
   private record ClassHeader(
@@ -148,6 +155,21 @@ public final class ClassFileInspector {
       String expectedInternalName,
       String memberName,
       boolean includePackagePrivate) {
+    return inspectAccessibleNonPublicMember(
+        raw, expectedInternalName, memberName, includePackagePrivate, null);
+  }
+
+  /**
+   * Checks whether a class declares any non-synthetic, non-bridge accessible non-public method (or
+   * {@code <init>} constructor) with the given name that satisfies {@code matcher} (or any matching
+   * name when {@code matcher} is {@code null}) without loading referenced signature types.
+   */
+  public static MemberMatch inspectAccessibleNonPublicMember(
+      InputStream raw,
+      String expectedInternalName,
+      String memberName,
+      boolean includePackagePrivate,
+      MemberCandidateMatcher matcher) {
     if (raw == null || expectedInternalName == null || memberName == null) {
       return MemberMatch.UNINSPECTABLE;
     }
@@ -186,7 +208,33 @@ public final class ClassFileInspector {
             return MemberMatch.UNINSPECTABLE;
           }
           if (memberName.equals(name)) {
-            return MemberMatch.PRESENT;
+            if (matcher == null) {
+              return MemberMatch.PRESENT;
+            }
+            String desc = resolveUtf8Constant(descIndex, utf8);
+            if (desc == null) {
+              return MemberMatch.UNINSPECTABLE;
+            }
+            MethodTypeDesc methodDesc;
+            try {
+              methodDesc = MethodTypeDesc.ofDescriptor(desc);
+            } catch (IllegalArgumentException e) {
+              return MemberMatch.UNINSPECTABLE;
+            }
+            if ("<init>".equals(memberName)
+                && !methodDesc.returnType().descriptorString().equals("V")) {
+              return MemberMatch.UNINSPECTABLE;
+            }
+            boolean varArgs = (flags & ACC_VARARGS) != 0;
+            if (varArgs) {
+              int paramCount = methodDesc.parameterCount();
+              if (paramCount == 0 || !methodDesc.parameterType(paramCount - 1).isArray()) {
+                return MemberMatch.UNINSPECTABLE;
+              }
+            }
+            if (matcher.couldBeApplicable(methodDesc, varArgs)) {
+              return MemberMatch.PRESENT;
+            }
           }
         }
         skipAttributes(in);

@@ -5731,4 +5731,54 @@ class JavaCodeGeneratorTest {
       assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"), pair[0]);
     }
   }
+
+  @Test
+  void bufferedSignedBinaryTallyMatchesAddWithoutLongOverflow() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BIN-TALLY-OVR.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP.
+           02 RAW-N PIC S9(18) COMP-5 VALUE 9223372036854775807.
+        01 CNT REDEFINES GRP PIC S9(18) BINARY.
+        01 SRC PIC X(3) VALUE "ABC".
+        01 A PIC X.
+        01 B PIC X.
+        01 C PIC X.
+        PROCEDURE DIVISION.
+            ADD 3 TO CNT.
+            DISPLAY "ADD:" CNT.
+            MOVE 9223372036854775807 TO RAW-N.
+            INSPECT SRC TALLYING CNT FOR CHARACTERS.
+            DISPLAY "INSPECT:" CNT.
+            MOVE 9223372036854775807 TO RAW-N.
+            UNSTRING SRC INTO A B C TALLYING IN CNT.
+            DISPLAY "UNSTRING:" CNT.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "bin_tally_ovr.cbl", cobol, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertStandaloneInvariants(gen);
+    assertNoUnusedImports(gen);
+    String expected =
+        String.join(
+                "\n",
+                "ADD:223372036854775810",
+                "INSPECT:223372036854775810",
+                "UNSTRING:223372036854775810")
+            + "\n";
+    assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+  }
 }

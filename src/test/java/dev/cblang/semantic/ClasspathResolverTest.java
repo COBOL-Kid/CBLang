@@ -3404,6 +3404,61 @@ class ClasspathResolverTest {
           public int protPick(String s) { return 2; }
         }
         """;
+    String inapplicableSrc =
+        """
+        package q;
+        public class InapplicableOverloads {
+          private void unrelated(Optional x) {}
+          private InapplicableOverloads(Optional x) {}
+          public InapplicableOverloads() {}
+          InapplicableOverloads(int i) {}
+          public int pick(String s) { return 5; }
+          int pick(int i) { return 7; }
+          int pick() { return 8; }
+          public int pickStr(String s) { return 5; }
+          int pickStr(String... xs) { return 7; }
+          public int pickVar(String... xs) { return 5; }
+          int pickVar(int... xs) { return 7; }
+          public int pickVarArity(String... xs) { return 5; }
+          int pickVarArity(int a, int... xs) { return 7; }
+          public int pickBoxed(Integer x) { return 5; }
+          int pickBoxed(String s) { return 7; }
+          public int pickNull(Integer x) { return 5; }
+          int pickNull(int x) { return 7; }
+          public int take(Integer i, String... s) { return 5; }
+          int take(int i) { return 7; }
+          public int pickPacked(String... xs) { return 5; }
+          int pickPacked(Object[] xs) { return 7; }
+          public int pickPackedOnly(String... xs) { return 5; }
+          int pickPackedOnly(int... xs) { return 7; }
+        }
+        """;
+    String inapplicableVarCtorSrc =
+        """
+        package q;
+        public class InapplicableVarCtor {
+          private InapplicableVarCtor(Optional x) {}
+          public InapplicableVarCtor(String... xs) {}
+          InapplicableVarCtor(int... xs) {}
+        }
+        """;
+    String shadowWithMissingSrc =
+        """
+        package q;
+        public class ShadowWithMissing {
+          private void unrelated(Optional x) {}
+          public int pick(CharSequence s) { return 1; }
+          int pick(String s) { return 7; }
+        }
+        """;
+    String shadowNoMissingSrc =
+        """
+        package q;
+        public class ShadowNoMissing {
+          public int pick(CharSequence s) { return 1; }
+          int pick(String s) { return 7; }
+        }
+        """;
     CompileResult cr =
         JavaSourceCompiler.compile(
             List.of(
@@ -3412,7 +3467,11 @@ class ClasspathResolverTest {
                 new GeneratedJava("q", "UncheckedPkg", uncheckedPkgSrc),
                 new GeneratedJava("q", "UncheckedCtor", uncheckedCtorSrc),
                 new GeneratedJava("q", "NonInheritedBase", nonInheritedBaseSrc),
-                new GeneratedJava("r", "CrossMissingSub", crossSubSrc)),
+                new GeneratedJava("r", "CrossMissingSub", crossSubSrc),
+                new GeneratedJava("q", "InapplicableOverloads", inapplicableSrc),
+                new GeneratedJava("q", "InapplicableVarCtor", inapplicableVarCtorSrc),
+                new GeneratedJava("q", "ShadowWithMissing", shadowWithMissingSrc),
+                new GeneratedJava("q", "ShadowNoMissing", shadowNoMissingSrc)),
             tempDir,
             List.of());
     assertTrue(cr.success(), () -> "Compile failed: " + cr.diagnostics());
@@ -3423,7 +3482,13 @@ class ClasspathResolverTest {
       Class<?> uncheckedPkg = resolver.resolveClass("q.UncheckedPkg").orElseThrow();
       Class<?> uncheckedCtor = resolver.resolveClass("q.UncheckedCtor").orElseThrow();
       Class<?> crossSub = resolver.resolveClass("r.CrossMissingSub").orElseThrow();
+      Class<?> inapplicable = resolver.resolveClass("q.InapplicableOverloads").orElseThrow();
+      Class<?> inapplicableVarCtor = resolver.resolveClass("q.InapplicableVarCtor").orElseThrow();
+      Class<?> shadowWithMissing = resolver.resolveClass("q.ShadowWithMissing").orElseThrow();
+      Class<?> shadowNoMissing = resolver.resolveClass("q.ShadowNoMissing").orElseThrow();
       var alpha = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA);
+      var intArg = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.INT_32);
+      var nullArg = ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.NULL_LITERAL);
 
       // Absent private signature type does not block public pick(String) or public NEW().
       var mixSamePkg =
@@ -3490,6 +3555,91 @@ class ClasspathResolverTest {
               && protFail.reason().contains("q/Optional"),
           protFail.reason());
 
+      // Provably inapplicable non-public overloads (wrong arity, incompatible types, varargs,
+      // boxing, typed null) do not trigger missing-dependency failure.
+      assertEquals(
+          inapplicable.getConstructor(),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveConstructor(inapplicable, List.of(), "q"))
+              .executable());
+      assertEquals(
+          inapplicable.getMethod("pick", String.class),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveMethod(inapplicable, "pick", false, List.of(alpha), "q"))
+              .executable());
+      assertEquals(
+          inapplicable.getMethod("pickStr", String.class),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveMethod(inapplicable, "pickStr", false, List.of(alpha), "q"))
+              .executable());
+      assertEquals(
+          inapplicable.getMethod("pickVar", String[].class),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveMethod(inapplicable, "pickVar", false, List.of(alpha), "q"))
+              .executable());
+      assertEquals(
+          inapplicable.getMethod("pickVarArity", String[].class),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveMethod(inapplicable, "pickVarArity", false, List.of(), "q"))
+              .executable());
+      assertEquals(
+          inapplicable.getMethod("pickBoxed", Integer.class),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveMethod(inapplicable, "pickBoxed", false, List.of(intArg), "q"))
+              .executable());
+      assertEquals(
+          inapplicable.getMethod("pickNull", Integer.class),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveMethod(inapplicable, "pickNull", false, List.of(nullArg), "q"))
+              .executable());
+      assertEquals(
+          inapplicable.getMethod("pickPackedOnly", String[].class),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveMethod(
+                      inapplicable, "pickPackedOnly", false, List.of(nullArg), "q"))
+              .executable());
+      assertEquals(
+          inapplicableVarCtor.getConstructor(String[].class),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveConstructor(inapplicableVarCtor, List.of(alpha), "q"))
+              .executable());
+
+      // Potential competitors (0-arg varargs, unboxing, packed String[] vs Object[], ctor varargs,
+      // and pick(CharSequence) vs package-private pick(String)) still fail closed.
+      for (var fail :
+          List.of(
+              resolver.resolveMethod(inapplicable, "pickVar", false, List.of(), "q"),
+              resolver.resolveMethod(inapplicable, "pickNull", false, List.of(intArg), "q"),
+              resolver.resolveMethod(inapplicable, "take", false, List.of(nullArg), "q"),
+              resolver.resolveMethod(inapplicable, "pickPacked", false, List.of(nullArg), "q"),
+              resolver.resolveConstructor(inapplicableVarCtor, List.of(), "q"),
+              resolver.resolveMethod(shadowWithMissing, "pick", false, List.of(alpha), "q"))) {
+        var nf = assertInstanceOf(ClasspathResolver.ResolveResult.NotFound.class, fail);
+        assertTrue(
+            nf.reason().contains("missing dependency") && nf.reason().contains("q/Optional"),
+            nf.reason());
+      }
+      assertEquals(
+          shadowWithMissing.getMethod("pick", CharSequence.class),
+          assertInstanceOf(
+                  ClasspathResolver.ResolveResult.Found.class,
+                  resolver.resolveMethod(shadowWithMissing, "pick", false, List.of(alpha), "other"))
+              .executable());
+      var shadowControl =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              resolver.resolveMethod(shadowNoMissing, "pick", false, List.of(alpha), "q"));
+      assertTrue(shadowControl.reason().contains("shadowed in Java"), shadowControl.reason());
+
       // Uninspectable class bytes fail closed rather than silently skipping possible shadows.
       Files.delete(tempDir.resolve("q/Mix.class"));
       var missingBytes =
@@ -3509,6 +3659,173 @@ class ClasspathResolverTest {
               && missingCtorBytes.reason().contains("q/Optional"),
           missingCtorBytes.reason());
     }
+  }
+
+  @Test
+  void resolvesMultiReleaseJarAgainstTargetReleaseWithoutAffectingHostView(@TempDir Path tempDir)
+      throws Exception {
+    int hostFeature = Runtime.version().feature();
+    int targetRelease =
+        hostFeature > JavaSourceCompiler.TARGET_RELEASE
+            ? JavaSourceCompiler.TARGET_RELEASE
+            : hostFeature - 1;
+    Path baseCls = tempDir.resolve("mr-base");
+    Path newerCls = tempDir.resolve("mr-newer");
+    Path fbCls = tempDir.resolve("mr-fb");
+    Path realDir = Files.createDirectories(tempDir.resolve("real"));
+    Path lookupDir = realDir;
+    try {
+      lookupDir = Files.createSymbolicLink(tempDir.resolve("sym"), realDir);
+    } catch (UnsupportedOperationException | java.io.IOException | SecurityException ignored) {
+      // Fall back to realDir when symlinks are unavailable (e.g., restricted Windows runners).
+    }
+
+    var javac = javax.tools.ToolProvider.getSystemJavaCompiler();
+    assertNotNull(javac);
+    compileForRelease(
+        javac,
+        baseCls,
+        21,
+        "q/Mix.java",
+        "package q; public class Mix { public int pick(CharSequence s) { return 1; } int pick(String s) { return 2; } }");
+    compileForRelease(
+        javac,
+        baseCls,
+        21,
+        "q/SealedSibling.java",
+        "package q; public class SealedSibling { public int value() { return 7; } }");
+    compileForRelease(
+        javac,
+        newerCls,
+        hostFeature,
+        "q/Mix.java",
+        "package q; public class Mix { public int pick(CharSequence s) { return 1; } }");
+    compileForRelease(
+        javac,
+        newerCls,
+        hostFeature,
+        "r/OnlyNewer.java",
+        "package r; public class OnlyNewer { public int value() { return 25; } }");
+    compileForRelease(
+        javac,
+        fbCls,
+        21,
+        "r/OnlyNewer.java",
+        "package r; public class OnlyNewer { public int value() { return 21; } }");
+    compileForRelease(
+        javac, fbCls, 21, "q/SealedConflict.java", "package q; public class SealedConflict {}");
+
+    Path mixJar = realDir.resolve("mix.jar");
+    var mf = new java.util.jar.Manifest();
+    mf.getMainAttributes().put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0");
+    mf.getMainAttributes().put(new java.util.jar.Attributes.Name("Multi-Release"), "true");
+    var qAttrs = new java.util.jar.Attributes();
+    qAttrs.put(java.util.jar.Attributes.Name.SEALED, "true");
+    mf.getEntries().put("q/", qAttrs);
+    try (var jos = new java.util.jar.JarOutputStream(Files.newOutputStream(mixJar), mf)) {
+      writeJarEntry(jos, "q/Mix.class", baseCls.resolve("q/Mix.class"));
+      writeJarEntry(jos, "q/SealedSibling.class", baseCls.resolve("q/SealedSibling.class"));
+      writeJarEntry(
+          jos,
+          "META-INF/versions/" + hostFeature + "/q/Mix.class",
+          newerCls.resolve("q/Mix.class"));
+      writeJarEntry(
+          jos,
+          "META-INF/versions/" + hostFeature + "/r/OnlyNewer.class",
+          newerCls.resolve("r/OnlyNewer.class"));
+    }
+
+    Path fbJar = realDir.resolve("fallback.jar");
+    try (var jos = new java.util.jar.JarOutputStream(Files.newOutputStream(fbJar))) {
+      writeJarEntry(jos, "r/OnlyNewer.class", fbCls.resolve("r/OnlyNewer.class"));
+      writeJarEntry(jos, "q/SealedConflict.class", fbCls.resolve("q/SealedConflict.class"));
+    }
+
+    Path wrapJar = realDir.resolve("wrap.jar");
+    var wrapMf = new java.util.jar.Manifest();
+    wrapMf.getMainAttributes().put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0");
+    wrapMf
+        .getMainAttributes()
+        .put(java.util.jar.Attributes.Name.CLASS_PATH, "mix.jar fallback.jar");
+    try (var jos = new java.util.jar.JarOutputStream(Files.newOutputStream(wrapJar), wrapMf)) {}
+
+    Path lookupWrap = lookupDir.resolve("wrap.jar");
+    Path lookupMix = lookupDir.resolve("mix.jar");
+    Path lookupFallback = lookupDir.resolve("fallback.jar");
+    var strArg = List.of(ClasspathResolver.CobolArg.of(ClasspathResolver.CobolArgKind.ALPHA));
+
+    // Host view sees the newer multi-release entry and does not see base shadowing.
+    try (ClasspathResolver hostResolver = ClasspathResolver.create(List.of(lookupWrap))) {
+      Class<?> mix = hostResolver.resolveClass("q.Mix").orElseThrow();
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.Found.class,
+          hostResolver.resolveMethod(mix, "pick", false, strArg, "q"));
+      Class<?> onlyNewer = hostResolver.resolveClass("r.OnlyNewer").orElseThrow();
+      assertEquals(
+          25,
+          onlyNewer.getMethod("value").invoke(onlyNewer.getDeclaredConstructor().newInstance()));
+      assertTrue(hostResolver.loadedDependencyPaths().contains(lookupMix));
+      assertFalse(hostResolver.loadedDependencyPaths().contains(lookupFallback));
+    }
+
+    // Target view sees base q.Mix, preserves sealed package q/ across MR and ordinary classes,
+    // skips newer-only entries to reach fallback.jar, keeps isolation/origin, and returns base
+    // bytes from getResourceAsStream.
+    byte[] expectedBaseBytes = Files.readAllBytes(baseCls.resolve("q/Mix.class"));
+    try (ClasspathResolver targetResolver =
+        ClasspathResolver.create(List.of(lookupWrap), targetRelease)) {
+      assertTrue(targetResolver.resolveClass("dev.cblang.diagnostic.Severity").isEmpty());
+      Class<?> mix = targetResolver.resolveClass("q.Mix").orElseThrow();
+      var shadow =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.NotFound.class,
+              targetResolver.resolveMethod(mix, "pick", false, strArg, "q"));
+      assertTrue(shadow.reason().contains("shadowed in Java"), shadow.reason());
+
+      try (var in = mix.getResourceAsStream("/q/Mix.class")) {
+        assertNotNull(in);
+        assertArrayEquals(expectedBaseBytes, in.readAllBytes());
+      }
+
+      Class<?> sibling = targetResolver.resolveClass("q.SealedSibling").orElseThrow();
+      assertEquals(
+          7, sibling.getMethod("value").invoke(sibling.getDeclaredConstructor().newInstance()));
+      assertThrows(SecurityException.class, () -> targetResolver.resolveClass("q.SealedConflict"));
+
+      Class<?> onlyNewer = targetResolver.resolveClass("r.OnlyNewer").orElseThrow();
+      assertEquals(
+          21,
+          onlyNewer.getMethod("value").invoke(onlyNewer.getDeclaredConstructor().newInstance()));
+      assertTrue(targetResolver.loadedDependencyPaths().contains(lookupMix));
+      assertTrue(targetResolver.loadedDependencyPaths().contains(lookupFallback));
+    }
+  }
+
+  private static void compileForRelease(
+      javax.tools.JavaCompiler javac, Path outDir, int release, String relPath, String source)
+      throws Exception {
+    Path srcFile = outDir.resolveSibling(outDir.getFileName() + "-src").resolve(relPath);
+    Files.createDirectories(srcFile.getParent());
+    Files.createDirectories(outDir);
+    Files.writeString(srcFile, source);
+    int rc =
+        javac.run(
+            null,
+            null,
+            null,
+            "--release",
+            Integer.toString(release),
+            "-d",
+            outDir.toString(),
+            srcFile.toString());
+    assertEquals(0, rc, "javac failed for " + relPath + " release " + release);
+  }
+
+  private static void writeJarEntry(java.util.jar.JarOutputStream jos, String name, Path file)
+      throws Exception {
+    jos.putNextEntry(new java.util.jar.JarEntry(name));
+    jos.write(Files.readAllBytes(file));
+    jos.closeEntry();
   }
 
   private static ClasspathResolver.CobolArg nestedArg(

@@ -75,7 +75,7 @@ This installs the executable CLI distribution at `build/install/cblang/bin/cblan
 
 Source format defaults to classic 80-column fixed-format COBOL. Pass `--free` / `--format free` (or use `>>SOURCE FORMAT FREE` / `>>SOURCE FORMAT FIXED` directives inside a `.cbl` file) to enable free-format mode with `*>` inline comments and `&` string literal concatenation. When `./cblang.toml` is present in the working directory (unless `--no-config` is passed), `cblang build` and `cblang run` auto-discover project sources, entrypoint, copybook libraries, external JAR dependencies, and `[profile.<name>]` runtime overlays.
 
-Generated `.java` files link against the pure-JDK `cblang-runtime.jar` (unnamed package by default, or opt-in `--package <java.pkg>`). `build --compile`, `build --jar`, and `run` use `javac --release 21` even on newer JDKs. Source-only builds still validate Java interop against the host JDK and configured classpath.
+Generated `.java` files link against the pure-JDK `cblang-runtime.jar` (unnamed package by default, or opt-in `--package <java.pkg>`). `build --compile`, `build --jar`, and `run` use `javac --release 21` and resolve external multi-release JARs against the Java 21 view even on newer JDKs. Source-only builds still validate Java interop against the host JDK and configured classpath.
 
 ```bash
 # Compile and run emitted Java directly against cblang-runtime.jar

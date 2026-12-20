@@ -419,7 +419,13 @@ final class StringTableEmitter {
     String read = em.emitReadAtOffset(item, offset);
     switch (item.javaType()) {
       case LONG -> {
-        if (item.isComp5() && !item.signed() && item.comp5ByteWidth() == 8) {
+        boolean bufferedWideBinary =
+            item.isBufferBacked()
+                && (item.effectiveUsage() == Usage.BINARY
+                    || item.effectiveUsage() == Usage.COMP
+                    || item.effectiveUsage() == Usage.COMP_4);
+        if (item.comp5ByteWidth() == 8
+            && ((item.isComp5() && !item.signed()) || bufferedWideBinary)) {
           em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
           emitAssignDecimal(
               item,

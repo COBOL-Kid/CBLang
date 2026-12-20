@@ -4280,6 +4280,119 @@ class CliTest {
     assertEquals(runRes.stdout().trim(), jarRun.stdout().trim());
   }
 
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void preservesSecondSymlinkAliasManifestContextDuringCompileRunAndJar(@TempDir Path workDir)
+      throws Exception {
+    Path emptyClasses = Files.createDirectories(workDir.resolve("empty-classes"));
+    Path dirA = Files.createDirectories(workDir.resolve("a"));
+    Path dirB = Files.createDirectories(workDir.resolve("b"));
+    JarPackager.packageJar(emptyClasses, workDir.resolve("base.jar"), null, "dep.jar");
+    Files.createSymbolicLink(dirA.resolve("base.jar"), Path.of("../base.jar"));
+    Files.createSymbolicLink(dirB.resolve("base.jar"), Path.of("../base.jar"));
+    packageApiValJar(workDir.resolve("build-42"), dirB.resolve("dep.jar"), 42);
+
+    // Distinct return descriptor (short vs int) catches compile/runtime linkage mismatches.
+    CompileResult fallbackCompile =
+        JavaSourceCompiler.compile(
+            new GeneratedJava(
+                "p",
+                "Api",
+                "package p;\npublic class Api { public static short val() { return 99; } }\n"),
+            workDir.resolve("build-99"));
+    assertTrue(
+        fallbackCompile.success(),
+        () -> "fallback compile failed: " + fallbackCompile.diagnostics());
+    JarPackager.packageJar(
+        workDir.resolve("build-99"), workDir.resolve("fallback.jar"), null, null);
+
+    JarPackager.packageJar(
+        emptyClasses, workDir.resolve("root-ab.jar"), null, "a/base.jar b/base.jar fallback.jar");
+    JarPackager.packageJar(
+        emptyClasses, workDir.resolve("root-ba.jar"), null, "b/base.jar a/base.jar fallback.jar");
+
+    Files.writeString(
+        workDir.resolve("prog.cbl"),
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALIAS-REPLAY.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS API IS "p.Api".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-V PIC 99.
+        PROCEDURE DIVISION.
+            INVOKE API "val" RETURNING WS-V.
+            DISPLAY WS-V.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    String ab = "a/base.jar" + File.pathSeparator + "b/base.jar";
+    String ba = "b/base.jar" + File.pathSeparator + "a/base.jar";
+    List<String[]> cases =
+        List.of(
+            new String[] {"ab-fallback", ab + File.pathSeparator + "fallback.jar"},
+            new String[] {"ba-fallback", ba + File.pathSeparator + "fallback.jar"},
+            new String[] {"ab-no-fallback", ab},
+            new String[] {"ba-no-fallback", ba},
+            new String[] {"manifest-ab-nested", "root-ab.jar"},
+            new String[] {"manifest-ba-nested", "root-ba.jar"});
+
+    for (String[] tc : cases) {
+      String label = tc[0];
+      String cp = tc[1];
+
+      CliResult runRes =
+          spawnMainJvm(workDir, null, "run", "--free", "--no-config", "-cp", cp, "prog.cbl");
+      assertEquals(0, runRes.exitCode(), () -> label + " run failed: " + runRes.stderr());
+      assertEquals("42", runRes.stdout().trim(), label + " run stdout");
+
+      String outJarRel = "dist/" + label + ".jar";
+      CliResult jarBuild =
+          spawnMainJvm(
+              workDir,
+              null,
+              "build",
+              "--free",
+              "--no-config",
+              "-cp",
+              cp,
+              "--jar",
+              outJarRel,
+              "--copy-runtime",
+              "prog.cbl");
+      assertEquals(0, jarBuild.exitCode(), () -> label + " jar build failed: " + jarBuild.stderr());
+      CliResult jarRun = spawnJavaJar(workDir, workDir.resolve(outJarRel));
+      assertEquals(0, jarRun.exitCode(), () -> label + " java -jar failed: " + jarRun.stderr());
+      assertEquals("42", jarRun.stdout().trim(), label + " java -jar stdout");
+    }
+
+    for (String[] tc :
+        List.of(
+            new String[] {"ab-fallback", ab + File.pathSeparator + "fallback.jar"},
+            new String[] {"ab-no-fallback", ab})) {
+      CliResult compileRes =
+          spawnMainJvm(
+              workDir,
+              null,
+              "build",
+              "--free",
+              "--no-config",
+              "--compile",
+              "-cp",
+              tc[1],
+              "-o",
+              "classes/" + tc[0],
+              "prog.cbl");
+      assertEquals(
+          0, compileRes.exitCode(), () -> tc[0] + " --compile failed: " + compileRes.stderr());
+      assertTrue(Files.isRegularFile(workDir.resolve("classes/" + tc[0] + "/AliasReplay.class")));
+    }
+  }
+
   private static void assertSymlinkedJarBuildAndRun(
       Path workDir,
       String outJarRel,

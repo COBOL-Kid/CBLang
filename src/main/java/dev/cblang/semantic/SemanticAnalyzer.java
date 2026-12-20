@@ -166,12 +166,23 @@ public final class SemanticAnalyzer {
       List<Path> extraClasspath,
       String targetPackage,
       Consumer<Path> dependencyOriginListener) {
+    return analyze(
+        program, diagnostics, extraClasspath, targetPackage, dependencyOriginListener, 0);
+  }
+
+  public static AnalyzedProgram analyze(
+      Program program,
+      DiagnosticBag diagnostics,
+      List<Path> extraClasspath,
+      String targetPackage,
+      Consumer<Path> dependencyOriginListener,
+      int targetRelease) {
     Objects.requireNonNull(program, "program");
     Objects.requireNonNull(diagnostics, "diagnostics");
     Objects.requireNonNull(extraClasspath, "extraClasspath");
     String effectivePackage = targetPackage == null ? "" : targetPackage;
 
-    ClasspathResolver lazyResolver = ClasspathResolver.createLazy(extraClasspath);
+    ClasspathResolver lazyResolver = ClasspathResolver.createLazy(extraClasspath, targetRelease);
     try (lazyResolver) {
       Supplier<ClasspathResolver> resolverSupplier = () -> lazyResolver;
       String javaClassName;
