@@ -198,12 +198,20 @@ public final class CblData {
     if (!Float.isFinite(v)) {
       throw new ArithmeticException("Non-finite floating-point value");
     }
+    // When spacing exceeds 2, the shortest round-trip decimal may differ by whole units.
+    if (Math.ulp(v) > 2.0f) {
+      return new BigDecimal((double) v);
+    }
     return new BigDecimal(Float.toString(v));
   }
 
   public static BigDecimal doubleToDec(double v) {
     if (!Double.isFinite(v)) {
       throw new ArithmeticException("Non-finite floating-point value");
+    }
+    // When spacing exceeds 2, the shortest round-trip decimal may differ by whole units.
+    if (Math.ulp(v) > 2.0d) {
+      return new BigDecimal(v);
     }
     return BigDecimal.valueOf(v);
   }

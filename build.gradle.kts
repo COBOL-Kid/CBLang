@@ -91,6 +91,7 @@ tasks.register<Test>("e2eTest") {
 
     val cblangBinProvider = providers.systemProperty("cblang.bin")
         .orElse(layout.buildDirectory.file("install/cblang/bin/cblang").map { it.asFile.absolutePath })
+    inputs.property("cblang.bin", cblangBinProvider)
     jvmArgumentProviders.add(org.gradle.process.CommandLineArgumentProvider {
         listOf("-Dcblang.bin=${cblangBinProvider.get()}")
     })

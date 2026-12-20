@@ -1557,6 +1557,12 @@ class Milestone34Test {
             return first.length() + rest.length;
           }
 
+          @SafeVarargs
+          public static <T extends CharSequence & java.io.Serializable, U extends T>
+              int takeDependent(U first, T... rest) {
+            return first.length() + rest.length;
+          }
+
           public static String joinTags(String prefix, String... tags) {
             return prefix + ":" + tags.length + ":" + String.join(",", tags);
           }
@@ -1633,6 +1639,8 @@ class Milestone34Test {
             DISPLAY "CT:" WS-N.
             INVOKE HELPER "takeBound" USING "A" RETURNING WS-N.
             DISPLAY "TK:" WS-N.
+            INVOKE HELPER "takeDependent" USING "AB" RETURNING WS-N.
+            DISPLAY "TD:" WS-N.
             INVOKE HELPER "joinTags" USING "K" RETURNING WS-RES.
             DISPLAY "JT0:" FUNCTION TRIM(WS-RES).
             INVOKE HELPER "countObjs" USING NULL RETURNING WS-RES.
@@ -1664,6 +1672,8 @@ class Milestone34Test {
         gen.sourceCode());
     assertTrue(
         gen.sourceCode().contains("acme.VarArgsOdoHelper.takeBound(\"A\")"), gen.sourceCode());
+    assertTrue(
+        gen.sourceCode().contains("acme.VarArgsOdoHelper.takeDependent(\"AB\")"), gen.sourceCode());
     // Single NULL trailing vararg packs into Object[] {(Object) null}
     assertTrue(
         gen.sourceCode()
@@ -1683,7 +1693,7 @@ class Milestone34Test {
             new ProgramRunner.RunOptions(List.of(extraCp), java.util.Map.of(), List.of()));
     assertEquals(0, run.exitCode(), run.stderr());
     assertEquals(
-        "FB:ALPHA:2\nCT:0042\nTK:0001\nJT0:K:0:\nCN:1:true\nBL:0008\nCB:ZB111222\nMA:0001\n",
+        "FB:ALPHA:2\nCT:0042\nTK:0001\nTD:0002\nJT0:K:0:\nCN:1:true\nBL:0008\nCB:ZB111222\nMA:0001\n",
         run.stdout().replace("\r\n", "\n"));
   }
 

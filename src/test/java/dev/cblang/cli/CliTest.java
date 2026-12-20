@@ -3163,17 +3163,24 @@ class CliTest {
     assertEquals("keep-app", Files.readString(untouchedJar));
 
     // 4. Fragment (dep.jar#more) and localhost (file://localhost/...) URLs protect hard-linked
-    // source-only outputs and fail cleanly (no uncaught exception) in compiled modes.
-    for (String kind : List.of("fragment", "localhost")) {
+    // source-only outputs and fail cleanly in compiled modes; with a port and a no-slash directory
+    // token forcing ordered compilation, compiled modes also run and protect dep.jar.
+    for (String kind : List.of("fragment", "localhost", "localhost-port")) {
       Path urlCase = Files.createDirectories(workDir.resolve("url-" + kind));
       Path urlProg = Files.writeString(urlCase.resolve("prog.cbl"), cobolSrc);
       Path urlDep = urlCase.resolve("dep.jar");
       JarPackager.packageJar(classesDir, urlDep, null, (String) null);
       byte[] urlDepOriginal = Files.readAllBytes(urlDep);
+      String rawPath = urlDep.toAbsolutePath().toUri().getRawPath();
       String manifestCp =
-          kind.equals("fragment")
-              ? "dep.jar#more"
-              : "file://localhost" + urlDep.toAbsolutePath().toUri().getRawPath();
+          switch (kind) {
+            case "fragment" -> "dep.jar#more";
+            case "localhost" -> "file://localhost" + rawPath;
+            default -> {
+              Files.createDirectories(urlCase.resolve("classes"));
+              yield "file://localhost:8080" + rawPath + " classes";
+            }
+          };
       Path bundle = urlCase.resolve("bundle.jar");
       JarPackager.packageJar(emptyDir, bundle, null, manifestCp);
 
@@ -3191,6 +3198,11 @@ class CliTest {
       assertTrue(srcBuild.stderr().contains("classpath dependency"), srcBuild.stderr());
       assertArrayEquals(urlDepOriginal, Files.readAllBytes(urlDep));
       Files.delete(hardLinkedJava);
+
+      if (kind.equals("localhost-port")) {
+        assertProtectedManifestDep(urlCase, cobolSrc, "bundle.jar", "dep.jar", kind);
+        continue;
+      }
 
       Path compileOut = urlCase.resolve("cls-out");
       assertCleanCliError(
@@ -3459,8 +3471,20 @@ class CliTest {
       assertEquals("/tmp/" + nfdJarName, decodedRawNfd.toString());
       assertEquals("/tmp/" + nfcJarName, decodedNfc.toString());
     }
-    assertNull(ClasspathResolver.toLocalFilePath(URI.create("file://localhost:123/tmp/a").toURL()));
-    assertNull(ClasspathResolver.toLocalFilePath(URI.create("file://abc@localhost/tmp/a").toURL()));
+    assertEquals(
+        Path.of("/tmp/a"),
+        ClasspathResolver.toLocalFilePath(URI.create("file://localhost:123/tmp/a").toURL()));
+    assertEquals(
+        Path.of("/tmp/a"),
+        ClasspathResolver.toLocalFilePath(URI.create("file://abc@localhost/tmp/a").toURL()));
+    assertEquals(
+        Path.of("/tmp/a"),
+        ClasspathResolver.toLocalFilePath(URI.create("file://:123/tmp/a").toURL()));
+    assertEquals(
+        Path.of("/tmp/a"),
+        ClasspathResolver.toLocalFilePath(URI.create("file://abc@/tmp/a").toURL()));
+    assertNull(ClasspathResolver.toLocalFilePath(URI.create("file://other:123/tmp/a").toURL()));
+    assertNull(ClasspathResolver.toLocalFilePath(URI.create("file://abc@other/tmp/a").toURL()));
 
     // Shared fixture: q.Api calls runtime-only q.Helper.text().
     Path libDir = Files.createDirectories(workDir.resolve("lib"));

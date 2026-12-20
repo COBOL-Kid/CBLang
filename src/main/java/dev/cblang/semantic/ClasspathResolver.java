@@ -243,12 +243,13 @@ public final class ClasspathResolver implements AutoCloseable {
     if (url == null || !"file".equalsIgnoreCase(url.getProtocol())) {
       return null;
     }
-    if (url.getPort() != -1 || url.getUserInfo() != null) {
-      return null;
-    }
     String host = url.getHost();
     String effectiveHost =
         (host == null || host.isEmpty() || host.equalsIgnoreCase("localhost")) ? "" : host;
+    // JDK FileURLMapper opens getFile() for empty/localhost hosts even with a port or userinfo.
+    if (!effectiveHost.isEmpty() && (url.getPort() != -1 || url.getUserInfo() != null)) {
+      return null;
+    }
     String rawFile = url.getFile();
     if (rawFile == null || rawFile.isEmpty()) {
       return null;
@@ -1692,13 +1693,6 @@ public final class ClasspathResolver implements AutoCloseable {
       }
     }
 
-    if (multiBoundEmptyVarArgTv != null
-        && !tvArgs.containsKey(multiBoundEmptyVarArgTv)
-        && !typeArgs.inferred().containsKey(multiBoundEmptyVarArgTv)
-        && !typeArgs.lowerBounds().containsKey(multiBoundEmptyVarArgTv)) {
-      return false;
-    }
-
     for (Map.Entry<TypeVariable<?>, List<Class<?>>> entry : tvArgs.entrySet()) {
       TypeVariable<?> tv = entry.getKey();
       List<Class<?>> combined = new ArrayList<>(entry.getValue());
@@ -1717,6 +1711,14 @@ public final class ClasspathResolver implements AutoCloseable {
     }
 
     if (!resolveTypeConstraints(typeArgs)) {
+      return false;
+    }
+
+    // Check after propagation so dependent bounds like <T extends ..., U extends T> constrain T.
+    if (multiBoundEmptyVarArgTv != null
+        && !tvArgs.containsKey(multiBoundEmptyVarArgTv)
+        && !typeArgs.inferred().containsKey(multiBoundEmptyVarArgTv)
+        && typeArgs.lowerBounds().getOrDefault(multiBoundEmptyVarArgTv, List.of()).isEmpty()) {
       return false;
     }
 

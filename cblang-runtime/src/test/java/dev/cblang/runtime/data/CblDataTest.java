@@ -405,4 +405,21 @@ class CblDataTest {
     assertEquals(0.0d, CblData.powDoubleChecked(0.0d, 5.0d));
     assertEquals(1.0d, CblData.powDoubleChecked(5.0d, 0.0d));
   }
+
+  @Test
+  void floatAndDoubleToDecPreserveExactLargeIntegersAndOrdinaryScales() {
+    assertEquals(new BigDecimal("0.1"), CblData.floatToDec(0.1f));
+    assertEquals(new BigDecimal("1.0E7"), CblData.floatToDec(1.0E7f));
+    assertEquals(new BigDecimal("33554448"), CblData.floatToDec(33554448.0f));
+    assertEquals(new BigDecimal("-1073741824"), CblData.floatToDec(-0x1.0p30f));
+
+    assertEquals(BigDecimal.valueOf(0.1d), CblData.doubleToDec(0.1d));
+    assertEquals(new BigDecimal("1.0E15"), CblData.doubleToDec(1.0E15d));
+    assertEquals(new BigDecimal("18014398509481992"), CblData.doubleToDec(18014398509481992.0d));
+    assertEquals(new BigDecimal("-1152921504606846976"), CblData.doubleToDec(-0x1.0p60d));
+    assertEquals(new BigDecimal("18446744073709551616"), CblData.doubleToDec(0x1.0p64d));
+
+    assertThrows(ArithmeticException.class, () -> CblData.floatToDec(Float.NaN));
+    assertThrows(ArithmeticException.class, () -> CblData.doubleToDec(Double.POSITIVE_INFINITY));
+  }
 }

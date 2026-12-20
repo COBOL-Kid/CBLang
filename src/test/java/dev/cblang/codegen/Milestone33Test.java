@@ -2176,6 +2176,12 @@ class Milestone33Test {
             COMPUTE WS-B = FUNCTION INTEGER(WS-TWO).
             DISPLAY WS-A ":" WS-B.
             DISPLAY FUNCTION INTEGER(WS-ONE) ":" FUNCTION INTEGER(WS-TWO).
+            COMPUTE WS-A = WS-ONE.
+            COMPUTE WS-B = WS-TWO.
+            DISPLAY WS-A ":" WS-B.
+            ADD 0 TO WS-ONE GIVING WS-A.
+            ADD 0 TO WS-TWO GIVING WS-B.
+            DISPLAY WS-A ":" WS-B.
             COMPUTE WS-DIV-A = WS-D03 / WS-D01.
             COMPUTE WS-DIV-B = FUNCTION INTEGER(WS-D03 / WS-D01).
             DISPLAY WS-DIV-A ":" WS-DIV-B ":" FUNCTION INTEGER(WS-D03 / WS-D01).
@@ -2188,6 +2194,8 @@ class Milestone33Test {
     assertEquals(
         String.join(
             "\n",
+            "1073741824:1152921504606846976",
+            "1073741824:1152921504606846976",
             "1073741824:1152921504606846976",
             "1073741824:1152921504606846976",
             "2:2:2",

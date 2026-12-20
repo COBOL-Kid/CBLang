@@ -829,6 +829,10 @@ class ClasspathResolverTest {
           public static <T extends CharSequence & java.io.Serializable> int sizeMulti(T... rest) {
             return 42 + rest.length;
           }
+          public static <T extends Number & Comparable<T>, U extends T> int countDependent(
+              U first, T... rest) {
+            return first.intValue() + rest.length;
+          }
           public static <T extends Comparable<T>> T pickMax(T a, T b) {
             return a.compareTo(b) >= 0 ? a : b;
           }
@@ -978,6 +982,23 @@ class ClasspathResolverTest {
       assertInstanceOf(
           ClasspathResolver.ResolveResult.NotFound.class,
           resolver.resolveMethod(api, "sizeMulti", true, List.of()));
+
+      var depCountFound =
+          assertInstanceOf(
+              ClasspathResolver.ResolveResult.Found.class,
+              resolver.resolveMethod(api, "countDependent", true, List.of(intArg)));
+      assertTrue(depCountFound.usedVarArgs());
+      assertTrue(depCountFound.directVarArgs());
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(
+              api,
+              "countDependent",
+              true,
+              List.of(ClasspathResolver.CobolArg.objectRef(Number.class))));
+      assertInstanceOf(
+          ClasspathResolver.ResolveResult.NotFound.class,
+          resolver.resolveMethod(api, "countDependent", true, List.of(nullArg)));
 
       // 5. Repeated <T> unification & self-referential <T extends Comparable<T>> checks.
       ClasspathResolver.CobolArg strObjArg = ClasspathResolver.CobolArg.objectRef(String.class);
