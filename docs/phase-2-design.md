@@ -1,5 +1,7 @@
 # CBLang — Phase 2 Design Specification
 
+> **Status:** Implemented (PR #9, Milestones 2.1–2.5).
+
 This document records the agreed architectural and language decisions for **Phase 2 (Core COBOL Features & Free-Format Mode)**, building on [docs/phase-1-design.md](phase-1-design.md) while preserving 100% Phase 1 backward compatibility and standalone Java 21 output.
 
 ## 1. Scope & Explicitly Deferred Beyond Phase 2
@@ -153,3 +155,10 @@ cblang run <file.cbl> [--free | --fixed | --format <fixed|free>]
 | **2.3** | Hierarchical data (`01`–`49`/`77`/`88`), `FILLER`, hybrid `byte[]` buffers & codecs, `REDEFINES`, `OCCURS` (+ ODO & `INDEXED BY`), `OF`/`IN` qualification, level-88 + `SET`, `INITIALIZE` |
 | **2.4** | Paragraphs/sections, `PERFORM`, `GO TO`, `EXIT`, `EVALUATE`, and adaptive 3-mode codegen |
 | **2.5** | `FILE-CONTROL`/`FD`, `LINE SEQUENTIAL` & `SEQUENTIAL` I/O, `_CblFile`, `FILE STATUS`, Phase 2 Tier-4 real-world batch fixture, and `README.md` updates |
+
+## 10. Actual Delivery & Post-Phase Evolution
+
+- **Delivered Scope (PR #9, Milestones 2.1–2.5):** All five milestones were delivered as specified: free-format mode and `>>SOURCE FORMAT` toggling, `ROUNDED`/`SIZE ERROR`/`END-*`/`CONTINUE`/`ACCEPT`, hierarchical `byte[]` record buffers/codecs/`REDEFINES`/`OCCURS`/ODO/level-88/`SET`/`INITIALIZE`, paragraphs/sections/`PERFORM`/`GO TO`/`EXIT`/`EVALUATE` with adaptive 3-mode codegen, and sequential File I/O with `FILE STATUS`.
+- **Previously Deferred Items Completed:** All items listed in Section 1 as *(Phase 3)* were subsequently completed in Phase 3 (PR #11) and hardened in PR #16.
+- **Architectural Evolution:** Phase 2's standalone zero-jar inline helpers and `_CblFile` (Sections 7 and 8) were migrated into `:cblang-runtime` (`dev.cblang.runtime.*` and the `CblFileBackend` SPI) in Phase 3 Milestone 3.1.
+- **Testing Evolution:** The Milestone 2.5 Tier-4 batch fixture and phase-numbered E2E suites were consolidated into domain-organized E2E suites (`RealWorldScenariosE2eTest`, `FileIoE2eTest`, etc. in `src/e2eTest/`) and the `@Tag("spec")` COBOL specification conformance suite in PR #19.
