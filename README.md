@@ -120,15 +120,18 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
 # Spotless format verification + all unit tests across :cblang and :cblang-runtime
 ./gradlew check
 
-# Unit tests and focused fixture tests
+# Unit tests, COBOL language spec conformance suite, and codegen hardening tests
 ./gradlew test
 
-# Full opaque-box CLI E2E test suite (runs installDist automatically)
+# COBOL language specification conformance suite only (@Tag("spec"))
+./gradlew cobolSpecTest
+
+# Full opaque-box CLI E2E test suite (runs installDist automatically; filter with -De2e.tags=cli,copybooks,interop,file-io,scenarios)
 ./gradlew e2eTest
 
 # JDK 25 host CI checks: interop and Java 21 class-file version 65 (requires both JDKs)
-./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*Milestone34Test' \
-    --tests '*CompilerRunnerTest' e2eTest --tests '*Phase3Milestone4E2eTest'
+./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*JavaInteropCodegenTest' \
+    --tests '*CompilerRunnerTest' e2eTest --tests '*JavaInteropE2eTest'
 ```
 
 ### Formatting & Static Analysis

@@ -41,6 +41,6 @@ jobs:
 
       - name: Verify Java compilation and interop on JDK 25
         run: >-
-          ./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*Milestone34Test'
+          ./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*JavaInteropCodegenTest'
           --tests '*CompilerRunnerTest'
-          e2eTest --tests '*Phase3Milestone4E2eTest'
+          e2eTest --tests '*JavaInteropE2eTest'

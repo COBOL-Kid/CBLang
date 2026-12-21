@@ -66,9 +66,33 @@ val testLauncher = javaToolchains.launcherFor {
         .orElse(java.toolchain.languageVersion)
 }
 
+tasks.withType<Test>().configureEach {
+    testLogging {
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        showCauses = true
+        showExceptions = true
+        showStackTraces = true
+    }
+}
+
 tasks.test {
     javaLauncher = testLauncher
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
     useJUnitPlatform()
+}
+
+tasks.register<Test>("cobolSpecTest") {
+    description = "Runs the COBOL Language Specification conformance test suite."
+    group = "verification"
+
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+    javaLauncher = testLauncher
+
+    useJUnitPlatform {
+        includeTags("spec")
+    }
 }
 
 tasks.register<Test>("e2eTest") {

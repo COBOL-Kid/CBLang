@@ -3418,6 +3418,57 @@ class ParserTest {
     assertTrue(uOuterInv.notOnException().isEmpty());
     InvokeStmt uInnerInv = (InvokeStmt) uOuterInv.onException().get(0);
     assertEquals(1, uInnerInv.notOnException().size());
+
+    // 6. Duplicate ON OVERFLOW / NOT ON OVERFLOW / ON EXCEPTION / NOT ON EXCEPTION clauses fail.
+    for (String bad :
+        List.of(
+            "STRING A DELIMITED BY SIZE INTO B ON OVERFLOW DISPLAY \"1\" ON OVERFLOW DISPLAY \"2\" END-STRING.",
+            "STRING A DELIMITED BY SIZE INTO B NOT ON OVERFLOW DISPLAY \"1\" NOT ON OVERFLOW DISPLAY \"2\" END-STRING.",
+            "UNSTRING X INTO Y ON OVERFLOW DISPLAY \"1\" ON OVERFLOW DISPLAY \"2\" END-UNSTRING.",
+            "UNSTRING X INTO Y NOT ON OVERFLOW DISPLAY \"1\" NOT ON OVERFLOW DISPLAY \"2\" END-UNSTRING.",
+            "INVOKE OBJ \"m\" ON EXCEPTION DISPLAY \"1\" ON EXCEPTION DISPLAY \"2\" END-INVOKE.",
+            "INVOKE OBJ \"m\" NOT ON EXCEPTION DISPLAY \"1\" NOT ON EXCEPTION DISPLAY \"2\" END-INVOKE.")) {
+      DiagnosticBag dupBag = new DiagnosticBag();
+      parseFree(
+          "dup.cbl",
+          "IDENTIFICATION DIVISION.\nPROGRAM-ID. T.\nPROCEDURE DIVISION.\n" + bad + "\nSTOP RUN.\n",
+          dupBag);
+      assertTrue(dupBag.hasErrors(), () -> "Expected duplicate clause error for: " + bad);
+    }
+
+    // 7. Unclosed IF inside STRING/UNSTRING ON OVERFLOW is closed by NOT ON OVERFLOW.
+    String unclosedIf =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. T.
+        PROCEDURE DIVISION.
+            STRING A DELIMITED BY SIZE INTO B
+                ON OVERFLOW
+                    IF A = B
+                        DISPLAY "INNER-IF"
+                NOT ON OVERFLOW
+                    DISPLAY "STR-NOT-OVF"
+            END-STRING.
+            UNSTRING X INTO Y
+                ON OVERFLOW
+                    IF X = Y
+                        DISPLAY "INNER-IF"
+                NOT ON OVERFLOW
+                    DISPLAY "UNSTR-NOT-OVF"
+            END-UNSTRING.
+            STOP RUN.
+        """;
+    DiagnosticBag ifBag = new DiagnosticBag();
+    Program ifProg = parseFree("if_ovf.cbl", unclosedIf, ifBag);
+    assertFalse(ifBag.hasErrors(), () -> "Unexpected errors: " + ifBag.errors());
+    StringStmt ifStr = (StringStmt) ifProg.statements().get(0);
+    assertEquals(1, ifStr.onOverflow().size());
+    assertInstanceOf(IfStmt.class, ifStr.onOverflow().get(0));
+    assertEquals(1, ifStr.notOnOverflow().size());
+    UnstringStmt ifUnstr = (UnstringStmt) ifProg.statements().get(1);
+    assertEquals(1, ifUnstr.onOverflow().size());
+    assertInstanceOf(IfStmt.class, ifUnstr.onOverflow().get(0));
+    assertEquals(1, ifUnstr.notOnOverflow().size());
   }
 
   @Test

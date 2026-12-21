@@ -34,9 +34,8 @@ import org.junit.jupiter.api.io.TempDir;
  * diagnostics, cycle detection, {@code >>SOURCE FORMAT} non-leakage, multi-file {@code build}, and
  * {@code run [-- <program-args>...]}.
  */
-@Tag("tier1")
-@Tag("phase3")
-class Phase3Milestone2E2eTest {
+@Tag("copybooks")
+class CopybookE2eTest {
 
   @Test
   void nestedCopyLibrariesReplacingDiamondAndStandaloneReplace(@TempDir Path tmp) throws Exception {
