@@ -14,7 +14,7 @@ Module and package layout:
 - `src/main/java/dev/cblang/parser/` — `PicParser` and hand-written recursive descent `Parser` with package-private helpers (`ExpressionConditionParser`, `ControlFlowFileIoParser`, `StatementParser`) including Area A/B warnings
 - `src/main/java/dev/cblang/semantic/` — symbol table, `DataLayoutCalculator`, `NamingUtil`, `ClasspathResolver`, `PIC`/`USAGE`/`VALUE`, OO COBOL `REPOSITORY`/`INVOKE`, and extended File I/O validation (`SemanticAnalyzer`, `DataDivisionValidator`, `FileInteropAnalyzer`, `ProcedureStatementAnalyzer`)
 - `src/main/java/dev/cblang/codegen/` — Java 21 source emitter (`JavaCodeGenerator`, `ControlFlowExprEmitter`, `MoveArithmeticEmitter`, `FileIoInteropEmitter`, `StringTableEmitter`, `CodegenHelpers`, `GeneratedJava`) with opt-in `--package` and on-demand `dev.cblang.runtime.*` imports
-- `src/main/java/dev/cblang/compiler/` — in-process `javax.tools.JavaCompiler` wrapper (`JavaSourceCompiler`, `CompileResult`), child JVM runner (`ProgramRunner`, `RunResult`), `JarPackager`, `TempDirectories`, and `RuntimeClasspath`
+- `src/main/java/dev/cblang/compiler/` — in-process `javax.tools.JavaCompiler` wrapper (`JavaSourceCompiler`, `CompileResult`), child JVM runner (`ProgramRunner`, `RunResult`), `ClassFileInspector`, `JarPackager`, `TempDirectories`, and `RuntimeClasspath`
 - `src/test/` — JUnit Jupiter 6.1.3 unit tests per package plus focused fixture tests (`./gradlew test` / `./gradlew check`)
 - `src/e2eTest/` — isolated opaque-box CLI E2E test suite (`./gradlew e2eTest`, runs `installDist` automatically)
 
@@ -22,7 +22,7 @@ Module and package layout:
 
 All build, test, formatting, and analysis tasks run through the bundled Gradle wrapper (`./gradlew`, JDK 21 toolchain):
 
-- **Full CI verification:** `./gradlew check e2eTest` — matches `.github/workflows/ci.yml` (Spotless formatting check, all unit/fixture tests across root and `:cblang-runtime`, and the opaque-box CLI E2E suite).
+- **Full CI verification:** `./gradlew check e2eTest` — matches `.github/workflows/ci.yml` (Spotless formatting check, all unit/fixture tests across root and `:cblang-runtime`, and the opaque-box CLI E2E suite). CI also runs the JDK 25 host interop and Java 21 bytecode-version check when JDK 25 is installed alongside JDK 21: `./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*Milestone34Test' --tests '*CompilerRunnerTest' e2eTest --tests '*Phase3Milestone4E2eTest'`.
 - **Format check + unit tests:** `./gradlew check` — runs `spotlessCheck` and unit/fixture tests for both modules (does not run `e2eTest`).
 - **Unit & fixture tests:** `./gradlew test` (or `./gradlew :cblang-runtime:test` for runtime only; filter with `--tests <pattern>`).
 - **E2E CLI tests:** `./gradlew e2eTest` — runs `installDist` automatically and tests `build/install/cblang/bin/cblang` as an opaque box (supports `-De2e.tags=<tag1,tag2>` and `-Dcblang.bin=<path>`).
