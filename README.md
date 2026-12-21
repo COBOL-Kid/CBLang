@@ -181,7 +181,7 @@ Core challenges to address in Phase 4:
 ## Tech Stack
 
 - **Transpiler Language:** Java 21 (`record` types, `sealed interface`s, pattern-matching `switch`)
-- **Build Tool:** Gradle 9.9.3 with Kotlin DSL (`build.gradle.kts`, `cblang-runtime/build.gradle.kts`) and bundled wrapper (`./gradlew`)
+- **Build Tool:** Gradle 9.9.4 with Kotlin DSL (`build.gradle.kts`, `cblang-runtime/build.gradle.kts`) and bundled wrapper (`./gradlew`)
 - **Frontend & Parser:** Hand-written fixed/free-format preprocessor, `COPY`/`REPLACE` expander, lexer, and recursive descent parser
 - **Runtime Dependencies:** Zero external dependencies (standard JDK 21 only, including `javax.tools.JavaCompiler` and a hand-written CLI argument parser)
 - **Testing:** JUnit Jupiter (`6.1.3`) across unit/fixture tests (`cblang-runtime/src/test/`, `src/test/`) and an isolated opaque-box CLI E2E suite (`src/e2eTest/`)

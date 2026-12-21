@@ -14,11 +14,18 @@ Format Java sources and run the verification suites before opening a pull reques
 # Format Java sources with Spotless (Google Java Format)
 ./gradlew spotlessApply
 
-# Verify formatting alongside unit and fixture tests (matches CI's ./gradlew check e2eTest)
+# Verify formatting alongside unit and fixture tests across :cblang and :cblang-runtime
 ./gradlew check
 
 # Full opaque-box CLI E2E test suite (runs installDist automatically)
 ./gradlew e2eTest
+
+# Full CI parity (Spotless + unit/fixture tests + E2E tests)
+./gradlew check e2eTest
+
+# Optional: JDK 25 host interop & Java 21 bytecode-version check (requires JDK 25 alongside JDK 21)
+./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*Milestone34Test' \
+    --tests '*CompilerRunnerTest' e2eTest --tests '*Phase3Milestone4E2eTest'
 
 # Optional: run JetBrains Qodana static analysis locally (requires Docker)
 ./gradlew qodanaScan
