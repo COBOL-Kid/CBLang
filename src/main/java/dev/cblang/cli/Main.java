@@ -1821,7 +1821,7 @@ public final class Main {
     }
 
     if (options.jarFile() != null) {
-      if (runtimeJar != null && isSamePlannedPath(runtimeJar, outputJar)) {
+      if (isSamePlannedPath(runtimeJar, outputJar)) {
         err.println(
             "error: --jar output '" + options.jarFile() + "' refers to the bundled runtime JAR");
         return EXIT_ERROR;
@@ -2064,6 +2064,7 @@ public final class Main {
     try (OutputStream out = Files.newOutputStream(classpathJar);
         JarOutputStream jarOut = new JarOutputStream(out, manifest)) {
       // Manifest-only JAR; JarOutputStream emits META-INF/MANIFEST.MF on construction.
+      jarOut.finish();
     }
     return classpathJar;
   }

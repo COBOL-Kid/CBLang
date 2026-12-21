@@ -363,9 +363,9 @@ public final class ClasspathResolver implements AutoCloseable {
         try (InputStream in = target.openStream()) {
           bytes = in.readAllBytes();
         }
-        boolean fromJar = target.jar() != null;
+        boolean fromJar = target.isJarEntry();
         CodeSigner[] signers = fromJar ? target.entry().getCodeSigners() : null;
-        Manifest manifest = fromJar ? target.jar().getManifest() : null;
+        Manifest manifest = target.manifest();
         URL codeSourceUrl =
             fromJar
                 ? target.baseUrl()
@@ -543,6 +543,14 @@ public final class ClasspathResolver implements AutoCloseable {
     private record TargetEntry(URL baseUrl, URL candidateUrl, JarFile jar, JarEntry entry) {
       InputStream openStream() throws IOException {
         return jar != null ? jar.getInputStream(entry) : candidateUrl.openStream();
+      }
+
+      boolean isJarEntry() {
+        return jar != null;
+      }
+
+      Manifest manifest() throws IOException {
+        return jar != null ? jar.getManifest() : null;
       }
     }
 
@@ -1002,23 +1010,31 @@ public final class ClasspathResolver implements AutoCloseable {
     boolean couldBeApplicable(MethodTypeDesc descriptor, boolean varArgs, ClassLoader loader) {
       int paramCount = descriptor.parameterCount();
       int argCount = emittedCallTypes.length;
-      if (paramCount == argCount && allParamsCompatible(descriptor, paramCount, false, loader)) {
+      if (paramCount == argCount && fixedParamsCompatible(descriptor, paramCount, loader)) {
         return true;
       }
       if (directVarArgs && varArgs && paramCount >= 1 && argCount >= paramCount - 1) {
-        return allParamsCompatible(descriptor, paramCount - 1, true, loader);
+        int fixedCount = paramCount - 1;
+        ClassDesc varArgComp = descriptor.parameterType(fixedCount).componentType();
+        if (varArgComp == null || !fixedParamsCompatible(descriptor, fixedCount, loader)) {
+          return false;
+        }
+        for (int i = fixedCount; i < argCount; i++) {
+          if (!isDescriptorParamPotentiallyCompatible(
+              emittedCallTypes[i], nullMask[i], varArgComp, loader)) {
+            return false;
+          }
+        }
+        return true;
       }
       return false;
     }
 
-    private boolean allParamsCompatible(
-        MethodTypeDesc descriptor, int fixedCount, boolean expandLast, ClassLoader loader) {
-      ClassDesc varArgComp =
-          expandLast ? descriptor.parameterType(fixedCount).componentType() : null;
-      for (int i = 0; i < emittedCallTypes.length; i++) {
-        ClassDesc paramDesc = i < fixedCount ? descriptor.parameterType(i) : varArgComp;
+    private boolean fixedParamsCompatible(
+        MethodTypeDesc descriptor, int count, ClassLoader loader) {
+      for (int i = 0; i < count; i++) {
         if (!isDescriptorParamPotentiallyCompatible(
-            emittedCallTypes[i], nullMask[i], paramDesc, loader)) {
+            emittedCallTypes[i], nullMask[i], descriptor.parameterType(i), loader)) {
           return false;
         }
       }

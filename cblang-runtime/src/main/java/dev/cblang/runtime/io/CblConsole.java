@@ -16,8 +16,8 @@ import java.util.List;
  * ACCEPT FROM} date/time helpers.
  */
 public final class CblConsole {
-  private static final Object PENDING_LF_LOCK = new Object();
-  private static final List<WeakReference<InputStream>> PENDING_LF_STREAMS = new ArrayList<>();
+  private static final Object STREAM_STATES_LOCK = new Object();
+  private static final List<StreamStateEntry> STREAM_STATES = new ArrayList<>();
 
   private final InputStream inOverride;
   private final PrintStream outOverride;
@@ -87,62 +87,75 @@ public final class CblConsole {
   public String readLine() {
     try {
       InputStream stream = inOverride != null ? inOverride : System.in;
-      synchronized (stream) {
-        return readLineFromStream(stream);
+      if (stream == null) {
+        return "";
       }
+      return stateFor(stream).readLine(stream);
     } catch (IOException e) {
       return "";
     }
   }
 
-  private static String readLineFromStream(InputStream stream) throws IOException {
-    boolean skipPendingLf = consumePendingLf(stream);
-    int b = stream.read();
-    if (skipPendingLf && b == '\n') {
-      b = stream.read();
-    }
-    if (b < 0) {
-      return "";
-    }
-    ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
-    while (b >= 0 && b != '\n' && b != '\r') {
-      baos.write(b);
-      b = stream.read();
-    }
-    if (b == '\r') {
-      if (stream.markSupported() && stream.available() > 0) {
-        stream.mark(1);
-        int next = stream.read();
-        if (next >= 0 && next != '\n') {
-          stream.reset();
-        }
-      } else {
-        // Defer optional LF so non-markable or currently-empty streams never block after CR.
-        recordPendingLf(stream);
-      }
-    }
-    return baos.size() == 0 ? "" : new String(baos.toByteArray(), StandardCharsets.UTF_8);
-  }
-
-  private static boolean consumePendingLf(InputStream stream) {
-    synchronized (PENDING_LF_LOCK) {
-      boolean found = false;
-      for (int i = PENDING_LF_STREAMS.size() - 1; i >= 0; i--) {
-        InputStream ref = PENDING_LF_STREAMS.get(i).get();
+  private static StreamState stateFor(InputStream stream) {
+    synchronized (STREAM_STATES_LOCK) {
+      StreamState found = null;
+      for (int i = STREAM_STATES.size() - 1; i >= 0; i--) {
+        StreamStateEntry entry = STREAM_STATES.get(i);
+        InputStream ref = entry.get();
         if (ref == null) {
-          PENDING_LF_STREAMS.remove(i);
+          STREAM_STATES.remove(i);
         } else if (ref == stream) {
-          PENDING_LF_STREAMS.remove(i);
-          found = true;
+          found = entry.state;
         }
+      }
+      if (found == null) {
+        StreamStateEntry created = new StreamStateEntry(stream);
+        STREAM_STATES.add(created);
+        found = created.state;
       }
       return found;
     }
   }
 
-  private static void recordPendingLf(InputStream stream) {
-    synchronized (PENDING_LF_LOCK) {
-      PENDING_LF_STREAMS.add(new WeakReference<>(stream));
+  private static final class StreamState {
+    private boolean pendingLf;
+
+    synchronized String readLine(InputStream stream) throws IOException {
+      boolean skipPendingLf = pendingLf;
+      pendingLf = false;
+      int b = stream.read();
+      if (skipPendingLf && b == '\n') {
+        b = stream.read();
+      }
+      if (b < 0) {
+        return "";
+      }
+      ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+      while (b >= 0 && b != '\n' && b != '\r') {
+        baos.write(b);
+        b = stream.read();
+      }
+      if (b == '\r') {
+        if (stream.markSupported() && stream.available() > 0) {
+          stream.mark(1);
+          int next = stream.read();
+          if (next >= 0 && next != '\n') {
+            stream.reset();
+          }
+        } else {
+          // Defer optional LF so non-markable or currently-empty streams never block after CR.
+          pendingLf = true;
+        }
+      }
+      return baos.size() == 0 ? "" : new String(baos.toByteArray(), StandardCharsets.UTF_8);
+    }
+  }
+
+  private static final class StreamStateEntry extends WeakReference<InputStream> {
+    final StreamState state = new StreamState();
+
+    StreamStateEntry(InputStream stream) {
+      super(stream);
     }
   }
 
