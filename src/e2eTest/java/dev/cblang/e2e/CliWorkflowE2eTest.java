@@ -1,42 +1,73 @@
 package dev.cblang.e2e;
 
 import static dev.cblang.e2e.CblangCliHarness.DEFAULT_TIMEOUT;
+import static dev.cblang.e2e.CblangCliHarness.areaA;
+import static dev.cblang.e2e.CblangCliHarness.areaB;
+import static dev.cblang.e2e.CblangCliHarness.assertDiagnosticAt;
+import static dev.cblang.e2e.CblangCliHarness.assertHasFormattedError;
+import static dev.cblang.e2e.CblangCliHarness.assertNoFormattedError;
+import static dev.cblang.e2e.CblangCliHarness.assertNoJavaFiles;
+import static dev.cblang.e2e.CblangCliHarness.assertNoUnhandledJavaCrash;
+import static dev.cblang.e2e.CblangCliHarness.assertRuntimeDivideByZeroStderr;
+import static dev.cblang.e2e.CblangCliHarness.assertStandaloneJavaContract;
+import static dev.cblang.e2e.CblangCliHarness.build;
+import static dev.cblang.e2e.CblangCliHarness.buildCompileAndRunStandaloneWithStdin;
+import static dev.cblang.e2e.CblangCliHarness.buildInCwd;
+import static dev.cblang.e2e.CblangCliHarness.buildWithOutAfter;
+import static dev.cblang.e2e.CblangCliHarness.buildWithOutBefore;
+import static dev.cblang.e2e.CblangCliHarness.deleteQuietly;
 import static dev.cblang.e2e.CblangCliHarness.exec;
 import static dev.cblang.e2e.CblangCliHarness.javaStandalone;
 import static dev.cblang.e2e.CblangCliHarness.javacStandalone;
+import static dev.cblang.e2e.CblangCliHarness.lines;
+import static dev.cblang.e2e.CblangCliHarness.minimalProgram;
+import static dev.cblang.e2e.CblangCliHarness.programWithData;
+import static dev.cblang.e2e.CblangCliHarness.resolveCblangBin;
 import static dev.cblang.e2e.CblangCliHarness.resolveJdkTool;
 import static dev.cblang.e2e.CblangCliHarness.resolveRuntimeClasspath;
+import static dev.cblang.e2e.CblangCliHarness.runAndAssertExactStdout;
+import static dev.cblang.e2e.CblangCliHarness.runAndAssertExactStdoutWithStdin;
+import static dev.cblang.e2e.CblangCliHarness.runClean;
 import static dev.cblang.e2e.CblangCliHarness.runRawCli;
+import static dev.cblang.e2e.CblangCliHarness.runRawCliWithEnv;
+import static dev.cblang.e2e.CblangCliHarness.runWithIsolatedTmp;
+import static dev.cblang.e2e.CblangCliHarness.writeCobol;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.e2e.CblangCliHarness.ProcessResult;
+import dev.cblang.e2e.CblangCliHarness.StandaloneResult;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
- * Opaque-box CLI E2E suite for Phase 3 Milestone 3.1: {@code cblang classpath}, {@code --compile},
- * {@code --jar}, {@code --copy-runtime}, {@code cblang.toml} discovery & zero-arg {@code build} /
- * {@code run}, {@code --profile}, {@code --no-config}, and runtime-resolved {@code [runtime.files]}
- * / {@code file-backend}.
+ * Opaque-box CLI E2E suite covering {@code cblang} workflows, packaging ({@code --compile}, {@code
+ * --jar}, {@code --copy-runtime}), {@code cblang.toml} discovery &amp; profiles, CodeSource
+ * isolation, temp-dir/CWD hygiene, format flags, {@code ACCEPT}/{@code SYSERR}/exit codes,
+ * adversarial paths, and {@code --help}/{@code -h}.
  */
-@Tag("tier1")
-@Tag("phase3")
-class Phase3Milestone1E2eTest {
+@Tag("cli")
+class CliWorkflowE2eTest {
 
   @Test
   void classpathSubcommandPrintsExistingRuntimeJar() {
@@ -1191,5 +1222,525 @@ class Phase3Milestone1E2eTest {
             DEFAULT_TIMEOUT);
     assertEquals(0, runSpaced.exitCode(), runSpaced.stderr());
     assertEquals("DEDUP-A-OK\n", runSpaced.normalizedStdout());
+  }
+
+  @Test
+  void buildOutputDirOrderNestedAutoCreateAndZeroStaticStateLeak(@TempDir Path tmp)
+      throws Exception {
+    Path srcDir = tmp.resolve("src");
+    Path cwd = Files.createDirectories(tmp.resolve("cwd"));
+    Path cbl =
+        writeCobol(
+            srcDir,
+            "hello.cbl",
+            minimalProgram("HELLO-WORLD", areaB("DISPLAY \"Hello, World!\"."), areaB("STOP RUN.")));
+
+    ProcessResult cwdBuild = buildInCwd(cbl, cwd);
+    assertEquals(0, cwdBuild.exitCode(), cwdBuild.stderr());
+    assertEquals("", cwdBuild.normalizedStderr());
+    Path javaFile = cwd.resolve("HelloWorld.java");
+    assertTrue(Files.isRegularFile(javaFile));
+    assertStandaloneJavaContract(
+        Files.readString(javaFile, StandardCharsets.UTF_8), "HelloWorld", true);
+    assertEquals(0, javacStandalone(javaFile, cwd).exitCode());
+    ProcessResult javaRes = javaStandalone("HelloWorld", cwd);
+    assertEquals(0, javaRes.exitCode(), javaRes.stderr());
+    assertEquals("Hello, World!\n", javaRes.normalizedStdout());
+
+    Path outBefore = tmp.resolve("out before/nested");
+    Path outAfter = tmp.resolve("out after/deep/nested");
+    ProcessResult b1 = buildWithOutBefore(cbl, outBefore, tmp);
+    ProcessResult b2 = buildWithOutAfter(cbl, outAfter, tmp);
+    assertEquals(0, b1.exitCode(), b1.stderr());
+    assertEquals(0, b2.exitCode(), b2.stderr());
+    assertEquals(
+        Files.readString(outBefore.resolve("HelloWorld.java"), StandardCharsets.UTF_8),
+        Files.readString(outAfter.resolve("HelloWorld.java"), StandardCharsets.UTF_8));
+
+    Path counterCbl =
+        writeCobol(
+            srcDir,
+            "counter.cbl",
+            programWithData(
+                "COUNTER-DEMO",
+                List.of(areaA("01 WS-CNT PIC 9(2) VALUE 0.")),
+                List.of(areaB("ADD 1 TO WS-CNT."), areaB("DISPLAY WS-CNT."), areaB("STOP RUN."))));
+    Path cntOut = tmp.resolve("cnt-out");
+    assertEquals(0, build(counterCbl, cntOut, tmp).exitCode());
+    Files.writeString(
+        cntOut.resolve("Driver.java"),
+        """
+        public class Driver {
+          public static void main(String[] args) {
+            new CounterDemo().run();
+            new CounterDemo().run();
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    ProcessResult javacDriver =
+        exec(
+            List.of(
+                resolveJdkTool("javac").toString(),
+                "-encoding",
+                "UTF-8",
+                "-cp",
+                resolveRuntimeClasspath(),
+                "CounterDemo.java",
+                "Driver.java"),
+            cntOut,
+            Map.of(),
+            true,
+            DEFAULT_TIMEOUT);
+    assertEquals(0, javacDriver.exitCode(), javacDriver.stderr());
+    ProcessResult runDriver = javaStandalone("Driver", cntOut);
+    assertEquals(0, runDriver.exitCode(), runDriver.stderr());
+    assertEquals("01\n01\n", runDriver.normalizedStdout());
+  }
+
+  @Test
+  void runTempDirCleanupCwdHygieneAndSameProgramIdIsolation(@TempDir Path tmp) throws Exception {
+    Path emptyCwd = Files.createDirectories(tmp.resolve("empty_cwd"));
+    Path src1 =
+        writeCobol(
+            tmp,
+            "first.cbl",
+            minimalProgram("SAME-PROG", areaB("DISPLAY \"FIRST-RUN\"."), areaB("STOP RUN.")));
+    Path src2 =
+        writeCobol(
+            tmp,
+            "second.cbl",
+            minimalProgram("SAME-PROG", areaB("DISPLAY \"SECOND-RUN\"."), areaB("STOP RUN.")));
+    runAndAssertExactStdout(src1, emptyCwd, "FIRST-RUN\n");
+    runAndAssertExactStdout(src2, emptyCwd, "SECOND-RUN\n");
+    try (Stream<Path> entries = Files.list(emptyCwd)) {
+      assertEquals(0L, entries.count(), "Expected CWD to remain empty after cblang run");
+    }
+
+    Path isolatedTmp = Files.createTempDirectory(tmp, "cblang tmp with spaces-");
+    try {
+      ProcessResult okRes = runWithIsolatedTmp(src1, tmp, isolatedTmp);
+      assertEquals(0, okRes.exitCode(), okRes.stderr());
+      assertEquals("FIRST-RUN\n", okRes.normalizedStdout());
+      try (Stream<Path> leaked = Files.list(isolatedTmp)) {
+        assertTrue(leaked.findAny().isEmpty(), "Temp dir leaked files on success");
+      }
+
+      Path divZero =
+          writeCobol(
+              tmp,
+              "div0.cbl",
+              programWithData(
+                  "RUN-DIV0",
+                  List.of(areaA("01 WS-Z PIC 9 VALUE 0."), areaA("01 WS-Q PIC 9 VALUE 0.")),
+                  List.of(areaB("DIVIDE 10 BY WS-Z GIVING WS-Q."), areaB("STOP RUN."))));
+      ProcessResult errRes = runWithIsolatedTmp(divZero, tmp, isolatedTmp);
+      assertNotEquals(0, errRes.exitCode());
+      assertRuntimeDivideByZeroStderr(errRes.stderr(), "div0");
+      try (Stream<Path> leaked = Files.list(isolatedTmp)) {
+        assertTrue(leaked.findAny().isEmpty(), "Temp dir leaked files on runtime failure");
+      }
+    } finally {
+      deleteQuietly(isolatedTmp);
+    }
+  }
+
+  @Test
+  void formatFlagsMidFileTogglingAndAreaWarningIsolation(@TempDir Path tmp) throws Exception {
+    Path freeCbl =
+        writeCobol(
+            tmp,
+            "free_hello.cbl",
+            String.join(
+                "\n",
+                "*> Free-format program",
+                "IDENTIFICATION DIVISION.",
+                "PROGRAM-ID. FREE-HELLO.",
+                "PROCEDURE DIVISION.",
+                "DISPLAY \"FREE-OK\".",
+                "STOP RUN."));
+    Path workDir = Files.createDirectories(tmp.resolve("work"));
+    ProcessResult run1 = runRawCli(workDir, "run", "--format", "free", freeCbl.toString());
+    assertEquals(0, run1.exitCode(), run1.stderr());
+    assertEquals("FREE-OK\n", run1.normalizedStdout());
+    ProcessResult run2 = runRawCli(workDir, "run", freeCbl.toString(), "--format=free");
+    assertEquals(0, run2.exitCode(), run2.stderr());
+    assertEquals("FREE-OK\n", run2.normalizedStdout());
+
+    Path mixedCbl =
+        writeCobol(
+            tmp,
+            "mixed.cbl",
+            String.join(
+                "\n",
+                ">>SOURCE FORMAT FREE",
+                "IDENTIFICATION DIVISION.",
+                "PROGRAM-ID. MIXED-DIRECTIVE.",
+                "PROCEDURE DIVISION.",
+                "DISPLAY \"F1\".",
+                ">>SOURCE FORMAT IS FIXED",
+                "000700     DISPLAY \"F2\".",
+                "000800 DISPLAY \"WARN-AREA\".",
+                "       >>SOURCE FREE",
+                "DISPLAY \"F3\".",
+                "STOP RUN."));
+    ProcessResult mixRes = runClean(mixedCbl, workDir);
+    assertEquals(0, mixRes.exitCode(), mixRes.stderr());
+    assertEquals("F1\nF2\nWARN-AREA\nF3\n", mixRes.normalizedStdout());
+    assertDiagnosticAt(mixRes.normalizedStderr(), "mixed.cbl", 8, 8, "warning");
+    assertNoFormattedError(mixRes.normalizedStderr());
+
+    Path outDir = tmp.resolve("bad-fmt-out");
+    for (String[] args :
+        new String[][] {
+          {"build", "--free", "--fixed", freeCbl.toString(), "-o", outDir.toString()},
+          {"run", "--format", "bogus", freeCbl.toString()},
+          {"build", "--format=", freeCbl.toString(), "-o", outDir.toString()}
+        }) {
+      ProcessResult res = runRawCli(workDir, args);
+      assertNotEquals(0, res.exitCode());
+      assertNoUnhandledJavaCrash(res.normalizedStderr());
+      assertTrue(res.normalizedStderr().contains("Usage:"), res.stderr());
+      assertNoJavaFiles(outDir);
+    }
+  }
+
+  @Test
+  void acceptStdinUtf8EofSystemClockAndExitCodesSyserrEnv(@TempDir Path tmp) throws Exception {
+    Path workDir = Files.createDirectories(tmp.resolve("work"));
+    Path acceptCbl =
+        writeCobol(
+            tmp,
+            "accept_stdin.cbl",
+            String.join(
+                "\n",
+                ">>SOURCE FORMAT FREE",
+                "IDENTIFICATION DIVISION.",
+                "PROGRAM-ID. ACCEPT-STDIN.",
+                "DATA DIVISION.",
+                "WORKING-STORAGE SECTION.",
+                "01 WS-NAME PIC X(8).",
+                "01 WS-QTY  PIC 9(3).",
+                "01 WS-AMT  PIC S9(4)V9(2).",
+                "01 WS-EOF  PIC X(4).",
+                "PROCEDURE DIVISION.",
+                "ACCEPT WS-NAME.",
+                "ACCEPT WS-QTY.",
+                "ACCEPT WS-AMT.",
+                "ACCEPT WS-EOF.",
+                "DISPLAY WS-NAME \"|\" WS-QTY \"|\" WS-AMT \"|\" WS-EOF.",
+                "STOP RUN."));
+    String stdin = "Caf\u00e9\n42\n-123.45\n";
+    String expected = "Caf\u00e9    |042|-0123.45|    \n";
+    runAndAssertExactStdoutWithStdin(acceptCbl, workDir, stdin, expected);
+    StandaloneResult st =
+        buildCompileAndRunStandaloneWithStdin(
+            acceptCbl, tmp.resolve("out"), workDir, "AcceptStdin", stdin);
+    assertEquals(0, st.javaResult().exitCode(), st.javaResult().stderr());
+    assertEquals(expected, st.javaResult().normalizedStdout());
+
+    Path timeCbl =
+        writeCobol(
+            tmp,
+            "accept_time.cbl",
+            String.join(
+                "\n",
+                ">>SOURCE FORMAT FREE",
+                "IDENTIFICATION DIVISION.",
+                "PROGRAM-ID. ACCEPT-TIME.",
+                "DATA DIVISION.",
+                "WORKING-STORAGE SECTION.",
+                "01 D6  PIC 9(6).",
+                "01 D8  PIC 9(8).",
+                "01 DY5 PIC 9(5).",
+                "01 DY7 PIC 9(7).",
+                "01 DOW PIC 9(1).",
+                "01 TM8 PIC 9(8).",
+                "PROCEDURE DIVISION.",
+                "ACCEPT D6  FROM DATE.",
+                "ACCEPT D8  FROM DATE YYYYMMDD.",
+                "ACCEPT DY5 FROM DAY.",
+                "ACCEPT DY7 FROM DAY YYYYDDD.",
+                "ACCEPT DOW FROM DAY-OF-WEEK.",
+                "ACCEPT TM8 FROM TIME.",
+                "DISPLAY D6 \"|\" D8 \"|\" DY5 \"|\" DY7 \"|\" DOW \"|\" TM8.",
+                "STOP RUN."));
+    ProcessResult timeRes = runClean(timeCbl, workDir);
+    assertEquals(0, timeRes.exitCode(), timeRes.stderr());
+    String[] parts = timeRes.normalizedStdout().trim().split("\\|");
+    assertEquals(6, parts.length);
+    assertTrue(parts[0].matches("\\d{6}"));
+    assertTrue(parts[1].matches("\\d{8}"));
+    assertTrue(parts[2].matches("\\d{5}"));
+    assertTrue(parts[3].matches("\\d{7}"));
+    assertTrue(parts[4].matches("[1-7]"));
+    assertTrue(parts[5].matches("\\d{8}"));
+
+    Path exitCbl =
+        writeCobol(
+            tmp,
+            "exit_env.cbl",
+            String.join(
+                "\n",
+                ">>SOURCE FORMAT FREE",
+                "IDENTIFICATION DIVISION.",
+                "PROGRAM-ID. EXIT-ENV.",
+                "DATA DIVISION.",
+                "WORKING-STORAGE SECTION.",
+                "01 WS-ENV1 PIC X(10).",
+                "01 WS-ENV2 PIC X(10).",
+                "PROCEDURE DIVISION.",
+                "DISPLAY \"CBL_CLI_VAR\" UPON ENVIRONMENT-NAME.",
+                "ACCEPT WS-ENV1 FROM ENVIRONMENT-VALUE.",
+                "ACCEPT WS-ENV2 FROM ENVIRONMENT \"CBL_CLI_VAR\".",
+                "DISPLAY \"OUT:\" FUNCTION TRIM(WS-ENV1) \":\" FUNCTION TRIM(WS-ENV2).",
+                "DISPLAY \"ERR:warn\" UPON SYSERR.",
+                "STOP RUN RETURNING 42."));
+    ProcessResult exitRes =
+        runRawCliWithEnv(workDir, Map.of("CBL_CLI_VAR", "ROCKET"), "run", exitCbl.toString());
+    assertEquals(42, exitRes.exitCode(), exitRes.stderr());
+    assertEquals("OUT:ROCKET:ROCKET\n", exitRes.normalizedStdout());
+    assertEquals("ERR:warn\n", exitRes.normalizedStderr());
+
+    Path rcCbl =
+        writeCobol(
+            tmp,
+            "goback_rc.cbl",
+            String.join(
+                "\n",
+                ">>SOURCE FORMAT FREE",
+                "IDENTIFICATION DIVISION.",
+                "PROGRAM-ID. GOBACK-RC.",
+                "PROCEDURE DIVISION.",
+                "MOVE 7 TO RETURN-CODE.",
+                "GOBACK."));
+    ProcessResult rcRes = runRawCli(workDir, "run", rcCbl.toString());
+    assertEquals(7, rcRes.exitCode(), rcRes.stderr());
+  }
+
+  @Test
+  void adversarialPathsBomPollutedCwdCLocaleAndSentinelPreservation(@TempDir Path tempDir)
+      throws Exception {
+    // 1. UTF-8 BOM Line-1 exact col-8 & col-72 alignment.
+    String bomLine1 = "000100    IDENTIFICATION" + " ".repeat(39) + "DIVISION.";
+    assertEquals(72, bomLine1.length());
+    String bomText =
+        lines(
+            bomLine1,
+            "000200 PROGRAM-ID. CLI-BOM-OK.",
+            "000300 PROCEDURE DIVISION.",
+            "000400     DISPLAY \"BOM-ALIGN-OK\".",
+            "000500     STOP RUN.");
+    Path bomSrc = tempDir.resolve("bom_align.cbl");
+    byte[] bomPrefix = {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+    byte[] body = bomText.getBytes(StandardCharsets.UTF_8);
+    byte[] all = new byte[bomPrefix.length + body.length];
+    System.arraycopy(bomPrefix, 0, all, 0, bomPrefix.length);
+    System.arraycopy(body, 0, all, bomPrefix.length, body.length);
+    Files.write(bomSrc, all);
+    ProcessResult bomRes = runClean(bomSrc, tempDir);
+    assertEquals(0, bomRes.exitCode(), bomRes.stderr());
+    assertEquals("BOM-ALIGN-OK\n", bomRes.normalizedStdout());
+
+    // 2. Dash filenames/dirs, shell metacharacters, and non-ASCII paths.
+    Path pathWork = Files.createDirectories(tempDir.resolve("path-work"));
+    Path dashFile =
+        writeCobol(
+            pathWork,
+            "-dashfile.cbl",
+            minimalProgram("CLI-PATH-OK", areaB("DISPLAY \"PATH-OK\"."), areaB("STOP RUN.")));
+    assertEquals(
+        0,
+        buildWithOutBefore(Path.of("./-dashfile.cbl"), Path.of("./-dashdir-before"), pathWork)
+            .exitCode());
+    assertTrue(Files.isRegularFile(pathWork.resolve("-dashdir-before/CliPathOk.java")));
+    assertEquals(
+        0,
+        buildWithOutAfter(Path.of("./-dashfile.cbl"), Path.of("./-dashdir-after"), pathWork)
+            .exitCode());
+    assertTrue(Files.isRegularFile(pathWork.resolve("-dashdir-after/CliPathOk.java")));
+    runAndAssertExactStdout(dashFile, pathWork, "PATH-OK\n");
+
+    Path weirdDir = Files.createDirectories(tempDir.resolve("dir$a'b(c);d_caf\u00e9_\u65e5\u672c"));
+    Path weirdSrc =
+        writeCobol(
+            weirdDir,
+            "prog$1'2(3);caf\u00e9.cbl",
+            minimalProgram("CLI-WEIRD-PATH", areaB("DISPLAY \"WEIRD-OK\"."), areaB("STOP RUN.")));
+    Path weirdOut = weirdDir.resolve("out$1'2_caf\u00e9");
+    assertEquals(0, build(weirdSrc, weirdOut, weirdDir).exitCode());
+    assertTrue(Files.isRegularFile(weirdOut.resolve("CliWeirdPath.java")));
+    runAndAssertExactStdout(weirdSrc, weirdDir, "WEIRD-OK\n");
+
+    // 3. Polluted CWD + hostile CLASSPATH isolation.
+    Path polluted = Files.createDirectories(tempDir.resolve("polluted-cwd"));
+    Files.writeString(
+        polluted.resolve("HelloWorld.java"),
+        "public class HelloWorld { public static void main(String[] args) { System.out.println(\"HIJACKED\"); } }\n",
+        StandardCharsets.UTF_8);
+    assertEquals(
+        0,
+        exec(
+                List.of(resolveJdkTool("javac").toString(), "-cp", "", "HelloWorld.java"),
+                polluted,
+                Map.of(),
+                true,
+                DEFAULT_TIMEOUT)
+            .exitCode());
+    Files.writeString(
+        polluted.resolve("BigDecimal.java"),
+        "public class BigDecimal { BROKEN SYNTAX",
+        StandardCharsets.UTF_8);
+    Path realCobol =
+        writeCobol(
+            polluted,
+            "real_hello.cbl",
+            programWithData(
+                "HELLO-WORLD",
+                List.of(areaA("01 WS-D PIC 9(3)V99 VALUE 12.34.")),
+                List.of(areaB("DISPLAY \"REAL-\" WS-D."), areaB("STOP RUN."))));
+    Path isolatedTmp = Files.createTempDirectory(tempDir, "polluted-tmp-");
+    try {
+      Map<String, String> hostileEnv = new HashMap<>();
+      hostileEnv.put("CLASSPATH", polluted.toAbsolutePath().toString());
+      String tmpArg = "-Djava.io.tmpdir=" + isolatedTmp.toAbsolutePath().normalize();
+      hostileEnv.put("JAVA_OPTS", tmpArg);
+      hostileEnv.put("CBLANG_OPTS", tmpArg);
+      ProcessResult isolatedRun =
+          exec(
+              List.of(resolveCblangBin().toString(), "run", realCobol.toString()),
+              polluted,
+              hostileEnv,
+              false,
+              DEFAULT_TIMEOUT);
+      assertEquals(0, isolatedRun.exitCode(), isolatedRun.stderr());
+      assertEquals("REAL-012.34\n", isolatedRun.normalizedStdout());
+    } finally {
+      deleteQuietly(isolatedTmp);
+    }
+
+    // 4. UTF-8 / emoji fidelity under LC_ALL=C.
+    String utf8Msg = "\u00e9\u65e5\u672c\uD83D\uDE00";
+    Path utf8Src =
+        writeCobol(
+            tempDir,
+            "utf8_clocale.cbl",
+            minimalProgram("CLI-UTF8", areaB("DISPLAY \"" + utf8Msg + "\"."), areaB("STOP RUN.")));
+    Path cLocaleTmp = Files.createTempDirectory(tempDir, "lc-c-tmp-");
+    try {
+      Map<String, String> env = new HashMap<>();
+      env.put("LC_ALL", "C");
+      env.put("LANG", "C");
+      String tmpArg = "-Djava.io.tmpdir=" + cLocaleTmp.toAbsolutePath().normalize();
+      env.put("JAVA_OPTS", tmpArg);
+      env.put("CBLANG_OPTS", tmpArg);
+      ProcessResult cLocaleRes =
+          exec(
+              List.of(resolveCblangBin().toString(), "run", utf8Src.toString()),
+              tempDir,
+              env,
+              false,
+              DEFAULT_TIMEOUT);
+      assertEquals(0, cLocaleRes.exitCode(), cLocaleRes.stderr());
+      assertEquals(utf8Msg + "\n", cLocaleRes.normalizedStdout());
+    } finally {
+      deleteQuietly(cLocaleTmp);
+    }
+
+    // 5. Pre-existing .java sentinel preserved untouched on error.
+    Path sentinelDir = Files.createDirectories(tempDir.resolve("sentinel-out"));
+    Path sentinel = sentinelDir.resolve("CliKeepMe.java");
+    Files.writeString(sentinel, "// SENTINEL-KEEP", StandardCharsets.UTF_8);
+    Path brokenSrc =
+        writeCobol(
+            tempDir,
+            "keep_broken.cbl",
+            minimalProgram("CLI-KEEP-ME", areaB("DISPLAY WS-UNDEF."), areaB("STOP RUN.")));
+    ProcessResult failBuild = build(brokenSrc, sentinelDir, tempDir);
+    assertNotEquals(0, failBuild.exitCode());
+    assertHasFormattedError(failBuild.stderr());
+    assertNoUnhandledJavaCrash(failBuild.stderr());
+    assertEquals("// SENTINEL-KEEP", Files.readString(sentinel, StandardCharsets.UTF_8));
+  }
+
+  static Stream<Arguments> adversarialNegativeCliCases() {
+    return Stream.of(
+        Arguments.of("dash_out_dir_rejected_with_hint"),
+        Arguments.of("duplicate_dash_o"),
+        Arguments.of("run_with_dash_o"),
+        Arguments.of("bom_only_file"),
+        Arguments.of("non_utf8_binary"),
+        Arguments.of("directory_as_source"),
+        Arguments.of("broken_symlink_as_source"),
+        Arguments.of("dash_o_is_regular_file"),
+        Arguments.of("target_java_is_directory"));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("adversarialNegativeCliCases")
+  void rejectsAdversarialNegativeCliInputs(String kind, @TempDir Path caseDir) throws Exception {
+    Path validSrc =
+        writeCobol(
+            caseDir,
+            "ok.cbl",
+            minimalProgram("CLI-OK", areaB("DISPLAY \"OK\"."), areaB("STOP RUN.")));
+    ProcessResult res;
+    switch (kind) {
+      case "dash_out_dir_rejected_with_hint" -> {
+        res = runRawCli(caseDir, "build", "-o", "-dashdir", validSrc.toString());
+        assertTrue(res.stderr().contains("./"), res.stderr());
+      }
+      case "duplicate_dash_o" ->
+          res = runRawCli(caseDir, "build", "-o", "d1", "-o", "d2", validSrc.toString());
+      case "run_with_dash_o" -> res = runRawCli(caseDir, "run", "-o", "out", validSrc.toString());
+      case "bom_only_file" -> {
+        Path f = caseDir.resolve("bom_only.cbl");
+        Files.write(f, new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
+        res = build(f, caseDir.resolve("out"), caseDir);
+        assertNoJavaFiles(caseDir.resolve("out"));
+      }
+      case "non_utf8_binary" -> {
+        Path f = caseDir.resolve("binary.cbl");
+        Files.write(f, new byte[] {(byte) 0xFF, (byte) 0xFE, (byte) 0x80, 0x00});
+        res = build(f, caseDir.resolve("out"), caseDir);
+        assertNoJavaFiles(caseDir.resolve("out"));
+      }
+      case "directory_as_source" -> {
+        Path dir = Files.createDirectory(caseDir.resolve("src_dir"));
+        res = runRawCli(caseDir, "build", dir.toString());
+      }
+      case "broken_symlink_as_source" -> {
+        Path link =
+            Files.createSymbolicLink(caseDir.resolve("broken.cbl"), caseDir.resolve("missing.cbl"));
+        res = runRawCli(caseDir, "build", link.toString());
+      }
+      case "dash_o_is_regular_file" -> {
+        Path reg = caseDir.resolve("regular_out");
+        Files.writeString(reg, "KEEP", StandardCharsets.UTF_8);
+        res = build(validSrc, reg, caseDir);
+        assertEquals("KEEP", Files.readString(reg, StandardCharsets.UTF_8));
+      }
+      case "target_java_is_directory" -> {
+        Path out = Files.createDirectory(caseDir.resolve("out_collide"));
+        Files.createDirectory(out.resolve("CliOk.java"));
+        res = build(validSrc, out, caseDir);
+      }
+      default -> throw new IllegalArgumentException("Unknown case: " + kind);
+    }
+    assertNotEquals(0, res.exitCode(), () -> kind + ": expected non-zero exit");
+    assertFalse(res.stderr().isBlank(), () -> kind + ": expected stderr message");
+    assertNoUnhandledJavaCrash(res.stderr());
+  }
+
+  @Test
+  void helpFlagsExitZeroWithUsageOnStdout(@TempDir Path tmp) {
+    for (List<String> args :
+        List.of(
+            List.of("--help"), List.of("-h"), List.of("build", "--help"), List.of("run", "-h"))) {
+      ProcessResult res = runRawCli(tmp, args.toArray(String[]::new));
+      assertEquals(0, res.exitCode(), () -> args + " stderr: " + res.stderr());
+      assertEquals("", res.normalizedStderr());
+      assertTrue(res.normalizedStdout().contains("Usage:"), () -> args + ": " + res.stdout());
+    }
   }
 }

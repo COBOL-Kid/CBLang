@@ -24,8 +24,8 @@ Format Java sources and run the verification suites before opening a pull reques
 ./gradlew check e2eTest
 
 # Optional: JDK 25 host interop & Java 21 bytecode-version check (requires JDK 25 alongside JDK 21)
-./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*Milestone34Test' \
-    --tests '*CompilerRunnerTest' e2eTest --tests '*Phase3Milestone4E2eTest'
+./gradlew -PtestJdk=25 :test --tests '*ClasspathResolverTest' --tests '*JavaInteropCodegenTest' \
+    --tests '*CompilerRunnerTest' e2eTest --tests '*JavaInteropE2eTest'
 
 # Optional: run JetBrains Qodana static analysis locally (requires Docker)
 ./gradlew qodanaScan

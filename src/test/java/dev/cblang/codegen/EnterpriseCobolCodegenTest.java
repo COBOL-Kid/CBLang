@@ -32,7 +32,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-class Milestone33Test {
+class EnterpriseCobolCodegenTest {
   @TempDir Path tempDir;
 
   private record RunResult(String stdout, String stderr, int returnCode) {}

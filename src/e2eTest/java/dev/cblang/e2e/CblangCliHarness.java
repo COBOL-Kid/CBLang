@@ -1126,65 +1126,8 @@ public final class CblangCliHarness {
     return "           " + text;
   }
 
-  public static String atCol(int col1Based, String text) {
-    if (col1Based < 1) {
-      throw new IllegalArgumentException("Column must be >= 1, got: " + col1Based);
-    }
-    return " ".repeat(col1Based - 1) + text;
-  }
-
   public static String comment(String text) {
     return text.isEmpty() ? "      *" : "      * " + text;
-  }
-
-  public static String pageComment(String text) {
-    return text.isEmpty() ? "      /" : "      / " + text;
-  }
-
-  public static String debugLine(String text) {
-    return text.isEmpty() ? "      D" : "      D " + text;
-  }
-
-  public static String debugLineLower(String text) {
-    return text.isEmpty() ? "      d" : "      d " + text;
-  }
-
-  public static String cont(String text) {
-    if (text.length() > 61) {
-      throw new IllegalArgumentException(
-          "Continuation Area B line exceeds column 72 (length="
-              + (11 + text.length())
-              + "): "
-              + text);
-    }
-    return "      -    " + text;
-  }
-
-  public static String withSeqAndId(String seq6, char indicator, String codeCols8To72, String id8) {
-    if (seq6.length() != 6) {
-      throw new IllegalArgumentException("Sequence area must be 6 chars, got: '" + seq6 + "'");
-    }
-    if (codeCols8To72.length() > 65) {
-      throw new IllegalArgumentException(
-          "Code area (cols 8-72) exceeds 65 chars (len="
-              + codeCols8To72.length()
-              + "): "
-              + codeCols8To72);
-    }
-    String paddedCode = codeCols8To72 + " ".repeat(65 - codeCols8To72.length());
-    return seq6 + indicator + paddedCode + id8;
-  }
-
-  public static String withSeqAndIdAreaA(String seq6, String textAreaA, String id8) {
-    return withSeqAndId(seq6, ' ', textAreaA, id8);
-  }
-
-  public static String withSeqAndIdAreaB(String seq6, String textAreaB, String id8) {
-    if (textAreaB.length() > 61) {
-      throw new IllegalArgumentException(
-          "Area B text exceeds 61 chars (len=" + textAreaB.length() + "): " + textAreaB);
-    }
-    return withSeqAndId(seq6, ' ', "    " + textAreaB, id8);
   }
 
   public static String lines(String... ls) {

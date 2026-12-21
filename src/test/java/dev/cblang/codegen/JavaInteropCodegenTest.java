@@ -33,7 +33,7 @@ import javax.tools.ToolProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-class Milestone34Test {
+class JavaInteropCodegenTest {
 
   private static AnalyzedProgram analyzeFree(
       String cobol, List<Path> extraCp, DiagnosticBag diagnostics) {

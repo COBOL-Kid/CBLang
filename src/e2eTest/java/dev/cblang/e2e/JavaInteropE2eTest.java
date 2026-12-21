@@ -14,9 +14,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-@Tag("tier1")
-@Tag("phase3")
-class Phase3Milestone4E2eTest {
+@Tag("interop")
+class JavaInteropE2eTest {
 
   private static Path compileHelpers(Path workDir, String jarName, Map<String, String> sources)
       throws IOException {

@@ -37,5 +37,6 @@ tasks.jar {
 }
 
 tasks.test {
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
     useJUnitPlatform()
 }

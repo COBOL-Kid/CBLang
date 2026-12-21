@@ -1284,8 +1284,10 @@ final class ControlFlowExprEmitter {
   }
 
   String emitNumericFunctionAsLong(FunctionCall fn) {
-    em.useImport(JavaCodeGenerator.IMPORT_CBL_FUNCTIONS);
     String name = fn.name().toUpperCase(Locale.ROOT);
+    if (!name.equals("LENGTH")) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_FUNCTIONS);
+    }
     return switch (name) {
       case "LENGTH" -> emitLengthFunction(fn.arguments().getFirst());
       case "INTEGER" -> {
@@ -1340,12 +1342,15 @@ final class ControlFlowExprEmitter {
         return item.storageByteLength() + "L";
       }
     }
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_FUNCTIONS);
     return "CblFunctions.length(" + emitExprAsString(arg) + ")";
   }
 
   String emitNumericFunctionAsBigDecimal(FunctionCall fn) {
-    em.useImport(JavaCodeGenerator.IMPORT_CBL_FUNCTIONS);
     String name = fn.name().toUpperCase(Locale.ROOT);
+    if (!name.equals("LENGTH")) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_FUNCTIONS);
+    }
     return switch (name) {
       case "LENGTH" -> {
         em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
