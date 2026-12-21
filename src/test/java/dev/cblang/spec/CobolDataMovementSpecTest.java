@@ -125,6 +125,12 @@ class CobolDataMovementSpecTest {
         01 WS-BWZ-N  PIC 9(4) BLANK WHEN ZERO.
         01 WS-AE     PIC XXB99/990.
         01 WS-DEEDIT PIC S9(5)V99.
+        01 ED-D3     PIC .$$$.
+        01 ED-D29    PIC .$$9.
+        01 ED-P3     PIC .+++.
+        01 ED-M3     PIC .---.
+        01 ED-VD3    PIC V$$$.
+        01 WS-RND    PIC S9(2)V99.
         PROCEDURE DIVISION.
            MOVE WS-AMT TO WS-ED1.
            MOVE WS-NEG TO WS-ED2 WS-ED3 WS-ED5.
@@ -134,11 +140,31 @@ class CobolDataMovementSpecTest {
            MOVE WS-ED3 TO WS-DEEDIT.
            DISPLAY "[" WS-ED1 "][" WS-ED2 "][" WS-ED3 "][" WS-ED4 "][" WS-ED5 "]".
            DISPLAY "[" WS-BWZ "][" WS-BWZ-N "][" WS-AE "][" WS-DEEDIT "]".
+
+           *> After-decimal floating insertion masks: positive, negative, zero-blanking, de-edit.
+           MOVE 0.50 TO ED-D3 ED-D29 ED-P3 ED-M3 ED-VD3.
+           DISPLAY "[" ED-D3 "][" ED-D29 "][" ED-P3 "][" ED-M3 "][" ED-VD3 "]".
+           MOVE 0.05 TO ED-D3 ED-D29 ED-P3 ED-M3 ED-VD3.
+           DISPLAY "[" ED-D3 "][" ED-D29 "][" ED-P3 "][" ED-M3 "][" ED-VD3 "]".
+           MOVE -0.05 TO ED-D3 ED-P3 ED-M3.
+           DISPLAY "[" ED-D3 "][" ED-P3 "][" ED-M3 "]".
+           MOVE 0.00 TO ED-D3 ED-D29 ED-P3 ED-M3 ED-VD3.
+           DISPLAY "[" ED-D3 "][" ED-D29 "][" ED-P3 "][" ED-M3 "][" ED-VD3 "]".
+           MOVE 0.50 TO ED-D3. MOVE ED-D3 TO WS-RND. DISPLAY "R1=" WS-RND.
+           MOVE -0.05 TO ED-P3. MOVE ED-P3 TO WS-RND. DISPLAY "R2=" WS-RND.
+           MOVE -0.05 TO ED-M3. MOVE ED-M3 TO WS-RND. DISPLAY "R3=" WS-RND.
+           MOVE 0.05 TO ED-VD3. MOVE ED-VD3 TO WS-RND. DISPLAY "R4=" WS-RND.
+           MOVE 0.00 TO ED-D3. MOVE ED-D3 TO WS-RND. DISPLAY "R5=" WS-RND.
            STOP RUN.
         """;
     String expected =
         "[$ 1,234.56][   $123.45-][   123.45CR][*****7.50][   123.45DB]\n"
-            + "[         ][    ][AB 12/340][-00123.45]\n";
+            + "[         ][    ][AB 12/340][-00123.45]\n"
+            + "[.$50][.$50][.+50][. 50][$50]\n"
+            + "[.$05][.$05][.+05][. 05][$05]\n"
+            + "[.$05][.-05][.-05]\n"
+            + "[    ][.$00][    ][    ][   ]\n"
+            + "R1=00.50\nR2=-00.05\nR3=-00.05\nR4=00.05\nR5=00.00\n";
     assertEquals(expected, runFree(cobol, tempDir).normalizedStdout());
   }
 
@@ -163,10 +189,16 @@ class CobolDataMovementSpecTest {
               88 IS-FIVE VALUE 5.
               88 IS-TOP  VALUE 88 99.
            05 FILLER PIC X(2) VALUE "##".
-           05 R-FG.
+           05 FILLER.
               10 FG-TXT PIC X(2) VALUE "AB".
-           05 R-TXT  PIC X(3) VALUE "OLD".
-        01 REC-RAW REDEFINES REC PIC X(9).
+           05 R-ALPHA PIC A(3) VALUE "XYZ".
+           05 R-TXT   PIC X(3) VALUE "OLD".
+           05 R-REDEF REDEFINES R-TXT PIC X(3).
+        01 REC-RAW REDEFINES REC PIC X(12).
+        01 TBL.
+           05 TBL-EL OCCURS 5 TIMES INDEXED BY T-IX PIC X(1).
+        01 WS-UIX USAGE INDEX.
+        01 WS-IX-VAL PIC 9(2) VALUE 0.
         PROCEDURE DIVISION.
            MOVE CORRESPONDING SRC TO DST.
            DISPLAY ID-NUM OF DST "|" NAME OF DST "|" KEEP-D.
@@ -178,11 +210,31 @@ class CobolDataMovementSpecTest {
            DISPLAY "I2=[" REC-RAW "]".
            INITIALIZE REC REPLACING ALPHANUMERIC BY "Z".
            DISPLAY "I3=[" REC-RAW "]".
+           INITIALIZE REC REPLACING ALPHABETIC BY ALL "AB".
+           DISPLAY "I4=[" REC-RAW "]".
+           *> Verify R-REDEF shares storage and was not independently overwritten.
+           DISPLAY "REDEF=[" R-REDEF "]".
+           SET T-IX TO 1.
+           SET T-IX UP BY FUNCTION INTEGER(2.8).
+           SET WS-IX-VAL TO T-IX.
+           DISPLAY "TIX=" WS-IX-VAL.
+           SET WS-UIX TO FUNCTION MAX(1, 3).
+           SET WS-IX-VAL TO WS-UIX.
+           DISPLAY "UIX=" WS-IX-VAL.
            STOP RUN.
         """;
-    // Elementary FILLER "##" is untouched; FILLER group R-FG is traversed; REPLACING updates only
-    // the specified category while leaving unmatched categories untouched.
-    String expected = "101|ALICE|OK\n88=88\nI1=[00##     ]\nI2=[07##     ]\nI3=[07##Z Z  ]\n";
+    // Elementary FILLER "##" is untouched; FILLER group (FG-TXT) is traversed; REDEFINES is
+    // excluded from separate initialization; ALPHABETIC updates only PIC A(3) (R-ALPHA).
+    String expected =
+        "101|ALICE|OK\n"
+            + "88=88\n"
+            + "I1=[00##        ]\n"
+            + "I2=[07##        ]\n"
+            + "I3=[07##Z    Z  ]\n"
+            + "I4=[07##Z ABAZ  ]\n"
+            + "REDEF=[Z  ]\n"
+            + "TIX=03\n"
+            + "UIX=03\n";
     assertEquals(expected, runFree(cobol, tempDir).normalizedStdout());
   }
 }

@@ -120,13 +120,17 @@ class CobolFileIoSpecTest {
            READ SF END-READ.
            DISPLAY "R2=" S-ID ":" S-VAL.
            CLOSE SF.
+           OPEN INPUT SF.
+           READ SF END-READ.
+           DISPLAY "CHK=" S-ID ":" S-VAL.
+           CLOSE SF.
            STOP RUN.
         """;
     String expected =
         "MISS=35\nOPT-OPEN=05\nOPT-READ=10\n"
             + "42=42\n47=47\n48=48\n49=49\n"
             + "L1=AAA     \nL2=BBB     \nL3=CCC     \nLEOF=10\n46=46\n"
-            + "41=41\n43=43\nRW=00\nR2=02:TWO \n";
+            + "41=41\n43=43\nRW=00\nR2=02:TWO \nCHK=01:ONE!\n";
     Map<String, String> bindings =
         Map.of(
             "LFILE", lineFile.toString(),
@@ -182,6 +186,9 @@ class CobolFileIoSpecTest {
            DISPLAY "P1=" WS-KEY ":" RREC.
            MOVE 3 TO WS-KEY. MOVE "UPD003" TO RREC. REWRITE RREC.
            DISPLAY "RW=" WS-ST.
+           MOVE SPACES TO RREC.
+           READ RF.
+           DISPLAY "CHK=" WS-KEY ":" RREC ":" WS-ST.
            DELETE RF RECORD.
            DISPLAY "DEL=" WS-ST.
            DELETE RF RECORD.
@@ -190,7 +197,7 @@ class CobolFileIoSpecTest {
            STOP RUN.
         """;
     String expected =
-        "DUP=22\nMISS=23\nST=00\nN1=003:SLOT03\nP1=005:SLOT05\nRW=00\nDEL=00\nDELMISS=23\n";
+        "DUP=22\nMISS=23\nST=00\nN1=003:SLOT03\nP1=005:SLOT05\nRW=00\nCHK=003:UPD003:00\nDEL=00\nDELMISS=23\n";
     assertEquals(
         expected,
         runFree(
@@ -258,6 +265,10 @@ class CobolFileIoSpecTest {
            MOVE "BOBBY" TO IX-NAME.
            REWRITE IX-REC.
            DISPLAY "RW=" WS-ST.
+           MOVE SPACES TO IX-REC.
+           MOVE "002" TO IX-ID.
+           READ IXF KEY IS IX-ID END-READ.
+           DISPLAY "CHK=" IX-ID ":" IX-NAME ":" WS-ST.
            CLOSE IXF.
 
            *> Sequential ACCESS I-O: failed REWRITE (21) revokes eligibility -> next DELETE is 43.
@@ -273,13 +284,98 @@ class CobolFileIoSpecTest {
         """;
     // Alternate key with duplicates returns status 02 when another duplicate follows or exists.
     String expected =
-        "W1=00\nW2=02\nDUP=22\nA1=001:ALICE:02\nA2=002:BOB  :00\nRW=02\nSEQ-RW21=21\nSEQ-DEL43=43\n";
+        "W1=00\nW2=02\nDUP=22\nA1=001:ALICE:02\nA2=002:BOB  :00\nRW=02\nCHK=002:BOBBY:00\n"
+            + "SEQ-RW21=21\nSEQ-DEL43=43\n";
     assertEquals(
         expected,
         runFree(
                 cobol,
                 tempDir,
                 RunOptions.defaults().withFileBindings(Map.of("IFILE", idxFile.toString())))
+            .normalizedStdout());
+  }
+
+  @Test
+  void randomAccessModeForRelativeAndIndexedFiles() throws Exception {
+    Path relFile = tempDir.resolve("rnd-rel.dat");
+    Path idxFile = tempDir.resolve("rnd-idx.dat");
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RANDOM-IO-SPEC.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+           SELECT RF ASSIGN TO RFILE
+              ORGANIZATION IS RELATIVE
+              ACCESS MODE IS RANDOM
+              RELATIVE KEY IS WS-RK
+              FILE STATUS IS WS-ST.
+           SELECT IX ASSIGN TO IFILE
+              ORGANIZATION IS INDEXED
+              ACCESS MODE IS RANDOM
+              RECORD KEY IS IX-ID
+              FILE STATUS IS WS-ST.
+        DATA DIVISION.
+        FILE SECTION.
+        FD RF.
+        01 RREC PIC X(6).
+        FD IX.
+        01 IX-REC.
+           05 IX-ID  PIC X(3).
+           05 IX-VAL PIC X(5).
+        WORKING-STORAGE SECTION.
+        01 WS-RK PIC 9(3) VALUE 0.
+        01 WS-ST PIC XX VALUE SPACES.
+        PROCEDURE DIVISION.
+           *> RELATIVE RANDOM lifecycle.
+           OPEN OUTPUT RF.
+           MOVE 4 TO WS-RK. MOVE "FOUR  " TO RREC.
+           WRITE RREC INVALID KEY DISPLAY "BAD-RW4" NOT INVALID KEY DISPLAY "RW4=" WS-ST END-WRITE.
+           MOVE 2 TO WS-RK. MOVE "TWO   " TO RREC.
+           WRITE RREC INVALID KEY DISPLAY "BAD-RW2" NOT INVALID KEY DISPLAY "RW2=" WS-ST END-WRITE.
+           CLOSE RF.
+           OPEN I-O RF.
+           MOVE 9 TO WS-RK.
+           READ RF INVALID KEY DISPLAY "RMISS=" WS-ST NOT INVALID KEY DISPLAY "BAD-RMISS" END-READ.
+           MOVE 4 TO WS-RK.
+           READ RF INVALID KEY DISPLAY "BAD-RR4" NOT INVALID KEY DISPLAY "RR4=" RREC END-READ.
+           MOVE "FOUR!!" TO RREC.
+           REWRITE RREC INVALID KEY DISPLAY "BAD-RRW" NOT INVALID KEY DISPLAY "RRW=" WS-ST END-REWRITE.
+           MOVE SPACES TO RREC.
+           READ RF INVALID KEY DISPLAY "BAD-RCHK" NOT INVALID KEY DISPLAY "RCHK=" RREC END-READ.
+           DELETE RF RECORD INVALID KEY DISPLAY "BAD-RDEL" NOT INVALID KEY DISPLAY "RDEL=" WS-ST END-DELETE.
+           READ RF INVALID KEY DISPLAY "RGONE=" WS-ST NOT INVALID KEY DISPLAY "BAD-RGONE" END-READ.
+           CLOSE RF.
+
+           *> INDEXED RANDOM lifecycle.
+           OPEN OUTPUT IX.
+           MOVE "B02BETA " TO IX-REC.
+           WRITE IX-REC INVALID KEY DISPLAY "BAD-IW1" NOT INVALID KEY DISPLAY "IW1=" WS-ST END-WRITE.
+           MOVE "A01ALPHA" TO IX-REC.
+           WRITE IX-REC INVALID KEY DISPLAY "BAD-IW2" NOT INVALID KEY DISPLAY "IW2=" WS-ST END-WRITE.
+           CLOSE IX.
+           OPEN I-O IX.
+           MOVE "Z99" TO IX-ID.
+           READ IX INVALID KEY DISPLAY "IMISS=" WS-ST NOT INVALID KEY DISPLAY "BAD-IMISS" END-READ.
+           MOVE "A01" TO IX-ID.
+           READ IX INVALID KEY DISPLAY "BAD-IR" NOT INVALID KEY DISPLAY "IR=" IX-VAL END-READ.
+           MOVE "ALP!!" TO IX-VAL.
+           REWRITE IX-REC INVALID KEY DISPLAY "BAD-IRW" NOT INVALID KEY DISPLAY "IRW=" WS-ST END-REWRITE.
+           MOVE SPACES TO IX-VAL.
+           READ IX INVALID KEY DISPLAY "BAD-ICHK" NOT INVALID KEY DISPLAY "ICHK=" IX-VAL END-READ.
+           DELETE IX RECORD INVALID KEY DISPLAY "BAD-IDEL" NOT INVALID KEY DISPLAY "IDEL=" WS-ST END-DELETE.
+           READ IX INVALID KEY DISPLAY "IGONE=" WS-ST NOT INVALID KEY DISPLAY "BAD-IGONE" END-READ.
+           CLOSE IX.
+           STOP RUN.
+        """;
+    String expected =
+        "RW4=00\nRW2=00\nRMISS=23\nRR4=FOUR  \nRRW=00\nRCHK=FOUR!!\nRDEL=00\nRGONE=23\n"
+            + "IW1=00\nIW2=00\nIMISS=23\nIR=ALPHA\nIRW=00\nICHK=ALP!!\nIDEL=00\nIGONE=23\n";
+    Map<String, String> bindings = Map.of("RFILE", relFile.toString(), "IFILE", idxFile.toString());
+    assertEquals(
+        expected,
+        runFree(cobol, tempDir, RunOptions.defaults().withFileBindings(bindings))
             .normalizedStdout());
   }
 

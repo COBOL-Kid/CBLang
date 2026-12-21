@@ -302,13 +302,6 @@ public final class CblangCliHarness {
     return exec(command, workingDir, withDefaultJavaHome(extraEnv), false, DEFAULT_TIMEOUT);
   }
 
-  public static ProcessResult runRawCliWithStdin(Path workingDir, String stdin, String... args) {
-    List<String> command = new ArrayList<>(args.length + 1);
-    command.add(resolveCblangBin().toString());
-    command.addAll(List.of(args));
-    return exec(command, workingDir, withDefaultJavaHome(Map.of()), false, DEFAULT_TIMEOUT, stdin);
-  }
-
   private static Map<String, String> withDefaultJavaHome(Map<String, String> extraEnv) {
     if (extraEnv != null && extraEnv.containsKey("JAVA_HOME")) {
       return extraEnv;
@@ -1124,10 +1117,6 @@ public final class CblangCliHarness {
           "Area B line exceeds column 72 (length=" + (11 + text.length()) + "): " + text);
     }
     return "           " + text;
-  }
-
-  public static String comment(String text) {
-    return text.isEmpty() ? "      *" : "      * " + text;
   }
 
   public static String lines(String... ls) {

@@ -152,6 +152,20 @@ class JavaInteropE2eTest {
         CblangCliHarness.runRawCli(tempDir, "run", "--profile", "prod");
     assertEquals(0, runRes.exitCode(), () -> runRes.stderr());
     assertEquals("HELLO-FROM-PKG", runRes.stdout().trim());
+
+    Path cliOut = tempDir.resolve("cli-out");
+    CblangCliHarness.ProcessResult cliBuild =
+        CblangCliHarness.runRawCli(
+            tempDir,
+            "build",
+            "--profile",
+            "prod",
+            "--package",
+            "com.cli.pkg",
+            "-o",
+            cliOut.toString());
+    assertEquals(0, cliBuild.exitCode(), () -> cliBuild.stderr());
+    assertTrue(Files.exists(cliOut.resolve("com/cli/pkg/HelloPkg.java")));
   }
 
   @Test

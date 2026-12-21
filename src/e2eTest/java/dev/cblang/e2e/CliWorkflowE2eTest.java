@@ -22,7 +22,6 @@ import static dev.cblang.e2e.CblangCliHarness.javacStandalone;
 import static dev.cblang.e2e.CblangCliHarness.lines;
 import static dev.cblang.e2e.CblangCliHarness.minimalProgram;
 import static dev.cblang.e2e.CblangCliHarness.programWithData;
-import static dev.cblang.e2e.CblangCliHarness.resolveCblangBin;
 import static dev.cblang.e2e.CblangCliHarness.resolveJdkTool;
 import static dev.cblang.e2e.CblangCliHarness.resolveRuntimeClasspath;
 import static dev.cblang.e2e.CblangCliHarness.runAndAssertExactStdout;
@@ -44,6 +43,7 @@ import dev.cblang.e2e.CblangCliHarness.StandaloneResult;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -53,6 +53,7 @@ import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -1516,6 +1517,27 @@ class CliWorkflowE2eTest {
                 "GOBACK."));
     ProcessResult rcRes = runRawCli(workDir, "run", rcCbl.toString());
     assertEquals(7, rcRes.exitCode(), rcRes.stderr());
+
+    Path cmdCbl =
+        writeCobol(
+            tmp,
+            "cmd_args.cbl",
+            String.join(
+                "\n",
+                ">>SOURCE FORMAT FREE",
+                "IDENTIFICATION DIVISION.",
+                "PROGRAM-ID. CMD-ARGS.",
+                "DATA DIVISION.",
+                "WORKING-STORAGE SECTION.",
+                "01 WS-CMD PIC X(40).",
+                "PROCEDURE DIVISION.",
+                "ACCEPT WS-CMD FROM COMMAND-LINE.",
+                "DISPLAY \"ARGS:\" FUNCTION TRIM(WS-CMD).",
+                "STOP RUN."));
+    ProcessResult cmdRes = runRawCli(workDir, "run", cmdCbl.toString(), "--", "arg1", "--flag");
+    assertEquals(0, cmdRes.exitCode(), cmdRes.stderr());
+    assertEquals("", cmdRes.normalizedStderr());
+    assertEquals("ARGS:arg1 --flag\n", cmdRes.normalizedStdout());
   }
 
   @Test
@@ -1540,9 +1562,23 @@ class CliWorkflowE2eTest {
     Files.write(bomSrc, all);
     ProcessResult bomRes = runClean(bomSrc, tempDir);
     assertEquals(0, bomRes.exitCode(), bomRes.stderr());
+    assertEquals("", bomRes.normalizedStderr());
     assertEquals("BOM-ALIGN-OK\n", bomRes.normalizedStdout());
 
-    // 2. Dash filenames/dirs, shell metacharacters, and non-ASCII paths.
+    // 2. Spaces in source path, dash filenames/dirs, shell metacharacters, and non-ASCII paths.
+    Path spacedDir = Files.createDirectories(tempDir.resolve("my prog"));
+    Path spacedSrc =
+        writeCobol(
+            spacedDir,
+            "hello world.cbl",
+            minimalProgram(
+                "CLI-SPACED-SRC", areaB("DISPLAY \"SPACE-SRC-OK\"."), areaB("STOP RUN.")));
+    Path spacedOut = tempDir.resolve("spaced src out");
+    ProcessResult spacedBuild = build(spacedSrc, spacedOut, tempDir);
+    assertEquals(0, spacedBuild.exitCode(), spacedBuild.stderr());
+    assertTrue(Files.isRegularFile(spacedOut.resolve("CliSpacedSrc.java")));
+    runAndAssertExactStdout(spacedSrc, tempDir, "SPACE-SRC-OK\n");
+
     Path pathWork = Files.createDirectories(tempDir.resolve("path-work"));
     Path dashFile =
         writeCobol(
@@ -1599,22 +1635,18 @@ class CliWorkflowE2eTest {
                 "HELLO-WORLD",
                 List.of(areaA("01 WS-D PIC 9(3)V99 VALUE 12.34.")),
                 List.of(areaB("DISPLAY \"REAL-\" WS-D."), areaB("STOP RUN."))));
-    Path isolatedTmp = Files.createTempDirectory(tempDir, "polluted-tmp-");
+    Path isolatedTmp = Files.createTempDirectory(tempDir, "polluted tmp-");
     try {
       Map<String, String> hostileEnv = new HashMap<>();
       hostileEnv.put("CLASSPATH", polluted.toAbsolutePath().toString());
-      String tmpArg = "-Djava.io.tmpdir=" + isolatedTmp.toAbsolutePath().normalize();
-      hostileEnv.put("JAVA_OPTS", tmpArg);
-      hostileEnv.put("CBLANG_OPTS", tmpArg);
       ProcessResult isolatedRun =
-          exec(
-              List.of(resolveCblangBin().toString(), "run", realCobol.toString()),
-              polluted,
-              hostileEnv,
-              false,
-              DEFAULT_TIMEOUT);
+          runWithIsolatedTmp(realCobol, polluted, isolatedTmp, null, hostileEnv);
       assertEquals(0, isolatedRun.exitCode(), isolatedRun.stderr());
+      assertEquals("", isolatedRun.normalizedStderr());
       assertEquals("REAL-012.34\n", isolatedRun.normalizedStdout());
+      try (Stream<Path> leaked = Files.list(isolatedTmp)) {
+        assertTrue(leaked.findAny().isEmpty(), "Temp dir leaked files under hostile CLASSPATH");
+      }
     } finally {
       deleteQuietly(isolatedTmp);
     }
@@ -1626,23 +1658,16 @@ class CliWorkflowE2eTest {
             tempDir,
             "utf8_clocale.cbl",
             minimalProgram("CLI-UTF8", areaB("DISPLAY \"" + utf8Msg + "\"."), areaB("STOP RUN.")));
-    Path cLocaleTmp = Files.createTempDirectory(tempDir, "lc-c-tmp-");
+    Path cLocaleTmp = Files.createTempDirectory(tempDir, "lc-c tmp-");
     try {
-      Map<String, String> env = new HashMap<>();
-      env.put("LC_ALL", "C");
-      env.put("LANG", "C");
-      String tmpArg = "-Djava.io.tmpdir=" + cLocaleTmp.toAbsolutePath().normalize();
-      env.put("JAVA_OPTS", tmpArg);
-      env.put("CBLANG_OPTS", tmpArg);
-      ProcessResult cLocaleRes =
-          exec(
-              List.of(resolveCblangBin().toString(), "run", utf8Src.toString()),
-              tempDir,
-              env,
-              false,
-              DEFAULT_TIMEOUT);
+      Map<String, String> env = Map.of("LC_ALL", "C", "LANG", "C");
+      ProcessResult cLocaleRes = runWithIsolatedTmp(utf8Src, tempDir, cLocaleTmp, null, env);
       assertEquals(0, cLocaleRes.exitCode(), cLocaleRes.stderr());
+      assertEquals("", cLocaleRes.normalizedStderr());
       assertEquals(utf8Msg + "\n", cLocaleRes.normalizedStdout());
+      try (Stream<Path> leaked = Files.list(cLocaleTmp)) {
+        assertTrue(leaked.findAny().isEmpty(), "Temp dir leaked files under LC_ALL=C");
+      }
     } finally {
       deleteQuietly(cLocaleTmp);
     }
@@ -1671,6 +1696,7 @@ class CliWorkflowE2eTest {
         Arguments.of("bom_only_file"),
         Arguments.of("non_utf8_binary"),
         Arguments.of("directory_as_source"),
+        Arguments.of("dev_null_as_source"),
         Arguments.of("broken_symlink_as_source"),
         Arguments.of("dash_o_is_regular_file"),
         Arguments.of("target_java_is_directory"));
@@ -1709,9 +1735,21 @@ class CliWorkflowE2eTest {
         Path dir = Files.createDirectory(caseDir.resolve("src_dir"));
         res = runRawCli(caseDir, "build", dir.toString());
       }
+      case "dev_null_as_source" -> {
+        Path devNull = Path.of("/dev/null");
+        Assumptions.assumeTrue(Files.exists(devNull) && !Files.isRegularFile(devNull));
+        res = runRawCli(caseDir, "build", devNull.toString());
+      }
       case "broken_symlink_as_source" -> {
-        Path link =
-            Files.createSymbolicLink(caseDir.resolve("broken.cbl"), caseDir.resolve("missing.cbl"));
+        Path link;
+        try {
+          link =
+              Files.createSymbolicLink(
+                  caseDir.resolve("broken.cbl"), caseDir.resolve("missing.cbl"));
+        } catch (UnsupportedOperationException | AccessDeniedException e) {
+          Assumptions.abort("Symlink creation not permitted on this host: " + e.getMessage());
+          return;
+        }
         res = runRawCli(caseDir, "build", link.toString());
       }
       case "dash_o_is_regular_file" -> {

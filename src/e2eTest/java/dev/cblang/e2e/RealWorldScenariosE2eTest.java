@@ -18,16 +18,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Tier 4: Complete real-world end-user application scenarios (S1-S10), verified via {@code cblang
- * run}, {@code cblang build} + standalone JDK {@code javac}/{@code java}, and packaged {@code
- * --jar} / Java host execution.
+ * Complete real-world end-user application scenarios, verified via {@code cblang run}, {@code
+ * cblang build} + standalone JDK {@code javac}/{@code java}, and packaged {@code --jar} / Java host
+ * execution.
  */
 @Tag("scenarios")
 class RealWorldScenariosE2eTest {
 
   @Test
   void s2_invoiceAndPayrollCalculator(@TempDir Path tmp) {
-    Path cbl = copyResource("/e2e/tier4/invoice_payroll.cbl", tmp.resolve("src"));
+    Path cbl = copyResource("/e2e/scenarios/invoice_payroll.cbl", tmp.resolve("src"));
     String expected =
         String.join(
                 "\n",
@@ -49,7 +49,7 @@ class RealWorldScenariosE2eTest {
 
   @Test
   void s3_legacyFixedFormatPeriodTerminatedBatchReport(@TempDir Path tmp) {
-    Path cbl = copyResource("/e2e/tier4/legacy_batch_report.cbl", tmp.resolve("src"));
+    Path cbl = copyResource("/e2e/scenarios/legacy_batch_report.cbl", tmp.resolve("src"));
     String expected =
         String.join("\n", List.of("BATCH-MATCH:0075", "AFTER-MATCH", "AFTER-SKIP", "FINAL=-0025"))
             + "\n";
@@ -77,7 +77,7 @@ class RealWorldScenariosE2eTest {
 
   @Test
   void s4_highPrecisionFinancialLedger(@TempDir Path tmp) {
-    Path cbl = copyResource("/e2e/tier4/financial_ledger.cbl", tmp.resolve("src"));
+    Path cbl = copyResource("/e2e/scenarios/financial_ledger.cbl", tmp.resolve("src"));
     String expected =
         String.join(
                 "\n",
@@ -107,7 +107,7 @@ class RealWorldScenariosE2eTest {
 
   @Test
   void s8_phase2PayrollLedgerBatchProcessor(@TempDir Path tmp) throws Exception {
-    Path cbl = copyResource("/e2e/tier4/payroll_batch.cbl", tmp.resolve("src"));
+    Path cbl = copyResource("/e2e/scenarios/payroll_batch.cbl", tmp.resolve("src"));
     Path dataDir = Files.createDirectories(tmp.resolve("data"));
     Path runDir = Files.createDirectories(tmp.resolve("run"));
     Path txnFile = dataDir.resolve("txns.txt");
@@ -465,7 +465,7 @@ class RealWorldScenariosE2eTest {
           private RecordEnricher() {}
 
           public static String formatTag(String prefix, int seq) {
-            return prefix.trim() + "-" + String.format("%04d", seq);
+            return prefix.trim() + "-" + String.format(java.util.Locale.ROOT, "%04d", seq);
           }
 
           public static void stampCommarea(byte[] area) {

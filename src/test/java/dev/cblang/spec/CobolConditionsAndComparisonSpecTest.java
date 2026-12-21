@@ -114,7 +114,9 @@ class CobolConditionsAndComparisonSpecTest {
         01 WS-ZERO  PIC S9(3) VALUE 0.
         01 WS-LOWER PIC X(4) VALUE "abcd".
         01 WS-UPPER PIC X(4) VALUE "ABCD".
+        01 WS-MIXED PIC X(4) VALUE "AbCd".
         01 WS-DIG   PIC X(4) VALUE "1234".
+        01 WS-BADN  PIC X(4) VALUE "12A4".
         01 WS-GRP.
            05 G-SIGN PIC S9(3) VALUE -7.
               88 G-IS-RANGE VALUES -10 THRU -1 10 20.
@@ -127,15 +129,21 @@ class CobolConditionsAndComparisonSpecTest {
            END-IF.
            IF WS-LOWER IS ALPHABETIC-LOWER AND WS-UPPER IS ALPHABETIC-UPPER
               AND WS-LOWER IS ALPHABETIC AND WS-DIG IS NUMERIC
+              AND WS-BADN IS NOT NUMERIC AND WS-MIXED IS NOT ALPHABETIC-UPPER
               AND G-SIGN IS NUMERIC AND G-LOW IS ALPHABETIC-LOWER
               DISPLAY "CLASS-OK"
            END-IF.
            IF G-IS-RANGE AND NOT G-SIGN = 0
               DISPLAY "88-OK"
            END-IF.
+           MOVE 0 TO G-SIGN.
+           IF NOT G-IS-RANGE
+              DISPLAY "88-NEG-OK"
+           END-IF.
            STOP RUN.
         """;
-    assertEquals("SIGN-OK\nCLASS-OK\n88-OK\n", runFree(cobol, tempDir).normalizedStdout());
+    assertEquals(
+        "SIGN-OK\nCLASS-OK\n88-OK\n88-NEG-OK\n", runFree(cobol, tempDir).normalizedStdout());
   }
 
   @Test
@@ -167,10 +175,16 @@ class CobolConditionsAndComparisonSpecTest {
            IF A NOT = 1 AND 2
               DISPLAY "ABBR-NEG-AND"
            END-IF.
+           *> Implied NOT = distributes to both: (5 NOT = 1) AND (5 NOT = 5) => FALSE.
+           IF A NOT = 1 AND 5
+              DISPLAY "BAD"
+           ELSE
+              DISPLAY "ABBR-NEG-FALSE"
+           END-IF.
            STOP RUN.
         """;
     assertEquals(
-        "ENG-RELOP-OK\nPREC-OK\nABBR-SUBJ\nABBR-OP\nABBR-NEG-AND\n",
+        "ENG-RELOP-OK\nPREC-OK\nABBR-SUBJ\nABBR-OP\nABBR-NEG-AND\nABBR-NEG-FALSE\n",
         runFree(cobol, tempDir).normalizedStdout());
   }
 }

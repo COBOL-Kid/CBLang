@@ -1,9 +1,14 @@
 package dev.cblang.spec;
 
+import static dev.cblang.support.CobolTestHarness.analyze;
 import static dev.cblang.support.CobolTestHarness.runFree;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.cblang.frontend.SourceFormat;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -138,19 +143,77 @@ class CobolArithmeticSpecTest {
         PROGRAM-ID. COMPUTE-SPEC.
         DATA DIVISION.
         WORKING-STORAGE SECTION.
-        01 R-INT PIC S9(6).
-        01 R-DEC PIC S9(6)V9(4).
-        01 R-POW PIC S9(6).
+        01 R-INT     PIC S9(6).
+        01 R-DEC     PIC S9(6)V9(4).
+        01 R-POW     PIC S9(6).
+        01 R-NEG-POW PIC S9(6).
+        01 R-PAR-POW PIC S9(6).
+        01 R-UN-MUL  PIC S9(6).
         PROCEDURE DIVISION.
            *> ISO COBOL-85: ** is LEFT-associative: 2 ** 3 ** 2 = (2 ** 3) ** 2 = 64.
            COMPUTE R-POW = 2 ** 3 ** 2.
-           *> Precedence: unary minus binds tighter than * / + -, looser than **.
+           *> ISO COBOL-85: unary minus binds tighter than **, * /, and + -:
+           *> -2 ** 2 = (-2) ** 2 = 4, whereas -(2 ** 2) = -4.
+           COMPUTE R-NEG-POW = -2 ** 2.
+           COMPUTE R-PAR-POW = -(2 ** 2).
+           COMPUTE R-UN-MUL = -3 * 4 + 2.
            COMPUTE R-INT = 2 + 3 * 4 - 10 / 2.
            *> Exact terminating fixed-point division and cancellation: (1 / 4) * 4 = 1.0000.
            COMPUTE R-DEC = (1 / 4) * 4.
-           DISPLAY R-POW "|" R-INT "|" R-DEC.
+           DISPLAY R-POW "|" R-NEG-POW "|" R-PAR-POW "|" R-UN-MUL "|" R-INT "|" R-DEC.
            STOP RUN.
         """;
-    assertEquals("000064|000009|000001.0000\n", runFree(cobol, tempDir).normalizedStdout());
+    assertEquals(
+        "000064|000004|-000004|-000010|000009|000001.0000\n",
+        runFree(cobol, tempDir).normalizedStdout());
+  }
+
+  @Test
+  void inPlaceArithmeticRejectsEditedAndBlankWhenZeroTargets() {
+    List<String> rejected =
+        List.of(
+            "ADD 1 TO WS-ED.",
+            "SUBTRACT 1 FROM WS-ED.",
+            "MULTIPLY 2 BY WS-ED.",
+            "DIVIDE 2 INTO WS-ED.",
+            "ADD 1 TO WS-BWZ.",
+            "SUBTRACT 1 FROM WS-BWZ.",
+            "MULTIPLY 2 BY WS-BWZ.",
+            "DIVIDE 2 INTO WS-BWZ.");
+    for (String stmt : rejected) {
+      String cobol =
+          """
+          IDENTIFICATION DIVISION.
+          PROGRAM-ID. BAD-ARITH-TGT.
+          DATA DIVISION.
+          WORKING-STORAGE SECTION.
+          01 WS-ED  PIC ZZ9.
+          01 WS-BWZ PIC 9(4) BLANK WHEN ZERO.
+          PROCEDURE DIVISION.
+             %s
+             STOP RUN.
+          """
+              .formatted(stmt);
+      assertTrue(
+          analyze(cobol, SourceFormat.FREE).hasErrors(),
+          () -> "Expected in-place arithmetic error for: " + stmt);
+    }
+
+    // GIVING and COMPUTE accept NUMERIC_EDITED and BLANK WHEN ZERO targets.
+    String accepted =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OK-ARITH-TGT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N   PIC 9(3) VALUE 10.
+        01 WS-ED  PIC ZZ9.
+        01 WS-BWZ PIC 9(4) BLANK WHEN ZERO.
+        PROCEDURE DIVISION.
+           ADD 5 TO WS-N GIVING WS-ED.
+           COMPUTE WS-BWZ = WS-N - 10.
+           STOP RUN.
+        """;
+    assertFalse(analyze(accepted, SourceFormat.FREE).hasErrors());
   }
 }

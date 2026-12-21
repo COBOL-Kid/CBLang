@@ -203,18 +203,26 @@ class CobolStringsTablesAndFunctionsSpecTest {
            DISPLAY WS-NUM "|" WS-INT.
            DISPLAY WS-M1 "|" WS-M2 "|" WS-M3 "|" WS-M4.
            DISPLAY FUNCTION MAX(3, 9, 1) "|" FUNCTION MIN(3, 9, 1).
+           DISPLAY FUNCTION NUMVAL(" -12.50 ").
            MOVE FUNCTION CURRENT-DATE TO WS-DT.
-           DISPLAY FUNCTION LENGTH(WS-DT).
+           DISPLAY WS-DT "|" FUNCTION LENGTH(FUNCTION CURRENT-DATE).
            STOP RUN.
         """;
     String out = runFree(cobol, tempDir).normalizedStdout();
+    String[] lines = out.split("\n", -1);
+    assertEquals("ABCD|xy|4321|5", lines[0]);
+    assertEquals("-01234.56|-0012345678901234567891", lines[1]);
+    assertEquals("02|01|-01|-02", lines[2]);
+    assertEquals("9|1", lines[3]);
+    assertEquals("-12.50", lines[4]);
+    String[] dtParts = lines[5].split("\\|");
+    assertEquals(2, dtParts.length);
     assertEquals(
-        "ABCD|xy|4321|5\n"
-            + "-01234.56|-0012345678901234567891\n"
-            + "02|01|-01|-02\n"
-            + "9|1\n"
-            + "21\n",
-        out);
+        true,
+        dtParts[0].matches("\\d{16}[+-]\\d{4}"),
+        () -> "Unexpected CURRENT-DATE format: " + dtParts[0]);
+    assertEquals("21", dtParts[1]);
+    assertEquals("", lines[6]);
 
     Throwable badNumval =
         runExpectingThrowable(
@@ -231,5 +239,67 @@ class CobolStringsTablesAndFunctionsSpecTest {
             tempDir,
             RunOptions.defaults().withFormat(SourceFormat.FREE));
     assertInstanceOf(ArithmeticException.class, badNumval);
+  }
+
+  @Test
+  void unclosedIfInsideStringAndUnstringOverflowClosedByNotOnOverflow() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OVF-IF-SPEC.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-FLAG  PIC 9 VALUE 1.
+        01 WS-OUT   PIC X(4) VALUE SPACES.
+        01 WS-PTR   PIC 9(2) VALUE 1.
+        01 WS-SRC   PIC X(3) VALUE "X,Y".
+        01 WS-A     PIC X(4) VALUE SPACES.
+        01 WS-B     PIC X(4) VALUE SPACES.
+        01 WS-UPTR  PIC 9(2) VALUE 1.
+        PROCEDURE DIVISION.
+           *> Overflow branch: unclosed IF must be closed by NOT ON OVERFLOW.
+           STRING "ABCDEF" DELIMITED BY SIZE INTO WS-OUT
+              WITH POINTER WS-PTR
+              ON OVERFLOW
+                 IF WS-FLAG = 1
+                    DISPLAY "STR-OVF-IF"
+              NOT ON OVERFLOW
+                 DISPLAY "STR-BAD"
+           END-STRING.
+           *> Non-overflow branch: NOT ON OVERFLOW runs cleanly.
+           MOVE 1 TO WS-PTR.
+           MOVE SPACES TO WS-OUT.
+           STRING "AB" DELIMITED BY SIZE INTO WS-OUT
+              WITH POINTER WS-PTR
+              ON OVERFLOW
+                 IF WS-FLAG = 1
+                    DISPLAY "STR-BAD-OVF"
+              NOT ON OVERFLOW
+                 DISPLAY "STR-NO-OVF:" WS-OUT
+           END-STRING.
+           *> UNSTRING overflow and non-overflow with unclosed IF.
+           MOVE 9 TO WS-UPTR.
+           UNSTRING WS-SRC DELIMITED BY "," INTO WS-A WS-B
+              WITH POINTER WS-UPTR
+              ON OVERFLOW
+                 IF WS-FLAG = 1
+                    DISPLAY "UNSTR-OVF-IF"
+              NOT ON OVERFLOW
+                 DISPLAY "UNSTR-BAD"
+           END-UNSTRING.
+           MOVE 1 TO WS-UPTR.
+           UNSTRING WS-SRC DELIMITED BY "," INTO WS-A WS-B
+              WITH POINTER WS-UPTR
+              ON OVERFLOW
+                 IF WS-FLAG = 1
+                    DISPLAY "UNSTR-BAD-OVF"
+              NOT ON OVERFLOW
+                 DISPLAY "UNSTR-NO-OVF:" WS-A ":" WS-B
+           END-UNSTRING.
+           STOP RUN.
+        """;
+    assertEquals(
+        "STR-OVF-IF\nSTR-NO-OVF:AB  \nUNSTR-OVF-IF\nUNSTR-NO-OVF:X   :Y   \n",
+        runFree(cobol, tempDir).normalizedStdout());
   }
 }

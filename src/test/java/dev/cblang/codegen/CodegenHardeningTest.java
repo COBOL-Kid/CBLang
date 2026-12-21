@@ -8,6 +8,7 @@ import static dev.cblang.support.CobolTestHarness.minimalProgram;
 import static dev.cblang.support.CobolTestHarness.programWithWs;
 import static dev.cblang.support.CobolTestHarness.run;
 import static dev.cblang.support.CobolTestHarness.runExpectingThrowable;
+import static dev.cblang.support.CobolTestHarness.runFree;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -18,6 +19,7 @@ import dev.cblang.support.CobolTestHarness.RunResult;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -103,11 +105,27 @@ class CodegenHardeningTest {
     assertEquals(expected, ok.normalizedStdout());
 
     DiagnosticBag failBag = analyze(buildDepthProgram("T5-D-FAIL", kind, failCount));
-    assertTrue(failBag.hasErrors(), () -> "Expected depth error for " + kind + " at " + failCount);
+    assertTrue(
+        failBag.errors().stream()
+            .anyMatch(d -> d.message().toLowerCase(Locale.ROOT).contains("nesting depth")),
+        () ->
+            "Expected nesting depth error for "
+                + kind
+                + " at "
+                + failCount
+                + ": "
+                + failBag.errors());
   }
 
   @Test
   void adversarial3000OpChainsAndFlat500OperandArithmetic() throws Exception {
+    for (String ok :
+        List.of(
+            buildMixedPrecProgram("T5-MIX-OK", 3, 3, 3),
+            buildCompoundedParenExprProgram("T5-P3X3-OK", 3, 3),
+            buildCompoundedParenCondProgram("T5-C3X3-OK", 3, 3))) {
+      assertFalse(analyze(ok).hasErrors(), () -> "Expected valid program:\n" + ok);
+    }
     for (String bad :
         List.of(
             buildDepthProgram("T5-P3000", "flat_plus_chain", 3000),
@@ -116,7 +134,11 @@ class CodegenHardeningTest {
             buildCompoundedParenExprProgram("T5-P10X20", 10, 20),
             buildCompoundedParenExprProgram("T5-P20X20", 20, 20),
             buildCompoundedParenCondProgram("T5-C20X20", 20, 20))) {
-      assertTrue(analyze(bad).hasErrors());
+      DiagnosticBag badBag = analyze(bad);
+      assertTrue(
+          badBag.errors().stream()
+              .anyMatch(d -> d.message().toLowerCase(Locale.ROOT).contains("nesting depth")),
+          () -> "Expected nesting depth error, got: " + badBag.errors());
     }
 
     List<String> ones500 = new ArrayList<>(500);
@@ -348,7 +370,7 @@ class CodegenHardeningTest {
       int val = i + 1;
       ws.add(areaA("01 " + fields.get(i) + " PIC 9(2) VALUE " + val + "."));
       dispTokens.add(fields.get(i));
-      expected.append(String.format("%02d", val));
+      expected.append(String.format(Locale.ROOT, "%02d", val));
     }
     expected.append('\n');
     List<String> collProc = new ArrayList<>(wrapTokens("DISPLAY", dispTokens, "."));
@@ -513,6 +535,47 @@ class CodegenHardeningTest {
               tempDir);
       assertInstanceOf(ArithmeticException.class, thrown);
     }
+  }
+
+  @Test
+  void extremePicPrecisionAnd500DigitLiteralExecution() throws Exception {
+    String big500 = "9".repeat(500);
+    String tiny65 = "0." + "0".repeat(64) + "1";
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. T5-EXTREME-PIC.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-V34  PIC V9(34) VALUE 0.1234567890123456789012345678901234.
+        01 WS-30V6 PIC S9(30)V9(6) VALUE -123456789012345678901234567890.123456.
+        01 WS-1V65 PIC 9(1)V9(65) VALUE %s.
+        01 WS-1000 PIC 9(1000) VALUE 12.
+        01 WS-X1M  PIC X(1000000) VALUE "OK".
+        01 WS-F1   COMP-1.
+        01 WS-N4   PIC 9(4).
+        PROCEDURE DIVISION.
+           ADD 3 TO WS-1000.
+           IF WS-1000 = 15 AND WS-X1M = "OK"
+              DISPLAY "BIG-OK"
+           END-IF.
+           MOVE %s TO WS-F1.
+           MOVE %s TO WS-N4.
+           DISPLAY WS-V34.
+           DISPLAY WS-30V6.
+           DISPLAY WS-1V65.
+           DISPLAY WS-F1 "|" WS-N4.
+           STOP RUN.
+        """
+            .formatted(tiny65, big500, big500);
+    assertEquals(
+        lines(
+            "BIG-OK",
+            ".1234567890123456789012345678901234",
+            "-123456789012345678901234567890.123456",
+            "0." + "0".repeat(64) + "1",
+            "Infinity|9999"),
+        runFree(cobol, tempDir).normalizedStdout());
   }
 
   private static List<String> continuedDisplayLiteral(String text) {

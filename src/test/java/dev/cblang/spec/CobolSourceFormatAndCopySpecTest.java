@@ -11,7 +11,6 @@ import static dev.cblang.support.CobolTestHarness.padTo72;
 import static dev.cblang.support.CobolTestHarness.run;
 import static dev.cblang.support.CobolTestHarness.runFree;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.diagnostic.Diagnostic;
@@ -245,6 +244,8 @@ class CobolSourceFormatAndCopySpecTest {
         StandardCharsets.UTF_8);
 
     // Fixed-format parent: >>SOURCE FORMAT FREE inside FREE_BOOK must NOT leak back.
+    // Sequence numbers (cols 1-6), col-7 '*' comment, and cols 73-80 ID text after COPY
+    // FREE_BOOK would fail to parse if FREE format leaked back into the parent.
     String program =
         lines(
             areaA("IDENTIFICATION DIVISION."),
@@ -254,9 +255,10 @@ class CobolSourceFormatAndCopySpecTest {
             areaA("COPY OUTER REPLACING ==:TAG:-== BY ==WS-A-==."),
             areaA("COPY OUTER REPLACING LEADING ==:TAG:== BY ==WS-B==."),
             areaA("COPY FREE_BOOK."),
-            areaA("COPY MASK OF MYLIB REPLACING ==X(4)== BY ==X(6)==."),
+            padTo72("000600 COPY MASK OF MYLIB REPLACING ==X(4)== BY ==X(6)==.") + "ID000001",
+            "000700* Fixed-format comment after FREE copybook must stay ignored",
             // Bare ==X== must NOT match inside PIC X(4) mask.
-            areaA("COPY ATOMIC OF MYLIB REPLACING ==X== BY ==9==."),
+            padTo72("000800 COPY ATOMIC OF MYLIB REPLACING ==X== BY ==9==.") + "ID000002",
             areaA("PROCEDURE DIVISION."),
             areaB("REPLACE ==ADD-TEN== BY ==ADD 10 TO==."),
             areaB("ADD-TEN WS-A-NUM."),
@@ -264,7 +266,7 @@ class CobolSourceFormatAndCopySpecTest {
             areaB("BUMP-FIVE WS-B-NUM."),
             areaB("REPLACE OFF."),
             areaB("DISPLAY WS-A-NUM \"|\" WS-B-NUM \"|\" WS-FREE-ITEM"),
-            areaB("    \"|[\" WS-MASK-VAL \"]\"."),
+            areaB("    \"|[\" WS-MASK-VAL \"]|\" WS-ATOMIC."),
             areaB("STOP RUN."));
 
     RunResult res =
@@ -274,7 +276,6 @@ class CobolSourceFormatAndCopySpecTest {
             RunOptions.defaults()
                 .withCopybookDirs(List.of(incDir))
                 .withCopybookLibraries(Map.of("MYLIB", libDir)));
-    assertEquals("020|015|FREE|[INIT  ]\n", res.normalizedStdout());
-    assertFalse(res.javaSource().contains("WS-MASK-VAL = \"9\""));
+    assertEquals("020|015|FREE|[INIT  ]|ABCD\n", res.normalizedStdout());
   }
 }

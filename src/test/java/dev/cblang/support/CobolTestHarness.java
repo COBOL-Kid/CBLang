@@ -17,7 +17,6 @@ import dev.cblang.frontend.CopybookResolver;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
 import dev.cblang.frontend.SourceFormat;
-import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
 import dev.cblang.runtime.config.CblRuntimeContext;
@@ -266,6 +265,9 @@ public final class CobolTestHarness {
       throws Exception {
     DiagnosticBag bag = new DiagnosticBag();
     GeneratedJava generated = transpile(cobol, options, bag);
+    if (!options.allowWarnings() && bag.hasWarnings()) {
+      fail("Unexpected COBOL warnings:\n" + formatDiagnostics(bag.warnings()));
+    }
     Path outDir = compileStrict(generated, tempDir);
     InvocationTargetException thrown =
         assertThrows(
@@ -306,26 +308,27 @@ public final class CobolTestHarness {
 
   private static PreprocessedSource preprocess(
       String cobol, RunOptions options, DiagnosticBag bag) {
-    if (!options.copybookDirs().isEmpty() || !options.copybookLibraries().isEmpty()) {
-      CopybookResolver resolver =
-          new CopybookResolver(
-              options.copybookDirs(),
-              options.copybookLibraries(),
-              List.of(),
-              name -> null,
-              List.of());
-      return CopybookExpander.expand(
-          options.sourceName(), cobol, options.format(), null, resolver, bag);
-    }
-    return SourcePreprocessor.preprocess(options.sourceName(), cobol, options.format(), bag);
+    CopybookResolver resolver =
+        (!options.copybookDirs().isEmpty() || !options.copybookLibraries().isEmpty())
+            ? new CopybookResolver(
+                options.copybookDirs(),
+                options.copybookLibraries(),
+                List.of(),
+                name -> null,
+                List.of())
+            : null;
+    return CopybookExpander.expand(
+        options.sourceName(), cobol, options.format(), null, resolver, bag);
   }
 
   public static void assertStandaloneInvariants(
       GeneratedJava generated, boolean checkUnusedImports) {
     String src = generated.sourceCode();
-    assertFalse(src.contains("package "), "Generated Java must be in unnamed package:\n" + src);
+    String stripped = stripJavaLiteralsAndComments(src);
     assertFalse(
-        INTERNAL_REF_PATTERN.matcher(src).matches(),
+        stripped.contains("package "), "Generated Java must be in unnamed package:\n" + src);
+    assertFalse(
+        INTERNAL_REF_PATTERN.matcher(stripped).matches(),
         "Generated Java must not reference dev.cblang compiler internals:\n" + src);
     assertFalse(src.contains("\r"), "Generated Java must use LF line endings");
     assertTrue(src.endsWith("\n"), "Generated Java must end with LF");
@@ -336,23 +339,94 @@ public final class CobolTestHarness {
           "Generated Java must be pure 7-bit ASCII, found U+" + Integer.toHexString(ch));
     }
     if (checkUnusedImports) {
-      assertNoUnusedImports(src);
+      assertNoUnusedImports(src, stripped);
     }
   }
 
   public static void assertNoUnusedImports(String javaSource) {
-    int classIdx = javaSource.indexOf("public class ");
+    assertNoUnusedImports(javaSource, stripJavaLiteralsAndComments(javaSource));
+  }
+
+  private static void assertNoUnusedImports(String javaSource, String stripped) {
+    int classIdx = stripped.indexOf("public class ");
     assertTrue(classIdx >= 0, "Missing public class declaration");
-    String header = javaSource.substring(0, classIdx);
-    String body = javaSource.substring(classIdx);
+    String header = stripped.substring(0, classIdx);
+    String body = stripped.substring(classIdx);
     for (String line : header.split("\n")) {
       String trimmed = line.trim();
       if (trimmed.startsWith("import ") && trimmed.endsWith(";")) {
         String fqn = trimmed.substring("import ".length(), trimmed.length() - 1).trim();
         String simple = fqn.substring(fqn.lastIndexOf('.') + 1);
-        assertTrue(body.contains(simple), () -> "Unused import '" + fqn + "' in:\n" + javaSource);
+        Pattern word = Pattern.compile("\\b" + Pattern.quote(simple) + "\\b");
+        assertTrue(
+            word.matcher(body).find(), () -> "Unused import '" + fqn + "' in:\n" + javaSource);
       }
     }
+  }
+
+  // O(N) linear scanner strips comments and string/char literals without regex backtracking.
+  private static String stripJavaLiteralsAndComments(String javaSource) {
+    String s = javaSource.replace("\r\n", "\n");
+    int n = s.length();
+    StringBuilder out = new StringBuilder(n);
+    int i = 0;
+    while (i < n) {
+      char c = s.charAt(i);
+      if (c == '/' && i + 1 < n && s.charAt(i + 1) == '/') {
+        out.append(' ');
+        i += 2;
+        while (i < n && s.charAt(i) != '\n') {
+          i++;
+        }
+      } else if (c == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
+        out.append(' ');
+        i += 2;
+        while (i + 1 < n && !(s.charAt(i) == '*' && s.charAt(i + 1) == '/')) {
+          i++;
+        }
+        i = (i + 1 < n) ? i + 2 : n;
+      } else if (c == '"' && i + 2 < n && s.charAt(i + 1) == '"' && s.charAt(i + 2) == '"') {
+        out.append(' ');
+        i += 3;
+        while (i < n) {
+          if (s.charAt(i) == '\\' && i + 1 < n) {
+            i += 2;
+          } else if (i + 2 < n
+              && s.charAt(i) == '"'
+              && s.charAt(i + 1) == '"'
+              && s.charAt(i + 2) == '"') {
+            while (i + 3 < n && s.charAt(i + 3) == '"') {
+              i++;
+            }
+            i += 3;
+            break;
+          } else {
+            i++;
+          }
+        }
+      } else if (c == '"' || c == '\'') {
+        char quote = c;
+        out.append(' ');
+        i++;
+        while (i < n) {
+          char ch = s.charAt(i);
+          if (ch == '\\' && i + 1 < n) {
+            i += 2;
+          } else if (ch == quote) {
+            i++;
+            break;
+          } else if (ch == '\n') {
+            break;
+          } else {
+            i++;
+          }
+        }
+      } else {
+        out.append(c);
+        i++;
+      }
+    }
+    return out.toString();
   }
 
   private static Path compileStrict(GeneratedJava generated, Path tempDir) throws Exception {
@@ -425,11 +499,9 @@ public final class CobolTestHarness {
       CblRuntimeContext.Builder ctxBuilder =
           CblRuntimeContext.builder()
               .console(console)
+              .env(options.env())
               .fileBindings(options.fileBindings())
               .commandLineArgs(options.args());
-      if (!options.env().isEmpty()) {
-        ctxBuilder.env(options.env());
-      }
       CblRuntimeContext ctx = ctxBuilder.build();
 
       Class<?> cls = loader.loadClass(generated.className());
@@ -459,10 +531,18 @@ public final class CobolTestHarness {
   // -------------------------------------------------------------------------
 
   public static String areaA(String text) {
+    if (text.length() > 65) {
+      throw new IllegalArgumentException(
+          "Area A line exceeds column 72 (length=" + (7 + text.length()) + "): " + text);
+    }
     return "       " + text;
   }
 
   public static String areaB(String text) {
+    if (text.length() > 61) {
+      throw new IllegalArgumentException(
+          "Area B line exceeds column 72 (length=" + (11 + text.length()) + "): " + text);
+    }
     return "           " + text;
   }
 
@@ -471,6 +551,10 @@ public final class CobolTestHarness {
   }
 
   public static String cont(String text) {
+    if (text.length() > 61) {
+      throw new IllegalArgumentException(
+          "Continuation line exceeds column 72 (length=" + (11 + text.length()) + "): " + text);
+    }
     return "      -    " + text;
   }
 

@@ -406,6 +406,13 @@ class LexerTest {
             TokenType.PERIOD,
             TokenType.EOF),
         types(errTokens));
+
+    // Strict ASCII lexical rules: reject non-ASCII identifiers, fullwidth digits, and
+    // control/NUL bytes outside string literals without crashing.
+    DiagnosticBag uniBag = new DiagnosticBag();
+    lex("01 CAF\u00c9 \uFF11\uFF12\uFF13 \u0007 DISPLAY \"A\"\u0000.", uniBag);
+    assertFalse(uniBag.errors().isEmpty());
+    assertTrue(uniBag.errors().size() >= 6, () -> "Expected >=6 errors, got: " + uniBag.errors());
   }
 
   @Test
