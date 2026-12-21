@@ -188,7 +188,6 @@ public final class CblStringOps {
           delimsFound[t] = "";
           counts[t] = srcLen - p;
           p = srcLen;
-          receivingCount++;
         } else {
           values[t] = source.substring(p, bestPos);
           String matchedDelim = delimiters[bestIdx];
@@ -200,8 +199,8 @@ public final class CblStringOps {
               p += matchedDelim.length();
             }
           }
-          receivingCount++;
         }
+        receivingCount++;
       }
     }
 
@@ -228,7 +227,14 @@ public final class CblStringOps {
     int[] winStart = new int[n];
     int[] winEnd = new int[n];
     boolean[] leadingActive = new boolean[n];
+    boolean[] firstUsed = new boolean[n];
     for (int r = 0; r < n; r++) {
+      if (modes[r] != MODE_CHARACTERS) {
+        String pat = patterns[r];
+        if (pat == null || pat.isEmpty()) {
+          throw new IllegalArgumentException("INSPECT TALLYING pattern must not be empty");
+        }
+      }
       int[] bounds = resolveInspectWindow(target, beforeDelims[r], afterDelims[r]);
       winStart[r] = bounds[0];
       winEnd[r] = bounds[1];
@@ -251,9 +257,6 @@ public final class CblStringOps {
           break;
         }
         String pat = patterns[r];
-        if (pat == null || pat.isEmpty()) {
-          continue;
-        }
         int patLen = pat.length();
         if (pos + patLen > winEnd[r]) {
           continue;
@@ -261,8 +264,14 @@ public final class CblStringOps {
         if (mode == MODE_LEADING && !leadingActive[r]) {
           continue;
         }
-        if ((mode == MODE_ALL || mode == MODE_LEADING)
+        if (mode == MODE_FIRST && firstUsed[r]) {
+          continue;
+        }
+        if ((mode == MODE_ALL || mode == MODE_LEADING || mode == MODE_FIRST)
             && target.regionMatches(pos, pat, 0, patLen)) {
+          if (mode == MODE_FIRST) {
+            firstUsed[r] = true;
+          }
           matchedRule = r;
           matchLen = patLen;
           break;
@@ -271,7 +280,7 @@ public final class CblStringOps {
       if (matchedRule >= 0) {
         counts[matchedRule]++;
         for (int k = 0; k < n; k++) {
-          if (k != matchedRule && leadingActive[k] && pos >= winStart[k]) {
+          if (k != matchedRule && leadingActive[k] && pos + matchLen > winStart[k]) {
             leadingActive[k] = false;
           }
         }
@@ -379,7 +388,7 @@ public final class CblStringOps {
       }
       if (matchedRule >= 0) {
         for (int k = 0; k < n; k++) {
-          if (k != matchedRule && leadingActive[k] && pos >= winStart[k]) {
+          if (k != matchedRule && leadingActive[k] && pos + matchLen > winStart[k]) {
             leadingActive[k] = false;
           }
         }
@@ -398,10 +407,24 @@ public final class CblStringOps {
 
   public static String inspectConvert(
       String target, String from, String to, String beforeDelim, String afterDelim) {
-    if (from == null || to == null || from.isEmpty()) {
+    return inspectConvert(target, from, to, true, beforeDelim, afterDelim);
+  }
+
+  public static String inspectConvert(
+      String target,
+      String from,
+      String to,
+      boolean figurativeTo,
+      String beforeDelim,
+      String afterDelim) {
+    if (from == null || to == null) {
       return target;
     }
-    if (to.length() != 1 && from.length() != to.length()) {
+    if (from.isEmpty() || to.isEmpty()) {
+      throw new IllegalArgumentException("INSPECT CONVERTING FROM and TO must not be empty");
+    }
+    boolean singleTo = figurativeTo && to.length() == 1;
+    if (!singleTo && from.length() != to.length()) {
       throw new IllegalArgumentException(
           "INSPECT CONVERTING FROM and TO must have equal length (or 1-char figurative TO)");
     }
@@ -412,7 +435,6 @@ public final class CblStringOps {
       return target;
     }
     char[] chars = target.toCharArray();
-    boolean singleTo = to.length() == 1;
     char singleChar = to.charAt(0);
     for (int i = start; i < end; i++) {
       int idx = from.indexOf(chars[i]);
@@ -424,19 +446,24 @@ public final class CblStringOps {
   }
 
   private static int[] resolveInspectWindow(String target, String beforeDelim, String afterDelim) {
+    if ((beforeDelim != null && beforeDelim.isEmpty())
+        || (afterDelim != null && afterDelim.isEmpty())) {
+      throw new IllegalArgumentException(
+          "INSPECT BEFORE/AFTER INITIAL delimiter must not be empty");
+    }
     int start = 0;
     int end = target.length();
-    if (afterDelim != null && !afterDelim.isEmpty()) {
+    if (afterDelim != null) {
       int afterIdx = target.indexOf(afterDelim);
       if (afterIdx < 0) {
         return new int[] {end, end};
       }
       start = afterIdx + afterDelim.length();
     }
-    if (beforeDelim != null && !beforeDelim.isEmpty()) {
+    if (beforeDelim != null) {
       int beforeIdx = target.indexOf(beforeDelim);
       if (beforeIdx >= 0) {
-        end = Math.min(end, beforeIdx);
+        end = beforeIdx;
       }
     }
     return new int[] {start, end};

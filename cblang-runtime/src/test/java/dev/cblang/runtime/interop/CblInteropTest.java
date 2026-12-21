@@ -78,4 +78,36 @@ class CblInteropTest {
     assertEquals(BigDecimal.ZERO, CblInterop.nonNullDec(null));
     assertEquals(new BigDecimal("12.34"), CblInterop.nonNullDec(new BigDecimal("12.34")));
   }
+
+  @Test
+  void refSliceTrackerSharesIdenticalAllowsDisjointAndRejectsPartialOverlap() {
+    byte[] buf1 = "ABCDEF".getBytes(StandardCharsets.ISO_8859_1);
+    byte[] buf2 = "1234".getBytes(StandardCharsets.ISO_8859_1);
+    CblInterop.RefSliceTracker tracker = new CblInterop.RefSliceTracker(2);
+
+    byte[] a1 = tracker.slice(buf1, 0, 2);
+    byte[] a2 = tracker.slice(buf1, 0, 2);
+    byte[] adj = tracker.slice(buf1, 2, 2);
+    byte[] other = tracker.slice(buf2, 0, 2);
+    byte[] empty1 = tracker.slice(buf1, 1, 0);
+    byte[] empty2 = tracker.slice(buf1, 1, 0);
+
+    assertSame(a1, a2);
+    assertSame(empty1, empty2);
+    assertNotSame(a1, adj);
+    assertNotSame(a1, other);
+
+    IllegalArgumentException ex =
+        assertThrows(IllegalArgumentException.class, () -> tracker.slice(buf1, 1, 2));
+    assertTrue(ex.getMessage().contains("Partially overlapping"), ex.getMessage());
+
+    a1[0] = 'Q';
+    assertEquals('Q', (char) a2[0]);
+    adj[0] = 'R';
+    other[0] = '9';
+
+    tracker.copyBackAll();
+    assertEquals("QBRDEF", new String(buf1, StandardCharsets.ISO_8859_1));
+    assertEquals("9234", new String(buf2, StandardCharsets.ISO_8859_1));
+  }
 }

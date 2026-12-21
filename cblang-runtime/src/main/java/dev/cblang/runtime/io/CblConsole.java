@@ -1,28 +1,41 @@
 package dev.cblang.runtime.io;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
+import java.io.PrintStream;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * Per-context console reader for COBOL {@code ACCEPT} from stdin and static {@code ACCEPT FROM}
- * date/time helpers.
+ * Per-context console I/O helper for COBOL {@code ACCEPT} / {@code DISPLAY} and static {@code
+ * ACCEPT FROM} date/time helpers.
  */
 public final class CblConsole {
+  private static final Object PENDING_LF_LOCK = new Object();
+  private static final List<WeakReference<InputStream>> PENDING_LF_STREAMS = new ArrayList<>();
+
   private final InputStream inOverride;
-  private BufferedReader stdinReader;
+  private final PrintStream outOverride;
+  private final PrintStream errOverride;
   private String environmentName = "";
 
   public CblConsole() {
-    this(null);
+    this(null, null, null);
   }
 
   public CblConsole(InputStream in) {
+    this(in, null, null);
+  }
+
+  public CblConsole(InputStream in, PrintStream out, PrintStream err) {
     this.inOverride = in;
+    this.outOverride = out;
+    this.errOverride = err;
   }
 
   public void setEnvironmentName(String name) {
@@ -33,20 +46,103 @@ public final class CblConsole {
     return environmentName;
   }
 
+  public PrintStream out() {
+    return outOverride != null ? outOverride : System.out;
+  }
+
+  public PrintStream err() {
+    return errOverride != null ? errOverride : System.err;
+  }
+
+  public void printOut(String text) {
+    (outOverride != null ? outOverride : System.out).print(text);
+  }
+
+  public void printlnOut(String text) {
+    (outOverride != null ? outOverride : System.out).println(text);
+  }
+
+  public void printlnOut() {
+    (outOverride != null ? outOverride : System.out).println();
+  }
+
+  public void printErr(String text) {
+    (errOverride != null ? errOverride : System.err).print(text);
+  }
+
+  public void printlnErr(String text) {
+    (errOverride != null ? errOverride : System.err).println(text);
+  }
+
+  public void printlnErr() {
+    (errOverride != null ? errOverride : System.err).println();
+  }
+
   /**
-   * Reads a single UTF-8 line from stdin (lazily wrapping {@code System.in} or the injected stream
-   * in a per-context {@link BufferedReader}). Returns {@code ""} on EOF or {@link IOException}.
+   * Reads a single UTF-8 line from stdin or the injected {@link InputStream} without buffering past
+   * the line terminator, preventing read-ahead contention on shared {@code System.in}. Recognizes
+   * CR, LF, and CRLF endings without blocking after CR. Returns {@code ""} on EOF or {@link
+   * IOException}.
    */
   public String readLine() {
     try {
-      if (stdinReader == null) {
-        InputStream stream = inOverride != null ? inOverride : System.in;
-        stdinReader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
+      InputStream stream = inOverride != null ? inOverride : System.in;
+      synchronized (stream) {
+        return readLineFromStream(stream);
       }
-      String line = stdinReader.readLine();
-      return line == null ? "" : line;
     } catch (IOException e) {
       return "";
+    }
+  }
+
+  private static String readLineFromStream(InputStream stream) throws IOException {
+    boolean skipPendingLf = consumePendingLf(stream);
+    int b = stream.read();
+    if (skipPendingLf && b == '\n') {
+      b = stream.read();
+    }
+    if (b < 0) {
+      return "";
+    }
+    ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+    while (b >= 0 && b != '\n' && b != '\r') {
+      baos.write(b);
+      b = stream.read();
+    }
+    if (b == '\r') {
+      if (stream.markSupported() && stream.available() > 0) {
+        stream.mark(1);
+        int next = stream.read();
+        if (next >= 0 && next != '\n') {
+          stream.reset();
+        }
+      } else {
+        // Defer optional LF so non-markable or currently-empty streams never block after CR.
+        recordPendingLf(stream);
+      }
+    }
+    return baos.size() == 0 ? "" : new String(baos.toByteArray(), StandardCharsets.UTF_8);
+  }
+
+  private static boolean consumePendingLf(InputStream stream) {
+    synchronized (PENDING_LF_LOCK) {
+      boolean found = false;
+      for (int i = PENDING_LF_STREAMS.size() - 1; i >= 0; i--) {
+        InputStream ref = PENDING_LF_STREAMS.get(i).get();
+        if (ref == null) {
+          PENDING_LF_STREAMS.remove(i);
+        } else if (ref == stream) {
+          PENDING_LF_STREAMS.remove(i);
+          found = true;
+        }
+      }
+      return found;
+    }
+  }
+
+  private static void recordPendingLf(InputStream stream) {
+    synchronized (PENDING_LF_LOCK) {
+      PENDING_LF_STREAMS.add(new WeakReference<>(stream));
     }
   }
 

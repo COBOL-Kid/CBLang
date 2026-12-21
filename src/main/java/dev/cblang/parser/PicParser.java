@@ -318,6 +318,12 @@ public final class PicParser {
                 span, "Invalid PIC '" + rawPic + "': multiple 'V' symbols are not allowed");
             return null;
           }
+          if (seenLeadingP) {
+            diagnostics.error(
+                span,
+                "Invalid PIC '" + rawPic + "': 'V' cannot follow leading 'P' scaling symbols");
+            return null;
+          }
           seenV = true;
         }
         case P -> {
@@ -445,6 +451,15 @@ public final class PicParser {
           return null;
         }
         case V -> decimalCount++;
+        case COMMA -> {
+          if (idx == tokens.size() - 1) {
+            diagnostics.error(
+                span,
+                "Invalid PIC '" + rawPic + "': ',' cannot be the last symbol in a PIC clause");
+            return null;
+          }
+          displayLen += tok.count;
+        }
         case DOT -> {
           if (idx == tokens.size() - 1) {
             diagnostics.error(
@@ -541,9 +556,12 @@ public final class PicParser {
 
     // Validate placement of fixed/floating signs, fixed '$', and 9-before-suppress
     boolean afterDec = false;
-    boolean seenNineBeforeDec = false;
+    boolean seenNine = false;
+    boolean seenSuppressAfterDec = false;
     boolean seenAnyDigitBeforeDec = false;
     boolean seenFirstFloat = false;
+    boolean seenFloatBeforeDec = false;
+    boolean seenFloatAfterDec = false;
     int intDigits = 0;
     int fracDigits = 0;
 
@@ -574,6 +592,16 @@ public final class PicParser {
         continue;
       }
       if (tok.kind == Kind.DOLLAR && !floatingDollar) {
+        if (floatingPlus || floatingMinus) {
+          diagnostics.error(
+              span,
+              "Invalid PIC '"
+                  + rawPic
+                  + "': cannot combine fixed '$' with floating '"
+                  + (floatingPlus ? "+" : "-")
+                  + "'");
+          return null;
+        }
         boolean validFixedDollar =
             isFirst
                 || (idx == 1
@@ -592,39 +620,45 @@ public final class PicParser {
               || (floatingMinus && tok.kind == Kind.MINUS);
 
       if (tok.kind == Kind.NINE) {
-        if (afterDec) {
-          fracDigits += (int) tok.count;
-        } else {
-          seenNineBeforeDec = true;
-          seenAnyDigitBeforeDec = true;
-          intDigits += (int) tok.count;
-        }
-      } else if (tok.kind == Kind.Z || tok.kind == Kind.STAR) {
-        if (!afterDec && seenNineBeforeDec) {
+        if (afterDec && (seenSuppressAfterDec || (seenFloatBeforeDec && seenFloatAfterDec))) {
           diagnostics.error(
               span,
               "Invalid PIC '"
                   + rawPic
-                  + "': '"
-                  + tokenSymbol(tok.kind)
-                  + "' cannot follow '9' before decimal point");
+                  + "': '9' cannot follow 'Z', '*', or floating insertion symbols after decimal"
+                  + " point");
+          return null;
+        }
+        seenNine = true;
+        if (afterDec) {
+          fracDigits += (int) tok.count;
+        } else {
+          seenAnyDigitBeforeDec = true;
+          intDigits += (int) tok.count;
+        }
+      } else if (tok.kind == Kind.Z || tok.kind == Kind.STAR) {
+        if (seenNine) {
+          diagnostics.error(
+              span,
+              "Invalid PIC '" + rawPic + "': '" + tokenSymbol(tok.kind) + "' cannot follow '9'");
           return null;
         }
         if (afterDec) {
+          seenSuppressAfterDec = true;
           fracDigits += (int) tok.count;
         } else {
           seenAnyDigitBeforeDec = true;
           intDigits += (int) tok.count;
         }
       } else if (isFloatingTok) {
-        if (!afterDec && seenNineBeforeDec) {
+        if (seenNine) {
           diagnostics.error(
               span,
               "Invalid PIC '"
                   + rawPic
                   + "': floating '"
                   + tokenSymbol(tok.kind)
-                  + "' cannot follow '9' before decimal point");
+                  + "' cannot follow '9'");
           return null;
         }
         if (!seenFirstFloat && seenAnyDigitBeforeDec) {
@@ -640,8 +674,10 @@ public final class PicParser {
         long digitCount = seenFirstFloat ? tok.count : tok.count - 1;
         seenFirstFloat = true;
         if (afterDec) {
+          seenFloatAfterDec = true;
           fracDigits += (int) digitCount;
         } else {
+          seenFloatBeforeDec = true;
           if (digitCount > 0) {
             seenAnyDigitBeforeDec = true;
           }

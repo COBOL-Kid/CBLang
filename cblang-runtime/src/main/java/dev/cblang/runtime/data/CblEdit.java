@@ -16,8 +16,15 @@ public final class CblEdit {
 
   public static String formatNumericEdited(BigDecimal value, String mask, boolean blankWhenZero) {
     ParsedMask pm = parseNumericMask(mask);
-    BigDecimal scaled =
-        (value == null ? BigDecimal.ZERO : value).setScale(pm.fracDigits, RoundingMode.DOWN);
+    BigDecimal raw = value == null ? BigDecimal.ZERO : value;
+    BigDecimal scaled;
+    if (raw.signum() == 0
+        || (long) raw.precision() - raw.scale() <= -(long) pm.fracDigits
+        || (raw.scale() < 0 && -(long) raw.scale() >= pm.intDigits)) {
+      scaled = BigDecimal.ZERO.setScale(pm.fracDigits, RoundingMode.UNNECESSARY);
+    } else {
+      scaled = raw.setScale(pm.fracDigits, RoundingMode.DOWN);
+    }
     if (pm.intDigits > 0 && scaled.signum() != 0) {
       long presentInt = (long) scaled.precision() - scaled.scale();
       if (presentInt > pm.intDigits) {
@@ -50,13 +57,7 @@ public final class CblEdit {
         if (s == '.') {
           starOut.append('.');
         } else if (s == 'C' || s == 'D') {
-          starOut.append("  ");
-        } else if (s == '+') {
-          starOut.append('+');
-        } else if (s == '-') {
-          starOut.append(' ');
-        } else if (s == '$' && pm.floatingChar == 0) {
-          starOut.append('$');
+          starOut.append("**");
         } else {
           starOut.append('*');
         }
@@ -76,7 +77,6 @@ public final class CblEdit {
     int outIdx = 0;
     int digitIdx = 0;
     boolean significant = false;
-    boolean inSuppress = false;
     boolean afterDecimal = false;
     boolean floatPlaced = false;
     int lastFloatPos = -1;
@@ -127,6 +127,13 @@ public final class CblEdit {
       }
 
       if (!afterDecimal) {
+        if (pm.floatingChar != 0
+            && !floatPlaced
+            && lastFloatPos >= 0
+            && i > pm.lastFloatBeforeDec) {
+          out[lastFloatPos] = floatSym;
+          floatPlaced = true;
+        }
         if (s == '9') {
           if (pm.floatingChar != 0 && !floatPlaced && lastFloatPos >= 0) {
             out[lastFloatPos] = floatSym;
@@ -135,7 +142,6 @@ public final class CblEdit {
           significant = true;
           out[outIdx++] = unscaled.charAt(digitIdx++);
         } else if (s == 'Z' || s == '*') {
-          inSuppress = true;
           char d = unscaled.charAt(digitIdx++);
           if (significant || d != '0') {
             significant = true;
@@ -144,7 +150,6 @@ public final class CblEdit {
             out[outIdx++] = pm.suppressChar;
           }
         } else if (pm.floatingChar != 0 && s == pm.floatingChar) {
-          inSuppress = true;
           if (!seenFirstFloat) {
             seenFirstFloat = true;
             lastFloatPos = outIdx;
@@ -171,11 +176,23 @@ public final class CblEdit {
           out[outIdx++] = neg ? '-' : '+';
         } else if (s == '-') {
           out[outIdx++] = neg ? '-' : ' ';
-        } else if (s == ',' || s == 'B' || s == '0' || s == '/') {
-          if (inSuppress && !significant) {
-            if (pm.floatingChar != 0 && !floatPlaced) {
+        } else if (isSimpleInsertion(s)) {
+          boolean inFloatRun =
+              pm.floatingChar != 0
+                  && pm.firstFloatBeforeDec >= 0
+                  && i > pm.firstFloatBeforeDec
+                  && i <= pm.lastFloatBeforeDec;
+          boolean inSuppressRun =
+              pm.floatingChar == 0
+                  && pm.firstSuppressBeforeDec >= 0
+                  && i > pm.firstSuppressBeforeDec
+                  && i <= pm.lastSuppressBeforeDec;
+          if (inFloatRun && !significant) {
+            if (!floatPlaced) {
               lastFloatPos = outIdx;
             }
+            out[outIdx++] = ' ';
+          } else if (inSuppressRun && !significant) {
             out[outIdx++] = pm.suppressChar;
           } else {
             out[outIdx++] = (s == 'B') ? ' ' : s;
@@ -183,8 +200,22 @@ public final class CblEdit {
         }
       } else {
         // After decimal point
-        if (s == '9' || s == 'Z' || s == '*' || (pm.floatingChar != 0 && s == pm.floatingChar)) {
+        if (pm.floatingChar != 0 && s == pm.floatingChar && !seenFirstFloat) {
+          seenFirstFloat = true;
+          lastFloatPos = outIdx;
+          out[outIdx++] = ' ';
+        } else if (s == '9'
+            || s == 'Z'
+            || s == '*'
+            || (pm.floatingChar != 0 && s == pm.floatingChar)) {
+          if (pm.floatingChar != 0 && !floatPlaced && lastFloatPos >= 0) {
+            out[lastFloatPos] = floatSym;
+            floatPlaced = true;
+          }
           out[outIdx++] = unscaled.charAt(digitIdx++);
+        } else if (pm.floatingChar != 0 && seenFirstFloat && !floatPlaced && isSimpleInsertion(s)) {
+          lastFloatPos = outIdx;
+          out[outIdx++] = ' ';
         } else if (s == '+') {
           out[outIdx++] = neg ? '-' : '+';
         } else if (s == '-') {
@@ -229,6 +260,7 @@ public final class CblEdit {
     boolean neg = false;
     StringBuilder digits = new StringBuilder();
     boolean afterDecimal = false;
+    boolean seenFirstFloat = false;
     int fracCount = 0;
     int pos = 0;
 
@@ -265,17 +297,23 @@ public final class CblEdit {
         afterDecimal = true;
         continue;
       }
+      boolean isFloatSlot = pm.floatingChar != 0 && s == pm.floatingChar;
+      boolean isFloatLead = false;
+      if (isFloatSlot && !seenFirstFloat) {
+        seenFirstFloat = true;
+        isFloatLead = true;
+      }
       if (c == '-') {
         neg = true;
       } else if (c >= '0' && c <= '9') {
-        if (s == '9' || s == 'Z' || s == '*' || (pm.floatingChar != 0 && s == pm.floatingChar)) {
+        if (s == '9' || s == 'Z' || s == '*' || (isFloatSlot && !isFloatLead)) {
           digits.append(c);
           if (afterDecimal) {
             fracCount++;
           }
         }
       } else if (afterDecimal
-          && (s == '9' || s == 'Z' || s == '*' || (pm.floatingChar != 0 && s == pm.floatingChar))) {
+          && (s == '9' || s == 'Z' || s == '*' || (isFloatSlot && !isFloatLead))) {
         digits.append('0');
         fracCount++;
       }
@@ -288,6 +326,19 @@ public final class CblEdit {
     return neg && result.signum() != 0 ? result.negate() : result;
   }
 
+  public static boolean isNumericEditedInRange(
+      String edited, String mask, boolean blankWhenZero, BigDecimal low, BigDecimal high) {
+    if (edited == null) {
+      return false;
+    }
+    BigDecimal val = deeditNumeric(edited, mask);
+    String canonical = formatNumericEdited(val, mask, blankWhenZero);
+    if (CblData.cmpAlpha(edited, canonical) != 0) {
+      return false;
+    }
+    return (low == null || val.compareTo(low) >= 0) && (high == null || val.compareTo(high) <= 0);
+  }
+
   private record ParsedMask(
       char[] slots,
       int intDigits,
@@ -295,7 +346,11 @@ public final class CblEdit {
       int displayLength,
       char floatingChar,
       char suppressChar,
-      boolean allDigitsSuppressible) {}
+      boolean allDigitsSuppressible,
+      int firstFloatBeforeDec,
+      int lastFloatBeforeDec,
+      int firstSuppressBeforeDec,
+      int lastSuppressBeforeDec) {}
 
   private static ParsedMask parseNumericMask(String mask) {
     // Convert mask string into slot chars ('C' represents CR, 'D' represents DB)
@@ -353,9 +408,16 @@ public final class CblEdit {
     boolean seenFirstFloat = false;
     boolean hasNine = false;
     boolean hasSuppress = false;
+    int firstFloatBeforeDec = -1;
+    int lastFloatBeforeDec = -1;
+    int firstSuppressBeforeDec = -1;
+    int lastSuppressBeforeDec = -1;
+    int decimalIdx = slots.length;
 
-    for (char s : slots) {
+    for (int i = 0; i < slots.length; i++) {
+      char s = slots[i];
       if (s == '.' || s == 'V') {
+        decimalIdx = i;
         afterDec = true;
         continue;
       }
@@ -372,9 +434,19 @@ public final class CblEdit {
           fracDigits++;
         } else {
           intDigits++;
+          if (firstSuppressBeforeDec < 0) {
+            firstSuppressBeforeDec = i;
+          }
+          lastSuppressBeforeDec = i;
         }
       } else if (floatingChar != 0 && s == floatingChar) {
         hasSuppress = true;
+        if (!afterDec) {
+          if (firstFloatBeforeDec < 0) {
+            firstFloatBeforeDec = i;
+          }
+          lastFloatBeforeDec = i;
+        }
         if (!seenFirstFloat) {
           seenFirstFloat = true;
         } else {
@@ -387,6 +459,20 @@ public final class CblEdit {
       }
     }
 
+    // Simple-insertion symbols (B 0 / ,) within or immediately right of a suppression/floating
+    // string participate in it; preceding insertions do not (IBM Enterprise COBOL 6.4, pp.
+    // 222-225).
+    while (lastFloatBeforeDec >= 0
+        && lastFloatBeforeDec + 1 < decimalIdx
+        && isSimpleInsertion(slots[lastFloatBeforeDec + 1])) {
+      lastFloatBeforeDec++;
+    }
+    while (lastSuppressBeforeDec >= 0
+        && lastSuppressBeforeDec + 1 < decimalIdx
+        && isSimpleInsertion(slots[lastSuppressBeforeDec + 1])) {
+      lastSuppressBeforeDec++;
+    }
+
     boolean allDigitsSuppressible = hasSuppress && !hasNine;
     return new ParsedMask(
         slots,
@@ -395,6 +481,14 @@ public final class CblEdit {
         displayLen,
         floatingChar,
         suppressChar,
-        allDigitsSuppressible);
+        allDigitsSuppressible,
+        firstFloatBeforeDec,
+        lastFloatBeforeDec,
+        firstSuppressBeforeDec,
+        lastSuppressBeforeDec);
+  }
+
+  private static boolean isSimpleInsertion(char s) {
+    return s == ',' || s == 'B' || s == '0' || s == '/';
   }
 }

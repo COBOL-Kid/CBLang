@@ -264,4 +264,23 @@ class PicParserTest {
     assertThrows(NullPointerException.class, () -> PicParser.parse("9(3)", SPAN, null));
     assertTrue(bag.all().isEmpty());
   }
+
+  @Test
+  void rejectsInvalidMixedNineAndSuppressOrFloatingAfterNineWhilePreservingDotFloatNine() {
+    for (String invalid :
+        List.of(
+            "+99.99+", "-99.99-", "$99.99$", "ZZ.99ZZ", "++.99++", "99.ZZ", "ZZ.Z9", "+++$9",
+            "---$9", "+$+9", "P99V99", "PV99", "$$.$9", "++.+9", "--.-9", "999,", "ZZZ,", "99,99,",
+            "$+++9", "$---9", "$++,++9")) {
+      DiagnosticBag bag = new DiagnosticBag();
+      assertNull(PicParser.parse(invalid, SPAN, bag), "Expected invalid PIC: " + invalid);
+      assertTrue(bag.hasErrors(), "Expected diagnostic for invalid PIC: " + invalid);
+    }
+    for (String valid :
+        List.of(".$$$", ".$$9", "99.99+", "+99.99", "+$99.99", "-$99.99", "ZZ.ZZ", "ZZ.99")) {
+      DiagnosticBag bag = new DiagnosticBag();
+      assertNotNull(PicParser.parse(valid, SPAN, bag), "Expected valid PIC: " + valid);
+      assertFalse(bag.hasErrors(), () -> "Unexpected errors for " + valid + ": " + bag.errors());
+    }
+  }
 }

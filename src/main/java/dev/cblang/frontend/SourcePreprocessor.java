@@ -113,7 +113,6 @@ public final class SourcePreprocessor {
           }
           activeLineNum = lineNum;
           activeLineEndCol = rawLine.length();
-          activeLineFreeFormat = true;
           continue;
         }
 
@@ -137,7 +136,6 @@ public final class SourcePreprocessor {
           }
         }
         hasActiveLine = true;
-        canFixedContinue = false;
         activeLineNum = lineNum;
         activeLineEndCol = rawLine.length();
         activeLineFreeFormat = true;
@@ -231,7 +229,6 @@ public final class SourcePreprocessor {
             }
             activeLineNum = lineNum;
             activeLineEndCol = INDICATOR_COLUMN + strippedCode.length();
-            activeLineFreeFormat = false;
             QuoteState qs = updateQuoteState(openQuote, strippedCode, firstAll + 1);
             openQuote = qs.openQuote();
             col72ClosingQuote = qs.col72ClosingQuote();
@@ -251,7 +248,6 @@ public final class SourcePreprocessor {
               }
               activeLineNum = lineNum;
               activeLineEndCol = INDICATOR_COLUMN + strippedCode.length();
-              activeLineFreeFormat = false;
               QuoteState qs = updateQuoteState(col72ClosingQuote, strippedCode, firstAll + 2);
               openQuote = qs.openQuote();
               col72ClosingQuote = qs.col72ClosingQuote();
@@ -292,7 +288,6 @@ public final class SourcePreprocessor {
             }
             activeLineNum = lineNum;
             activeLineEndCol = INDICATOR_COLUMN + strippedCode.length();
-            activeLineFreeFormat = false;
             QuoteState qs = updateQuoteState((char) 0, strippedCode, firstStripped);
             openQuote = qs.openQuote();
             col72ClosingQuote = qs.col72ClosingQuote();

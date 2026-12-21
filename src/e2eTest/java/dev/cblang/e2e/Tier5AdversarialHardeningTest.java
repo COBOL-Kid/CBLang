@@ -1490,8 +1490,6 @@ class Tier5AdversarialHardeningTest {
         Arguments.of("dash_out_dir_rejected_with_hint"),
         Arguments.of("duplicate_dash_o"),
         Arguments.of("run_with_dash_o"),
-        Arguments.of("help_long_flag"),
-        Arguments.of("help_short_flag"),
         Arguments.of("bom_only_file"),
         Arguments.of("non_utf8_binary"),
         Arguments.of("nul_outside_string"),
@@ -1520,8 +1518,6 @@ class Tier5AdversarialHardeningTest {
       case "duplicate_dash_o" ->
           res = runRawCli(caseDir, "build", "-o", "d1", "-o", "d2", validSrc.toString());
       case "run_with_dash_o" -> res = runRawCli(caseDir, "run", "-o", "out", validSrc.toString());
-      case "help_long_flag" -> res = runRawCli(caseDir, "--help");
-      case "help_short_flag" -> res = runRawCli(caseDir, "-h");
       case "bom_only_file" -> {
         Path f = caseDir.resolve("bom_only.cbl");
         Files.write(f, new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
@@ -1578,6 +1574,789 @@ class Tier5AdversarialHardeningTest {
         0, res.exitCode(), () -> kind + ": expected non-zero exit\nstderr:\n" + res.stderr());
     assertFalse(res.stderr().isBlank(), () -> kind + ": expected error message on stderr");
     assertNoUnhandledJavaCrash(res.stderr());
+  }
+
+  @Test
+  @Tag("phase3")
+  void t5_13_helpFlagsExitZeroWithUsageOnStdout() throws Exception {
+    for (List<String> args :
+        List.of(
+            List.of("--help"), List.of("-h"), List.of("build", "--help"), List.of("run", "-h"))) {
+      ProcessResult res = runRawCli(tempDir, args.toArray(String[]::new));
+      assertEquals(0, res.exitCode(), () -> args + " stderr:\n" + res.stderr());
+      assertTrue(res.stdout().contains("Usage:"), () -> args + " stdout:\n" + res.stdout());
+      assertTrue(res.stderr().isBlank(), () -> args + " unexpected stderr:\n" + res.stderr());
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 14. Missing Identifier Parser Crash Guards Across All File I/O & PERFORM Sites (P2.4)
+  // -------------------------------------------------------------------------
+
+  static Stream<Arguments> t5_14_missingIdentifierParserSites() {
+    String seqFileHdr =
+        lines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. T5-MISSID."),
+            areaA("ENVIRONMENT DIVISION."),
+            areaA("INPUT-OUTPUT SECTION."),
+            areaA("FILE-CONTROL."),
+            areaB("SELECT F ASSIGN TO \"f.dat\""),
+            areaB("    ORGANIZATION IS SEQUENTIAL."),
+            areaA("DATA DIVISION."),
+            areaA("FILE SECTION."),
+            areaA("FD F."));
+    String seqFileVarHdr =
+        lines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. T5-MISSID."),
+            areaA("ENVIRONMENT DIVISION."),
+            areaA("INPUT-OUTPUT SECTION."),
+            areaA("FILE-CONTROL."),
+            areaB("SELECT F ASSIGN TO \"f.dat\""),
+            areaB("    ORGANIZATION IS SEQUENTIAL."),
+            areaA("DATA DIVISION."),
+            areaA("FILE SECTION."),
+            areaA("FD F"));
+    String idxFileHdr =
+        lines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. T5-MISSID."),
+            areaA("ENVIRONMENT DIVISION."),
+            areaA("INPUT-OUTPUT SECTION."),
+            areaA("FILE-CONTROL."),
+            areaB("SELECT F ASSIGN TO \"f.idx\""),
+            areaB("    ORGANIZATION IS INDEXED"),
+            areaB("    ACCESS MODE IS DYNAMIC"),
+            areaB("    RECORD KEY IS RK."),
+            areaA("DATA DIVISION."),
+            areaA("FILE SECTION."),
+            areaA("FD F."),
+            areaA("01 R."),
+            areaB("05 RK PIC X(4)."),
+            areaA("PROCEDURE DIVISION."));
+    String relFileHdr =
+        lines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. T5-MISSID."),
+            areaA("ENVIRONMENT DIVISION."),
+            areaA("INPUT-OUTPUT SECTION."),
+            areaA("FILE-CONTROL."),
+            areaB("SELECT F ASSIGN TO \"f.rel\""),
+            areaB("    ORGANIZATION IS RELATIVE"),
+            areaB("    ACCESS MODE IS DYNAMIC"),
+            areaB("    RELATIVE KEY IS RK."),
+            areaA("DATA DIVISION."),
+            areaA("FILE SECTION."),
+            areaA("FD F."),
+            areaA("01 R PIC X(4)."),
+            areaA("WORKING-STORAGE SECTION."),
+            areaA("01 RK PIC 9(4) VALUE 1."),
+            areaA("PROCEDURE DIVISION."));
+    String seqProcHdr =
+        lines(seqFileHdr.stripTrailing(), areaA("01 R PIC X(4)."), areaA("PROCEDURE DIVISION."));
+
+    return Stream.of(
+        Arguments.of(
+            "file_status_dot",
+            lines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. T5-FS1."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaA("FILE-CONTROL."),
+                areaB("SELECT F ASSIGN TO \"f.dat\" FILE STATUS IS ."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD F."),
+                areaA("01 R PIC X(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "file_status_str",
+            lines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. T5-FS2."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaA("FILE-CONTROL."),
+                areaB("SELECT F ASSIGN TO \"f.dat\" FILE STATUS IS \"\"."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD F."),
+                areaA("01 R PIC X(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "file_status_eof",
+            lines(
+                    areaA("IDENTIFICATION DIVISION."),
+                    areaA("PROGRAM-ID. T5-FS3."),
+                    areaA("ENVIRONMENT DIVISION."),
+                    areaA("INPUT-OUTPUT SECTION."),
+                    areaA("FILE-CONTROL."),
+                    areaB("SELECT F ASSIGN TO \"f.dat\" FILE STATUS IS"))
+                .stripTrailing()),
+        Arguments.of(
+            "relative_key_dot",
+            lines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. T5-RK1."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaA("FILE-CONTROL."),
+                areaB("SELECT F ASSIGN TO \"f.dat\" ORGANIZATION IS RELATIVE"),
+                areaB("    ACCESS MODE IS DYNAMIC RELATIVE KEY IS ."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD F."),
+                areaA("01 R PIC X(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "relative_key_str",
+            lines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. T5-RK2."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaA("FILE-CONTROL."),
+                areaB("SELECT F ASSIGN TO \"f.dat\" ORGANIZATION IS RELATIVE"),
+                areaB("    ACCESS MODE IS DYNAMIC RELATIVE KEY IS \"\"."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD F."),
+                areaA("01 R PIC X(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "relative_key_eof",
+            lines(
+                    areaA("IDENTIFICATION DIVISION."),
+                    areaA("PROGRAM-ID. T5-RK3."),
+                    areaA("ENVIRONMENT DIVISION."),
+                    areaA("INPUT-OUTPUT SECTION."),
+                    areaA("FILE-CONTROL."),
+                    areaB("SELECT F ASSIGN TO \"f.dat\" ORGANIZATION IS RELATIVE"),
+                    areaB("    ACCESS MODE IS DYNAMIC RELATIVE KEY IS"))
+                .stripTrailing()),
+        Arguments.of(
+            "record_key_dot",
+            lines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. T5-PK1."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaA("FILE-CONTROL."),
+                areaB("SELECT F ASSIGN TO \"f.idx\" ORGANIZATION IS INDEXED"),
+                areaB("    RECORD KEY IS ."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD F."),
+                areaA("01 R PIC X(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "record_key_str",
+            lines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. T5-PK2."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaA("FILE-CONTROL."),
+                areaB("SELECT F ASSIGN TO \"f.idx\" ORGANIZATION IS INDEXED"),
+                areaB("    RECORD KEY IS \"\"."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD F."),
+                areaA("01 R PIC X(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "record_key_eof",
+            lines(
+                    areaA("IDENTIFICATION DIVISION."),
+                    areaA("PROGRAM-ID. T5-PK3."),
+                    areaA("ENVIRONMENT DIVISION."),
+                    areaA("INPUT-OUTPUT SECTION."),
+                    areaA("FILE-CONTROL."),
+                    areaB("SELECT F ASSIGN TO \"f.idx\" ORGANIZATION IS INDEXED"),
+                    areaB("    RECORD KEY IS"))
+                .stripTrailing()),
+        Arguments.of(
+            "alt_record_key_dot",
+            lines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. T5-AK1."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaA("FILE-CONTROL."),
+                areaB("SELECT F ASSIGN TO \"f.idx\" ORGANIZATION IS INDEXED"),
+                areaB("    RECORD KEY IS RK ALTERNATE RECORD KEY IS ."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD F."),
+                areaA("01 R."),
+                areaB("05 RK PIC X(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "alt_record_key_dup_dot",
+            lines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. T5-AK2."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaA("FILE-CONTROL."),
+                areaB("SELECT F ASSIGN TO \"f.idx\" ORGANIZATION IS INDEXED"),
+                areaB("    RECORD KEY IS RK"),
+                areaB("    ALTERNATE RECORD KEY IS WITH DUPLICATES."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD F."),
+                areaA("01 R."),
+                areaB("05 RK PIC X(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "alt_record_key_str",
+            lines(
+                areaA("IDENTIFICATION DIVISION."),
+                areaA("PROGRAM-ID. T5-AK3."),
+                areaA("ENVIRONMENT DIVISION."),
+                areaA("INPUT-OUTPUT SECTION."),
+                areaA("FILE-CONTROL."),
+                areaB("SELECT F ASSIGN TO \"f.idx\" ORGANIZATION IS INDEXED"),
+                areaB("    RECORD KEY IS RK"),
+                areaB("    ALTERNATE RECORD KEY IS \"\" WITH DUPLICATES."),
+                areaA("DATA DIVISION."),
+                areaA("FILE SECTION."),
+                areaA("FD F."),
+                areaA("01 R."),
+                areaB("05 RK PIC X(4)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "alt_record_key_eof",
+            lines(
+                    areaA("IDENTIFICATION DIVISION."),
+                    areaA("PROGRAM-ID. T5-AK4."),
+                    areaA("ENVIRONMENT DIVISION."),
+                    areaA("INPUT-OUTPUT SECTION."),
+                    areaA("FILE-CONTROL."),
+                    areaB("SELECT F ASSIGN TO \"f.idx\" ORGANIZATION IS INDEXED"),
+                    areaB("    RECORD KEY IS RK"),
+                    areaB("    ALTERNATE RECORD KEY IS"))
+                .stripTrailing()),
+        Arguments.of(
+            "depending_on_dot",
+            lines(
+                seqFileVarHdr.stripTrailing(),
+                areaB("    RECORD IS VARYING FROM 2 TO 10 DEPENDING ON ."),
+                areaA("01 R PIC X(10)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "depending_on_str",
+            lines(
+                seqFileVarHdr.stripTrailing(),
+                areaB("    RECORD IS VARYING FROM 2 TO 10 DEPENDING ON \"\"."),
+                areaA("01 R PIC X(10)."),
+                areaA("PROCEDURE DIVISION."),
+                areaB("STOP RUN."))),
+        Arguments.of(
+            "depending_on_eof",
+            seqFileVarHdr + areaB("    RECORD IS VARYING FROM 2 TO 10 DEPENDING ON")),
+        Arguments.of("read_into_dot", seqProcHdr + areaB("READ F INTO .") + "\n"),
+        Arguments.of("read_into_str", seqProcHdr + areaB("READ F INTO \"\".") + "\n"),
+        Arguments.of("read_into_eof", seqProcHdr + areaB("READ F INTO")),
+        Arguments.of("read_key_dot", idxFileHdr + areaB("READ F KEY IS .") + "\n"),
+        Arguments.of("read_key_str", idxFileHdr + areaB("READ F KEY IS \"\".") + "\n"),
+        Arguments.of("read_key_eof", idxFileHdr + areaB("READ F KEY IS")),
+        Arguments.of("write_dot", seqProcHdr + areaB("WRITE .") + "\n"),
+        Arguments.of("write_str", seqProcHdr + areaB("WRITE \"\".") + "\n"),
+        Arguments.of("write_eof", seqProcHdr + areaB("WRITE")),
+        Arguments.of("rewrite_dot", seqProcHdr + areaB("REWRITE .") + "\n"),
+        Arguments.of("rewrite_str", seqProcHdr + areaB("REWRITE \"\".") + "\n"),
+        Arguments.of("rewrite_eof", seqProcHdr + areaB("REWRITE")),
+        Arguments.of("start_key_dot", relFileHdr + areaB("START F KEY IS EQUAL TO .") + "\n"),
+        Arguments.of("start_key_str", relFileHdr + areaB("START F KEY = \"\".") + "\n"),
+        Arguments.of("start_key_eof", relFileHdr + areaB("START F KEY =")),
+        Arguments.of(
+            "perform_varying_dot",
+            programWithData(
+                "T5-PV1",
+                List.of(areaA("01 WS-I PIC 9.")),
+                List.of(areaB("PERFORM VARYING ."), areaB("STOP RUN.")))),
+        Arguments.of(
+            "perform_varying_str",
+            programWithData(
+                "T5-PV3",
+                List.of(areaA("01 WS-I PIC 9.")),
+                List.of(areaB("PERFORM VARYING \"\"."), areaB("STOP RUN.")))),
+        Arguments.of(
+            "perform_varying_eof",
+            programWithData(
+                    "T5-PV4", List.of(areaA("01 WS-I PIC 9.")), List.of(areaB("PERFORM VARYING")))
+                .stripTrailing()),
+        Arguments.of(
+            "perform_after_dot",
+            programWithData(
+                "T5-PV2",
+                List.of(areaA("01 WS-I PIC 9.")),
+                List.of(
+                    areaB("PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 2"),
+                    areaB("    AFTER ."),
+                    areaB("STOP RUN.")))),
+        Arguments.of(
+            "perform_after_str",
+            programWithData(
+                "T5-PV5",
+                List.of(areaA("01 WS-I PIC 9.")),
+                List.of(
+                    areaB("PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 2"),
+                    areaB("    AFTER \"\"."),
+                    areaB("STOP RUN.")))),
+        Arguments.of(
+            "perform_after_eof",
+            programWithData(
+                    "T5-PV6",
+                    List.of(areaA("01 WS-I PIC 9.")),
+                    List.of(
+                        areaB("PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 2"),
+                        areaB("    AFTER")))
+                .stripTrailing()));
+  }
+
+  @Tag("phase3")
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("t5_14_missingIdentifierParserSites")
+  void t5_14_missingIdentifierAtAll10ParserSitesDoesNotCrash(String name, String cobolSource) {
+    Path caseDir = tempDir.resolve("t514-" + name);
+    Path src = writeCobol(caseDir, name + ".cbl", cobolSource);
+    assertSourceErrorOnBuildAndRun(src, caseDir);
+
+    ProcessResult diagRes = build(src, caseDir.resolve("out-diag"), caseDir);
+    String stderr = diagRes.normalizedStderr();
+    assertFalse(
+        stderr.contains("Undefined variable"),
+        () -> name + ": expected parser error before semantic analysis:\n" + stderr);
+    if (name.endsWith("_dot")) {
+      assertFalse(
+          stderr.contains("Expected '.'"),
+          () -> name + ": parser swallowed sentence period '.':\n" + stderr);
+    }
+    if (name.startsWith("depending_on_")) {
+      assertFalse(
+          stderr.contains("Expected level number in FILE SECTION")
+              || stderr.contains("found 'RECORD'"),
+          () -> name + ": failed on FD header before DEPENDING ON:\n" + stderr);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 15. Bare Division Keywords in PROCEDURE DIVISION & ID DIVISION Parity (P2.5)
+  // -------------------------------------------------------------------------
+
+  @Test
+  @Tag("phase3")
+  void t5_15_bareDivisionKeywordsInProcedureDivisionAndIdDivisionParity() {
+    String negSource =
+        lines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. T5-BARE-DIV."),
+            areaA("PROCEDURE DIVISION."),
+            areaB("DATA."),
+            areaB("ENVIRONMENT."),
+            areaB("IF 1 = 1 END-IF."),
+            areaB("STOP RUN."));
+    Path negDir = tempDir.resolve("t515-neg");
+    Path negSrc = writeCobol(negDir, "bare_div.cbl", negSource);
+    assertSourceErrorOnBuildAndRun(negSrc, negDir);
+
+    ProcessResult buildRes = build(negSrc, negDir.resolve("out-check"), negDir);
+    String stderr = buildRes.normalizedStderr();
+    assertDiagnosticAt(stderr, "bare_div.cbl", 4, 12, "error");
+    assertDiagnosticAt(stderr, "bare_div.cbl", 5, 12, "error");
+    assertTrue(
+        stderr.contains("bare_div.cbl:6:"),
+        () ->
+            "Expected parser to stay inside PROCEDURE DIVISION and report error on line 6:\n"
+                + stderr);
+    assertFalse(stderr.contains("Expected 'DIVISION'"), stderr);
+    assertFalse(stderr.contains("out of order"), stderr);
+    assertFalse(stderr.contains("in ENVIRONMENT DIVISION"), stderr);
+    assertFalse(stderr.contains("bare_div.cbl:7:"), stderr);
+
+    String posSource =
+        lines(
+            areaA("ID DIVISION."),
+            areaA("PROGRAM-ID. T5-ID-DIV."),
+            areaA("AUTHOR. CBLANG ' $ 2026-."),
+            areaA("DATA DIVISION."),
+            areaA("WORKING-STORAGE SECTION."),
+            areaA("01 WS-OK PIC X(5) VALUE \"ID-OK\"."),
+            areaA("PROCEDURE DIVISION."),
+            areaB("DISPLAY WS-OK."),
+            areaB("STOP RUN."));
+    Path posSrc = writeCobol(tempDir, "id_div_parity.cbl", posSource);
+    verifyRunAndStrictStandalone(posSrc, "T5IdDiv", "ID-OK\n", false);
+  }
+
+  // -------------------------------------------------------------------------
+  // 16. STRING/UNSTRING Overflow & INVOKE Exception Clause Hardening (P2.6)
+  // -------------------------------------------------------------------------
+
+  static Stream<Arguments> t5_16_overflowAndExceptionNegativeCases() {
+    String strHdr =
+        programWithData(
+            "T5-OV-NEG",
+            List.of(areaA("01 WS-OUT PIC X(10)."), areaA("01 WS-P1 PIC X(4).")),
+            List.of());
+    String strPrefix = strHdr.substring(0, strHdr.length());
+
+    String invHdr =
+        lines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. T5-EX-NEG."),
+            areaA("ENVIRONMENT DIVISION."),
+            areaA("CONFIGURATION SECTION."),
+            areaA("REPOSITORY."),
+            areaB("CLASS JSTR IS \"java.lang.String\"."),
+            areaA("DATA DIVISION."),
+            areaA("WORKING-STORAGE SECTION."),
+            areaA("01 WS-OUT PIC X(10)."),
+            areaA("PROCEDURE DIVISION."));
+
+    return Stream.of(
+        Arguments.of(
+            "unterm_string_on_overflow_eof",
+            strPrefix
+                + lines(
+                        areaB("STRING \"A\" DELIMITED BY SIZE INTO WS-OUT"),
+                        areaB("    ON OVERFLOW DISPLAY \"X\""))
+                    .stripTrailing()),
+        Arguments.of(
+            "unterm_unstring_not_on_overflow_eof",
+            strPrefix
+                + lines(
+                        areaB("UNSTRING WS-OUT DELIMITED BY \",\" INTO WS-P1"),
+                        areaB("    NOT ON OVERFLOW DISPLAY \"X\""))
+                    .stripTrailing()),
+        Arguments.of(
+            "unterm_string_on_overflow_end_program",
+            lines(
+                strPrefix.stripTrailing(),
+                areaB("STRING \"A\" DELIMITED BY SIZE INTO WS-OUT"),
+                areaB("    ON OVERFLOW DISPLAY \"X\""),
+                areaA("END PROGRAM T5-OV-NEG."))),
+        Arguments.of(
+            "unterm_invoke_on_exception_eof",
+            invHdr
+                + lines(
+                        areaB("INVOKE JSTR \"valueOf\" USING 1 RETURNING WS-OUT"),
+                        areaB("    ON EXCEPTION DISPLAY \"X\""))
+                    .stripTrailing()),
+        Arguments.of(
+            "unterm_invoke_on_exception_end_program",
+            lines(
+                invHdr.stripTrailing(),
+                areaB("INVOKE JSTR \"valueOf\" USING 1 RETURNING WS-OUT"),
+                areaB("    ON EXCEPTION DISPLAY \"X\""),
+                areaA("END PROGRAM T5-EX-NEG."))),
+        Arguments.of(
+            "reversed_not_on_overflow",
+            strPrefix
+                + lines(
+                    areaB("STRING \"A\" DELIMITED BY SIZE INTO WS-OUT"),
+                    areaB("    NOT ON OVERFLOW DISPLAY \"N\""),
+                    areaB("    ON OVERFLOW DISPLAY \"O\" END-STRING."))),
+        Arguments.of(
+            "reversed_not_on_exception",
+            invHdr
+                + lines(
+                    areaB("INVOKE JSTR \"valueOf\" USING 1 RETURNING WS-OUT"),
+                    areaB("    NOT ON EXCEPTION DISPLAY \"N\""),
+                    areaB("    ON EXCEPTION DISPLAY \"E\" END-INVOKE."))),
+        Arguments.of(
+            "empty_on_overflow_end_string",
+            strPrefix
+                + lines(
+                    areaB("STRING \"A\" DELIMITED BY SIZE INTO WS-OUT"),
+                    areaB("    ON OVERFLOW END-STRING."))),
+        Arguments.of(
+            "empty_not_on_overflow_period",
+            strPrefix
+                + areaB("STRING \"A\" DELIMITED BY SIZE INTO WS-OUT NOT ON OVERFLOW.")
+                + "\n"),
+        Arguments.of(
+            "empty_on_exception_end_invoke",
+            invHdr
+                + lines(
+                    areaB("INVOKE JSTR \"valueOf\" USING 1 RETURNING WS-OUT"),
+                    areaB("    ON EXCEPTION END-INVOKE."))),
+        Arguments.of(
+            "empty_not_on_exception_end_invoke",
+            invHdr
+                + lines(
+                    areaB("INVOKE JSTR \"valueOf\" USING 1 RETURNING WS-OUT"),
+                    areaB("    NOT ON EXCEPTION END-INVOKE."))),
+        Arguments.of(
+            "dup_on_overflow",
+            strPrefix
+                + lines(
+                    areaB("STRING \"A\" DELIMITED BY SIZE INTO WS-OUT"),
+                    areaB("    ON OVERFLOW DISPLAY \"1\""),
+                    areaB("    ON OVERFLOW DISPLAY \"2\" END-STRING."))),
+        Arguments.of(
+            "dup_not_on_overflow",
+            strPrefix
+                + lines(
+                    areaB("STRING \"A\" DELIMITED BY SIZE INTO WS-OUT"),
+                    areaB("    NOT ON OVERFLOW DISPLAY \"1\""),
+                    areaB("    NOT ON OVERFLOW DISPLAY \"2\" END-STRING."))),
+        Arguments.of(
+            "dup_on_exception",
+            invHdr
+                + lines(
+                    areaB("INVOKE JSTR \"valueOf\" USING 1 RETURNING WS-OUT"),
+                    areaB("    ON EXCEPTION DISPLAY \"1\""),
+                    areaB("    ON EXCEPTION DISPLAY \"2\" END-INVOKE."))),
+        Arguments.of(
+            "dup_not_on_exception",
+            invHdr
+                + lines(
+                    areaB("INVOKE JSTR \"valueOf\" USING 1 RETURNING WS-OUT"),
+                    areaB("    NOT ON EXCEPTION DISPLAY \"1\""),
+                    areaB("    NOT ON EXCEPTION DISPLAY \"2\" END-INVOKE."))));
+  }
+
+  @Tag("phase3")
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("t5_16_overflowAndExceptionNegativeCases")
+  void t5_16_overflowAndExceptionClauseHardening(String name, String cobolSource) {
+    Path caseDir = tempDir.resolve("t516-" + name);
+    Path src = writeCobol(caseDir, name + ".cbl", cobolSource);
+    assertSourceErrorOnBuildAndRun(src, caseDir);
+  }
+
+  @Test
+  @Tag("phase3")
+  void t5_16_overflowAndExceptionNestingPositive() {
+    String cobol =
+        programWithData(
+            "T5-OV-NEST",
+            List.of(
+                areaA("01 WS-OUT PIC X(3) VALUE SPACES."),
+                areaA("01 WS-U1  PIC X(3) VALUE SPACES."),
+                areaA("01 WS-USRC PIC X(2) VALUE \"AB\"."),
+                areaA("01 WS-FLG PIC 9 VALUE 0."),
+                areaA("01 WS-PTR PIC 9 VALUE 1.")),
+            List.of(
+                areaB("STRING \"ABCD\" DELIMITED BY SIZE INTO WS-OUT"),
+                areaB("    ON OVERFLOW"),
+                areaB("        DISPLAY \"S-OVF\""),
+                areaB("        IF WS-FLG = 1"),
+                areaB("            DISPLAY \"S-IN\""),
+                areaB("    NOT ON OVERFLOW"),
+                areaB("        DISPLAY \"S-BAD\""),
+                areaB("END-STRING."),
+                areaB("MOVE 9 TO WS-PTR."),
+                areaB("UNSTRING WS-USRC DELIMITED BY \",\" INTO WS-U1"),
+                areaB("    WITH POINTER WS-PTR"),
+                areaB("    ON OVERFLOW"),
+                areaB("        DISPLAY \"U-OVF\""),
+                areaB("        IF WS-FLG = 1"),
+                areaB("            DISPLAY \"U-IN\""),
+                areaB("    NOT ON OVERFLOW"),
+                areaB("        DISPLAY \"U-BAD\""),
+                areaB("END-UNSTRING."),
+                areaB("STRING \"X\" DELIMITED BY SIZE INTO WS-OUT"),
+                areaB("    ON OVERFLOW"),
+                areaB("        IF WS-FLG = 1"),
+                areaB("            DISPLAY \"S2-IN\""),
+                areaB("    NOT ON OVERFLOW"),
+                areaB("        DISPLAY \"S2-OK\""),
+                areaB("END-STRING."),
+                areaB("STOP RUN.")));
+    Path src = writeCobol(tempDir, "ov_nest.cbl", cobol);
+    verifyRunAndStrictStandalone(src, "T5OvNest", "S-OVF\nU-OVF\nS2-OK\n", false);
+  }
+
+  // -------------------------------------------------------------------------
+  // 17. Semantic Operand Validation Matrix (P1.2 Neg, P3.2 Neg, P3.3 Neg)
+  // -------------------------------------------------------------------------
+
+  static Stream<Arguments> t5_17_semanticValidationErrorCases() {
+    String baseHeader =
+        lines(
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. T5-SEM-NEG."),
+            areaA("ENVIRONMENT DIVISION."),
+            areaA("CONFIGURATION SECTION."),
+            areaA("REPOSITORY."),
+            areaB("CLASS JSTR IS \"java.lang.String\"."),
+            areaA("INPUT-OUTPUT SECTION."),
+            areaA("FILE-CONTROL."),
+            areaB("SELECT IO-F ASSIGN TO \"io.dat\""),
+            areaB("    ORGANIZATION IS SEQUENTIAL."),
+            areaA("DATA DIVISION."),
+            areaA("FILE SECTION."),
+            areaA("FD IO-F."),
+            areaA("01 IO-REC PIC X(8)."),
+            areaA("WORKING-STORAGE SECTION."),
+            areaA("01 WS-OBJ USAGE OBJECT REFERENCE JSTR VALUE NULL."),
+            areaA("01 WS-UIX USAGE INDEX."),
+            areaA("01 WS-F1  USAGE COMP-1 VALUE 1.0."),
+            areaA("01 WS-F2  USAGE COMP-2 VALUE 2.0."),
+            areaA("01 WS-DEC PIC 9(2)V99 VALUE 1.25."),
+            areaA("01 WS-N   PIC 9(4) VALUE 1."),
+            areaA("01 WS-CNT PIC 9(4) VALUE 0."),
+            areaA("01 WS-STR PIC X(10) VALUE \"A,B\"."),
+            areaA("01 WS-U1  PIC X(4)."),
+            areaA("01 WS-ED  PIC $$$9.99."),
+            areaA("01 WS-BWZ PIC 9(4) BLANK WHEN ZERO."),
+            areaA("01 WS-GRP."),
+            areaB("05 GA PIC A(4)."),
+            areaB("05 GX PIC X(4)."),
+            areaA("01 WS-TBL."),
+            areaB("05 TBL-EL PIC X(2) OCCURS 5 TIMES INDEXED BY TBL-IX."),
+            areaA("PROCEDURE DIVISION."));
+
+    return Stream.of(
+        // #2 negative: figurative SPACE vs ZERO
+        Arguments.of(
+            "cmp_space_vs_zero", baseHeader + areaB("IF SPACE = ZERO DISPLAY \"NO\" END-IF.")),
+        // #13 negative: in-place NUMERIC_EDITED / BLANK WHEN ZERO
+        Arguments.of("add_inplace_ed", baseHeader + areaB("ADD 1 TO WS-ED.")),
+        Arguments.of("sub_inplace_ed", baseHeader + areaB("SUBTRACT 1 FROM WS-ED.")),
+        Arguments.of("mul_inplace_ed", baseHeader + areaB("MULTIPLY 2 BY WS-ED.")),
+        Arguments.of("div_inplace_ed", baseHeader + areaB("DIVIDE 2 INTO WS-ED.")),
+        Arguments.of("add_inplace_bwz", baseHeader + areaB("ADD 1 TO WS-BWZ.")),
+        // #14 negative: WRITE / REWRITE FROM
+        Arguments.of("write_from_null", baseHeader + areaB("WRITE IO-REC FROM NULL.")),
+        Arguments.of("write_from_obj", baseHeader + areaB("WRITE IO-REC FROM WS-OBJ.")),
+        Arguments.of("write_from_ix", baseHeader + areaB("WRITE IO-REC FROM TBL-IX.")),
+        Arguments.of("write_from_uix", baseHeader + areaB("WRITE IO-REC FROM WS-UIX.")),
+        Arguments.of(
+            "write_from_numval", baseHeader + areaB("WRITE IO-REC FROM FUNCTION NUMVAL(\"1.5\").")),
+        Arguments.of("rewrite_from_null", baseHeader + areaB("REWRITE IO-REC FROM NULL.")),
+        Arguments.of("rewrite_from_obj", baseHeader + areaB("REWRITE IO-REC FROM WS-OBJ.")),
+        Arguments.of(
+            "rewrite_from_numval",
+            baseHeader + areaB("REWRITE IO-REC FROM FUNCTION NUMVAL(\"1.5\").")),
+        // #14 negative: STRING sources & delimiters
+        Arguments.of(
+            "string_src_obj", baseHeader + areaB("STRING WS-OBJ DELIMITED BY SIZE INTO WS-STR.")),
+        Arguments.of(
+            "string_src_uix", baseHeader + areaB("STRING WS-UIX DELIMITED BY SIZE INTO WS-STR.")),
+        Arguments.of(
+            "string_src_ix", baseHeader + areaB("STRING TBL-IX DELIMITED BY SIZE INTO WS-STR.")),
+        Arguments.of(
+            "string_src_f1", baseHeader + areaB("STRING WS-F1 DELIMITED BY SIZE INTO WS-STR.")),
+        Arguments.of(
+            "string_src_f2", baseHeader + areaB("STRING WS-F2 DELIMITED BY SIZE INTO WS-STR.")),
+        Arguments.of(
+            "string_src_dec", baseHeader + areaB("STRING WS-DEC DELIMITED BY SIZE INTO WS-STR.")),
+        Arguments.of(
+            "string_src_len_fn",
+            baseHeader + areaB("STRING FUNCTION LENGTH(\"A\") DELIMITED BY SIZE INTO WS-STR.")),
+        Arguments.of(
+            "string_src_numval_fn",
+            baseHeader + areaB("STRING FUNCTION NUMVAL(\"1\") DELIMITED BY SIZE INTO WS-STR.")),
+        Arguments.of(
+            "string_delim_obj",
+            baseHeader + areaB("STRING \"A\" DELIMITED BY WS-OBJ INTO WS-STR.")),
+        Arguments.of(
+            "string_delim_int_fn",
+            baseHeader + areaB("STRING \"A\" DELIMITED BY FUNCTION INTEGER(1) INTO WS-STR.")),
+        Arguments.of(
+            "string_delim_f1", baseHeader + areaB("STRING \"A\" DELIMITED BY WS-F1 INTO WS-STR.")),
+        // #14 negative: UNSTRING DELIMITED BY
+        Arguments.of(
+            "unstring_delim_obj",
+            baseHeader + areaB("UNSTRING WS-STR DELIMITED BY WS-OBJ INTO WS-U1.")),
+        Arguments.of(
+            "unstring_delim_fn",
+            baseHeader + areaB("UNSTRING WS-STR DELIMITED BY FUNCTION LENGTH(\"A\") INTO WS-U1.")),
+        Arguments.of(
+            "unstring_delim_ix",
+            baseHeader + areaB("UNSTRING WS-STR DELIMITED BY TBL-IX INTO WS-U1.")),
+        Arguments.of(
+            "unstring_delim_f1",
+            baseHeader + areaB("UNSTRING WS-STR DELIMITED BY WS-F1 INTO WS-U1.")),
+        // #14 negative: INSPECT operands & delimiters
+        Arguments.of(
+            "inspect_tally_fn",
+            baseHeader + areaB("INSPECT WS-STR TALLYING WS-CNT FOR ALL FUNCTION LENGTH(\"A\").")),
+        Arguments.of(
+            "inspect_tally_obj",
+            baseHeader + areaB("INSPECT WS-STR TALLYING WS-CNT FOR ALL WS-OBJ.")),
+        Arguments.of(
+            "inspect_tally_ix",
+            baseHeader + areaB("INSPECT WS-STR TALLYING WS-CNT FOR ALL TBL-IX.")),
+        Arguments.of(
+            "inspect_bound_obj",
+            baseHeader
+                + lines(
+                        areaB("INSPECT WS-STR TALLYING WS-CNT FOR ALL \"A\""),
+                        areaB("    BEFORE INITIAL WS-OBJ."))
+                    .stripTrailing()),
+        Arguments.of(
+            "inspect_repl_fn",
+            baseHeader + areaB("INSPECT WS-STR REPLACING ALL FUNCTION LENGTH(\"A\") BY \"B\".")),
+        Arguments.of(
+            "inspect_conv_f1", baseHeader + areaB("INSPECT WS-STR CONVERTING WS-F1 TO \"A\".")),
+        // #14 negative: intrinsic string & LENGTH FUNCTION arguments
+        Arguments.of("fn_trim_num", baseHeader + areaB("DISPLAY FUNCTION TRIM(WS-N).")),
+        Arguments.of("fn_upper_f1", baseHeader + areaB("DISPLAY FUNCTION UPPER-CASE(WS-F1).")),
+        Arguments.of("fn_lower_uix", baseHeader + areaB("DISPLAY FUNCTION LOWER-CASE(WS-UIX).")),
+        Arguments.of("fn_rev_lit", baseHeader + areaB("DISPLAY FUNCTION REVERSE(123).")),
+        Arguments.of("fn_numval_lit", baseHeader + areaB("COMPUTE WS-N = FUNCTION NUMVAL(123).")),
+        Arguments.of(
+            "fn_numvalc_num", baseHeader + areaB("COMPUTE WS-N = FUNCTION NUMVAL-C(WS-N).")),
+        Arguments.of(
+            "fn_length_expr", baseHeader + areaB("COMPUTE WS-N = FUNCTION LENGTH(1 + 2).")),
+        Arguments.of(
+            "fn_length_obj", baseHeader + areaB("COMPUTE WS-N = FUNCTION LENGTH(WS-OBJ).")),
+        Arguments.of("fn_length_ix", baseHeader + areaB("COMPUTE WS-N = FUNCTION LENGTH(TBL-IX).")),
+        // #14 negative: ClassCondition
+        Arguments.of(
+            "cls_obj_num", baseHeader + areaB("IF WS-OBJ IS NUMERIC DISPLAY \"NO\" END-IF.")),
+        Arguments.of(
+            "cls_null_num", baseHeader + areaB("IF NULL IS NUMERIC DISPLAY \"NO\" END-IF.")),
+        Arguments.of(
+            "cls_f1_num", baseHeader + areaB("IF WS-F1 IS NUMERIC DISPLAY \"NO\" END-IF.")),
+        Arguments.of(
+            "cls_uix_num", baseHeader + areaB("IF WS-UIX IS NUMERIC DISPLAY \"NO\" END-IF.")),
+        Arguments.of(
+            "cls_ix_alpha", baseHeader + areaB("IF TBL-IX IS ALPHABETIC DISPLAY \"NO\" END-IF.")),
+        Arguments.of(
+            "cls_fn_num",
+            baseHeader + areaB("IF FUNCTION LENGTH(\"A\") IS NUMERIC DISPLAY \"NO\" END-IF.")),
+        // #14 negative: INITIALIZE REPLACING ALPHABETIC
+        Arguments.of(
+            "init_alpha_numed",
+            baseHeader + areaB("INITIALIZE WS-GRP REPLACING ALPHABETIC BY WS-ED.")),
+        Arguments.of(
+            "init_alpha_all_digits",
+            baseHeader + areaB("INITIALIZE WS-GRP REPLACING ALPHABETIC BY ALL \"A1\".")),
+        // #14 negative: SET index with non-integer FUNCTION
+        Arguments.of(
+            "set_ix_numval", baseHeader + areaB("SET TBL-IX TO FUNCTION NUMVAL(\"1.5\").")),
+        Arguments.of(
+            "set_up_mod_frac", baseHeader + areaB("SET TBL-IX UP BY FUNCTION MOD(5.5, 2).")),
+        Arguments.of(
+            "set_uix_max_frac", baseHeader + areaB("SET WS-UIX TO FUNCTION MAX(1.5, 2).")));
+  }
+
+  @Tag("phase3")
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("t5_17_semanticValidationErrorCases")
+  void t5_17_semanticOperandValidationErrors(String name, String cobolSource) {
+    Path caseDir = tempDir.resolve("t517-" + name);
+    Path src = writeCobol(caseDir, name + ".cbl", cobolSource + "\n");
+    assertSourceErrorOnBuildAndRun(src, caseDir);
   }
 
   // -------------------------------------------------------------------------
@@ -1702,14 +2481,13 @@ class Tier5AdversarialHardeningTest {
 
   private static List<String> continuedDisplayLiteral(String text) {
     List<String> out = new ArrayList<>();
-    int pos = 0;
     int firstMax = 72 - 20; // "           DISPLAY \"" is 20 chars -> 52 chars fit through col 72
     if (text.length() <= firstMax - 2) {
       out.add(areaB("DISPLAY \"" + text + "\"."));
       return out;
     }
     out.add("           DISPLAY \"" + text.substring(0, firstMax));
-    pos = firstMax;
+    int pos = firstMax;
     int contMax = 72 - 12; // "      -    \"" is 12 chars -> 60 chars fit through col 72
     while (pos < text.length()) {
       int remaining = text.length() - pos;

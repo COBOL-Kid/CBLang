@@ -3,142 +3,147 @@ package dev.cblang.frontend;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourceSpan;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
 public final class Lexer {
-  private static final Map<String, TokenType> KEYWORDS =
-      Map.ofEntries(
-          // Structure (10)
-          Map.entry("IDENTIFICATION", TokenType.IDENTIFICATION),
-          Map.entry("ENVIRONMENT", TokenType.ENVIRONMENT),
-          Map.entry("DATA", TokenType.DATA),
-          Map.entry("PROCEDURE", TokenType.PROCEDURE),
-          Map.entry("DIVISION", TokenType.DIVISION),
-          Map.entry("SECTION", TokenType.SECTION),
-          Map.entry("PROGRAM-ID", TokenType.PROGRAM_ID),
-          Map.entry("WORKING-STORAGE", TokenType.WORKING_STORAGE),
-          Map.entry("CONFIGURATION", TokenType.CONFIGURATION),
-          Map.entry("INPUT-OUTPUT", TokenType.INPUT_OUTPUT),
-          // Data / Usage / Value (18)
-          Map.entry("PIC", TokenType.PIC),
-          Map.entry("PICTURE", TokenType.PICTURE),
-          Map.entry("IS", TokenType.IS),
-          Map.entry("USAGE", TokenType.USAGE),
-          Map.entry("DISPLAY", TokenType.DISPLAY),
-          Map.entry("COMP", TokenType.COMP),
-          Map.entry("COMP-1", TokenType.COMP_1),
-          Map.entry("COMP-2", TokenType.COMP_2),
-          Map.entry("COMP-3", TokenType.COMP_3),
-          Map.entry("COMP-4", TokenType.COMP_4),
-          Map.entry("BINARY", TokenType.BINARY),
-          Map.entry("PACKED-DECIMAL", TokenType.PACKED_DECIMAL),
-          Map.entry("VALUE", TokenType.VALUE),
-          Map.entry("FILLER", TokenType.FILLER),
-          Map.entry("REDEFINES", TokenType.REDEFINES),
-          Map.entry("OCCURS", TokenType.OCCURS),
-          Map.entry("SIGN", TokenType.SIGN),
-          Map.entry("TIMES", TokenType.TIMES),
-          // Figurative (14)
-          Map.entry("SPACE", TokenType.SPACE),
-          Map.entry("SPACES", TokenType.SPACES),
-          Map.entry("ZERO", TokenType.ZERO),
-          Map.entry("ZEROS", TokenType.ZEROS),
-          Map.entry("ZEROES", TokenType.ZEROES),
-          Map.entry("HIGH-VALUE", TokenType.HIGH_VALUE),
-          Map.entry("HIGH-VALUES", TokenType.HIGH_VALUES),
-          Map.entry("LOW-VALUE", TokenType.LOW_VALUE),
-          Map.entry("LOW-VALUES", TokenType.LOW_VALUES),
-          Map.entry("QUOTE", TokenType.QUOTE),
-          Map.entry("QUOTES", TokenType.QUOTES),
-          Map.entry("ALL", TokenType.ALL),
-          Map.entry("NULL", TokenType.NULL),
-          Map.entry("NULLS", TokenType.NULLS),
-          // Statements / Clauses (73)
-          Map.entry("WITH", TokenType.WITH),
-          Map.entry("NO", TokenType.NO),
-          Map.entry("ADVANCING", TokenType.ADVANCING),
-          Map.entry("MOVE", TokenType.MOVE),
-          Map.entry("TO", TokenType.TO),
-          Map.entry("ADD", TokenType.ADD),
-          Map.entry("GIVING", TokenType.GIVING),
-          Map.entry("SUBTRACT", TokenType.SUBTRACT),
-          Map.entry("FROM", TokenType.FROM),
-          Map.entry("MULTIPLY", TokenType.MULTIPLY),
-          Map.entry("BY", TokenType.BY),
-          Map.entry("DIVIDE", TokenType.DIVIDE),
-          Map.entry("INTO", TokenType.INTO),
-          Map.entry("REMAINDER", TokenType.REMAINDER),
-          Map.entry("COMPUTE", TokenType.COMPUTE),
-          Map.entry("ROUNDED", TokenType.ROUNDED),
-          Map.entry("IF", TokenType.IF),
-          Map.entry("THEN", TokenType.THEN),
-          Map.entry("ELSE", TokenType.ELSE),
-          Map.entry("END-IF", TokenType.END_IF),
-          Map.entry("END-ADD", TokenType.END_ADD),
-          Map.entry("END-SUBTRACT", TokenType.END_SUBTRACT),
-          Map.entry("END-MULTIPLY", TokenType.END_MULTIPLY),
-          Map.entry("END-DIVIDE", TokenType.END_DIVIDE),
-          Map.entry("END-COMPUTE", TokenType.END_COMPUTE),
-          Map.entry("END-DISPLAY", TokenType.END_DISPLAY),
-          Map.entry("CONTINUE", TokenType.CONTINUE),
-          Map.entry("ACCEPT", TokenType.ACCEPT),
-          Map.entry("SET", TokenType.SET),
-          Map.entry("UP", TokenType.UP),
-          Map.entry("DOWN", TokenType.DOWN),
-          Map.entry("TRUE", TokenType.TRUE),
-          Map.entry("FALSE", TokenType.FALSE),
-          Map.entry("INITIALIZE", TokenType.INITIALIZE),
-          Map.entry("REPLACING", TokenType.REPLACING),
-          Map.entry("OF", TokenType.OF),
-          Map.entry("IN", TokenType.IN),
-          Map.entry("THRU", TokenType.THRU),
-          Map.entry("THROUGH", TokenType.THROUGH),
-          Map.entry("PERFORM", TokenType.PERFORM),
-          Map.entry("END-PERFORM", TokenType.END_PERFORM),
-          Map.entry("VARYING", TokenType.VARYING),
-          Map.entry("AFTER", TokenType.AFTER),
-          Map.entry("UNTIL", TokenType.UNTIL),
-          Map.entry("TEST", TokenType.TEST),
-          Map.entry("BEFORE", TokenType.BEFORE),
-          Map.entry("EVALUATE", TokenType.EVALUATE),
-          Map.entry("END-EVALUATE", TokenType.END_EVALUATE),
-          Map.entry("WHEN", TokenType.WHEN),
-          Map.entry("OTHER", TokenType.OTHER),
-          Map.entry("ALSO", TokenType.ALSO),
-          Map.entry("ANY", TokenType.ANY),
-          Map.entry("EXIT", TokenType.EXIT),
-          Map.entry("STOP", TokenType.STOP),
-          Map.entry("RUN", TokenType.RUN),
-          Map.entry("GOBACK", TokenType.GOBACK),
-          Map.entry("OPEN", TokenType.OPEN),
-          Map.entry("CLOSE", TokenType.CLOSE),
-          Map.entry("READ", TokenType.READ),
-          Map.entry("WRITE", TokenType.WRITE),
-          Map.entry("REWRITE", TokenType.REWRITE),
-          Map.entry("END-READ", TokenType.END_READ),
-          Map.entry("END-WRITE", TokenType.END_WRITE),
-          Map.entry("END-REWRITE", TokenType.END_REWRITE),
-          Map.entry("END-START", TokenType.END_START),
-          Map.entry("END-DELETE", TokenType.END_DELETE),
-          Map.entry("UNSTRING", TokenType.UNSTRING),
-          Map.entry("INSPECT", TokenType.INSPECT),
-          Map.entry("END-STRING", TokenType.END_STRING),
-          Map.entry("END-UNSTRING", TokenType.END_UNSTRING),
-          Map.entry("SEARCH", TokenType.SEARCH),
-          Map.entry("END-SEARCH", TokenType.END_SEARCH),
-          Map.entry("INVOKE", TokenType.INVOKE),
-          Map.entry("END-INVOKE", TokenType.END_INVOKE),
-          // Relational / Logical (7)
-          Map.entry("EQUAL", TokenType.EQUAL),
-          Map.entry("GREATER", TokenType.GREATER),
-          Map.entry("THAN", TokenType.THAN),
-          Map.entry("LESS", TokenType.LESS),
-          Map.entry("OR", TokenType.OR),
-          Map.entry("AND", TokenType.AND),
-          Map.entry("NOT", TokenType.NOT));
+  private static final Map<String, TokenType> KEYWORDS;
+
+  static {
+    Map<String, TokenType> kw = new HashMap<>(160);
+    // Structure (10)
+    kw.put("IDENTIFICATION", TokenType.IDENTIFICATION);
+    kw.put("ENVIRONMENT", TokenType.ENVIRONMENT);
+    kw.put("DATA", TokenType.DATA);
+    kw.put("PROCEDURE", TokenType.PROCEDURE);
+    kw.put("DIVISION", TokenType.DIVISION);
+    kw.put("SECTION", TokenType.SECTION);
+    kw.put("PROGRAM-ID", TokenType.PROGRAM_ID);
+    kw.put("WORKING-STORAGE", TokenType.WORKING_STORAGE);
+    kw.put("CONFIGURATION", TokenType.CONFIGURATION);
+    kw.put("INPUT-OUTPUT", TokenType.INPUT_OUTPUT);
+    // Data / Usage / Value (18)
+    kw.put("PIC", TokenType.PIC);
+    kw.put("PICTURE", TokenType.PICTURE);
+    kw.put("IS", TokenType.IS);
+    kw.put("USAGE", TokenType.USAGE);
+    kw.put("DISPLAY", TokenType.DISPLAY);
+    kw.put("COMP", TokenType.COMP);
+    kw.put("COMP-1", TokenType.COMP_1);
+    kw.put("COMP-2", TokenType.COMP_2);
+    kw.put("COMP-3", TokenType.COMP_3);
+    kw.put("COMP-4", TokenType.COMP_4);
+    kw.put("BINARY", TokenType.BINARY);
+    kw.put("PACKED-DECIMAL", TokenType.PACKED_DECIMAL);
+    kw.put("VALUE", TokenType.VALUE);
+    kw.put("FILLER", TokenType.FILLER);
+    kw.put("REDEFINES", TokenType.REDEFINES);
+    kw.put("OCCURS", TokenType.OCCURS);
+    kw.put("SIGN", TokenType.SIGN);
+    kw.put("TIMES", TokenType.TIMES);
+    // Figurative (14)
+    kw.put("SPACE", TokenType.SPACE);
+    kw.put("SPACES", TokenType.SPACES);
+    kw.put("ZERO", TokenType.ZERO);
+    kw.put("ZEROS", TokenType.ZEROS);
+    kw.put("ZEROES", TokenType.ZEROES);
+    kw.put("HIGH-VALUE", TokenType.HIGH_VALUE);
+    kw.put("HIGH-VALUES", TokenType.HIGH_VALUES);
+    kw.put("LOW-VALUE", TokenType.LOW_VALUE);
+    kw.put("LOW-VALUES", TokenType.LOW_VALUES);
+    kw.put("QUOTE", TokenType.QUOTE);
+    kw.put("QUOTES", TokenType.QUOTES);
+    kw.put("ALL", TokenType.ALL);
+    kw.put("NULL", TokenType.NULL);
+    kw.put("NULLS", TokenType.NULLS);
+    // Statements / Clauses (73)
+    kw.put("WITH", TokenType.WITH);
+    kw.put("NO", TokenType.NO);
+    kw.put("ADVANCING", TokenType.ADVANCING);
+    kw.put("MOVE", TokenType.MOVE);
+    kw.put("TO", TokenType.TO);
+    kw.put("ADD", TokenType.ADD);
+    kw.put("GIVING", TokenType.GIVING);
+    kw.put("SUBTRACT", TokenType.SUBTRACT);
+    kw.put("FROM", TokenType.FROM);
+    kw.put("MULTIPLY", TokenType.MULTIPLY);
+    kw.put("BY", TokenType.BY);
+    kw.put("DIVIDE", TokenType.DIVIDE);
+    kw.put("INTO", TokenType.INTO);
+    kw.put("REMAINDER", TokenType.REMAINDER);
+    kw.put("COMPUTE", TokenType.COMPUTE);
+    kw.put("ROUNDED", TokenType.ROUNDED);
+    kw.put("IF", TokenType.IF);
+    kw.put("THEN", TokenType.THEN);
+    kw.put("ELSE", TokenType.ELSE);
+    kw.put("END-IF", TokenType.END_IF);
+    kw.put("END-ADD", TokenType.END_ADD);
+    kw.put("END-SUBTRACT", TokenType.END_SUBTRACT);
+    kw.put("END-MULTIPLY", TokenType.END_MULTIPLY);
+    kw.put("END-DIVIDE", TokenType.END_DIVIDE);
+    kw.put("END-COMPUTE", TokenType.END_COMPUTE);
+    kw.put("END-DISPLAY", TokenType.END_DISPLAY);
+    kw.put("CONTINUE", TokenType.CONTINUE);
+    kw.put("ACCEPT", TokenType.ACCEPT);
+    kw.put("SET", TokenType.SET);
+    kw.put("UP", TokenType.UP);
+    kw.put("DOWN", TokenType.DOWN);
+    kw.put("TRUE", TokenType.TRUE);
+    kw.put("FALSE", TokenType.FALSE);
+    kw.put("INITIALIZE", TokenType.INITIALIZE);
+    kw.put("REPLACING", TokenType.REPLACING);
+    kw.put("OF", TokenType.OF);
+    kw.put("IN", TokenType.IN);
+    kw.put("THRU", TokenType.THRU);
+    kw.put("THROUGH", TokenType.THROUGH);
+    kw.put("PERFORM", TokenType.PERFORM);
+    kw.put("END-PERFORM", TokenType.END_PERFORM);
+    kw.put("VARYING", TokenType.VARYING);
+    kw.put("AFTER", TokenType.AFTER);
+    kw.put("UNTIL", TokenType.UNTIL);
+    kw.put("TEST", TokenType.TEST);
+    kw.put("BEFORE", TokenType.BEFORE);
+    kw.put("EVALUATE", TokenType.EVALUATE);
+    kw.put("END-EVALUATE", TokenType.END_EVALUATE);
+    kw.put("WHEN", TokenType.WHEN);
+    kw.put("OTHER", TokenType.OTHER);
+    kw.put("ALSO", TokenType.ALSO);
+    kw.put("ANY", TokenType.ANY);
+    kw.put("EXIT", TokenType.EXIT);
+    kw.put("STOP", TokenType.STOP);
+    kw.put("RUN", TokenType.RUN);
+    kw.put("GOBACK", TokenType.GOBACK);
+    kw.put("OPEN", TokenType.OPEN);
+    kw.put("CLOSE", TokenType.CLOSE);
+    kw.put("READ", TokenType.READ);
+    kw.put("WRITE", TokenType.WRITE);
+    kw.put("REWRITE", TokenType.REWRITE);
+    kw.put("END-READ", TokenType.END_READ);
+    kw.put("END-WRITE", TokenType.END_WRITE);
+    kw.put("END-REWRITE", TokenType.END_REWRITE);
+    kw.put("END-START", TokenType.END_START);
+    kw.put("END-DELETE", TokenType.END_DELETE);
+    kw.put("UNSTRING", TokenType.UNSTRING);
+    kw.put("INSPECT", TokenType.INSPECT);
+    kw.put("END-STRING", TokenType.END_STRING);
+    kw.put("END-UNSTRING", TokenType.END_UNSTRING);
+    kw.put("SEARCH", TokenType.SEARCH);
+    kw.put("END-SEARCH", TokenType.END_SEARCH);
+    kw.put("INVOKE", TokenType.INVOKE);
+    kw.put("END-INVOKE", TokenType.END_INVOKE);
+    // Relational / Logical (7)
+    kw.put("EQUAL", TokenType.EQUAL);
+    kw.put("GREATER", TokenType.GREATER);
+    kw.put("THAN", TokenType.THAN);
+    kw.put("LESS", TokenType.LESS);
+    kw.put("OR", TokenType.OR);
+    kw.put("AND", TokenType.AND);
+    kw.put("NOT", TokenType.NOT);
+    KEYWORDS = Map.copyOf(kw);
+  }
 
   private enum PicState {
     NONE,
@@ -146,14 +151,29 @@ public final class Lexer {
     AFTER_PIC_IS
   }
 
+  private enum IdDivState {
+    NONE,
+    IN_ID_DIV,
+    SAW_PROGRAM_ID,
+    SAW_PROGRAM_ID_NAME
+  }
+
+  private enum FixedContResult {
+    STOPPED,
+    FREE_LINE_START,
+    FREE_MID_LINE
+  }
+
   private final PreprocessedSource source;
   private final DiagnosticBag diagnostics;
   private final int length;
   private final List<Token> tokens = new ArrayList<>();
   private int pos;
+  private int lastTokenEnd = 0;
   private PicState picState = PicState.NONE;
   private boolean pendingComma = false;
-  private boolean inIdentificationDivision = false;
+  private boolean pendingNewline = true;
+  private IdDivState idDivState = IdDivState.NONE;
 
   private Lexer(PreprocessedSource source, DiagnosticBag diagnostics) {
     this.source = source;
@@ -192,7 +212,16 @@ public final class Lexer {
         scanOperatorOrError();
       }
     }
-    tokens.add(new Token(TokenType.EOF, "", SourceSpan.point(source.eofPosition())));
+    boolean eofPrecededByNewline = tokens.isEmpty() || pendingNewline;
+    tokens.add(
+        new Token(
+            TokenType.EOF,
+            "",
+            SourceSpan.point(source.eofPosition()),
+            false,
+            false,
+            true,
+            eofPrecededByNewline));
     return List.copyOf(tokens);
   }
 
@@ -222,30 +251,59 @@ public final class Lexer {
     }
     String upper = raw.toUpperCase(Locale.ROOT);
     TokenType type = KEYWORDS.getOrDefault(upper, TokenType.IDENT);
-    if (type == TokenType.IDENTIFICATION) {
-      inIdentificationDivision = true;
-    } else if (type == TokenType.ENVIRONMENT
-        || type == TokenType.DATA
-        || type == TokenType.PROCEDURE) {
-      inIdentificationDivision = false;
+    Token prev = tokens.isEmpty() ? null : tokens.get(tokens.size() - 1);
+    boolean checkCommentEntry = false;
+    if (type == TokenType.DIVISION && prev != null) {
+      if (prev.type() == TokenType.IDENTIFICATION
+          || (prev.type() == TokenType.IDENT && prev.lexeme().equalsIgnoreCase("ID"))) {
+        idDivState = IdDivState.IN_ID_DIV;
+      } else if (prev.type() == TokenType.ENVIRONMENT
+          || prev.type() == TokenType.DATA
+          || prev.type() == TokenType.PROCEDURE) {
+        idDivState = IdDivState.NONE;
+      } else if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+        idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
+      }
+    } else if (type == TokenType.IDENT
+        && upper.equals("PROGRAM")
+        && prev != null
+        && prev.type() == TokenType.IDENT
+        && prev.lexeme().equalsIgnoreCase("END")) {
+      idDivState = IdDivState.NONE;
+    } else if (type == TokenType.PROGRAM_ID) {
+      if (idDivState == IdDivState.IN_ID_DIV || idDivState == IdDivState.SAW_PROGRAM_ID_NAME) {
+        idDivState = IdDivState.SAW_PROGRAM_ID;
+      }
+    } else if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+      idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
+    } else if ((idDivState == IdDivState.IN_ID_DIV
+            || (idDivState == IdDivState.SAW_PROGRAM_ID_NAME && isAtLineStart(start)))
+        && type == TokenType.IDENT
+        && isIdMetadataParagraphName(upper)) {
+      checkCommentEntry = true;
     }
+
     emit(type, raw, start, pos);
     if (type == TokenType.PIC || type == TokenType.PICTURE) {
       picState = PicState.AFTER_PIC;
-    } else if (inIdentificationDivision
-        && type == TokenType.IDENT
-        && (upper.equals("AUTHOR")
-            || upper.equals("INSTALLATION")
-            || upper.equals("DATE-WRITTEN")
-            || upper.equals("DATE-COMPILED")
-            || upper.equals("SECURITY"))
-        && !eof()
-        && peek() == '.') {
-      int dotStart = pos;
-      pos++;
-      emit(TokenType.PERIOD, ".", dotStart, pos);
-      while (!eof() && peek() != '\n' && peek() != '\r') {
-        pos++;
+    } else if (checkCommentEntry) {
+      boolean isFree = source.isFreeFormatAt(start);
+      int dotPos = findHorizontalPeriodAfter(pos, isFree);
+      if (dotPos >= 0) {
+        if (isFree) {
+          idDivState = IdDivState.IN_ID_DIV;
+          pos = dotPos + 1;
+          emit(TokenType.PERIOD, ".", dotPos, pos);
+          skipFreeIdCommentEntry();
+        } else {
+          int col = source.columnAt(start);
+          if (col >= SourcePreprocessor.AREA_A_START && col <= SourcePreprocessor.AREA_A_END) {
+            idDivState = IdDivState.IN_ID_DIV;
+            pos = dotPos + 1;
+            emit(TokenType.PERIOD, ".", dotPos, pos);
+            skipFixedIdCommentEntry();
+          }
+        }
       }
     }
   }
@@ -274,16 +332,22 @@ public final class Lexer {
                 + "': hyphenated COBOL identifiers must contain at least one letter");
         return;
       }
+      if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+        idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
+      }
       emit(TokenType.IDENT, raw, start, pos);
       return;
     }
     if (!eof() && peek() == '.' && hasDigitAt(pos + 1)) {
       pos++;
-      while (!eof() && isAsciiDigit(peek())) {
+      do {
         pos++;
-      }
+      } while (!eof() && isAsciiDigit(peek()));
       finishDecimalNumber(start);
       return;
+    }
+    if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+      idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
     }
     emit(TokenType.NUMBER, source.substring(start, pos), start, pos);
   }
@@ -292,13 +356,16 @@ public final class Lexer {
     int start = pos;
     if (hasDigitAt(pos + 1)) {
       pos++;
-      while (!eof() && isAsciiDigit(peek())) {
+      do {
         pos++;
-      }
+      } while (!eof() && isAsciiDigit(peek()));
       finishDecimalNumber(start);
       return;
     }
     pos++;
+    if (idDivState == IdDivState.SAW_PROGRAM_ID_NAME) {
+      idDivState = IdDivState.IN_ID_DIV;
+    }
     emit(TokenType.PERIOD, ".", start, pos);
   }
 
@@ -312,19 +379,24 @@ public final class Lexer {
       diagnostics.error(source.positionAt(start), "Invalid numeric literal '" + raw + "'");
       return;
     }
+    if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+      idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
+    }
     emit(TokenType.NUMBER, source.substring(start, pos), start, pos);
   }
 
   private void scanString() {
+    boolean tokenPrecededByNewline = pendingNewline;
     int firstStart = pos;
-    boolean isFree = source.isFreeFormatAt(firstStart);
     StringBuilder value = new StringBuilder();
     if (!scanQuotedSegment(value)) {
       return;
     }
     int lastEnd = pos;
+    boolean trailingNewlineAfterError = false;
     while (true) {
       int savedPos = pos;
+      pendingNewline = false;
       skipWhitespace();
       if (!eof() && peek() == '&' && source.isFreeFormatAt(pos)) {
         int ampPos = pos++;
@@ -338,6 +410,7 @@ public final class Lexer {
           diagnostics.error(
               source.positionAt(ampPos),
               "String concatenation operator '&' must be followed by a string literal");
+          trailingNewlineAfterError = pendingNewline;
           break;
         }
       } else {
@@ -345,14 +418,12 @@ public final class Lexer {
         break;
       }
     }
-    tokens.add(
-        new Token(
-            TokenType.STRING,
-            value.toString(),
-            source.span(firstStart, lastEnd),
-            isFree,
-            pendingComma));
-    pendingComma = false;
+    if (idDivState == IdDivState.SAW_PROGRAM_ID) {
+      idDivState = IdDivState.SAW_PROGRAM_ID_NAME;
+    }
+    pendingNewline = tokenPrecededByNewline;
+    emit(TokenType.STRING, value.toString(), firstStart, lastEnd);
+    pendingNewline = trailingNewlineAfterError;
   }
 
   private boolean scanQuotedSegment(StringBuilder value) {
@@ -489,10 +560,22 @@ public final class Lexer {
   }
 
   private void emit(TokenType type, String lexeme, int start, int end) {
+    // Derive whitespace provenance directly from source offsets so skipped comments, separators,
+    // and string-concatenation lookahead cannot desynchronize token spacing metadata.
+    boolean precededByWhitespace = tokens.isEmpty() || start > lastTokenEnd;
+    boolean precededByNewline = tokens.isEmpty() || pendingNewline;
     tokens.add(
         new Token(
-            type, lexeme, source.span(start, end), source.isFreeFormatAt(start), pendingComma));
+            type,
+            lexeme,
+            source.span(start, end),
+            source.isFreeFormatAt(start),
+            pendingComma,
+            precededByWhitespace,
+            precededByNewline));
+    lastTokenEnd = end;
     pendingComma = false;
+    pendingNewline = false;
   }
 
   private void emitSingle(TokenType type, String lexeme) {
@@ -503,13 +586,21 @@ public final class Lexer {
 
   private void skipWhitespace() {
     while (!eof() && isWhitespace(peek())) {
+      char ch = peek();
+      if (ch == '\n' || ch == '\r') {
+        pendingNewline = true;
+      }
       pos++;
     }
   }
 
   private void skipWhitespaceAndValidSeparators() {
     while (!eof()) {
-      if (isWhitespace(peek()) || isValidSeparatorAt(pos)) {
+      char ch = peek();
+      if (isWhitespace(ch) || isValidSeparatorAt(pos)) {
+        if (ch == '\n' || ch == '\r') {
+          pendingNewline = true;
+        }
         pos++;
       } else {
         break;
@@ -526,6 +617,291 @@ public final class Lexer {
       return false;
     }
     return index + 1 >= length || isWhitespace(source.charAt(index + 1));
+  }
+
+  private boolean isAtLineStart(int offset) {
+    for (int i = offset - 1; i >= 0; i--) {
+      char c = source.charAt(i);
+      if (c == '\n' || c == '\r') {
+        return true;
+      }
+      if (c != ' ' && c != '\t') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean isIdMetadataParagraphName(String upper) {
+    return upper.equals("AUTHOR")
+        || upper.equals("INSTALLATION")
+        || upper.equals("DATE-WRITTEN")
+        || upper.equals("DATE-COMPILED")
+        || upper.equals("SECURITY")
+        || upper.equals("REMARKS");
+  }
+
+  private int findHorizontalPeriodAfter(int idx, boolean expectedFree) {
+    int scan = idx;
+    while (scan < length
+        && source.isFreeFormatAt(scan) == expectedFree
+        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
+      scan++;
+    }
+    if (scan < length
+        && source.isFreeFormatAt(scan) == expectedFree
+        && source.charAt(scan) == '.'
+        && !hasDigitAt(scan + 1)) {
+      return scan;
+    }
+    return -1;
+  }
+
+  private void skipFixedIdCommentEntry() {
+    while (!eof() && peek() != '\n' && peek() != '\r') {
+      // Stop if a mid-line COPY splices non-whitespace free content or a fixed Area A line.
+      if (peek() != ' '
+          && peek() != '\t'
+          && (source.isFreeFormatAt(pos)
+              || source.columnAt(pos) <= SourcePreprocessor.AREA_A_END)) {
+        return;
+      }
+      pos++;
+    }
+    consumeLineTerminator();
+    skipFixedIdCommentContinuations();
+  }
+
+  private FixedContResult skipFixedIdCommentContinuations() {
+    while (!eof()) {
+      // Skip all horizontal whitespace regardless of format (deleted REPLACE directives leave
+      // spaces).
+      while (!eof() && (peek() == ' ' || peek() == '\t')) {
+        pos++;
+      }
+      if (eof()) {
+        return FixedContResult.STOPPED;
+      }
+      if (peek() == '\n' || peek() == '\r') {
+        consumeLineTerminator();
+        continue;
+      }
+      if (source.isFreeFormatAt(pos)) {
+        return FixedContResult.FREE_LINE_START;
+      }
+      if (source.columnAt(pos) <= SourcePreprocessor.AREA_A_END) {
+        return FixedContResult.STOPPED;
+      }
+      while (!eof() && peek() != '\n' && peek() != '\r') {
+        if (peek() != ' ' && peek() != '\t') {
+          if (source.isFreeFormatAt(pos)) {
+            return FixedContResult.FREE_MID_LINE;
+          }
+          if (source.columnAt(pos) <= SourcePreprocessor.AREA_A_END) {
+            return FixedContResult.STOPPED;
+          }
+        }
+        pos++;
+      }
+      consumeLineTerminator();
+    }
+    return FixedContResult.STOPPED;
+  }
+
+  private void consumeLineTerminator() {
+    if (!eof() && peek() == '\r') {
+      pendingNewline = true;
+      pos++;
+    }
+    if (!eof() && peek() == '\n') {
+      pendingNewline = true;
+      pos++;
+    }
+  }
+
+  private void skipFreeIdCommentEntry() {
+    boolean atLineStart = false;
+    while (!eof()) {
+      if (!source.isFreeFormatAt(pos)) {
+        if (atLineStart) {
+          FixedContResult res = skipFixedIdCommentContinuations();
+          if (res == FixedContResult.STOPPED) {
+            return;
+          }
+          atLineStart = (res == FixedContResult.FREE_LINE_START);
+          continue;
+        }
+        while (!eof() && (peek() == ' ' || peek() == '\t')) {
+          pos++;
+        }
+        if (eof()) {
+          return;
+        }
+        if (source.isFreeFormatAt(pos)) {
+          continue;
+        }
+        if (peek() == '\n' || peek() == '\r') {
+          consumeLineTerminator();
+          atLineStart = true;
+          continue;
+        }
+        if (source.columnAt(pos) <= SourcePreprocessor.AREA_A_END) {
+          return;
+        }
+        while (!eof() && peek() != '\n' && peek() != '\r') {
+          if (peek() != ' ' && peek() != '\t') {
+            if (source.isFreeFormatAt(pos)) {
+              break;
+            }
+            if (source.columnAt(pos) <= SourcePreprocessor.AREA_A_END) {
+              return;
+            }
+          }
+          pos++;
+        }
+        if (!eof() && (peek() == '\n' || peek() == '\r')) {
+          consumeLineTerminator();
+          atLineStart = true;
+        }
+        continue;
+      }
+      char ch = peek();
+      if (ch == '\n' || ch == '\r') {
+        atLineStart = true;
+        pendingNewline = true;
+        pos++;
+        continue;
+      }
+      if (ch == ' ' || ch == '\t') {
+        pos++;
+        continue;
+      }
+      // Scan full digit-led words so tokens like "2026-AUTHOR." or "2026_PROGRAM-ID." never match a
+      // paragraph or division header.
+      if (isAsciiDigit(ch)) {
+        while (!eof() && source.isFreeFormatAt(pos) && (isWordChar(peek()) || peek() == '_')) {
+          pos++;
+        }
+        atLineStart = false;
+        continue;
+      }
+      if (!isAsciiLetter(ch)) {
+        // Consume attached identifier/word suffix so tokens like "X_PROGRAM-ID." or "_PROGRAM-ID."
+        // never expose a mid-word header after non-word punctuation.
+        pos++;
+        if (ch != '.') {
+          while (!eof() && source.isFreeFormatAt(pos) && (isWordChar(peek()) || peek() == '_')) {
+            pos++;
+          }
+        }
+        atLineStart = false;
+        continue;
+      }
+      int wordStart = pos;
+      while (!eof() && source.isFreeFormatAt(pos) && isWordChar(peek())) {
+        pos++;
+      }
+      String upper = source.substring(wordStart, pos).toUpperCase(Locale.ROOT);
+      int divEnd =
+          (upper.equals("IDENTIFICATION")
+                  || upper.equals("ID")
+                  || upper.equals("ENVIRONMENT")
+                  || upper.equals("DATA")
+                  || upper.equals("PROCEDURE"))
+              ? nextFreeWordEndOnLine(pos, "DIVISION")
+              : -1;
+      if ((upper.equals("PROGRAM-ID") && hasFreePeriodAfter(pos))
+          || (divEnd > 0 && hasFreePeriodAfter(divEnd))
+          || (upper.equals("END") && isFreeEndProgramHeaderAfter(pos))
+          || (atLineStart && isIdMetadataParagraphName(upper) && hasFreePeriodAfter(pos))) {
+        pos = wordStart;
+        return;
+      }
+      atLineStart = false;
+    }
+  }
+
+  private int nextFreeWordEndOnLine(int idx, String expectedUpper) {
+    int scan = idx;
+    while (scan < length
+        && source.isFreeFormatAt(scan)
+        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
+      scan++;
+    }
+    if (scan == idx
+        || scan >= length
+        || !source.isFreeFormatAt(scan)
+        || !isAsciiLetter(source.charAt(scan))) {
+      return -1;
+    }
+    int wordStart = scan;
+    while (scan < length && source.isFreeFormatAt(scan) && isWordChar(source.charAt(scan))) {
+      scan++;
+    }
+    return source.substring(wordStart, scan).equalsIgnoreCase(expectedUpper) ? scan : -1;
+  }
+
+  private boolean isFreeEndProgramHeaderAfter(int idx) {
+    int progEnd = nextFreeWordEndOnLine(idx, "PROGRAM");
+    if (progEnd < 0) {
+      return false;
+    }
+    int scan = progEnd;
+    while (scan < length
+        && source.isFreeFormatAt(scan)
+        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
+      scan++;
+    }
+    if (scan == progEnd || scan >= length || !source.isFreeFormatAt(scan)) {
+      return false;
+    }
+    char ch = source.charAt(scan);
+    if (isAsciiLetter(ch) || isAsciiDigit(ch)) {
+      while (scan < length && source.isFreeFormatAt(scan) && isWordChar(source.charAt(scan))) {
+        scan++;
+      }
+      if (source.charAt(scan - 1) == '-') {
+        return false;
+      }
+    } else if (ch == '"' || ch == '\'') {
+      char quote = ch;
+      scan++;
+      boolean closed = false;
+      while (scan < length && source.isFreeFormatAt(scan)) {
+        char c = source.charAt(scan);
+        if (c == '\n' || c == '\r') {
+          return false;
+        }
+        scan++;
+        if (c == quote) {
+          if (scan < length && source.isFreeFormatAt(scan) && source.charAt(scan) == quote) {
+            scan++;
+          } else {
+            closed = true;
+            break;
+          }
+        }
+      }
+      if (!closed) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+    return hasFreePeriodAfter(scan);
+  }
+
+  private boolean hasFreePeriodAfter(int idx) {
+    int scan = idx;
+    while (scan < length
+        && source.isFreeFormatAt(scan)
+        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
+      scan++;
+    }
+    return scan < length
+        && source.isFreeFormatAt(scan)
+        && source.charAt(scan) == '.'
+        && !hasDigitAt(scan + 1);
   }
 
   private boolean hasDigitAt(int index) {

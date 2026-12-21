@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -933,7 +934,7 @@ class Tier4RealWorldScenariosTest {
         """,
         StandardCharsets.UTF_8);
 
-    String sep = System.getProperty("path.separator");
+    String sep = File.pathSeparator;
     String hostCp =
         String.join(
             sep,

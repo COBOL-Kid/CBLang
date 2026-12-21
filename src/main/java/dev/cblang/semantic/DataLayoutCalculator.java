@@ -57,6 +57,9 @@ final class DataLayoutCalculator {
   private final Set<String> usedJavaFieldNames;
   private final Set<String> invalidSymbols;
   private final Map<String, ResolvedClass> resolvedClasses;
+  private final Set<String> refModTargetKeys;
+  private final Set<BuildNode> rawTransferTargets;
+  private final Set<String> reservedPackageRoots;
   private final DiagnosticBag diagnostics;
 
   private final List<ResolvedDataItem> allItems = new ArrayList<>();
@@ -73,10 +76,16 @@ final class DataLayoutCalculator {
       Set<String> usedJavaFieldNames,
       Set<String> invalidSymbols,
       Map<String, ResolvedClass> resolvedClasses,
+      Set<String> refModTargetKeys,
+      Set<BuildNode> rawTransferTargets,
+      Set<String> reservedPackageRoots,
       DiagnosticBag diagnostics) {
     this.usedJavaFieldNames = usedJavaFieldNames;
     this.invalidSymbols = invalidSymbols;
     this.resolvedClasses = resolvedClasses;
+    this.refModTargetKeys = refModTargetKeys;
+    this.rawTransferTargets = rawTransferTargets;
+    this.reservedPackageRoots = reservedPackageRoots;
     this.diagnostics = diagnostics;
   }
 
@@ -87,8 +96,36 @@ final class DataLayoutCalculator {
       Set<String> invalidSymbols,
       Map<String, ResolvedClass> resolvedClasses,
       DiagnosticBag diagnostics) {
+    return compute(
+        roots,
+        fdGroups,
+        usedJavaFieldNames,
+        invalidSymbols,
+        resolvedClasses,
+        Set.of(),
+        Set.of(),
+        Set.of(),
+        diagnostics);
+  }
+
+  static LayoutResult compute(
+      List<BuildNode> roots,
+      List<FdBuildGroup> fdGroups,
+      Set<String> usedJavaFieldNames,
+      Set<String> invalidSymbols,
+      Map<String, ResolvedClass> resolvedClasses,
+      Set<String> refModTargetKeys,
+      Set<BuildNode> rawTransferTargets,
+      Set<String> reservedPackageRoots,
+      DiagnosticBag diagnostics) {
     return new DataLayoutCalculator(
-            usedJavaFieldNames, invalidSymbols, resolvedClasses, diagnostics)
+            usedJavaFieldNames,
+            invalidSymbols,
+            resolvedClasses,
+            refModTargetKeys,
+            rawTransferTargets,
+            reservedPackageRoots,
+            diagnostics)
         .computeAll(roots, fdGroups);
   }
 
@@ -102,7 +139,9 @@ final class DataLayoutCalculator {
 
     for (BuildNode root : roots) {
       if (root.ast.redefinesTarget() != null) {
-        if (validateRedefinesTarget(root, currentBase, currentRedefKeys)) {
+        if (!root.valid) {
+          markInvalidSubtree(root);
+        } else if (validateRedefinesTarget(root, currentBase, currentRedefKeys)) {
           root.redefinesTarget = currentBase;
           markInsideRedefines(root);
           currentCluster.add(root);
@@ -125,20 +164,25 @@ final class DataLayoutCalculator {
     for (List<BuildNode> cluster : clusters) {
       BuildNode base = cluster.getFirst();
       if (!base.valid) {
+        for (int i = 1; i < cluster.size(); i++) {
+          BuildNode redef = cluster.get(i);
+          redef.valid = false;
+          markInvalidSubtree(redef);
+        }
         continue;
       }
       boolean isPlain =
           cluster.size() == 1
               && !base.isGroup()
               && base.ast.occurs() == null
-              && base.ast.redefinesTarget() == null;
+              && base.ast.redefinesTarget() == null
+              && !isRefModDisplayNumeric(base)
+              && !isRawTransferNumeric(base);
       if (isPlain) {
         ResolvedDataItem plainItem = buildPlainItem(base);
-        if (plainItem != null) {
-          rootItems.add(plainItem);
-          allItems.add(plainItem);
-          attachConditionNames(base, plainItem);
-        }
+        rootItems.add(plainItem);
+        allItems.add(plainItem);
+        attachConditionNames(base, plainItem);
       } else {
         layoutAndBuildCluster(cluster);
       }
@@ -159,6 +203,24 @@ final class DataLayoutCalculator {
         fdBuffers);
   }
 
+  private boolean isRefModDisplayNumeric(BuildNode base) {
+    return base.effectiveUsage == Usage.DISPLAY
+        && base.ast.pic() != null
+        && base.ast.pic().category() == DataCategory.NUMERIC
+        && !base.ast.filler()
+        && base.ast.name() != null
+        && refModTargetKeys.contains(NamingUtil.canonicalCobolKey(base.ast.name()));
+  }
+
+  private boolean isRawTransferNumeric(BuildNode base) {
+    if (!rawTransferTargets.contains(base)) {
+      return false;
+    }
+    JavaTypeKind javaType =
+        resolveJavaType(base.effectiveUsage, base.ast.pic(), base.ast.blankWhenZero());
+    return javaType.isNumeric() && base.effectiveUsage != Usage.INDEX;
+  }
+
   private void layoutAndBuildFdGroup(FdBuildGroup fdGroup) {
     int maxBytes = 0;
     boolean hasValidRoot = false;
@@ -173,6 +235,9 @@ final class DataLayoutCalculator {
       }
     }
     if (!hasValidRoot || maxBytes <= 0) {
+      for (BuildNode root : fdGroup.roots()) {
+        markInvalidSubtree(root);
+      }
       return;
     }
 
@@ -191,9 +256,7 @@ final class DataLayoutCalculator {
       // space-fills the shared buffer without overlapping 01 records clobbering each other.
       ResolvedDataItem resolvedRoot =
           buildBufferTree(root, buffer, null, null, List.of(), builtMap);
-      if (resolvedRoot != null) {
-        fdRecords.add(resolvedRoot);
-      }
+      fdRecords.add(resolvedRoot);
     }
     fdLayouts.put(
         NamingUtil.canonicalCobolKey(fdGroup.fileName()), new FdLayoutResult(buffer, fdRecords));
@@ -205,7 +268,8 @@ final class DataLayoutCalculator {
     PicClause pic = ast.pic();
     JavaTypeKind javaType = resolveJavaType(usage, pic, ast.blankWhenZero());
     String baseName = ast.filler() || ast.name() == null ? "filler" : ast.name();
-    String javaFieldName = NamingUtil.resolveUniqueFieldName(baseName, usedJavaFieldNames);
+    String javaFieldName =
+        NamingUtil.resolveUniqueFieldName(baseName, usedJavaFieldNames, reservedPackageRoots);
     usedJavaFieldNames.add(javaFieldName);
 
     int intDigits = 0;
@@ -267,6 +331,11 @@ final class DataLayoutCalculator {
       }
     }
     if (!base.valid) {
+      for (int i = 1; i < cluster.size(); i++) {
+        BuildNode redef = cluster.get(i);
+        redef.valid = false;
+        markInvalidSubtree(redef);
+      }
       return;
     }
 
@@ -283,9 +352,7 @@ final class DataLayoutCalculator {
           root.redefinesTarget != null ? builtMap.get(root.redefinesTarget) : null;
       ResolvedDataItem resolvedRoot =
           buildBufferTree(root, buffer, null, redefTarget, List.of(), builtMap);
-      if (resolvedRoot != null) {
-        rootItems.add(resolvedRoot);
-      }
+      rootItems.add(resolvedRoot);
     }
   }
 
@@ -301,6 +368,16 @@ final class DataLayoutCalculator {
     }
     OccursClause occurs = node.ast.occurs();
     if (occurs != null) {
+      if (node.children.stream().anyMatch(DataLayoutCalculator::containsOdo)) {
+        diagnostics.error(
+            occurs.span(),
+            "Complex OCCURS DEPENDING ON (Complex ODO) is deferred to Phase 4: table '"
+                + node.ast.displayName()
+                + "' cannot contain variable-length elements");
+        node.valid = false;
+        markInvalidSubtree(node);
+        return;
+      }
       int min = occurs.minTimes();
       int max = occurs.maxTimes();
       boolean validBounds = true;
@@ -353,16 +430,38 @@ final class DataLayoutCalculator {
 
   private int layoutSiblings(List<BuildNode> siblings, int startOffset) {
     BuildNode lastBase = null;
+    BuildNode odoSibling = null;
     Set<String> clusterRedefKeys = new HashSet<>();
     int clusterStart = startOffset;
     int clusterMaxEnd = startOffset;
 
     for (BuildNode child : siblings) {
+      if (odoSibling != null) {
+        diagnostics.error(
+            child.ast.span(),
+            "Complex OCCURS DEPENDING ON (Complex ODO) is deferred to Phase 4: item '"
+                + child.ast.displayName()
+                + "' cannot follow OCCURS DEPENDING ON item '"
+                + odoSibling.ast.displayName()
+                + "' in the same group");
+        child.valid = false;
+        markInvalidSubtree(child);
+        continue;
+      }
       if (!child.valid) {
+        if (child.ast.redefinesTarget() == null) {
+          lastBase = child;
+          clusterRedefKeys = new HashSet<>();
+        }
         continue;
       }
       if (child.ast.redefinesTarget() != null) {
-        if (validateRedefinesTarget(child, lastBase, clusterRedefKeys)) {
+        if (validateRedefinesTarget(child, lastBase, clusterRedefKeys) && lastBase != null) {
+          if (!lastBase.valid) {
+            child.valid = false;
+            markInvalidSubtree(child);
+            continue;
+          }
           child.redefinesTarget = lastBase;
           markInsideRedefines(child);
           layoutNode(child, clusterStart);
@@ -404,6 +503,9 @@ final class DataLayoutCalculator {
             markInvalidSubtree(child);
           } else {
             clusterMaxEnd = (int) end;
+          }
+          if (child.valid && containsOdo(child)) {
+            odoSibling = child;
           }
         }
       }
@@ -496,6 +598,7 @@ final class DataLayoutCalculator {
     if (!node.ast.filler() && node.ast.name() != null) {
       invalidSymbols.add(NamingUtil.canonicalCobolKey(node.ast.name()));
     }
+    DataDivisionValidator.recordInvalidIndexedBy(node.ast, invalidSymbols);
     for (DataItem cond : node.conditionItems) {
       if (cond.name() != null) {
         invalidSymbols.add(NamingUtil.canonicalCobolKey(cond.name()));
@@ -521,14 +624,8 @@ final class DataLayoutCalculator {
       case COMP_3, PACKED_DECIMAL -> (pic.storageDigits() / 2) + 1;
       case COMP, COMP_4, COMP_5, BINARY -> {
         int digits = pic.storageDigits();
-        if (digits <= 4) {
-          yield 2;
-        }
-        if (digits <= 9) {
-          yield 4;
-        }
         if (digits <= 18) {
-          yield 8;
+          yield binaryByteWidth(digits);
         }
         diagnostics.error(
             pic.span(),
@@ -565,7 +662,7 @@ final class DataLayoutCalculator {
     Usage usage = node.effectiveUsage;
     PicClause pic = node.ast.pic();
     JavaTypeKind javaType =
-        isGroup ? JavaTypeKind.STRING : resolveJavaType(usage, pic, node.ast.blankWhenZero());
+        isGroup ? JavaTypeKind.STRING : resolveJavaType(usage, pic, node.ast.blankWhenZero(), true);
     String fieldName =
         node.ast.filler() || node.ast.name() == null
             ? "_filler"
@@ -622,7 +719,8 @@ final class DataLayoutCalculator {
               node.ast.occurs().span(), "Duplicate INDEXED BY index name '" + idxName + "'");
           continue;
         }
-        String idxFieldName = NamingUtil.resolveUniqueFieldName(idxName, usedJavaFieldNames);
+        String idxFieldName =
+            NamingUtil.resolveUniqueFieldName(idxName, usedJavaFieldNames, reservedPackageRoots);
         usedJavaFieldNames.add(idxFieldName);
         indexNames.add(
             new ResolvedIndexName(
@@ -647,9 +745,7 @@ final class DataLayoutCalculator {
             child.redefinesTarget != null ? builtMap.get(child.redefinesTarget) : null;
         ResolvedDataItem builtChild =
             buildBufferTree(child, buffer, item, childRedef, dims, builtMap);
-        if (builtChild != null) {
-          resolvedChildren.add(builtChild);
-        }
+        resolvedChildren.add(builtChild);
       }
       item.setChildren(resolvedChildren);
     }
@@ -673,20 +769,83 @@ final class DataLayoutCalculator {
 
   private String allocateBufferFieldName(String cobolName) {
     String base = "_buf_" + NamingUtil.toCamelCaseFieldName(cobolName);
-    if (usedJavaFieldNames.add(base)) {
+    if (!reservedPackageRoots.contains(base) && usedJavaFieldNames.add(base)) {
       return base;
     }
     int suffix = 2;
     while (true) {
       String candidate = base + suffix;
-      if (usedJavaFieldNames.add(candidate)) {
+      if (!reservedPackageRoots.contains(candidate) && usedJavaFieldNames.add(candidate)) {
         return candidate;
       }
       suffix++;
     }
   }
 
+  static boolean isBinaryUsage(Usage usage) {
+    return usage == Usage.COMP
+        || usage == Usage.COMP_4
+        || usage == Usage.COMP_5
+        || usage == Usage.BINARY;
+  }
+
+  static int binaryByteWidth(int storageDigits) {
+    if (storageDigits <= 4) {
+      return 2;
+    }
+    if (storageDigits <= 9) {
+      return 4;
+    }
+    return 8;
+  }
+
+  private static boolean binaryFitsSignedRange(
+      int byteWidth, boolean signed, int trailingPScale, long minBound, long maxBound) {
+    if (trailingPScale < 0 || trailingPScale > 18) {
+      return false;
+    }
+    long minRaw =
+        switch (byteWidth) {
+          case 2 -> signed ? Short.MIN_VALUE : 0L;
+          case 4 -> signed ? Integer.MIN_VALUE : 0L;
+          default -> signed ? Long.MIN_VALUE : 0L;
+        };
+    long maxRaw =
+        switch (byteWidth) {
+          case 2 -> signed ? Short.MAX_VALUE : 0xFFFFL;
+          case 4 -> signed ? Integer.MAX_VALUE : 0xFFFFFFFFL;
+          default -> Long.MAX_VALUE;
+        };
+    if (trailingPScale == 0) {
+      return minRaw >= minBound && maxRaw <= maxBound;
+    }
+    long factor = 1L;
+    for (int i = 0; i < trailingPScale; i++) {
+      factor *= 10L;
+    }
+    return minRaw >= minBound / factor && maxRaw <= maxBound / factor;
+  }
+
+  static boolean bufferedBinaryFitsLong(PicClause pic) {
+    return binaryFitsSignedRange(
+        binaryByteWidth(pic.storageDigits()),
+        pic.signed(),
+        pic.scalingPositions(),
+        Long.MIN_VALUE,
+        Long.MAX_VALUE);
+  }
+
+  static boolean binaryFitsInt(int byteWidth, boolean signed, int trailingPScale) {
+    return binaryFitsSignedRange(
+        byteWidth, signed, trailingPScale, Integer.MIN_VALUE, Integer.MAX_VALUE);
+  }
+
   static JavaTypeKind resolveJavaType(Usage usage, PicClause pic, boolean blankWhenZero) {
+    return resolveJavaType(usage, pic, blankWhenZero, false);
+  }
+
+  private static JavaTypeKind resolveJavaType(
+      Usage usage, PicClause pic, boolean blankWhenZero, boolean bufferBacked) {
     return switch (usage) {
       case COMP_1 -> JavaTypeKind.FLOAT;
       case COMP_2 -> JavaTypeKind.DOUBLE;
@@ -700,7 +859,12 @@ final class DataLayoutCalculator {
         if (usage == Usage.DISPLAY && blankWhenZero) {
           yield JavaTypeKind.STRING;
         }
-        if (pic.fractionalDigits() > 0 || pic.totalDigits() > 18) {
+        if (pic.fractionalDigits() > 0
+            || pic.totalDigits() > 18
+            || (bufferBacked
+                && isBinaryUsage(usage)
+                && pic.scalingPositions() > 0
+                && !bufferedBinaryFitsLong(pic))) {
           yield JavaTypeKind.BIG_DECIMAL;
         }
         yield JavaTypeKind.LONG;

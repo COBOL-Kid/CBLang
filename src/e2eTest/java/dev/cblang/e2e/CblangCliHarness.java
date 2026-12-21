@@ -3,6 +3,7 @@ package dev.cblang.e2e;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -48,8 +49,8 @@ public final class CblangCliHarness {
   private static final Pattern METHOD_DECL_PATTERN =
       Pattern.compile(
           "(?:^|[{};])\\s*+"
-              + "(?:(?:(?:public|private|protected|static|final|synchronized|strictfp)(?:\\s++|(?=@)))"
-              + "|(?:@[\\w$.]++(?:\\s*+\\([^();]*+(?:\\([^();]*+\\)[^();]*+)*+\\))?\\s*+))*+"
+              + "(?:(?:public|private|protected|static|final|synchronized|strictfp)(?:\\s++|(?=@))"
+              + "|@[\\w$.]++(?:\\s*+\\([^();]*+(?:\\([^();]*+\\)[^();]*+)*+\\))?\\s*+)*+"
               + "(?:<(?:[^<>{};]++|<[^<>{};]*+>)++>\\s*+)?"
               + "(?!new\\b|else\\b|return\\b|throw\\b|case\\b|do\\b|try\\b)"
               + "[\\w$.]++"
@@ -57,7 +58,7 @@ public final class CblangCliHarness {
               + "|(?:\\s*+\\[\\s*+\\])++\\s*+"
               + "|\\s++)"
               + "([A-Za-z_$][\\w$]*+)\\s*+"
-              + "\\(([^;{}()]*+(?:\\((?:[^;()]*+(?:\\([^;()]*+\\)[^;()]*+)*+)\\)[^;{}()]*+)*+)\\)\\s*+"
+              + "\\(([^;{}()]*+(?:\\([^;()]*+(?:\\([^;()]*+\\)[^;()]*+)*+\\)[^;{}()]*+)*+)\\)\\s*+"
               + "(?:\\[\\s*+\\]\\s*+)*+"
               + "(?:throws\\s++[\\w$,.\\s]++)?\\{");
   private static final Pattern ALLOWED_MAIN_PARAMS_PATTERN =
@@ -135,7 +136,7 @@ public final class CblangCliHarness {
   // -------------------------------------------------------------------------
 
   private static boolean isWindows() {
-    return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("win");
   }
 
   public static Path resolveCblangBin() {
@@ -146,9 +147,7 @@ public final class CblangCliHarness {
       bin = base.resolve(bin);
     }
     bin = bin.toAbsolutePath().normalize();
-    if (isWindows()
-        && !Files.isRegularFile(bin)
-        && !bin.toString().toLowerCase(Locale.ROOT).endsWith(".bat")) {
+    if (isWindows() && !bin.toString().toLowerCase(Locale.ROOT).endsWith(".bat")) {
       Path bat = Path.of(bin + ".bat");
       if (Files.isRegularFile(bat)) {
         bin = bat;
@@ -300,14 +299,29 @@ public final class CblangCliHarness {
     List<String> command = new ArrayList<>(args.length + 1);
     command.add(resolveCblangBin().toString());
     command.addAll(List.of(args));
-    return exec(command, workingDir, extraEnv, false, DEFAULT_TIMEOUT);
+    return exec(command, workingDir, withDefaultJavaHome(extraEnv), false, DEFAULT_TIMEOUT);
   }
 
   public static ProcessResult runRawCliWithStdin(Path workingDir, String stdin, String... args) {
     List<String> command = new ArrayList<>(args.length + 1);
     command.add(resolveCblangBin().toString());
     command.addAll(List.of(args));
-    return exec(command, workingDir, Map.of(), false, DEFAULT_TIMEOUT, stdin);
+    return exec(command, workingDir, withDefaultJavaHome(Map.of()), false, DEFAULT_TIMEOUT, stdin);
+  }
+
+  private static Map<String, String> withDefaultJavaHome(Map<String, String> extraEnv) {
+    if (extraEnv != null && extraEnv.containsKey("JAVA_HOME")) {
+      return extraEnv;
+    }
+    Map<String, String> env = new HashMap<>();
+    String javaHome = System.getProperty("java.home");
+    if (javaHome != null && !javaHome.isBlank()) {
+      env.put("JAVA_HOME", javaHome);
+    }
+    if (extraEnv != null) {
+      env.putAll(extraEnv);
+    }
+    return env;
   }
 
   public static ProcessResult buildInCwd(Path cobolFile, Path workingDir) {
@@ -355,12 +369,16 @@ public final class CblangCliHarness {
     if (extraEnv != null) {
       env.putAll(extraEnv);
     }
-    env.put("JAVA_OPTS", appendJvmOption(System.getenv("JAVA_OPTS"), tmpArg));
-    env.put("CBLANG_OPTS", appendJvmOption(System.getenv("CBLANG_OPTS"), tmpArg));
+    String baseJavaOpts =
+        env.containsKey("JAVA_OPTS") ? env.get("JAVA_OPTS") : System.getenv("JAVA_OPTS");
+    String baseCblangOpts =
+        env.containsKey("CBLANG_OPTS") ? env.get("CBLANG_OPTS") : System.getenv("CBLANG_OPTS");
+    env.put("JAVA_OPTS", appendJvmOption(baseJavaOpts, tmpArg));
+    env.put("CBLANG_OPTS", appendJvmOption(baseCblangOpts, tmpArg));
     env.put("CBLANG_TMPDIR", tmpPath);
 
     List<String> command = List.of(resolveCblangBin().toString(), "run", cobolFile.toString());
-    return exec(command, workingDir, env, false, DEFAULT_TIMEOUT, stdin);
+    return exec(command, workingDir, withDefaultJavaHome(env), false, DEFAULT_TIMEOUT, stdin);
   }
 
   private static String appendJvmOption(String existing, String option) {
@@ -1068,7 +1086,7 @@ public final class CblangCliHarness {
     String fileName = Path.of(normalized).getFileName().toString();
     Path target = targetDir.resolve(fileName);
     try (InputStream in = CblangCliHarness.class.getResourceAsStream(normalized)) {
-      assertTrue(in != null, () -> "Missing test resource on classpath: " + normalized);
+      assertNotNull(in, () -> "Missing test resource on classpath: " + normalized);
       Files.createDirectories(targetDir);
       Files.write(target, in.readAllBytes());
       return target;

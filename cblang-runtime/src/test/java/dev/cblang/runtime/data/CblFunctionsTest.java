@@ -1,5 +1,6 @@
 package dev.cblang.runtime.data;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -34,6 +35,32 @@ class CblFunctionsTest {
   }
 
   @Test
+  void numvalCAcceptsEmptyCurrencyAndMatchesExactPrefixes() {
+    assertAll(
+        () ->
+            assertEquals(
+                new BigDecimal("1234"), CblFunctions.numvalC("1,234", CblFunctions.trim("   "))),
+        () -> assertEquals(new BigDecimal("1234"), CblFunctions.numvalC("$1,234", null)),
+        () -> assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("$1,234", "")),
+        () -> assertEquals(new BigDecimal("123"), CblFunctions.numvalC("US $ 123", "US $")),
+        () ->
+            assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("US$ 123", "US $")),
+        () -> assertThrows(ArithmeticException.class, () -> CblFunctions.numvalC("DB 100", "db")),
+        () -> assertEquals(new BigDecimal("123"), CblFunctions.numvalC("CR 123", "CR")),
+        () -> assertEquals(new BigDecimal("-100"), CblFunctions.numvalC("CR 100 DB", "CR")));
+  }
+
+  @Test
+  void numvalCRejectsInvalidCurrency() {
+    for (String currency : new String[] {" USD", "USD ", "   ", "1", "+", "-", ".", ","}) {
+      assertThrows(
+          ArithmeticException.class,
+          () -> CblFunctions.numvalC("123", currency),
+          "currency: '" + currency + "'");
+    }
+  }
+
+  @Test
   void integerFloorModMaxMinCurrentDate() {
     assertEquals(3L, CblFunctions.integer(new BigDecimal("3.7")));
     assertEquals(-4L, CblFunctions.integer(new BigDecimal("-3.2")));
@@ -53,5 +80,80 @@ class CblFunctionsTest {
     String dt = CblFunctions.currentDate();
     assertEquals(21, dt.length());
     assertTrue(dt.matches("\\d{16}[+-]\\d{4}"));
+  }
+
+  @Test
+  void integerDecArbitraryPrecisionAndBoundaries() {
+    assertEquals(new BigDecimal("3"), CblFunctions.integerDec(new BigDecimal("3.7")));
+    assertEquals(new BigDecimal("-4"), CblFunctions.integerDec(new BigDecimal("-3.2")));
+    assertEquals(new BigDecimal("-1"), CblFunctions.integerDec(new BigDecimal("-0.01")));
+    assertEquals(new BigDecimal("-3"), CblFunctions.integerDec(new BigDecimal("-3.00")));
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("0.00")));
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("-0.00")));
+
+    assertEquals(
+        new BigDecimal("10000000000000000000000000"),
+        CblFunctions.integerDec(new BigDecimal("1E+25")));
+    assertEquals(new BigDecimal("-1"), CblFunctions.integerDec(new BigDecimal("-1E-30")));
+
+    assertEquals(
+        new BigDecimal("123456789012345678901234567890"),
+        CblFunctions.integerDec(new BigDecimal("123456789012345678901234567890.99")));
+    assertEquals(
+        new BigDecimal("-123456789012345678901234567891"),
+        CblFunctions.integerDec(new BigDecimal("-123456789012345678901234567890.01")));
+    assertEquals(
+        new BigDecimal("-12345678901234567890"),
+        CblFunctions.integerDec(new BigDecimal("-12345678901234567890.00")));
+
+    assertEquals(
+        new BigDecimal("9223372036854775807"),
+        CblFunctions.integerDec(new BigDecimal("9223372036854775807.9")));
+    assertEquals(
+        new BigDecimal("9223372036854775808"),
+        CblFunctions.integerDec(new BigDecimal("9223372036854775808.1")));
+    assertEquals(
+        new BigDecimal("-9223372036854775808"),
+        CblFunctions.integerDec(new BigDecimal("-9223372036854775808.0")));
+    assertEquals(
+        new BigDecimal("-9223372036854775809"),
+        CblFunctions.integerDec(new BigDecimal("-9223372036854775808.1")));
+
+    assertEquals(Long.MAX_VALUE, CblFunctions.integer(new BigDecimal("9223372036854775807.9")));
+    assertEquals(Long.MIN_VALUE, CblFunctions.integer(new BigDecimal("-9223372036854775808.0")));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblFunctions.integer(new BigDecimal("9223372036854775808.1")));
+    assertThrows(
+        ArithmeticException.class,
+        () -> CblFunctions.integer(new BigDecimal("-9223372036854775808.1")));
+
+    // integer(double) overflow, NUMVAL validation, and commutative NaN max/min.
+    assertThrows(ArithmeticException.class, () -> CblFunctions.integer(1e20d));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.integer(-1e20d));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("1E5"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("1,23"));
+    assertThrows(ArithmeticException.class, () -> CblFunctions.numval("\uFF11\uFF12\uFF13"));
+    assertTrue(Double.isNaN(CblFunctions.max(Double.NaN, 5.0d)));
+    assertTrue(Double.isNaN(CblFunctions.max(5.0d, Double.NaN)));
+    assertTrue(Double.isNaN(CblFunctions.min(Double.NaN, 5.0d)));
+    assertTrue(Double.isNaN(CblFunctions.min(5.0d, Double.NaN)));
+
+    // Extreme fractional and positive exponents complete in O(1) without materializing 10^scale.
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("1E-999999999")));
+    assertEquals(BigDecimal.ONE.negate(), CblFunctions.integerDec(new BigDecimal("-1E-999999999")));
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("0E-999999999")));
+    assertEquals(BigDecimal.ZERO, CblFunctions.integerDec(new BigDecimal("0E+999999999")));
+    assertEquals(0, CblFunctions.integerDec(new BigDecimal("1E+25")).scale());
+    assertEquals(
+        0,
+        new BigDecimal("1E+500000000")
+            .compareTo(CblFunctions.integerDec(new BigDecimal("1E+500000000"))));
+    assertEquals(
+        0,
+        new BigDecimal("1E+999999999")
+            .compareTo(CblFunctions.integerDec(new BigDecimal("1E+999999999"))));
+    assertThrows(
+        ArithmeticException.class, () -> CblFunctions.integer(new BigDecimal("1E+500000000")));
   }
 }

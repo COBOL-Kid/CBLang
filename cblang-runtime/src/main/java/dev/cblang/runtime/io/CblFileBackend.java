@@ -14,6 +14,20 @@ public interface CblFileBackend {
   OpenResult open(
       CblFileSpec spec, CblOpenMode mode, String resolvedTarget, CblRuntimeContext context);
 
+  /**
+   * Opens the file with original {@code ASSIGN TO} target metadata ({@code rawTarget}, {@code
+   * ddName}) preserved for backends that resolve DD names natively (e.g., z/OS JZOS TIOT).
+   */
+  default OpenResult open(
+      CblFileSpec spec,
+      CblOpenMode mode,
+      String resolvedTarget,
+      String rawTarget,
+      boolean ddName,
+      CblRuntimeContext context) {
+    return open(spec, mode, resolvedTarget, context);
+  }
+
   record OpenResult(String status, CblFileHandle handle) {
     public static OpenResult ok(CblFileHandle handle) {
       return new OpenResult("00", handle);

@@ -24,10 +24,10 @@ application {
 // Isolated opaque-box E2E sourceSet (src/e2eTest/java, src/e2eTest/resources):
 // JavaBasePlugin does NOT wire custom sourceSets to sourceSets.main, enforcing
 // zero compile/runtime visibility of dev.cblang.* internals.
-val e2eTest by sourceSets.creating
+val e2eTest = sourceSets.create("e2eTest")
 
-val e2eTestImplementation by configurations.getting
-val e2eTestRuntimeOnly by configurations.getting
+val e2eTestImplementation = configurations.getByName("e2eTestImplementation")
+val e2eTestRuntimeOnly = configurations.getByName("e2eTestRuntimeOnly")
 
 dependencies {
     implementation(project(":cblang-runtime"))
@@ -55,10 +55,19 @@ tasks.withType<JavaCompile>().configureEach {
 tasks.jar {
     manifest {
         attributes["Main-Class"] = "dev.cblang.cli.Main"
+        attributes["Class-Path"] = "cblang-runtime.jar"
     }
 }
 
+// Keep compilation on 21 while exercising reflection and the installed CLI on another host JVM.
+val testLauncher = javaToolchains.launcherFor {
+    languageVersion = providers.gradleProperty("testJdk")
+        .map { JavaLanguageVersion.of(it) }
+        .orElse(java.toolchain.languageVersion)
+}
+
 tasks.test {
+    javaLauncher = testLauncher
     useJUnitPlatform()
 }
 
@@ -68,18 +77,24 @@ tasks.register<Test>("e2eTest") {
 
     testClassesDirs = e2eTest.output.classesDirs
     classpath = e2eTest.runtimeClasspath
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+
+    javaLauncher = testLauncher
+    doFirst {
+        environment("JAVA_HOME", javaLauncher.get().metadata.installationPath.asFile.absolutePath)
+    }
 
     dependsOn("installDist")
     // Track installed CLI outputs as task inputs (without adding them to classpath)
     // so edits under src/main invalidate UP-TO-DATE checks for e2eTest.
     inputs.files(tasks.named("installDist"))
 
-    systemProperty(
-        "cblang.bin",
-        providers.systemProperty("cblang.bin")
-            .orElse(layout.buildDirectory.file("install/cblang/bin/cblang").map { it.asFile.absolutePath })
-            .get()
-    )
+    val cblangBinProvider = providers.systemProperty("cblang.bin")
+        .orElse(layout.buildDirectory.file("install/cblang/bin/cblang").map { it.asFile.absolutePath })
+    inputs.property("cblang.bin", cblangBinProvider)
+    jvmArgumentProviders.add(org.gradle.process.CommandLineArgumentProvider {
+        listOf("-Dcblang.bin=${cblangBinProvider.get()}")
+    })
 
     useJUnitPlatform {
         val rawTags = providers.systemProperty("e2e.tags").orNull

@@ -16,7 +16,70 @@ public record ResolvedInvoke(
     boolean returnBoxed,
     boolean throwsCheckedException,
     boolean throwsThrowable,
-    boolean usesRawTypes) {
+    boolean usesRawTypes,
+    String varArgComponentJavaTypeName,
+    boolean directVarArgs) {
+
+  public ResolvedInvoke(
+      InvokeKind kind,
+      String ownerJavaTypeName,
+      String methodName,
+      List<ResolvedInvokeArg> args,
+      boolean varArgs,
+      int fixedParamCount,
+      String returnJavaTypeName,
+      MarshalKind returnMarshalKind,
+      boolean returnBoxed,
+      boolean throwsCheckedException,
+      boolean throwsThrowable,
+      boolean usesRawTypes) {
+    this(
+        kind,
+        ownerJavaTypeName,
+        methodName,
+        args,
+        varArgs,
+        fixedParamCount,
+        returnJavaTypeName,
+        returnMarshalKind,
+        returnBoxed,
+        throwsCheckedException,
+        throwsThrowable,
+        usesRawTypes,
+        null,
+        false);
+  }
+
+  public ResolvedInvoke(
+      InvokeKind kind,
+      String ownerJavaTypeName,
+      String methodName,
+      List<ResolvedInvokeArg> args,
+      boolean varArgs,
+      int fixedParamCount,
+      String returnJavaTypeName,
+      MarshalKind returnMarshalKind,
+      boolean returnBoxed,
+      boolean throwsCheckedException,
+      boolean throwsThrowable,
+      boolean usesRawTypes,
+      String varArgComponentJavaTypeName) {
+    this(
+        kind,
+        ownerJavaTypeName,
+        methodName,
+        args,
+        varArgs,
+        fixedParamCount,
+        returnJavaTypeName,
+        returnMarshalKind,
+        returnBoxed,
+        throwsCheckedException,
+        throwsThrowable,
+        usesRawTypes,
+        varArgComponentJavaTypeName,
+        false);
+  }
 
   public enum InvokeKind {
     CONSTRUCTOR,

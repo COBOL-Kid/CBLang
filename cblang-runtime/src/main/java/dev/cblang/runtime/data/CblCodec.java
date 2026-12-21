@@ -39,12 +39,9 @@ public final class CblCodec {
       int d = 0;
       boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
       if (overpunch) {
-        if (c == '{') {
-          d = 0;
-        } else if (c >= 'A' && c <= 'I') {
+        if (c >= 'A' && c <= 'I') {
           d = c - 'A' + 1;
         } else if (c == '}') {
-          d = 0;
           neg = true;
         } else if (c >= 'J' && c <= 'R') {
           d = c - 'J' + 1;
@@ -64,10 +61,17 @@ public final class CblCodec {
     boolean neg = signMode != 0 && v < 0L;
     long rem = v;
     int digitOff = (signMode == 4) ? off + 1 : off;
+    boolean anyNonZeroDigit = false;
     for (int i = digits - 1; i >= 0; i--) {
       int d = Math.abs((int) (rem % 10L));
       rem /= 10L;
+      if (d != 0) {
+        anyNonZeroDigit = true;
+      }
       buf[digitOff + i] = (byte) ('0' + d);
+    }
+    if (!anyNonZeroDigit) {
+      neg = false;
     }
     if (signMode == 1 || signMode == 2) {
       int pos = (signMode == 1) ? digitOff + digits - 1 : digitOff;
@@ -95,12 +99,9 @@ public final class CblCodec {
       int d = 0;
       boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
       if (overpunch) {
-        if (c == '{') {
-          d = 0;
-        } else if (c >= 'A' && c <= 'I') {
+        if (c >= 'A' && c <= 'I') {
           d = c - 'A' + 1;
         } else if (c == '}') {
-          d = 0;
           neg = true;
         } else if (c >= 'J' && c <= 'R') {
           d = c - 'J' + 1;
@@ -125,9 +126,16 @@ public final class CblCodec {
     String s = scaled.abs().unscaledValue().toString();
     int digitOff = (signMode == 4) ? off + 1 : off;
     int pad = digits - s.length();
+    boolean anyNonZeroDigit = false;
     for (int i = 0; i < digits; i++) {
       char ch = (i < pad) ? '0' : s.charAt(i - pad);
+      if (ch != '0') {
+        anyNonZeroDigit = true;
+      }
       buf[digitOff + i] = (byte) ch;
+    }
+    if (!anyNonZeroDigit) {
+      neg = false;
     }
     if (signMode == 1 || signMode == 2) {
       int pos = (signMode == 1) ? digitOff + digits - 1 : digitOff;
@@ -162,12 +170,14 @@ public final class CblCodec {
     }
     boolean neg = signed && v < 0L;
     long rem = v;
-    int signNibble = !signed ? 0x0F : (neg ? 0x0D : 0x0C);
-    buf[off + byteLen - 1] = (byte) signNibble;
     int nibbleIdx = byteLen * 2 - 2;
+    boolean anyNonZeroDigit = false;
     for (int i = 0; i < digits; i++) {
       int d = Math.abs((int) (rem % 10L));
       rem /= 10L;
+      if (d != 0) {
+        anyNonZeroDigit = true;
+      }
       int bytePos = off + (nibbleIdx / 2);
       if (nibbleIdx % 2 == 0) {
         buf[bytePos] = (byte) ((buf[bytePos] & 0x0F) | (d << 4));
@@ -176,6 +186,11 @@ public final class CblCodec {
       }
       nibbleIdx--;
     }
+    if (!anyNonZeroDigit) {
+      neg = false;
+    }
+    int signNibble = !signed ? 0x0F : (neg ? 0x0D : 0x0C);
+    buf[off + byteLen - 1] = (byte) ((buf[off + byteLen - 1] & 0xF0) | signNibble);
   }
 
   public static BigDecimal getComp3Dec(byte[] buf, int off, int intD, int fracD, boolean signed) {
@@ -206,12 +221,14 @@ public final class CblCodec {
     BigDecimal scaled = v.setScale(fracD, RoundingMode.DOWN);
     boolean neg = signed && scaled.signum() < 0;
     String s = scaled.abs().unscaledValue().toString();
-    int signNibble = !signed ? 0x0F : (neg ? 0x0D : 0x0C);
-    buf[off + byteLen - 1] = (byte) signNibble;
     int nibbleIdx = byteLen * 2 - 2;
     int sIdx = s.length() - 1;
+    boolean anyNonZeroDigit = false;
     for (int i = 0; i < digits; i++) {
       int d = (sIdx >= 0) ? (s.charAt(sIdx--) - '0') : 0;
+      if (d != 0) {
+        anyNonZeroDigit = true;
+      }
       int bytePos = off + (nibbleIdx / 2);
       if (nibbleIdx % 2 == 0) {
         buf[bytePos] = (byte) ((buf[bytePos] & 0x0F) | (d << 4));
@@ -220,6 +237,11 @@ public final class CblCodec {
       }
       nibbleIdx--;
     }
+    if (!anyNonZeroDigit) {
+      neg = false;
+    }
+    int signNibble = !signed ? 0x0F : (neg ? 0x0D : 0x0C);
+    buf[off + byteLen - 1] = (byte) ((buf[off + byteLen - 1] & 0xF0) | signNibble);
   }
 
   public static long getBinLong(byte[] buf, int off, int bytes, boolean signed) {
@@ -238,6 +260,9 @@ public final class CblCodec {
     long v = 0L;
     for (int i = 0; i < 8; i++) {
       v = (v << 8) | (buf[off + i] & 0xFFL);
+    }
+    if (!signed && v < 0L) {
+      throw new ArithmeticException("Unsigned binary value exceeds Long.MAX_VALUE");
     }
     return v;
   }
@@ -321,5 +346,89 @@ public final class CblCodec {
       }
     }
     return true;
+  }
+
+  public static boolean isValidComp3(byte[] buf, int off, int digits, boolean signed) {
+    int byteLen = (digits / 2) + 1;
+    if (buf == null || off < 0 || off + byteLen > buf.length) {
+      return false;
+    }
+    if (digits % 2 == 0 && ((buf[off] >>> 4) & 0x0F) != 0) {
+      return false;
+    }
+    int totalNibbles = byteLen * 2 - 1;
+    int startNibble = totalNibbles - digits;
+    for (int n = startNibble; n < totalNibbles; n++) {
+      int b = buf[off + (n / 2)] & 0xFF;
+      int d = (n % 2 == 0) ? (b >>> 4) : (b & 0x0F);
+      if (d > 9) {
+        return false;
+      }
+    }
+    int signNibble = buf[off + byteLen - 1] & 0x0F;
+    if (signNibble < 0x0A) {
+      return false;
+    }
+    return signed || (signNibble != 0x0B && signNibble != 0x0D);
+  }
+
+  public static String zonedLongToAlpha(int digits, int signMode, long v) {
+    int len = digits + (signMode == 3 || signMode == 4 ? 1 : 0);
+    byte[] tmp = new byte[len];
+    putZonedLong(tmp, 0, digits, signMode, v);
+    return getAlpha(tmp, 0, len);
+  }
+
+  public static String zonedDecToAlpha(int intD, int fracD, int signMode, BigDecimal v) {
+    int len = intD + fracD + (signMode == 3 || signMode == 4 ? 1 : 0);
+    byte[] tmp = new byte[len];
+    putZonedDec(tmp, 0, intD, fracD, signMode, v);
+    return getAlpha(tmp, 0, len);
+  }
+
+  public static String comp3LongToAlpha(int digits, boolean signed, long v) {
+    int len = (digits / 2) + 1;
+    byte[] tmp = new byte[len];
+    putComp3Long(tmp, 0, digits, signed, v);
+    return getAlpha(tmp, 0, len);
+  }
+
+  public static String comp3DecToAlpha(int intD, int fracD, boolean signed, BigDecimal v) {
+    int len = ((intD + fracD) / 2) + 1;
+    byte[] tmp = new byte[len];
+    putComp3Dec(tmp, 0, intD, fracD, signed, v);
+    return getAlpha(tmp, 0, len);
+  }
+
+  public static String binLongToAlpha(int bytes, long v) {
+    byte[] tmp = new byte[bytes];
+    putBinLong(tmp, 0, bytes, v);
+    return getAlpha(tmp, 0, bytes);
+  }
+
+  public static String binDecToAlpha(int bytes, int fracD, BigDecimal v) {
+    byte[] tmp = new byte[bytes];
+    if (bytes <= 8) {
+      putBinDec(tmp, 0, bytes, fracD, v);
+    } else {
+      byte[] raw = v.setScale(fracD, RoundingMode.DOWN).unscaledValue().toByteArray();
+      byte fill = raw.length > 0 && raw[0] < 0 ? (byte) 0xFF : (byte) 0x00;
+      java.util.Arrays.fill(tmp, fill);
+      int copyLen = Math.min(raw.length, bytes);
+      System.arraycopy(raw, raw.length - copyLen, tmp, bytes - copyLen, copyLen);
+    }
+    return getAlpha(tmp, 0, bytes);
+  }
+
+  public static String comp1ToAlpha(float v) {
+    byte[] tmp = new byte[4];
+    putComp1(tmp, 0, v);
+    return getAlpha(tmp, 0, 4);
+  }
+
+  public static String comp2ToAlpha(double v) {
+    byte[] tmp = new byte[8];
+    putComp2(tmp, 0, v);
+    return getAlpha(tmp, 0, 8);
   }
 }
