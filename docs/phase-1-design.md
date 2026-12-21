@@ -1,5 +1,7 @@
 # CBLang — Phase 1 Design Specification
 
+> **Status:** Implemented (PR #2) — Historical Phase 1 baseline.
+
 This document records the agreed architectural and language decisions for **Phase 1 (MVP Transpiler & Runner)** before implementation begins.
 
 ## 1. Tech Stack & Build Configuration
@@ -154,3 +156,10 @@ cblang run <file.cbl>
 - `ROUNDED` and `ON SIZE ERROR` arithmetic clauses (Phase 2)
 - File I/O (`FILE SECTION`, `OPEN`/`READ`/`WRITE`/`CLOSE`) (Phase 2)
 - Free-format COBOL mode and modern hybrid syntax extensions (Phase 2/3)
+
+## 10. Actual Delivery & Post-Phase Evolution
+
+- **Delivered Scope (PR #2):** All Phase 1 scoped features—the classic 80-column fixed-format preprocessor, Area A/B warnings, lexer, recursive descent parser, semantic analyzer, Java 21 code generator, in-process `javax.tools.JavaCompiler` + child JVM runner, `build`/`run` CLI, and the full Phase 1 data and procedure subset—were implemented as specified.
+- **Build & Tooling Evolution:** JUnit 5 was upgraded to JUnit Jupiter 6.1.3 and Gradle to 9.9.4. Spotless (Google Java Format 2.0.0), JetBrains Qodana JVM (`qodana.yaml`), and public-release docs/CI (`LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, GitHub Actions) were added in PRs #3–#6 and #15.
+- **Architectural Evolution:** The standalone zero-jar output constraint in Sections 3 and 5 was maintained through Phase 2 and intentionally retired in Phase 3 in favor of the pure-JDK `:cblang-runtime` module (`cblang-runtime.jar`).
+- **Testing Evolution:** Early fixtures and opaque-box CLI E2E suites were later reorganized by domain (`src/e2eTest/`) alongside a 9-suite `@Tag("spec")` COBOL specification conformance suite (`./gradlew cobolSpecTest`) in PR #19.

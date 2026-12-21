@@ -1,6 +1,6 @@
 # CBLang — Phase 3 Design Specification
 
-> **Status:** Implemented (Milestones 3.1–3.5).
+> **Status:** Implemented (PR #11, Milestones 3.1–3.5; hardened and decomposed in PRs #16, #17, and #19).
 
 This document records the agreed architecture, scope, and design decisions for **Phase 3 (Enterprise COBOL, Standardized Configuration & Runtime Interoperability)**, building on [docs/phase-1-design.md](phase-1-design.md) and [docs/phase-2-design.md](phase-2-design.md) while preserving 100% Phase 1 and Phase 2 COBOL source compatibility.
 
@@ -39,7 +39,7 @@ Phases 1 and 2 embedded runtime helpers directly inside every generated `<ClassN
   - `dev.cblang.runtime.config.*` — zero-dependency TOML parser, `CblRuntimeContext` (owning shared run-unit `returnCode()` and `console()`), and environment/property/DD resolution
   - `dev.cblang.runtime.interop.*` — `CblInteropException`, marshaling helpers, and `OBJECT REFERENCE` support
 - **Identifier-Shadowing Safety:** Extend `NamingUtil` type-shadowing guards to protect imported `dev.cblang.runtime.*` simple class names alongside `JDK_SHADOWED_TYPES`, ensuring user `PROGRAM-ID`s and data items never shadow runtime types.
-- **Test Harness Alignment:** Update `CblangCliHarness` (and `cblang run` / `--compile` / `--jar`) so `javac` and `java` invocations on generated `.java` files automatically link `cblang-runtime.jar`.
+- **Test Harness Alignment:** Both `CblangCliHarness` (`src/e2eTest/`) and `CobolTestHarness` (`src/test/`)—alongside `cblang run` / `--compile` / `--jar`—automatically link `cblang-runtime.jar` when invoking `javac` and `java` on generated `.java` files.
 
 ## 3. Standardized Configuration (`cblang.toml`) & Runtime Resolution
 
@@ -288,7 +288,7 @@ All Phase 1 and Phase 2 flags and defaults (`fixed` format, unnamed package, `.j
 | **3.2** | `COPY` / `REPLACE` copybook preprocessor (`OF`/`IN` libraries, `cblang.toml` `[copybooks.libraries]`, JAR `META-INF/cblang/copybooks/`), `-I` / `--copybook-path`, include-stack source spans/diagnostics, cycle detection, and multi-file `build` / `run [-- <program-args>...]` |
 | **3.3** | Enterprise COBOL completion & batch ergonomics: numeric/alphanumeric-edited `PIC` masks + de-editing, `STRING`/`UNSTRING`/`INSPECT`, reference modification, `CORRESPONDING`, `SEARCH`/`SEARCH ALL` (`KEY IS`), core intrinsic `FUNCTION`s, remaining figuratives, class/sign/abbreviated conditions, `JUSTIFIED`, `BLANK WHEN ZERO`, `COMP-5`, `USAGE INDEX`, `END PROGRAM`, plus `RETURN-CODE`, `STOP RUN [RETURNING]`, single-program `GOBACK`, `DISPLAY UPON SYSERR`, and `ACCEPT FROM COMMAND-LINE` / `ENVIRONMENT-VALUE` |
 | **3.4** | Java interop & JAR package model: `--package`, `-cp`/`--classpath`, `cblang.toml` `[libraries]`, standard OO COBOL (`REPOSITORY`, `USAGE OBJECT REFERENCE`, `INVOKE`/`"NEW"`, `[NOT] ON EXCEPTION`, `EXCEPTION-OBJECT`), compile-time classpath type/overload checking, full marshaling (incl. `boolean` & `01` group `byte[]`), and minimal Java-calls-CBLang API (`run()`, `getReturnCode()`, `CblRuntimeContext` constructor) |
-| **3.5** | Extended File I/O (`RELATIVE`, `INDEXED` incl. `ALTERNATE RECORD KEY [WITH DUPLICATES]`, `ACCESS MODE`, `START`/`DELETE`/`READ NEXT|PREVIOUS`/`INVALID KEY`, `RECORD IS VARYING`, `SELECT OPTIONAL`, full 2-char `FILE STATUS`, pure-JDK local `CblFileBackend`), Tier-4 enterprise E2E fixtures (including a sample external JAR package exercising bundled copybooks + `INVOKE` + `ServiceLoader` backend), and docs/README sync |
+| **3.5** | Extended File I/O (`RELATIVE`, `INDEXED` incl. `ALTERNATE RECORD KEY [WITH DUPLICATES]`, `ACCESS MODE`, `START`/`DELETE`/`READ NEXT|PREVIOUS`/`INVALID KEY`, `RECORD IS VARYING`, `SELECT OPTIONAL`, full 2-char `FILE STATUS`, pure-JDK local `CblFileBackend`), enterprise E2E fixtures (including a sample external JAR package exercising bundled copybooks + `INVOKE` + `ServiceLoader` backend — later organized into domain E2E suites such as `RealWorldScenariosE2eTest`, `FileIoE2eTest`, `JavaInteropE2eTest`, and the `@Tag("spec")` COBOL spec conformance suite), and docs/README sync |
 
 ## 10. Bridge to Phase 4 (Subprograms, Modern Hybrid Syntax & z/OS Integration)
 
@@ -298,3 +298,13 @@ Phase 3 establishes the runtime, configuration, copybook, enterprise COBOL, and 
 - **EBCDIC & Concrete IBM z/OS Modules:** Runtime `IBM-037`/`IBM-1047` codepages and EBCDIC zoned decimal codecs plug cleanly into `cblang-runtime`'s buffer/I/O layers, paired with pre-built `cblang-zos-jzos` (implementing `CblFileBackend` over JZOS `ZFile`/QSAM/PDS/VSAM + JZOS utility facades) and `cblang-zos-cics` (JCICS adapter classes + bundled `META-INF/cblang/copybooks/`) distributed via Phase 3's standard JAR package convention and selected via `cblang.toml` `[profile.zos]`.
 - **Modern Hybrid Syntax:** Built atop Phase 2's free-format frontend and Phase 3's `REPOSITORY`/`INVOKE`, `cblang.toml`, and copybook machinery—adding concise modern syntax sugar directly over the Phase 3 interop and runtime AST.
 - **Complex ODO & Extended `INDEXED` Keys:** Phase 4 extends Phase 3's Simple ODO and standard `DISPLAY`/alphanumeric `INDEXED` key boundaries to support variable-offset Complex ODO layouts and typed/binary/signed/scaled `INDEXED` key collation.
+
+## 11. Actual Delivery & Post-Implementation Hardening
+
+- **Milestone Delivery (PR #11):** All Milestones 3.1–3.5 were delivered as specified: `:cblang-runtime`, `cblang.toml` configuration and profiles, `COPY`/`REPLACE` copybooks and multi-file builds, enterprise COBOL language completion and batch ergonomics, Java interoperability (`REPOSITORY`/`INVOKE`, `--package`, `-cp`, standard JAR package model), and unified `SEQUENTIAL`/`RELATIVE`/`INDEXED` File I/O behind `CblFileBackend`.
+- **Post-Phase Review Hardening & Decomposition (PRs #16, #17):**
+  - Resolved all confirmed bugs and architectural findings cataloged in [docs/phase-3-review.md](phase-3-review.md).
+  - Decomposed compiler and runtime monoliths into focused helpers: `Parser` (`ExpressionConditionParser`, `ControlFlowFileIoParser`, `StatementParser`), `SemanticAnalyzer` (`DataDivisionValidator`, `FileInteropAnalyzer`, `ProcedureStatementAnalyzer`), `JavaCodeGenerator` (`ControlFlowExprEmitter`, `MoveArithmeticEmitter`, `FileIoInteropEmitter`, `StringTableEmitter`), and `LocalFileBackend` (`LocalSequentialHandle`, `LocalLineSequentialHandle`, `LocalRelativeHandle`, `LocalIndexedHandle`, `OptionalEmptyHandle`), plus `ClassFileInspector` for lazy class-header rebuild checks.
+  - Hardened runtime and Phase 4 readiness seams: journaled and interprocess-locked `LocalIndexedHandle`, CBLR v2 `LocalRelativeHandle`, exact fixed-point `COMPUTE` division and integral exponentiation (up to 2,048 significant digits and `0 ** 0` `ON SIZE ERROR` handling), shared run-unit `returnCode()` and `console()` on `CblRuntimeContext`, stackless `CblControlFlowSignal` hierarchy, `CblFileBackend.open(..., rawTarget, ddName, context)`, and `CblAdvancing` carriage-control support.
+- **Testbed Reorganization & Spec Conformance Suite (PR #19):** Reorganized opaque-box CLI E2E suites by domain (`CliWorkflowE2eTest`, `CopybookE2eTest`, `FileIoE2eTest`, `JavaInteropE2eTest`, `RealWorldScenariosE2eTest`), added `CobolTestHarness`, `CodegenHardeningTest`, and a 9-suite `@Tag("spec")` COBOL Language Specification conformance suite (`./gradlew cobolSpecTest`), and resolved Qodana warnings.
+- **Companion Showcase (`COBOL-Kid/CBLang-site`):** Synced through Phase 3 with updated examples, generated Java excerpts, and real terminal outputs.
