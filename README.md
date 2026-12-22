@@ -166,20 +166,25 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
   - Copybooks & multi-file builds (`COPY`/`REPLACE`, `-I`/`--copybook-path`, `cblang.toml` library mappings, JAR-bundled copybooks under `META-INF/cblang/copybooks/`, include-stack diagnostics)
   - Enterprise COBOL completion & batch ergonomics (edited `PIC` masks, `STRING`/`UNSTRING`/`INSPECT`, reference modification, `CORRESPONDING`, `SEARCH`/`SEARCH ALL`, core intrinsic `FUNCTION`s, remaining figuratives/conditions/clauses, `RETURN-CODE`, `STOP RUN [RETURNING]`, single-program `GOBACK`, `DISPLAY UPON SYSERR`, `ACCEPT FROM COMMAND-LINE`/`ENVIRONMENT-VALUE`)
   - Java library interoperability & unified File I/O (`--package`, `-cp`/`--classpath`, standard OO COBOL `REPOSITORY`/`INVOKE`, compile-time classpath type checking, `CblRuntimeContext`, standard JAR package convention with `ServiceLoader` SPI, and `RELATIVE`/`INDEXED`/`VARYING`/`OPTIONAL` File I/O)
-- **Phase 4 — Subprograms, Modern Hybrid Syntax & z/OS Integration *(Planned)***
-  - Subprograms & modular linkage (`CALL`, `CANCEL`, `EXIT PROGRAM`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, `PROCEDURE DIVISION USING`/`RETURNING`, plain-field `BY REFERENCE` bridging, and typed Java record views)
+- **Phase 4 — Subprograms, Runtime EBCDIC & Advanced Data/Key Semantics *(Planned — [design spec](docs/phase-4-design.md))***
+  - Full subprogram model & modular linkage (separate units, batched top-level programs, nested programs with `COMMON` and `IS GLOBAL`, `IS INITIAL`/`IS RECURSIVE`, `CALL`/`CANCEL`/`EXIT PROGRAM`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, `PROCEDURE DIVISION USING`/`RETURNING`, `OMITTED`, plain-field `BY REFERENCE` promotion, dynamic `CALL` registry, and generated typed Java record views + dual `call(...)` overloads)
+  - Runtime-configurable EBCDIC codepages (`IBM-037`/`IBM-1047` via pure-`java.base` `CblEncoding`, `cblang.toml` `[runtime].encoding`, `-Dcblang.encoding`, and `cblang run --encoding`), EBCDIC zoned decimal encoding, and `SPECIAL-NAMES` `ALPHABET` / `PROGRAM COLLATING SEQUENCE`
+  - Bounded Complex `OCCURS DEPENDING ON` (variably located items/groups/tables, multiple ODOs, and tables with variable-length elements plus `INDEXED BY`)
+  - Extended `INDEXED` file keys (all fixed-offset non-repeating non-ODO categories under IBM Enterprise COBOL 6.4 / VSAM KSDS raw unsigned byte collation, `CBLI` v2 compatible, plus prefix `START` support)
+- **Phase 5+ — Modern Hybrid Syntax, Concrete z/OS Modules & Mainframe Subsystems *(Planned)***
   - Modern hybrid CBLang syntax extensions layered alongside classic fixed-format and free-format COBOL compatibility (including ergonomic shorthand over Phase 3's `REPOSITORY`/`INVOKE` interop backend)
-  - Runtime EBCDIC codepages (`IBM-037`/`IBM-1047`), EBCDIC zoned decimal encoding, and `SPECIAL-NAMES` collating sequences
-  - Concrete IBM z/OS modules (`cblang-zos-jzos` implementing `CblFileBackend` over JZOS `ZFile`/QSAM/PDS/VSAM + JZOS facades, `cblang-zos-cics` JCICS adapter package + copybooks, HFP considerations)
-  - Additional mainframe subsystems as needed (`SORT`/`MERGE`, `DECLARATIVES`, level `66` `RENAMES`, `SYNCHRONIZED`/`GLOBAL`/`EXTERNAL`, `POINTER`, `NEXT SENTENCE`, and `EXEC SQL`/`CICS` preprocessors)
+  - Concrete IBM z/OS modules (`cblang-zos-jzos` implementing `CblFileBackend` over JZOS `ZFile`/QSAM/PDS/VSAM + JZOS utility facades, `cblang-zos-cics` JCICS adapter package + copybooks, HFP considerations)
+  - Additional mainframe subsystems (`SORT`/`MERGE`, `DECLARATIVES`, level `66` `RENAMES`, `SYNCHRONIZED`/`EXTERNAL`, `POINTER`/`ADDRESS OF`, `NEXT SENTENCE`, `OCCURS ... TO UNBOUNDED`, `DECIMAL-POINT IS COMMA`/`CURRENCY SIGN`/`CODE-SET`/`SYMBOLIC CHARACTERS`, `REPORT WRITER`/`SCREEN SECTION`, `ENTRY`, and `EXEC SQL`/`CICS` preprocessors)
 
 ## Key Design Hurdles Ahead
 
-Core challenges to address in Phase 4:
+Core challenges to address in Phase 4 and Phase 5+:
 
-- **Multi-program linkage & `BY REFERENCE` aliasing (Phase 4):** Binding `LINKAGE SECTION` buffer slices cleanly across `CALL` boundaries, including promoting or bridging Phase 2's plain-field `01`/`77` items when passed `BY REFERENCE` and generating typed Java record views.
-- **Modern hybrid syntax (Phase 4):** Layering ergonomic modern extensions cleanly alongside classic fixed-format and free-format COBOL compatibility.
-- **z/OS & EBCDIC integration (Phase 4):** Supporting runtime EBCDIC codepages, EBCDIC zoned decimal/collating semantics, and concrete JZOS/JCICS modules atop Phase 2's `byte[]` buffers and Phase 3's `CblFileBackend` SPI and JAR package convention.
+- **Multi-program linkage, nested scoping & `BY REFERENCE` aliasing (Phase 4):** Binding `LINKAGE SECTION` buffer slices cleanly across `CALL` boundaries, enforcing nested `COMMON`/`IS GLOBAL` visibility and `INITIAL`/`RECURSIVE` lifecycles, promoting Phase 2's plain-field `01`/`77` items when passed `BY REFERENCE`, and generating typed Java record views.
+- **Runtime EBCDIC & `SPECIAL-NAMES` collation (Phase 4):** Supporting pure-`java.base` `IBM-037`/`IBM-1047` codepages, EBCDIC zoned decimal codecs, encoding-aware I/O padding/transcoding, and `PROGRAM COLLATING SEQUENCE` without `jdk.charsets` or breaking raw unsigned `INDEXED` key order.
+- **Bounded Complex ODO dynamic layout (Phase 4):** Computing dynamic offsets and uniform runtime element strides cleanly across statements, file I/O, `INVOKE`/`CALL`, and typed Java record views while preserving zero-overhead constant offsets for fixed items.
+- **Modern hybrid syntax (Phase 5+):** Layering ergonomic modern extensions cleanly alongside classic fixed-format and free-format COBOL compatibility.
+- **Concrete z/OS modules & HFP interchange (Phase 5+):** Implementing JZOS/JCICS modules and HFP `COMP-1`/`COMP-2` interchange atop Phase 3's `CblFileBackend` SPI / JAR package convention and Phase 4's `CblEncoding`, `CblSlice`, and `CblSubprogramProvider` foundations.
 
 ## Tech Stack
 
