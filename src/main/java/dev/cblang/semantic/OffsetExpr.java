@@ -82,7 +82,7 @@ public sealed interface OffsetExpr {
       if (!rel.isConstant()) {
         allConstant = false;
       }
-      if (ownDim != null && ownDim.hasVariableElementLength() && node != target) {
+      if (ownDim != null && ownDim.hasVariableElementLength()) {
         allConstant = false;
       }
       steps.add(new Step(rel, ownDim));

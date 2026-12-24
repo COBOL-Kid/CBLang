@@ -59,144 +59,8 @@ public final class CblProgramRegistry {
   private static final ThreadLocal<IdentityHashMap<Object, Integer>> ACTIVE_REFLECTIVE =
       new ThreadLocal<>();
 
-  private static final Set<String> JAVA_KEYWORDS_AND_RESTRICTED =
-      Set.of(
-          "abstract",
-          "assert",
-          "boolean",
-          "break",
-          "byte",
-          "case",
-          "catch",
-          "char",
-          "class",
-          "const",
-          "continue",
-          "default",
-          "do",
-          "double",
-          "else",
-          "enum",
-          "extends",
-          "final",
-          "finally",
-          "float",
-          "for",
-          "goto",
-          "if",
-          "implements",
-          "import",
-          "instanceof",
-          "int",
-          "interface",
-          "long",
-          "native",
-          "new",
-          "package",
-          "private",
-          "protected",
-          "public",
-          "return",
-          "short",
-          "static",
-          "strictfp",
-          "super",
-          "switch",
-          "synchronized",
-          "this",
-          "throw",
-          "throws",
-          "transient",
-          "try",
-          "void",
-          "volatile",
-          "while",
-          "_",
-          "true",
-          "false",
-          "null",
-          "var",
-          "yield",
-          "record",
-          "sealed",
-          "permits");
-
-  private static final Set<String> JDK_SHADOWED_TYPES =
-      Set.of(
-          "BigDecimal",
-          "BigInteger",
-          "MathContext",
-          "RoundingMode",
-          "String",
-          "StringBuilder",
-          "StringBuffer",
-          "System",
-          "Math",
-          "StrictMath",
-          "Object",
-          "Integer",
-          "Character",
-          "BufferedReader",
-          "InputStreamReader",
-          "IOException",
-          "StandardCharsets",
-          "LocalDate",
-          "LocalTime",
-          "Arrays",
-          "Float",
-          "Double",
-          "Long",
-          "BufferedWriter",
-          "Files",
-          "Path",
-          "RandomAccessFile",
-          "StandardOpenOption",
-          "Throwable",
-          "Exception",
-          "RuntimeException",
-          "Error",
-          "SuppressWarnings",
-          "Override",
-          "Boolean",
-          "Byte",
-          "Short",
-          "CharSequence",
-          "Class");
-
-  private static final Set<String> RUNTIME_SHADOWED_TYPES =
-      Set.of(
-          "CblRuntimeContext",
-          "CblData",
-          "CblCodec",
-          "CblConsole",
-          "CblControlFlowSignal",
-          "CblStopRun",
-          "CblExitSection",
-          "CblAdvancing",
-          "CblFile",
-          "CblFileSpec",
-          "CblOpenMode",
-          "CblStartOp",
-          "CblFileBackend",
-          "CblFileHandle",
-          "CblInteropException",
-          "CblEdit",
-          "CblStringOps",
-          "CblFunctions",
-          "CblInterop",
-          "CblEncoding",
-          "CblCollation",
-          "CblSubprogram",
-          "CblSubprogramProvider",
-          "CblProgramRegistry",
-          "CblArg",
-          "CblSlice",
-          "CblObjectRef",
-          "CblExitProgram",
-          "CblCallException",
-          "CblLinkageException");
-
   private final Object monitor = new Object();
+  private final ThreadLocal<Integer> callDepth = new ThreadLocal<>();
   private final Map<String, CblSubprogram> cached = new HashMap<>();
   private final Map<String, Integer> activeCounts = new HashMap<>();
   private final Set<CblSubprogram> activeInstances =
@@ -321,11 +185,13 @@ public final class CblProgramRegistry {
       }
     }
 
+    int prevDepth = incrementCallDepth();
     try {
       return target.invoke(safeArgs, hasReturning);
     } catch (CblExitProgram ignored) {
       return null;
     } finally {
+      decrementCallDepth();
       boolean shouldCloseInitial = false;
       synchronized (monitor) {
         int remaining = activeCounts.getOrDefault(key, 1) - 1;
@@ -348,12 +214,83 @@ public final class CblProgramRegistry {
   }
 
   /**
+   * Invokes a pre-instantiated subprogram directly (from generated typed/raw Java {@code call(...)}
+   * overloads), enforcing non-{@code RECURSIVE} guards, run-unit caching, {@code IS INITIAL}
+   * cleanup, and top-level {@code STOP RUN} handling.
+   */
+  public Object callDirect(CblSubprogram instance, CblArg[] args, boolean hasReturning) {
+    Objects.requireNonNull(instance, "instance must not be null");
+    String key = canonicalize(instance.programId());
+    CblArg[] safeArgs = args == null ? new CblArg[0] : args;
+    boolean initialActivation = instance.isInitial();
+    synchronized (monitor) {
+      int active = activeCounts.getOrDefault(key, 0);
+      if (!instance.isRecursive() && active > 0) {
+        throw new CblCallException("Recursive call to non-RECURSIVE program '" + key + "'");
+      }
+      if (!initialActivation) {
+        cached.putIfAbsent(key, instance);
+      }
+      activeCounts.put(key, active + 1);
+      activeInstances.add(instance);
+    }
+    int prevDepth = incrementCallDepth();
+    try {
+      return instance.invoke(safeArgs, hasReturning);
+    } catch (CblExitProgram ignored) {
+      return null;
+    } catch (CblStopRun stop) {
+      if (prevDepth == 0) {
+        closeAll();
+        return null;
+      }
+      throw stop;
+    } finally {
+      decrementCallDepth();
+      boolean shouldCloseInitial = false;
+      synchronized (monitor) {
+        int remaining = activeCounts.getOrDefault(key, 1) - 1;
+        if (remaining <= 0) {
+          activeCounts.remove(key);
+        } else {
+          activeCounts.put(key, remaining);
+        }
+        if (initialActivation) {
+          shouldCloseInitial = activeInstances.remove(instance);
+        } else if (cached.get(key) != instance && remaining <= 0) {
+          activeInstances.remove(instance);
+        }
+      }
+      if (shouldCloseInitial) {
+        closeQuietly(instance);
+      }
+    }
+  }
+
+  private int incrementCallDepth() {
+    Integer cur = callDepth.get();
+    int prev = cur == null ? 0 : cur;
+    callDepth.set(prev + 1);
+    return prev;
+  }
+
+  private void decrementCallDepth() {
+    Integer cur = callDepth.get();
+    if (cur == null || cur <= 1) {
+      callDepth.remove();
+    } else {
+      callDepth.set(cur - 1);
+    }
+  }
+
+  /**
    * Registers a top-level {@code run()} invocation so self-calls share state or guard recursion.
    */
   public boolean enterMain(CblSubprogram main) {
     if (main == null) {
       return false;
     }
+    incrementCallDepth();
     String key = canonicalize(main.programId());
     boolean registeredInCache = false;
     synchronized (monitor) {
@@ -372,6 +309,7 @@ public final class CblProgramRegistry {
     if (main == null) {
       return;
     }
+    decrementCallDepth();
     String key = canonicalize(main.programId());
     synchronized (monitor) {
       int remaining = activeCounts.getOrDefault(key, 1) - 1;
@@ -698,55 +636,7 @@ public final class CblProgramRegistry {
   }
 
   static String toPascalCaseClassName(String programId) {
-    Objects.requireNonNull(programId, "programId");
-    StringBuilder sb = new StringBuilder(programId.length());
-    boolean startOfSegment = true;
-    for (int i = 0; i < programId.length(); i++) {
-      char ch = programId.charAt(i);
-      if (isAsciiAlnum(ch)) {
-        sb.append(startOfSegment ? toAsciiUpper(ch) : toAsciiLower(ch));
-        startOfSegment = false;
-      } else {
-        startOfSegment = true;
-      }
-    }
-    if (sb.isEmpty()) {
-      return "CobolProgram";
-    }
-    if (isAsciiDigit(sb.charAt(0))) {
-      sb.insert(0, 'P');
-    }
-    String candidate = sb.toString();
-    if (JAVA_KEYWORDS_AND_RESTRICTED.contains(toAsciiLowerString(candidate))
-        || JDK_SHADOWED_TYPES.contains(candidate)
-        || RUNTIME_SHADOWED_TYPES.contains(candidate)) {
-      return candidate + "Program";
-    }
-    return candidate;
-  }
-
-  private static boolean isAsciiAlnum(char ch) {
-    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
-  }
-
-  private static boolean isAsciiDigit(char ch) {
-    return ch >= '0' && ch <= '9';
-  }
-
-  private static char toAsciiUpper(char ch) {
-    return (ch >= 'a' && ch <= 'z') ? (char) (ch - ('a' - 'A')) : ch;
-  }
-
-  private static char toAsciiLower(char ch) {
-    return (ch >= 'A' && ch <= 'Z') ? (char) (ch + ('a' - 'A')) : ch;
-  }
-
-  private static String toAsciiLowerString(String s) {
-    StringBuilder sb = new StringBuilder(s.length());
-    for (int i = 0; i < s.length(); i++) {
-      sb.append(toAsciiLower(s.charAt(i)));
-    }
-    return sb.toString();
+    return CblProgramNames.toPascalCaseClassName(programId);
   }
 
   /**
@@ -783,14 +673,16 @@ public final class CblProgramRegistry {
       this.getReturnCodeMethod = rc;
 
       Method closeAll = null;
-      try {
-        Method m = cls.getDeclaredMethod("_cblCloseAll");
-        if (m.getParameterCount() == 0) {
-          m.trySetAccessible();
-          closeAll = m;
+      if (!(target instanceof AutoCloseable)) {
+        try {
+          Method m = cls.getDeclaredMethod("_cblCloseAll");
+          if (m.getParameterCount() == 0) {
+            m.trySetAccessible();
+            closeAll = m;
+          }
+        } catch (NoSuchMethodException ignored) {
+          // Minimal programs without files have no _cblCloseAll().
         }
-      } catch (NoSuchMethodException ignored) {
-        // Minimal programs without files have no _cblCloseAll().
       }
       this.closeAllMethod = closeAll;
     }
@@ -859,6 +751,14 @@ public final class CblProgramRegistry {
 
     @Override
     public void closeFiles() {
+      if (target instanceof AutoCloseable ac) {
+        try {
+          ac.close();
+        } catch (Exception ignored) {
+          // Best-effort cleanup.
+        }
+        return;
+      }
       if (closeAllMethod == null) {
         return;
       }

@@ -5443,4 +5443,172 @@ class SemanticAnalyzerTest {
         "getBytes2",
         NamingUtil.resolveUniqueViewMethodName("get", "BYTES", java.util.Set.of("getBytes")));
   }
+
+  @Test
+  void phase4ReviewSemanticRegressions() {
+    // 1. IS OMITTED rejects non-USING LINKAGE items and BY VALUE parameters (incl. OBJECT REF).
+    String badOmitted =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-OMIT.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-UNUSED PIC X(4).
+        01 LK-VAL PIC 9(4).
+        01 LK-OBJ-VAL USAGE OBJECT REFERENCE.
+        PROCEDURE DIVISION USING BY VALUE LK-VAL LK-OBJ-VAL.
+            IF LK-UNUSED IS OMITTED
+                CONTINUE
+            END-IF.
+            IF LK-VAL IS OMITTED
+                CONTINUE
+            END-IF.
+            IF LK-OBJ-VAL IS OMITTED
+                CONTINUE
+            END-IF.
+            GOBACK.
+        """;
+    DiagnosticBag omitBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "bad_omit.cbl", badOmitted, SourceFormat.FREE, omitBag),
+                omitBag),
+            omitBag),
+        omitBag);
+    String omitErrs = omitBag.errors().toString();
+    assertTrue(omitErrs.contains("not declared in PROCEDURE DIVISION USING"), () -> omitErrs);
+    assertTrue(omitErrs.contains("BY VALUE parameter 'LK-VAL'"), () -> omitErrs);
+    assertTrue(omitErrs.contains("BY VALUE parameter 'LK-OBJ-VAL'"), () -> omitErrs);
+
+    // 2. CALL ... USING BY REFERENCE RETURN-CODE yields a clean semantic error.
+    String badRcCall =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-RC.
+        PROCEDURE DIVISION.
+            CALL "SUB" USING BY REFERENCE RETURN-CODE.
+            STOP RUN.
+        """;
+    DiagnosticBag rcBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("bad_rc.cbl", badRcCall, SourceFormat.FREE, rcBag),
+                rcBag),
+            rcBag),
+        rcBag);
+    assertTrue(
+        rcBag.errors().toString().contains("RETURN-CODE cannot be passed BY REFERENCE"),
+        () -> rcBag.errors().toString());
+
+    // 3. CUSTOM alphabet inverted level-88 range involving HIGH-VALUE THRU LOW-VALUE is rejected.
+    String badCustomRange =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-CUSTOM-RANGE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS REV.
+        SPECIAL-NAMES.
+            ALPHABET REV IS "Z" THRU "A".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CH PIC X VALUE "A".
+           88 INV-RANGE VALUE HIGH-VALUE THRU LOW-VALUE.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag rangeBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "bad_custom_range.cbl", badCustomRange, SourceFormat.FREE, rangeBag),
+                rangeBag),
+            rangeBag),
+        rangeBag);
+    assertTrue(rangeBag.hasErrors(), "Expected inverted HIGH-VALUE THRU LOW-VALUE error");
+
+    // 4. OffsetExpr.of(tableItem).isConstant() is false when elements contain an inner ODO.
+    String nestedOdo =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NESTED-ODO-OFF.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REC.
+           05 CNT PIC 9 VALUE 2.
+           05 OUTER-TBL OCCURS 3 TIMES.
+              10 INNER-TBL PIC X OCCURS 1 TO 4 TIMES DEPENDING ON CNT.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag odoBag = new DiagnosticBag();
+    AnalyzedProgram odoProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "nested_odo_off.cbl", nestedOdo, SourceFormat.FREE, odoBag),
+                    odoBag),
+                odoBag),
+            odoBag);
+    assertFalse(odoBag.hasErrors(), () -> odoBag.errors().toString());
+    ResolvedDataItem outerTbl =
+        odoProg.symbols().items().stream()
+            .filter(i -> i.cobolName().equals("OUTER-TBL"))
+            .findFirst()
+            .orElseThrow();
+    assertFalse(outerTbl.offsetExpr().isConstant());
+
+    // 5. Nested program READ global-fd INTO local-item promotes local-item to BUFFER.
+    String globalReadInto =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-GFD.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT G-FILE ASSIGN TO "g.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD G-FILE IS GLOBAL
+           RECORD IS VARYING IN SIZE FROM 2 TO 8 CHARACTERS.
+        01 G-REC PIC X(8).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INNER-GFD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 LOCAL-DEST PIC S9(9) COMP.
+        PROCEDURE DIVISION.
+            READ G-FILE INTO LOCAL-DEST
+                AT END CONTINUE
+            END-READ.
+            EXIT PROGRAM.
+        END PROGRAM INNER-GFD.
+        END PROGRAM OUTER-GFD.
+        """;
+    DiagnosticBag gfdBag = new DiagnosticBag();
+    CompilationUnit gfdUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "global_fd.cbl", globalReadInto, SourceFormat.FREE, gfdBag),
+                gfdBag),
+            gfdBag);
+    List<AnalyzedProgram> gfdProgs =
+        SemanticAnalyzer.analyzeCompilationUnit(gfdUnit, gfdBag, List.of(), "", null, 0);
+    assertFalse(gfdBag.hasErrors(), () -> gfdBag.errors().toString());
+    AnalyzedProgram innerProg = gfdProgs.getFirst().nestedPrograms().getFirst();
+    ResolvedDataItem localDest =
+        innerProg.symbols().items().stream()
+            .filter(i -> i.cobolName().equals("LOCAL-DEST"))
+            .findFirst()
+            .orElseThrow();
+    assertTrue(localDest.isBufferBacked(), "Expected LOCAL-DEST to be promoted to BUFFER");
+  }
 }

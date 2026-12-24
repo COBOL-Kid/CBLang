@@ -4840,4 +4840,32 @@ class ParserTest {
             missNestedBag, "Missing required END PROGRAM for nested program 'INNER'"),
         () -> missNestedBag.errors().toString());
   }
+
+  @Test
+  void referenceNamedParamBeforeReturningParsesCleanly() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REF-PARAM.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 REFERENCE PIC X(4).
+        01 RET-VAL PIC X(4).
+        PROCEDURE DIVISION USING REFERENCE RETURNING RET-VAL.
+            GOBACK.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("ref_param.cbl", src, SourceFormat.FREE, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    assertEquals(1, prog.usingParams().size());
+    assertEquals("REFERENCE", prog.usingParams().getFirst().target().name());
+    assertEquals(
+        dev.cblang.ast.UsingParam.ParamMode.REFERENCE, prog.usingParams().getFirst().mode());
+    assertNotNull(prog.returningItem());
+    assertEquals("RET-VAL", prog.returningItem().name());
+  }
 }

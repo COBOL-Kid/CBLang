@@ -2641,6 +2641,304 @@ class CobolSubprogramSpecTest {
     }
   }
 
+  @Test
+  void phase4CallReturnCodeNullShadowingAndAutoCloseable() throws Exception {
+    // 1. CALL with BY CONTENT RETURN-CODE, RETURNING RETURN-CODE (with and without callee
+    //    RETURNING), BY VALUE NULL, BY CONTENT NULL, short-slice RETURNING padding, and
+    //    mismatched OBJECT REFERENCE RETURNING caught by ON EXCEPTION.
+    String callerSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RC-CALLER.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RET PIC X(6) VALUE "XXXXXX".
+        01 WS-STR USAGE OBJECT REFERENCE JSTR VALUE NULL.
+        01 WS-CAUGHT PIC X VALUE "N".
+        PROCEDURE DIVISION.
+            MOVE 42 TO RETURN-CODE.
+            CALL "RC-CALLEE" USING BY CONTENT RETURN-CODE RETURNING RETURN-CODE.
+            DISPLAY "RC1=" RETURN-CODE.
+            MOVE 77 TO RETURN-CODE.
+            CALL "NO-RET-RC" RETURNING RETURN-CODE.
+            DISPLAY "RC2=" RETURN-CODE.
+            CALL "NUM-RET-RC" RETURNING RETURN-CODE.
+            DISPLAY "RC3=" RETURN-CODE.
+            CALL "OBJ-NULL-SUB" USING BY VALUE NULL BY CONTENT NULL.
+            CALL "SHORT-RET" RETURNING WS-RET.
+            DISPLAY "SR=[" WS-RET "]".
+            MOVE "N" TO WS-CAUGHT.
+            CALL "BAD-OBJ-RET" RETURNING WS-STR
+                ON EXCEPTION MOVE "Y" TO WS-CAUGHT
+            END-CALL.
+            DISPLAY "CAUGHT=" WS-CAUGHT.
+            STOP RUN.
+        """;
+    String calleeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RC-CALLEE.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-IN PIC S9(9) COMP-5.
+        01 LK-OUT PIC S9(9) COMP-5.
+        PROCEDURE DIVISION USING LK-IN RETURNING LK-OUT.
+            COMPUTE LK-OUT = LK-IN + 8.
+            GOBACK.
+        """;
+    String objNullSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OBJ-NULL-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-A USAGE OBJECT REFERENCE.
+        01 LK-B USAGE OBJECT REFERENCE.
+        PROCEDURE DIVISION USING BY VALUE LK-A BY VALUE LK-B.
+            IF LK-A = NULL AND LK-B = NULL
+                DISPLAY "NULLS=OK"
+            ELSE
+                DISPLAY "NULLS=BAD"
+            END-IF.
+            GOBACK.
+        """;
+    String shortRetSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SHORT-RET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OUT PIC X(2).
+        PROCEDURE DIVISION RETURNING LK-OUT.
+            MOVE "AB" TO LK-OUT.
+            GOBACK.
+        """;
+
+    // 2. Shadowing hardening with -Xlint:all -Werror.
+    String shadowNumberSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NUMBER.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC S9(9) COMP-5.
+        01 LK-R PIC S9(9) COMP-5.
+        PROCEDURE DIVISION USING BY VALUE LK-N RETURNING LK-R.
+            MOVE LK-N TO LK-R.
+            GOBACK.
+        """;
+    String shadowListSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LIST.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS CUST.
+        SPECIAL-NAMES.
+            ALPHABET CUST IS "Z" THRU "A".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X VALUE "A".
+        PROCEDURE DIVISION.
+            IF WS-A > "B"
+                STOP RUN
+            END-IF.
+            STOP RUN.
+        """;
+    String shadowThreadLocalSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. THREAD-LOCAL IS RECURSIVE.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-X PIC 9 VALUE 1.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    String shadowIobeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INDEX-OUT-OF-BOUNDS-EXCEPTION.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-STR PIC X(4) VALUE "ABCD".
+        LINKAGE SECTION.
+        01 LK-GRP.
+           05 LK-F PIC X(2).
+        PROCEDURE DIVISION USING LK-GRP.
+            CALL "NOP" USING WS-STR(1:2).
+            GOBACK.
+        """;
+    String shadowUoeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNSUPPORTED-OPERATION-EXCEPTION.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT PIC 9 VALUE 1.
+        LINKAGE SECTION.
+        01 LK-EXT.
+           05 LK-TBL PIC X OCCURS 1 TO 3 TIMES DEPENDING ON WS-CNT.
+           05 LK-TAIL PIC X.
+        PROCEDURE DIVISION USING LK-EXT.
+            GOBACK.
+        """;
+    String shadowMembersSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MEMBER-SHADOW.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 IS-INITIAL PIC X VALUE "A".
+        01 IS-RECURSIVE PIC X VALUE "B".
+        01 CLOSE-FILES PIC X VALUE "C".
+        LOCAL-STORAGE SECTION.
+        01 LS-V PIC 9 VALUE 1.
+        LINKAGE SECTION.
+        01 LK-P PIC X(2).
+        PROCEDURE DIVISION USING LK-P.
+            PERFORM EXEC-PROGRAM-BODY.
+            PERFORM INIT-LOCAL-STORAGE.
+            PERFORM REQUIRE-LINKAGE.
+            PERFORM REQUIRE-LINKAGE-OBJ.
+            GOBACK.
+        EXEC-PROGRAM-BODY.
+            CONTINUE.
+        INIT-LOCAL-STORAGE.
+            CONTINUE.
+        REQUIRE-LINKAGE.
+            CONTINUE.
+        REQUIRE-LINKAGE-OBJ.
+            CONTINUE.
+        """;
+    Path acFile = tempDir.resolve("dummy_ac.txt");
+    String shadowAutoCloseSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. AUTO-CLOSEABLE.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "%s"
+                ORGANIZATION IS LINE SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 R1 PIC X(4).
+        PROCEDURE DIVISION.
+            OPEN OUTPUT F1.
+            MOVE "TEST" TO R1.
+            WRITE R1.
+        """
+            .formatted(acFile.toAbsolutePath().toString().replace("\\", "/"));
+
+    List<GeneratedJava> units =
+        List.of(
+            generateUnit("rc_caller.cbl", callerSrc),
+            generateUnit("rc_callee.cbl", calleeSrc),
+            generateUnit("obj_null_sub.cbl", objNullSrc),
+            generateUnit("short_ret.cbl", shortRetSrc),
+            generateUnit("shadow_number.cbl", shadowNumberSrc),
+            generateUnit("shadow_list.cbl", shadowListSrc),
+            generateUnit("shadow_tl.cbl", shadowThreadLocalSrc),
+            generateUnit("shadow_iobe.cbl", shadowIobeSrc),
+            generateUnit("shadow_uoe.cbl", shadowUoeSrc),
+            generateUnit("shadow_members.cbl", shadowMembersSrc),
+            generateUnit("shadow_ac.cbl", shadowAutoCloseSrc));
+    Path classesDir = compileWithXlintAllWerror(units);
+
+    // Verify ClassFileInspector accepts minimal file-I/O program implementing AutoCloseable.
+    Path acClass = classesDir.resolve("AutoCloseable.class");
+    assertTrue(Files.exists(acClass));
+    assertEquals(
+        new dev.cblang.compiler.ClassFileInspector.Parsed("AutoCloseable", true),
+        dev.cblang.compiler.ClassFileInspector.inspect(acClass));
+
+    try (URLClassLoader cl =
+        new URLClassLoader(
+            new URL[] {classesDir.toUri().toURL()},
+            CobolSubprogramSpecTest.class.getClassLoader())) {
+      assertTrue(AutoCloseable.class.isAssignableFrom(cl.loadClass("AutoCloseable")));
+
+      CblSubprogram badObjRet =
+          new CblSubprogram() {
+            @Override
+            public String programId() {
+              return "BAD-OBJ-RET";
+            }
+
+            @Override
+            public Object invoke(CblArg[] args, boolean hasReturning) {
+              return Integer.valueOf(123);
+            }
+          };
+      ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+      CblRuntimeContext ctx =
+          CblRuntimeContext.builder()
+              .console(new CblConsole(new java.io.ByteArrayInputStream(new byte[0]), ps, ps))
+              .registerProgram(
+                  "NO-RET-RC",
+                  c ->
+                      new CblSubprogram() {
+                        @Override
+                        public String programId() {
+                          return "NO-RET-RC";
+                        }
+
+                        @Override
+                        public Object invoke(CblArg[] args, boolean hasReturning) {
+                          c.setReturnCode(99);
+                          return null;
+                        }
+                      })
+              .registerProgram(
+                  "NUM-RET-RC",
+                  c ->
+                      new CblSubprogram() {
+                        @Override
+                        public String programId() {
+                          return "NUM-RET-RC";
+                        }
+
+                        @Override
+                        public Object invoke(CblArg[] args, boolean hasReturning) {
+                          return Long.valueOf(88L);
+                        }
+                      })
+              .registerProgram("BAD-OBJ-RET", c -> badObjRet)
+              .build();
+      Object caller =
+          cl.loadClass("RcCaller").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      cl.loadClass("RcCaller").getMethod("run").invoke(caller);
+      String output = baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+      assertEquals(
+          String.join(
+                  "\n",
+                  "RC1=000000050",
+                  "RC2=000000099",
+                  "RC3=000000088",
+                  "NULLS=OK",
+                  "SR=[AB    ]",
+                  "CAUGHT=Y")
+              + "\n",
+          output);
+
+      // Verify minimal AutoCloseable file-I/O program closes cleanly via CANCEL without reflection.
+      CblRuntimeContext acCtx = CblRuntimeContext.builder().build();
+      acCtx
+          .programRegistry()
+          .call("AUTO-CLOSEABLE", new CblArg[0], false, cl.loadClass("AutoCloseable"));
+      acCtx.programRegistry().cancel("AUTO-CLOSEABLE");
+      assertTrue(Files.exists(acFile));
+      assertEquals("TEST", Files.readString(acFile, StandardCharsets.UTF_8).trim());
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));

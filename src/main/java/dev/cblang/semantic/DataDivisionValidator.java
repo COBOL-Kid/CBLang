@@ -203,7 +203,7 @@ final class DataDivisionValidator {
       List<BuildNode> roots,
       List<FdBuildGroup> fdGroups,
       Map<String, FileDescription> fdsByKey) {
-    return collectBufferPromotionKeys(program, roots, fdGroups, fdsByKey, null);
+    return collectBufferPromotionKeys(program, roots, fdGroups, fdsByKey, null, null);
   }
 
   static BufferPromotionKeys collectBufferPromotionKeys(
@@ -212,6 +212,16 @@ final class DataDivisionValidator {
       List<FdBuildGroup> fdGroups,
       Map<String, FileDescription> fdsByKey,
       SymbolTable parentSymbols) {
+    return collectBufferPromotionKeys(program, roots, fdGroups, fdsByKey, parentSymbols, null);
+  }
+
+  static BufferPromotionKeys collectBufferPromotionKeys(
+      Program program,
+      List<BuildNode> roots,
+      List<FdBuildGroup> fdGroups,
+      Map<String, FileDescription> fdsByKey,
+      SymbolTable parentSymbols,
+      FileTable parentFiles) {
     Map<String, List<BuildNode>> dataNodesByName = new HashMap<>();
     Map<String, List<BuildNode>> conditionOwnersByName = new HashMap<>();
     Set<String> indexNames = new HashSet<>();
@@ -226,6 +236,25 @@ final class DataDivisionValidator {
           fdGroup.roots().size() != 1 || fdGroup.roots().getFirst().isGroup();
       if (isVariableLength || multiOrGroupRecord) {
         rawSendFileKeys.add(fileKey);
+      }
+    }
+    if (parentFiles != null) {
+      Set<String> seenInherited = new HashSet<>();
+      for (FileTable ft = parentFiles; ft != null; ft = ft.parent()) {
+        for (ResolvedFile pf : ft.files()) {
+          if (!pf.global()) {
+            continue;
+          }
+          String fileKey = NamingUtil.canonicalCobolKey(pf.cobolName());
+          if (fdsByKey.containsKey(fileKey) || !seenInherited.add(fileKey)) {
+            continue;
+          }
+          if (pf.isVariableLength()
+              || pf.records().size() != 1
+              || pf.records().getFirst().isGroup()) {
+            rawSendFileKeys.add(fileKey);
+          }
+        }
       }
     }
     BuildNodeLookup lookup =
@@ -2198,16 +2227,13 @@ final class DataDivisionValidator {
       case EBCDIC ->
           isInvertedWithCollation(low, high, baseWidth, justifiedRight, CblCollation.ebcdic());
       case CUSTOM -> {
-        if (isFigurativeHighLow(low) || isFigurativeHighLow(high)) {
-          yield false;
-        }
         try {
           CblCollation asciiCol = buildCollation(collatingAlphabet, CblEncoding.ASCII);
           CblCollation cp037Col = buildCollation(collatingAlphabet, CblEncoding.IBM_037);
           CblCollation cp1047Col = buildCollation(collatingAlphabet, CblEncoding.IBM_1047);
-          yield asciiCol.compare(lowStr, highStr) > 0
-              && cp037Col.compare(lowStr, highStr) > 0
-              && cp1047Col.compare(lowStr, highStr) > 0;
+          yield isInvertedWithCollation(low, high, baseWidth, justifiedRight, asciiCol)
+              && isInvertedWithCollation(low, high, baseWidth, justifiedRight, cp037Col)
+              && isInvertedWithCollation(low, high, baseWidth, justifiedRight, cp1047Col);
         } catch (IllegalArgumentException ignored) {
           // Invalid custom alphabet diagnostics are reported in
           // SemanticAnalyzer.validateCustomAlphabet.
@@ -2216,11 +2242,6 @@ final class DataDivisionValidator {
       }
       case NATIVE -> false;
     };
-  }
-
-  private static boolean isFigurativeHighLow(Literal lit) {
-    return lit instanceof FigurativeLiteral fig
-        && (fig.kind() == FigurativeKind.HIGH_VALUE || fig.kind() == FigurativeKind.LOW_VALUE);
   }
 
   private static boolean isInvertedWithCollation(

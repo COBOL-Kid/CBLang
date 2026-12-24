@@ -1609,7 +1609,7 @@ final class ControlFlowExprEmitter {
   private String emitOmittedCondition(OmittedCondition cond) {
     ResolvedDataItem item = em.resolve(cond.subject());
     String test;
-    if (item.isObjectRef()) {
+    if (em.isLinkageRefObject(item)) {
       test = "(" + em.linkageObjRefExpr(item) + " == null)";
     } else {
       test = "(" + em.rawBufRef(item) + " == null)";

@@ -959,6 +959,205 @@ final class NestedAndTypedApiSpecTest {
     return baos.toString(StandardCharsets.UTF_8);
   }
 
+  @Test
+  void phase4RecordViewAndDirectCallRegressions() throws Exception {
+    // 1. new <View>() initializes numeric and USAGE INDEX fields to valid zeros / 1 under ASCII
+    //    and IBM-1047, including with an internal ODO layout.
+    String initViewSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VIEW-INIT.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 REC.
+           05 CNT PIC 9(2) COMP-5.
+           05 DISP-N PIC S9(3)V9(2).
+           05 COMP-N PIC S9(4) COMP.
+           05 COMP3-N PIC S9(5) COMP-3.
+           05 COMP1-N USAGE COMP-1.
+           05 COMP2-N USAGE COMP-2.
+           05 IDX-ITEM USAGE INDEX.
+           05 ITEMS OCCURS 1 TO 3 TIMES DEPENDING ON CNT INDEXED BY IX.
+              10 ITEM-NUM PIC 9(3).
+              10 ITEM-TXT PIC X(2).
+        PROCEDURE DIVISION USING REC.
+            GOBACK.
+        """;
+
+    // 2. RecordView level-88s: NUMERIC_EDITED / BLANK WHEN ZERO, custom ALPHABET THRU + ALSO +
+    //    non-NATIVE HIGH-VALUE/LOW-VALUE, and huge COMP-1/COMP-2 VALUE literals.
+    String condViewSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COND-VIEW.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS CUST.
+        SPECIAL-NAMES.
+            ALPHABET CUST IS "Z" ALSO "z", "Y" THRU "A".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 REC.
+           05 ED-AMT PIC Z,ZZ9.99 BLANK WHEN ZERO.
+              88 ED-ZERO VALUE 0.
+              88 ED-MID VALUE 10.00 THRU 50.00.
+           05 CH PIC X.
+              88 IS-EQ-Z VALUE "Z".
+              88 IS-RNG VALUE "Y" THRU "M".
+              88 IS-HI VALUE HIGH-VALUE.
+              88 IS-LO VALUE LOW-VALUE.
+           05 HUGE-F USAGE COMP-1.
+              88 IS-HUGE-F VALUE %s.
+           05 HUGE-D USAGE COMP-2.
+              88 IS-HUGE-D VALUE %s.
+        PROCEDURE DIVISION USING REC.
+            GOBACK.
+        """
+            .formatted("1" + "0".repeat(50), "1" + "0".repeat(400));
+
+    // 3. JUSTIFIED RIGHT elementary BY REFERENCE & BY VALUE typed call(...), sub-view slice()
+    //    effective length, and direct call() STOP RUN / mutual recursion handling.
+    String justSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. JUST-CALL.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REF PIC X(5) JUSTIFIED RIGHT.
+        01 LK-VAL PIC X(5) JUSTIFIED RIGHT.
+        01 LK-OUT PIC X(10).
+        PROCEDURE DIVISION USING BY REFERENCE LK-REF BY VALUE LK-VAL RETURNING LK-OUT.
+            STRING LK-REF LK-VAL DELIMITED BY SIZE INTO LK-OUT.
+            GOBACK.
+        """;
+    String subSliceSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-SLICE.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 ROOT.
+           05 HDR PIC X(2).
+           05 INNER.
+              10 CNT PIC 9.
+              10 ELEM PIC X(2) OCCURS 1 TO 4 TIMES DEPENDING ON CNT.
+        PROCEDURE DIVISION USING ROOT.
+            GOBACK.
+        """;
+    String stopDirectSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STOP-DIRECT.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC S9(9) COMP-5.
+        01 LK-R PIC S9(9) COMP-5.
+        PROCEDURE DIVISION USING BY VALUE LK-N RETURNING LK-R.
+            MOVE 99 TO LK-R.
+            STOP RUN.
+        """;
+    String nestedInitSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-INIT.
+        PROCEDURE DIVISION.
+            CALL "CHILD-INIT".
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHILD-INIT IS INITIAL.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC 9 VALUE 1.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM CHILD-INIT.
+        END PROGRAM OUTER-INIT.
+        """;
+
+    List<GeneratedJava> units = new ArrayList<>();
+    units.addAll(generateBatch("view_init.cbl", initViewSrc, ""));
+    units.addAll(generateBatch("cond_view.cbl", condViewSrc, ""));
+    units.addAll(generateBatch("just_call.cbl", justSrc, ""));
+    units.addAll(generateBatch("sub_slice.cbl", subSliceSrc, ""));
+    units.addAll(generateBatch("stop_direct.cbl", stopDirectSrc, ""));
+    List<GeneratedJava> nestedInitUnits = generateBatch("outer_init.cbl", nestedInitSrc, "");
+    units.addAll(nestedInitUnits);
+
+    // Confirm nested IS INITIAL child construction is inside try so _cblNestedActive_ cannot wedge.
+    String outerInitCode = nestedInitUnits.getFirst().sourceCode();
+    int tryIdx = outerInitCode.indexOf("try {");
+    int newChildIdx = outerInitCode.indexOf("new ChildInit(");
+    assertTrue(tryIdx >= 0 && newChildIdx > tryIdx, outerInitCode);
+
+    Path classesDir = compileWithXlintAllWerror(units);
+    try (URLClassLoader cl =
+        new URLClassLoader(
+            new URL[] {classesDir.toUri().toURL()},
+            NestedAndTypedApiSpecTest.class.getClassLoader())) {
+      // 1. Numeric init under ASCII and IBM-1047.
+      Class<?> initViewCls = cl.loadClass("ViewInit$RecView");
+      for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_1047)) {
+        Object v = initViewCls.getConstructor(CblEncoding.class).newInstance(enc);
+        assertEquals(0L, initViewCls.getMethod("getCnt").invoke(v), enc.name());
+        assertEquals(
+            0, BigDecimal.ZERO.compareTo((BigDecimal) initViewCls.getMethod("getDispN").invoke(v)));
+        assertEquals(0L, initViewCls.getMethod("getCompN").invoke(v), enc.name());
+        assertEquals(
+            0,
+            BigDecimal.ZERO.compareTo((BigDecimal) initViewCls.getMethod("getComp3N").invoke(v)),
+            enc.name());
+        assertEquals(0.0f, (Float) initViewCls.getMethod("getComp1N").invoke(v), enc.name());
+        assertEquals(0.0d, (Double) initViewCls.getMethod("getComp2N").invoke(v), enc.name());
+        assertEquals(1, initViewCls.getMethod("getIdxItem").invoke(v), enc.name());
+      }
+
+      // 2. Level-88 NUMERIC_EDITED / BLANK WHEN ZERO / CUSTOM ALPHABET.
+      Class<?> condViewCls = cl.loadClass("CondView$RecView");
+      Object cv = condViewCls.getConstructor(CblEncoding.class).newInstance(CblEncoding.IBM_1047);
+      condViewCls.getMethod("setEdZero").invoke(cv);
+      assertEquals("        ", condViewCls.getMethod("getEdAmt").invoke(cv));
+      assertTrue((Boolean) condViewCls.getMethod("isEdZero").invoke(cv));
+      condViewCls.getMethod("setEdAmt", String.class).invoke(cv, "   25.00");
+      assertTrue((Boolean) condViewCls.getMethod("isEdMid").invoke(cv));
+      condViewCls.getMethod("setCh", String.class).invoke(cv, "z");
+      assertTrue((Boolean) condViewCls.getMethod("isIsEqZ").invoke(cv));
+      condViewCls.getMethod("setCh", String.class).invoke(cv, "P");
+      assertTrue((Boolean) condViewCls.getMethod("isIsRng").invoke(cv));
+      condViewCls.getMethod("setIsHi").invoke(cv);
+      assertEquals(
+          String.valueOf(CblEncoding.IBM_1047.decodeByte((byte) 0xFF)),
+          condViewCls.getMethod("getCh").invoke(cv));
+      assertTrue((Boolean) condViewCls.getMethod("isIsHi").invoke(cv));
+      condViewCls.getMethod("setIsLo").invoke(cv);
+      assertEquals("Z", condViewCls.getMethod("getCh").invoke(cv));
+      assertTrue((Boolean) condViewCls.getMethod("isIsLo").invoke(cv));
+
+      // 3. JUSTIFIED RIGHT typed call(...).
+      Class<?> justCls = cl.loadClass("JustCall");
+      CblRuntimeContext jCtx = CblRuntimeContext.builder().build();
+      Object jProg = justCls.getConstructor(CblRuntimeContext.class).newInstance(jCtx);
+      String jr =
+          (String) justCls.getMethod("call", String.class, String.class).invoke(jProg, "AB", "CD");
+      assertEquals("   AB   CD", jr);
+
+      // 4. Sub-view slice() returns effective runtime length; root view slice() keeps maxBytes.
+      Class<?> subRootCls = cl.loadClass("SubSlice$RootView");
+      Object sr = subRootCls.getConstructor().newInstance();
+      CblSlice rootSlice = (CblSlice) subRootCls.getMethod("slice").invoke(sr);
+      assertEquals(11, rootSlice.length());
+      Object inner = subRootCls.getMethod("getInner").invoke(sr);
+      inner.getClass().getMethod("setCnt", long.class).invoke(inner, 2L);
+      CblSlice innerSlice = (CblSlice) inner.getClass().getMethod("slice").invoke(inner);
+      assertEquals(5, innerSlice.length()); // 1 (CNT) + 2 * 2 (ELEM)
+
+      // 5. Direct Java call() top-level STOP RUN returns primitive default 0L instead of throwing.
+      Class<?> stopCls = cl.loadClass("StopDirect");
+      CblRuntimeContext sCtx = CblRuntimeContext.builder().build();
+      Object sProg = stopCls.getConstructor(CblRuntimeContext.class).newInstance(sCtx);
+      assertEquals(0L, stopCls.getMethod("call", long.class).invoke(sProg, 1L));
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));

@@ -31,17 +31,11 @@ public final class CblInterop {
   }
 
   public static byte[] stringToBytes(String s) {
-    return s == null ? new byte[0] : s.getBytes(StandardCharsets.ISO_8859_1);
+    return s == null ? new byte[0] : CblEncoding.ASCII.encode(s);
   }
 
   public static byte[] stringToBytes(String s, CblEncoding encoding) {
-    if (s == null) {
-      return new byte[0];
-    }
-    if (encoding == null || !encoding.isEbcdic()) {
-      return s.getBytes(StandardCharsets.ISO_8859_1);
-    }
-    return encoding.encode(s);
+    return s == null ? new byte[0] : (encoding == null ? CblEncoding.ASCII : encoding).encode(s);
   }
 
   public static String bytesToString(byte[] bytes) {

@@ -1,76 +1,24 @@
 package dev.cblang.semantic;
 
+import dev.cblang.runtime.call.CblProgramNames;
 import java.util.Objects;
 import java.util.Set;
 
 public final class NamingUtil {
-  // 51 JLS 21 reserved keywords (including '_'), 3 reserved literals, and 5 restricted type
-  // identifiers.
-  private static final Set<String> JAVA_KEYWORDS_AND_RESTRICTED =
-      Set.of(
-          "abstract",
-          "assert",
-          "boolean",
-          "break",
-          "byte",
-          "case",
-          "catch",
-          "char",
-          "class",
-          "const",
-          "continue",
-          "default",
-          "do",
-          "double",
-          "else",
-          "enum",
-          "extends",
-          "final",
-          "finally",
-          "float",
-          "for",
-          "goto",
-          "if",
-          "implements",
-          "import",
-          "instanceof",
-          "int",
-          "interface",
-          "long",
-          "native",
-          "new",
-          "package",
-          "private",
-          "protected",
-          "public",
-          "return",
-          "short",
-          "static",
-          "strictfp",
-          "super",
-          "switch",
-          "synchronized",
-          "this",
-          "throw",
-          "throws",
-          "transient",
-          "try",
-          "void",
-          "volatile",
-          "while",
-          "_",
-          "true",
-          "false",
-          "null",
-          "var",
-          "yield",
-          "record",
-          "sealed",
-          "permits");
-
   // Generated class member/parameter names that instance fields must not shadow.
   private static final Set<String> RESERVED_CLASS_MEMBERS =
-      Set.of("run", "main", "args", "getReturnCode", "invoke", "programId", "call");
+      Set.of(
+          "run",
+          "main",
+          "args",
+          "getReturnCode",
+          "invoke",
+          "programId",
+          "call",
+          "isInitial",
+          "isRecursive",
+          "closeFiles",
+          "close");
 
   // Package root identifiers imported or qualified in generated classes that fields must not
   // shadow.
@@ -89,94 +37,10 @@ public final class NamingUtil {
           "clone",
           "finalize");
 
-  // Core JDK types referenced unqualified in generated classes that PROGRAM-ID must not shadow.
-  private static final Set<String> JDK_SHADOWED_TYPES =
-      Set.of(
-          "BigDecimal",
-          "BigInteger",
-          "MathContext",
-          "RoundingMode",
-          "String",
-          "StringBuilder",
-          "StringBuffer",
-          "System",
-          "Math",
-          "StrictMath",
-          "Object",
-          "Integer",
-          "Character",
-          "BufferedReader",
-          "InputStreamReader",
-          "IOException",
-          "StandardCharsets",
-          "LocalDate",
-          "LocalTime",
-          "Arrays",
-          "Float",
-          "Double",
-          "Long",
-          "BufferedWriter",
-          "Files",
-          "Path",
-          "RandomAccessFile",
-          "StandardOpenOption",
-          "Throwable",
-          "Exception",
-          "RuntimeException",
-          "Error",
-          "SuppressWarnings",
-          "Override",
-          "Boolean",
-          "Byte",
-          "Short",
-          "CharSequence",
-          "Class");
-
-  // cblang-runtime types imported unqualified in generated classes that PROGRAM-ID must not shadow.
-  private static final Set<String> RUNTIME_SHADOWED_TYPES =
-      Set.of(
-          "CblRuntimeContext",
-          "CblData",
-          "CblCodec",
-          "CblConsole",
-          "CblControlFlowSignal",
-          "CblStopRun",
-          "CblExitSection",
-          "CblAdvancing",
-          "CblFile",
-          "CblFileSpec",
-          "CblOpenMode",
-          "CblStartOp",
-          "CblFileBackend",
-          "CblFileHandle",
-          "CblInteropException",
-          "CblEdit",
-          "CblStringOps",
-          "CblFunctions",
-          "CblInterop",
-          "CblEncoding",
-          "CblCollation",
-          "CblSubprogram",
-          "CblSubprogramProvider",
-          "CblProgramRegistry",
-          "CblArg",
-          "CblSlice",
-          "CblObjectRef",
-          "CblExitProgram",
-          "CblCallException",
-          "CblLinkageException");
-
   private NamingUtil() {}
 
   public static String toPascalCaseClassName(String programId) {
-    Objects.requireNonNull(programId, "programId");
-    String base = toPascalCaseIdentifier(programId, "CobolProgram", true);
-    if (JAVA_KEYWORDS_AND_RESTRICTED.contains(toAsciiLowerString(base))
-        || JDK_SHADOWED_TYPES.contains(base)
-        || RUNTIME_SHADOWED_TYPES.contains(base)) {
-      return base + "Program";
-    }
-    return base;
+    return CblProgramNames.toPascalCaseClassName(programId);
   }
 
   public static String resolveUniqueNestedClassName(String programId, Set<String> usedTypeNames) {
@@ -201,17 +65,13 @@ public final class NamingUtil {
     Objects.requireNonNull(usedTypeNames, "usedTypeNames");
     String pascal = toPascalCaseIdentifier(cobolName, "Record", true);
     String base = pascal + "View";
-    if (!usedTypeNames.contains(base)
-        && !JDK_SHADOWED_TYPES.contains(base)
-        && !RUNTIME_SHADOWED_TYPES.contains(base)) {
+    if (!usedTypeNames.contains(base) && !CblProgramNames.isShadowedTypeName(base)) {
       return base;
     }
     int suffix = 2;
     while (true) {
       String candidate = base + suffix;
-      if (!usedTypeNames.contains(candidate)
-          && !JDK_SHADOWED_TYPES.contains(candidate)
-          && !RUNTIME_SHADOWED_TYPES.contains(candidate)) {
+      if (!usedTypeNames.contains(candidate) && !CblProgramNames.isShadowedTypeName(candidate)) {
         return candidate;
       }
       suffix++;
@@ -240,24 +100,7 @@ public final class NamingUtil {
 
   public static String toPascalCaseIdentifier(
       String cobolName, String fallback, boolean prefixDigitWithP) {
-    StringBuilder sb = new StringBuilder(cobolName.length());
-    boolean startOfSegment = true;
-    for (int i = 0; i < cobolName.length(); i++) {
-      char ch = cobolName.charAt(i);
-      if (isAsciiAlnum(ch)) {
-        sb.append(startOfSegment ? toAsciiUpper(ch) : toAsciiLower(ch));
-        startOfSegment = false;
-      } else {
-        startOfSegment = true;
-      }
-    }
-    if (sb.isEmpty()) {
-      return fallback;
-    }
-    if (prefixDigitWithP && isAsciiDigit(sb.charAt(0))) {
-      sb.insert(0, 'P');
-    }
-    return sb.toString();
+    return CblProgramNames.toPascalCaseIdentifier(cobolName, fallback, prefixDigitWithP);
   }
 
   public static String toCamelCaseFieldName(String cobolName) {
@@ -376,11 +219,11 @@ public final class NamingUtil {
   }
 
   static boolean isShadowedTypeName(String simpleName) {
-    return JDK_SHADOWED_TYPES.contains(simpleName) || RUNTIME_SHADOWED_TYPES.contains(simpleName);
+    return CblProgramNames.isShadowedTypeName(simpleName);
   }
 
   private static boolean isReservedFieldName(String candidate) {
-    return JAVA_KEYWORDS_AND_RESTRICTED.contains(candidate)
+    return CblProgramNames.isJavaKeywordOrRestricted(candidate)
         || RESERVED_CLASS_MEMBERS.contains(candidate)
         || RESERVED_ROOT_PACKAGES.contains(candidate)
         || candidate.startsWith("_cbl")
@@ -388,29 +231,11 @@ public final class NamingUtil {
   }
 
   private static boolean isReservedMethodName(String candidate) {
-    return JAVA_KEYWORDS_AND_RESTRICTED.contains(candidate)
+    return CblProgramNames.isJavaKeywordOrRestricted(candidate)
         || RESERVED_CLASS_MEMBERS.contains(candidate)
         || OBJECT_METHODS.contains(candidate)
         || candidate.startsWith("_cbl")
         || candidate.startsWith("_buf_");
-  }
-
-  private static String toAsciiLowerString(String value) {
-    int len = value.length();
-    StringBuilder sb = null;
-    for (int i = 0; i < len; i++) {
-      char ch = value.charAt(i);
-      if (ch >= 'A' && ch <= 'Z') {
-        if (sb == null) {
-          sb = new StringBuilder(len);
-          sb.append(value, 0, i);
-        }
-        sb.append((char) (ch + ('a' - 'A')));
-      } else if (sb != null) {
-        sb.append(ch);
-      }
-    }
-    return sb == null ? value : sb.toString();
   }
 
   private static boolean isAsciiLetter(char ch) {

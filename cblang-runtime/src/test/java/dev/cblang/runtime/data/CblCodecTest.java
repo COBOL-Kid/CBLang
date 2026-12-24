@@ -206,4 +206,23 @@ class CblCodecTest {
     CblCodec.putRawAlpha(truncDst, 0, 1, comp3Raw, (byte) 0x40);
     assertEquals((byte) 0x12, truncDst[0]);
   }
+
+  @Test
+  void putAlphaRejectsNonLatin1CharactersAcrossEncodings() {
+    byte[] buf = new byte[8];
+    assertThrows(IllegalArgumentException.class, () -> CblCodec.putAlpha(buf, 0, 4, "A\u20AC"));
+    assertThrows(
+        IllegalArgumentException.class, () -> CblCodec.putAlpha(buf, 0, 4, "A\u0100", null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblCodec.putAlpha(buf, 0, 4, "A\u20AC", CblEncoding.ASCII));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblCodec.putAlpha(buf, 0, 4, "A\u0100", CblEncoding.IBM_1047));
+    // Full Latin-1 range 0x00..0xFF remains accepted.
+    CblCodec.putAlpha(buf, 0, 3, "\u0000A\u00FF", CblEncoding.ASCII);
+    assertEquals(0x00, buf[0] & 0xFF);
+    assertEquals('A', buf[1] & 0xFF);
+    assertEquals(0xFF, buf[2] & 0xFF);
+  }
 }

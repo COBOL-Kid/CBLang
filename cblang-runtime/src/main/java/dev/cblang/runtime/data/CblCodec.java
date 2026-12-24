@@ -23,21 +23,11 @@ public final class CblCodec {
   }
 
   public static void putAlpha(byte[] buf, int off, int len, String s) {
-    int n = Math.min(s.length(), len);
-    for (int i = 0; i < n; i++) {
-      buf[off + i] = (byte) s.charAt(i);
-    }
-    for (int i = n; i < len; i++) {
-      buf[off + i] = (byte) 0x20;
-    }
+    CblEncoding.ASCII.encodeAlpha(s, buf, off, len);
   }
 
   public static void putAlpha(byte[] buf, int off, int len, String s, CblEncoding encoding) {
-    if (encoding == null || !encoding.isEbcdic()) {
-      putAlpha(buf, off, len, s);
-      return;
-    }
-    encoding.encodeAlpha(s, buf, off, len);
+    (encoding == null ? CblEncoding.ASCII : encoding).encodeAlpha(s, buf, off, len);
   }
 
   /**

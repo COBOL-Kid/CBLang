@@ -12,6 +12,7 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -583,7 +584,7 @@ class CblProgramRegistryTest {
         Thread.sleep(50);
         releaseWinner.countDown();
         int recErrors = 0;
-        for (Future<Object> f : new Future[] {f1, f2}) {
+        for (Future<Object> f : List.of(f1, f2)) {
           try {
             f.get(5, TimeUnit.SECONDS);
           } catch (Exception e) {
@@ -644,6 +645,111 @@ class CblProgramRegistryTest {
     BigInteger bi = new BigInteger("123456789012345678");
     CblArg.ContentValue cvBi = (CblArg.ContentValue) CblArg.byContentValue(bi);
     assertEquals(bi, cvBi.value());
+  }
+
+  @Test
+  void callDirectEnforcesRecursionStopRunCloseOnceAndAutoCloseable() {
+    // 1. Top-level callDirect catches CblStopRun, closes files once, and returns null.
+    AtomicInteger initCloses = new AtomicInteger();
+    CblRuntimeContext topCtx = CblRuntimeContext.builder().build();
+    CblSubprogram initStopSub =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "DIRECT-INIT-STOP";
+          }
+
+          @Override
+          public boolean isInitial() {
+            return true;
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            throw CblStopRun.INSTANCE;
+          }
+
+          @Override
+          public void closeFiles() {
+            initCloses.incrementAndGet();
+          }
+        };
+    assertNull(topCtx.programRegistry().callDirect(initStopSub, new CblArg[0], true));
+    assertEquals(1, initCloses.get());
+
+    // 2. Nested callDirect inside enterMain/call rethrows CblStopRun.
+    CblRuntimeContext nestedCtx = CblRuntimeContext.builder().build();
+    CblSubprogram outer =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "OUTER-MAIN";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return null;
+          }
+        };
+    boolean reg = nestedCtx.programRegistry().enterMain(outer);
+    try {
+      assertThrows(
+          CblStopRun.class,
+          () -> nestedCtx.programRegistry().callDirect(initStopSub, new CblArg[0], false));
+    } finally {
+      nestedCtx.programRegistry().exitMain(outer, reg);
+    }
+
+    // 3. Non-RECURSIVE direct call blocks re-entrant call() back into the same program.
+    CblRuntimeContext recCtx = CblRuntimeContext.builder().build();
+    CblSubprogram nonRec =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "NON-REC-DIRECT";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return recCtx.programRegistry().call("NON-REC-DIRECT", new CblArg[0], false);
+          }
+        };
+    assertThrows(
+        CblCallException.class,
+        () -> recCtx.programRegistry().callDirect(nonRec, new CblArg[0], false));
+
+    // 4. ReflectiveSubprogramAdapter closes AutoCloseable targets without reflecting _cblCloseAll.
+    AutoCloseableProg.closed.set(0);
+    dev.cblang.runtime.config.CblangConfig acCfg =
+        dev.cblang.runtime.config.CblangConfig.parse(
+            """
+            [runtime.programs]
+            AUTO-CLOSE-PROG = "%s"
+            """
+                .formatted(AutoCloseableProg.class.getName()));
+    CblRuntimeContext acCtx = CblRuntimeContext.builder().config(acCfg).build();
+    acCtx.programRegistry().call("AUTO-CLOSE-PROG", new CblArg[0], false);
+    acCtx.programRegistry().cancel("AUTO-CLOSE-PROG");
+    assertEquals(1, AutoCloseableProg.closed.get());
+
+    // 5. CblProgramNames parity with CblProgramRegistry.toPascalCaseClassName.
+    for (String id : List.of("CLASS", "String", "CblArg", "99-INIT", "MY-SUB-PROG")) {
+      assertEquals(
+          CblProgramRegistry.toPascalCaseClassName(id),
+          CblProgramNames.toPascalCaseClassName(id),
+          id);
+    }
+  }
+
+  public static class AutoCloseableProg implements AutoCloseable {
+    static final AtomicInteger closed = new AtomicInteger();
+
+    public void run() {}
+
+    @Override
+    public void close() {
+      closed.incrementAndGet();
+    }
   }
 
   public static class SimpleRunnableProg {

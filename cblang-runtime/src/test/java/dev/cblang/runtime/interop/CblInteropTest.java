@@ -131,4 +131,19 @@ class CblInteropTest {
     CblInterop.copyBackBytes(null, dst, 1, 4, dev.cblang.runtime.data.CblEncoding.IBM_037);
     assertArrayEquals(new byte[] {1, 0x40, 0x40, 0x40, 0x40, 6}, dst);
   }
+
+  @Test
+  void stringToBytesRejectsNonLatin1CharactersAcrossEncodings() {
+    assertThrows(IllegalArgumentException.class, () -> CblInterop.stringToBytes("A\u20AC"));
+    assertThrows(IllegalArgumentException.class, () -> CblInterop.stringToBytes("A\u0100", null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblInterop.stringToBytes("A\u20AC", dev.cblang.runtime.data.CblEncoding.ASCII));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblInterop.stringToBytes("A\u0100", dev.cblang.runtime.data.CblEncoding.IBM_1047));
+    assertArrayEquals(
+        new byte[] {0x00, 'A', (byte) 0xFF},
+        CblInterop.stringToBytes("\u0000A\u00FF", dev.cblang.runtime.data.CblEncoding.ASCII));
+  }
 }

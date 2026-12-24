@@ -167,8 +167,9 @@ public final class ClassFileInspector {
       boolean hasValidInterfaces =
           classHeader.interfacesCount() == 0
               || (classHeader.interfacesCount() == 1
-                  && "dev/cblang/runtime/call/CblSubprogram"
-                      .equals(classHeader.soleInterfaceName()));
+                  && ("dev/cblang/runtime/call/CblSubprogram"
+                          .equals(classHeader.soleInterfaceName())
+                      || "java/lang/AutoCloseable".equals(classHeader.soleInterfaceName())));
       boolean cblangGenerated =
           isPlainPublicClass
               && "java/lang/Object".equals(classHeader.superName())

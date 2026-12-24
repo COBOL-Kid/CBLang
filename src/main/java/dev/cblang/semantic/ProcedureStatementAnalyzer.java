@@ -3028,6 +3028,19 @@ final class ProcedureStatementAnalyzer {
                 "IS OMITTED requires a level 01 or 77 LINKAGE SECTION parameter, not '"
                     + item.cobolName()
                     + "'");
+          } else {
+            dev.cblang.ast.UsingParam.ParamMode paramMode = sem.usingParamModes.get(item);
+            if (paramMode == null) {
+              sem.diagnostics.error(
+                  omittedCond.span(),
+                  "IS OMITTED parameter '"
+                      + item.cobolName()
+                      + "' is not declared in PROCEDURE DIVISION USING");
+            } else if (paramMode == dev.cblang.ast.UsingParam.ParamMode.VALUE) {
+              sem.diagnostics.error(
+                  omittedCond.span(),
+                  "IS OMITTED is not allowed for BY VALUE parameter '" + item.cobolName() + "'");
+            }
           }
         } else if (resolved != null) {
           sem.diagnostics.error(
@@ -3377,6 +3390,11 @@ final class ProcedureStatementAnalyzer {
                 "USAGE INDEX item '"
                     + item.cobolName()
                     + "' cannot be passed BY REFERENCE in CALL statement");
+          } else if (item == SymbolTable.RETURN_CODE_ITEM) {
+            sem.diagnostics.error(
+                ref.span(),
+                "Special register RETURN-CODE cannot be passed BY REFERENCE in CALL statement; use"
+                    + " BY CONTENT or BY VALUE");
           }
         }
       } else if (arg.value() != null) {

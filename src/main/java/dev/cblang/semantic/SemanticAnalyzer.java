@@ -150,6 +150,8 @@ public final class SemanticAnalyzer {
 
   final List<CallStmt> recordedCalls = new ArrayList<>();
 
+  final Map<ResolvedDataItem, UsingParam.ParamMode> usingParamModes = new IdentityHashMap<>();
+
   final DataDivisionValidator dataValidator = new DataDivisionValidator(this);
   final FileInteropAnalyzer fileInteropAnalyzer = new FileInteropAnalyzer(this);
   final ProcedureStatementAnalyzer stmtAnalyzer = new ProcedureStatementAnalyzer(this);
@@ -814,7 +816,7 @@ public final class SemanticAnalyzer {
     // Stage 2: Hybrid storage classification, byte layout, REDEFINES, OCCURS, and INDEXED BY.
     DataDivisionValidator.BufferPromotionKeys promotionKeys =
         DataDivisionValidator.collectBufferPromotionKeys(
-            program, roots, fdGroups, fdsByKey, parentSymbols);
+            program, roots, fdGroups, fdsByKey, parentSymbols, parentFiles);
     DataLayoutCalculator.LayoutResult layout =
         DataLayoutCalculator.compute(
             roots,
@@ -910,6 +912,7 @@ public final class SemanticAnalyzer {
         continue;
       }
       resolvedUsing.add(new AnalyzedProgram.ResolvedUsingParam(item, param.mode()));
+      analyzer.usingParamModes.put(item, param.mode());
     }
 
     ResolvedDataItem resolvedReturning = null;

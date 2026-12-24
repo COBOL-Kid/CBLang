@@ -1108,6 +1108,135 @@ final class ComplexOdoSpecTest {
     return baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
   }
 
+  @Test
+  void crossSectionComplexOdoInitializesSafely() throws Exception {
+    String wsOnLk =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WS-ON-LK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TBL-GRP.
+           05 WS-ITEM OCCURS 1 TO 4 TIMES DEPENDING ON LK-CNT.
+              10 WS-A PIC X(2).
+           05 WS-TAIL PIC X(2) VALUE "OK".
+        LINKAGE SECTION.
+        01 LK-CNT PIC 9(2) COMP-5.
+        PROCEDURE DIVISION USING LK-CNT.
+            IF LK-CNT IS NOT OMITTED
+                MOVE "HI" TO WS-TAIL
+                DISPLAY WS-TAIL
+            ELSE
+                DISPLAY "HI"
+            END-IF.
+            GOBACK.
+        """;
+    String wsOnLkRec = wsOnLk.replace("WS-ON-LK.", "WS-ON-LK-REC IS RECURSIVE.");
+    String wsOnLs =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WS-ON-LS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TBL-GRP.
+           05 WS-ITEM OCCURS 1 TO 4 TIMES DEPENDING ON LS-CNT.
+              10 WS-A PIC X(2).
+           05 WS-TAIL PIC X(2) VALUE "OK".
+        LOCAL-STORAGE SECTION.
+        01 LS-CNT PIC 9(2) COMP-5 VALUE 2.
+        PROCEDURE DIVISION.
+            MOVE "AB" TO WS-TAIL.
+            DISPLAY WS-TAIL.
+            GOBACK.
+        """;
+    String wsOnLsRec = wsOnLs.replace("WS-ON-LS.", "WS-ON-LS-REC IS RECURSIVE.");
+    String lsOnLk =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LS-ON-LK.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-TBL-GRP.
+           05 LS-ITEM OCCURS 1 TO 4 TIMES DEPENDING ON LK-CNT.
+              10 LS-A PIC X(2).
+           05 LS-TAIL PIC X(2) VALUE "ZZ".
+        LINKAGE SECTION.
+        01 LK-CNT PIC 9(2) COMP-5.
+        PROCEDURE DIVISION USING LK-CNT.
+            IF LK-CNT IS NOT OMITTED
+                DISPLAY LS-TAIL
+            ELSE
+                DISPLAY "ZZ"
+            END-IF.
+            GOBACK.
+        """;
+
+    List<GeneratedJava> units = new ArrayList<>();
+    for (String[] pair :
+        new String[][] {
+          {"ws_on_lk.cbl", wsOnLk},
+          {"ws_on_lk_rec.cbl", wsOnLkRec},
+          {"ws_on_ls.cbl", wsOnLs},
+          {"ws_on_ls_rec.cbl", wsOnLsRec},
+          {"ls_on_lk.cbl", lsOnLk}
+        }) {
+      DiagnosticBag bag = new DiagnosticBag();
+      AnalyzedProgram prog =
+          SemanticAnalyzer.analyze(
+              Parser.parse(
+                  Lexer.tokenize(
+                      SourcePreprocessor.preprocess(pair[0], pair[1], SourceFormat.FREE, bag), bag),
+                  bag),
+              bag);
+      assertFalse(bag.hasErrors(), () -> pair[0] + ": " + bag.errors());
+      units.add(JavaCodeGenerator.generate(prog));
+    }
+
+    Path classesDir = compileWithXlintAllWerror(units);
+    try (URLClassLoader cl =
+        new URLClassLoader(
+            new URL[] {classesDir.toUri().toURL()}, ComplexOdoSpecTest.class.getClassLoader())) {
+      // Bound CALL on WS-ON-LK, WS-ON-LK-REC, and LS-ON-LK
+      byte[] cntBuf = new byte[] {0, 2};
+      for (String clsName : List.of("WsOnLk", "WsOnLkRec", "LsOnLk")) {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8)) {
+          CblRuntimeContext ctx =
+              CblRuntimeContext.builder()
+                  .console(new CblConsole(InputStream.nullInputStream(), ps, ps))
+                  .build();
+          CblSubprogram sub =
+              (CblSubprogram)
+                  cl.loadClass(clsName).getConstructor(CblRuntimeContext.class).newInstance(ctx);
+          sub.invoke(new CblArg[] {CblArg.byReference(cntBuf, 0, 2)}, false);
+          // OMITTED invocation must not throw NPE/CblLinkageException during init.
+          sub.invoke(new CblArg[] {CblArg.OMITTED}, false);
+          if (clsName.equals("LsOnLk")) {
+            cl.loadClass(clsName).getMethod("run").invoke(sub);
+          }
+        }
+        String out = baos.toString(StandardCharsets.UTF_8).stripTrailing();
+        assertEquals(
+            clsName.equals("LsOnLk") ? "ZZ\nZZ\nZZ" : "HI\nHI", out.replace("\r\n", "\n"), clsName);
+      }
+
+      // Direct run() on WS-ON-LS and WS-ON-LS-REC must not crash during constructor/local init.
+      for (String clsName : List.of("WsOnLs", "WsOnLsRec")) {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8)) {
+          CblRuntimeContext ctx =
+              CblRuntimeContext.builder()
+                  .console(new CblConsole(InputStream.nullInputStream(), ps, ps))
+                  .build();
+          Object inst =
+              cl.loadClass(clsName).getConstructor(CblRuntimeContext.class).newInstance(ctx);
+          cl.loadClass(clsName).getMethod("run").invoke(inst);
+        }
+        assertEquals("AB", baos.toString(StandardCharsets.UTF_8).strip(), clsName);
+      }
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));
