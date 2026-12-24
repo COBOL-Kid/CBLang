@@ -86,6 +86,7 @@ public final class SymbolTable {
   private final Map<String, List<ResolvedDataItem>> dataItemsByName;
   private final Map<String, List<ResolvedConditionName>> conditionNamesByName;
   private final Map<String, ResolvedIndexName> indexNamesByName;
+  private final SymbolTable parent;
 
   public SymbolTable(List<ResolvedDataItem> items) {
     Objects.requireNonNull(items, "items");
@@ -111,6 +112,7 @@ public final class SymbolTable {
     this.dataItemsByName = Map.copyOf(map);
     this.conditionNamesByName = Map.of();
     this.indexNamesByName = Map.of();
+    this.parent = null;
   }
 
   public SymbolTable(
@@ -119,6 +121,17 @@ public final class SymbolTable {
       List<RecordBuffer> recordBuffers,
       List<ResolvedConditionName> conditionNames,
       List<ResolvedIndexName> indexNames) {
+    this(items, rootItems, recordBuffers, conditionNames, indexNames, null);
+  }
+
+  public SymbolTable(
+      List<ResolvedDataItem> items,
+      List<ResolvedDataItem> rootItems,
+      List<RecordBuffer> recordBuffers,
+      List<ResolvedConditionName> conditionNames,
+      List<ResolvedIndexName> indexNames,
+      SymbolTable parent) {
+    this.parent = parent;
     Objects.requireNonNull(items, "items");
     Objects.requireNonNull(rootItems, "rootItems");
     Objects.requireNonNull(recordBuffers, "recordBuffers");
@@ -167,6 +180,65 @@ public final class SymbolTable {
     return EMPTY;
   }
 
+  public SymbolTable parent() {
+    return parent;
+  }
+
+  public SymbolTable withParent(SymbolTable newParent) {
+    if (newParent == this.parent) {
+      return this;
+    }
+    return new SymbolTable(items, rootItems, recordBuffers, conditionNames, indexNames, newParent);
+  }
+
+  public int ownerHops(ResolvedDataItem item) {
+    if (item == null || item == RETURN_CODE_ITEM || item == EXCEPTION_OBJECT_ITEM) {
+      return 0;
+    }
+    int hops = 0;
+    for (SymbolTable cur = this; cur != null; cur = cur.parent) {
+      for (ResolvedDataItem candidate : cur.items) {
+        if (candidate == item) {
+          return hops;
+        }
+      }
+      hops++;
+    }
+    return 0;
+  }
+
+  public int ownerHops(RecordBuffer buf) {
+    if (buf == null) {
+      return 0;
+    }
+    int hops = 0;
+    for (SymbolTable cur = this; cur != null; cur = cur.parent) {
+      for (RecordBuffer candidate : cur.recordBuffers) {
+        if (candidate == buf) {
+          return hops;
+        }
+      }
+      hops++;
+    }
+    return 0;
+  }
+
+  public int ownerHops(ResolvedIndexName idx) {
+    if (idx == null) {
+      return 0;
+    }
+    int hops = 0;
+    for (SymbolTable cur = this; cur != null; cur = cur.parent) {
+      for (ResolvedIndexName candidate : cur.indexNames) {
+        if (candidate == idx) {
+          return hops;
+        }
+      }
+      hops++;
+    }
+    return 0;
+  }
+
   public Optional<ResolvedDataItem> lookup(String cobolName) {
     if (cobolName == null) {
       return Optional.empty();
@@ -195,12 +267,37 @@ public final class SymbolTable {
     String key = NamingUtil.canonicalCobolKey(name);
     List<String> canonQuals = canonicalQualifiers(qualifiers);
 
+    ResolutionResult local = resolveInScope(key, canonQuals, false);
+    if (!(local instanceof ResolutionResult.NotFound)) {
+      return local;
+    }
+
+    for (SymbolTable cur = parent; cur != null; cur = cur.parent) {
+      ResolutionResult anc = cur.resolveInScope(key, canonQuals, true);
+      if (!(anc instanceof ResolutionResult.NotFound)) {
+        return anc;
+      }
+    }
+
+    if (canonQuals.isEmpty() && key.equals("RETURN-CODE")) {
+      return new ResolutionResult.Found(new ResolvedRef.DataItemRef(RETURN_CODE_ITEM));
+    }
+    if (canonQuals.isEmpty() && key.equals("EXCEPTION-OBJECT")) {
+      return new ResolutionResult.Found(new ResolvedRef.DataItemRef(EXCEPTION_OBJECT_ITEM));
+    }
+    return new ResolutionResult.NotFound();
+  }
+
+  private ResolutionResult resolveInScope(String key, List<String> canonQuals, boolean globalOnly) {
     List<ResolvedRef> matches = new ArrayList<>();
     List<ResolvedRef> exactMatches = new ArrayList<>();
 
     List<ResolvedDataItem> dataCandidates = dataItemsByName.get(key);
     if (dataCandidates != null) {
       for (ResolvedDataItem item : dataCandidates) {
+        if (globalOnly && !item.isGlobal()) {
+          continue;
+        }
         List<String> chain = nonFillerAncestorChain(item.parent());
         if (isSubsequence(canonQuals, chain)) {
           ResolvedRef ref = new ResolvedRef.DataItemRef(item);
@@ -215,6 +312,9 @@ public final class SymbolTable {
     List<ResolvedConditionName> condCandidates = conditionNamesByName.get(key);
     if (condCandidates != null) {
       for (ResolvedConditionName cond : condCandidates) {
+        if (globalOnly && !cond.parent().isGlobal()) {
+          continue;
+        }
         List<String> chain = nonFillerAncestorChain(cond.parent());
         if (isSubsequence(canonQuals, chain)) {
           ResolvedRef ref = new ResolvedRef.ConditionNameRef(cond);
@@ -228,7 +328,7 @@ public final class SymbolTable {
 
     if (canonQuals.isEmpty()) {
       ResolvedIndexName idx = indexNamesByName.get(key);
-      if (idx != null) {
+      if (idx != null && (!globalOnly || idx.tableItem().isGlobal())) {
         ResolvedRef ref = new ResolvedRef.IndexNameRef(idx);
         matches.add(ref);
         exactMatches.add(ref);
@@ -236,12 +336,6 @@ public final class SymbolTable {
     }
 
     if (matches.isEmpty()) {
-      if (canonQuals.isEmpty() && key.equals("RETURN-CODE")) {
-        return new ResolutionResult.Found(new ResolvedRef.DataItemRef(RETURN_CODE_ITEM));
-      }
-      if (canonQuals.isEmpty() && key.equals("EXCEPTION-OBJECT")) {
-        return new ResolutionResult.Found(new ResolvedRef.DataItemRef(EXCEPTION_OBJECT_ITEM));
-      }
       return new ResolutionResult.NotFound();
     }
     if (matches.size() == 1) {

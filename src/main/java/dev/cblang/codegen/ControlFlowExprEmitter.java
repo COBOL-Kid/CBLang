@@ -2,6 +2,7 @@ package dev.cblang.codegen;
 
 import dev.cblang.ast.AddStmt;
 import dev.cblang.ast.BinaryExpr;
+import dev.cblang.ast.CallStmt;
 import dev.cblang.ast.ClassCondition;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
@@ -28,6 +29,7 @@ import dev.cblang.ast.LogicalOp;
 import dev.cblang.ast.MultiplyStmt;
 import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OmittedCondition;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.PerformStmt;
@@ -78,6 +80,39 @@ final class ControlFlowExprEmitter {
   boolean emitStopRun(StopRunStmt stmt, int indent) {
     if (stmt.returning() != null) {
       em.line(indent, "_cblCtx.setReturnCode(" + emitReturnCodeIntExpr(stmt.returning()) + ");");
+    }
+    if (stmt.goback()) {
+      if (em.isSubprogram) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_EXIT_PROGRAM);
+        em.emittedExitProgram = true;
+        em.line(indent, "if (" + em.isSubprogramExpr() + ") {");
+        em.line(indent + 1, "throw CblExitProgram.INSTANCE;");
+        em.line(indent, "}");
+      } else {
+        em.line(indent, "if (_cblCtx.programRegistry().isSubprogramInvocation(this)) {");
+        switch (em.mode) {
+          case FLAT -> em.line(indent + 1, "return;");
+          case STRUCTURED -> {
+            em.useImport(JavaCodeGenerator.IMPORT_CBL_EXIT_PROGRAM);
+            em.emittedExitProgram = true;
+            em.line(indent + 1, "throw CblExitProgram.INSTANCE;");
+          }
+          case DISPATCHER -> em.line(indent + 1, "return _STOP;");
+        }
+        em.line(indent, "}");
+      }
+    }
+    em.line(indent, "_cblCtx.programRegistry().closeAll();");
+    if (em.isSubprogram) {
+      if (em.mode != ControlFlowMode.STRUCTURED && !stmt.goback()) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_STOP_RUN);
+        em.emittedStopRun = true;
+        em.line(indent, "if (" + em.isSubprogramExpr() + ") {");
+        em.line(indent + 1, "throw CblStopRun.INSTANCE;");
+        em.line(indent, "}");
+      }
+    } else if (!stmt.goback()) {
+      em.line(indent, "_cblCtx.programRegistry().stopRunIfSubprogram(this);");
     }
     switch (em.mode) {
       case FLAT -> em.line(indent, "return;");
@@ -140,6 +175,17 @@ final class ControlFlowExprEmitter {
           em.line(indent, "throw " + expr + ";");
         }
         yield true;
+      }
+      case PROGRAM -> {
+        if (em.isSubprogram) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_EXIT_PROGRAM);
+          em.emittedExitProgram = true;
+          em.line(indent, "if (" + em.isSubprogramExpr() + ") {");
+          em.line(indent + 1, "throw CblExitProgram.INSTANCE;");
+          em.line(indent, "}");
+        }
+        // EXIT PROGRAM is a no-op when executing as the main program (Decision #3).
+        yield false;
       }
     };
   }
@@ -274,6 +320,10 @@ final class ControlFlowExprEmitter {
         case InvokeStmt inv -> {
           scanStatementsForExitPerform(inv.onException(), flags);
           scanStatementsForExitPerform(inv.notOnException(), flags);
+        }
+        case CallStmt call -> {
+          scanStatementsForExitPerform(call.onException(), flags);
+          scanStatementsForExitPerform(call.notOnException(), flags);
         }
         // Do NOT descend into nested inline PERFORMs: their EXIT PERFORM targets themselves.
         default -> {}
@@ -522,7 +572,7 @@ final class ControlFlowExprEmitter {
     if (targetResolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
       em.line(
           indent,
-          idx.javaFieldName()
+          em.indexFieldExpr(idx)
               + " = (int) ("
               + em.moveArithEmitter.emitIntegerOperandAsLong(from)
               + ");");
@@ -546,7 +596,7 @@ final class ControlFlowExprEmitter {
     if (targetResolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
       em.line(
           indent,
-          idx.javaFieldName()
+          em.indexFieldExpr(idx)
               + " += (int) ("
               + em.moveArithEmitter.emitIntegerOperandAsLong(by)
               + ");");
@@ -804,6 +854,8 @@ final class ControlFlowExprEmitter {
                 + varName
                 + ", "
                 + lowStr
+                + ", "
+                + em.collationExpr()
                 + ") "
                 + (negated ? "!= 0)" : "== 0)");
           }
@@ -813,10 +865,14 @@ final class ControlFlowExprEmitter {
                   + varName
                   + ", "
                   + lowStr
+                  + ", "
+                  + em.collationExpr()
                   + ") >= 0 && CblData.cmpAlpha("
                   + varName
                   + ", "
                   + highStr
+                  + ", "
+                  + em.collationExpr()
                   + ") <= 0)";
           yield negated ? "(!" + inRange + ")" : inRange;
         }
@@ -872,17 +928,19 @@ final class ControlFlowExprEmitter {
           + em.emitFigurativeSingleChar(fig)
           + ", "
           + em.emitFigurativeSingleChar(objFig)
+          + ", "
+          + em.collationExpr()
           + ")";
     }
     int objWidth = inferAlphaSubjectWidth(objExpr);
     if (objWidth >= 1) {
       String figExpanded = em.emitFigurativeForWidth(fig, comparisonFigurativeWidth(objWidth));
       String objStr = emitAlphaEvalOperand(objExpr, objWidth);
-      return "CblData.cmpAlpha(" + figExpanded + ", " + objStr + ")";
+      return "CblData.cmpAlpha(" + figExpanded + ", " + objStr + ", " + em.collationExpr() + ")";
     }
     String pat = em.emitFigurativeSingleChar(fig);
     String objStr = emitAlphaEvalOperand(objExpr, 1);
-    return "CblData.cmpAlphaFigurative(" + pat + ", " + objStr + ")";
+    return "CblData.cmpAlphaFigurative(" + pat + ", " + objStr + ", " + em.collationExpr() + ")";
   }
 
   private static String emitBoolMatch(EvalSnap snap, boolean expected) {
@@ -1099,7 +1157,7 @@ final class ControlFlowExprEmitter {
     ResolvedRef resolved = em.resolveRef(ref);
     if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
       em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
-      return "BigDecimal.valueOf(" + idx.javaFieldName() + ")";
+      return "BigDecimal.valueOf(" + em.indexFieldExpr(idx) + ")";
     }
     ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
     String read = em.emitRead(ref);
@@ -1150,7 +1208,7 @@ final class ControlFlowExprEmitter {
   String toFloatRef(IdentifierRef ref) {
     ResolvedRef resolved = em.resolveRef(ref);
     if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
-      return "((float) " + idx.javaFieldName() + ")";
+      return "((float) " + em.indexFieldExpr(idx) + ")";
     }
     ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
     String read = em.emitRead(ref);
@@ -1183,7 +1241,7 @@ final class ControlFlowExprEmitter {
   String toDoubleRef(IdentifierRef ref) {
     ResolvedRef resolved = em.resolveRef(ref);
     if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
-      return "((double) " + idx.javaFieldName() + ")";
+      return "((double) " + em.indexFieldExpr(idx) + ")";
     }
     ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
     String read = em.emitRead(ref);
@@ -1254,14 +1312,22 @@ final class ControlFlowExprEmitter {
             for (Expr a : fn.arguments()) {
               args.add(emitExprAsString(a));
             }
-            yield "CblFunctions.maxAlpha(" + String.join(", ", args) + ")";
+            yield "CblFunctions.maxAlpha("
+                + em.collationExpr()
+                + ", "
+                + String.join(", ", args)
+                + ")";
           }
           case "MIN" -> {
             List<String> args = new ArrayList<>();
             for (Expr a : fn.arguments()) {
               args.add(emitExprAsString(a));
             }
-            yield "CblFunctions.minAlpha(" + String.join(", ", args) + ")";
+            yield "CblFunctions.minAlpha("
+                + em.collationExpr()
+                + ", "
+                + String.join(", ", args)
+                + ")";
           }
           default ->
               throw new IllegalArgumentException(
@@ -1535,8 +1601,20 @@ final class ControlFlowExprEmitter {
       case ComparisonCondition cmp -> emitComparison(cmp);
       case ConditionNameCondition condName -> emitConditionNameCondition(condName);
       case ClassCondition classCond -> emitClassCondition(classCond);
+      case OmittedCondition omittedCond -> emitOmittedCondition(omittedCond);
       case SignCondition signCond -> emitSignCondition(signCond);
     };
+  }
+
+  private String emitOmittedCondition(OmittedCondition cond) {
+    ResolvedDataItem item = em.resolve(cond.subject());
+    String test;
+    if (item.isObjectRef()) {
+      test = "(" + em.linkageObjRefExpr(item) + " == null)";
+    } else {
+      test = "(" + em.rawBufRef(item) + " == null)";
+    }
+    return cond.negated() ? "!" + test : test;
   }
 
   private String emitClassCondition(ClassCondition cond) {
@@ -1550,13 +1628,15 @@ final class ControlFlowExprEmitter {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
           testExpr =
               "CblCodec.isZonedNumeric("
-                  + item.recordBuffer().javaFieldName()
+                  + em.bufExpr(item)
                   + ", "
                   + em.emitOffsetExpr(item, ref.subscripts())
                   + ", "
                   + item.storageDigits()
                   + ", "
                   + item.signMode()
+                  + ", "
+                  + em.encodingExpr()
                   + ")";
         } else if (item.isBufferBacked()
             && (item.effectiveUsage() == dev.cblang.ast.Usage.COMP_3
@@ -1564,7 +1644,7 @@ final class ControlFlowExprEmitter {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
           testExpr =
               "CblCodec.isValidComp3("
-                  + item.recordBuffer().javaFieldName()
+                  + em.bufExpr(item)
                   + ", "
                   + em.emitOffsetExpr(item, ref.subscripts())
                   + ", "
@@ -1717,6 +1797,8 @@ final class ControlFlowExprEmitter {
             + parentRead
             + ", "
             + CodegenHelpers.escapeJavaString(formatted)
+            + ", "
+            + em.collationExpr()
             + ") == 0)";
       }
       return emitNumericEditedRangeCompare(
@@ -1741,6 +1823,8 @@ final class ControlFlowExprEmitter {
             + parentRead
             + ", "
             + em.emitFigurativeSingleChar(fig)
+            + ", "
+            + em.collationExpr()
             + ") "
             + opSym
             + " 0)";
@@ -1751,7 +1835,15 @@ final class ControlFlowExprEmitter {
       throw new IllegalArgumentException(
           "Incompatible level-88 literal for non-numeric parent: " + parent.cobolName());
     }
-    return "(CblData.cmpAlpha(" + parentRead + ", " + rightStr + ") " + opSym + " 0)";
+    return "(CblData.cmpAlpha("
+        + parentRead
+        + ", "
+        + rightStr
+        + ", "
+        + em.collationExpr()
+        + ") "
+        + opSym
+        + " 0)";
   }
 
   private String emitComparison(ComparisonCondition cmp) {
@@ -1809,6 +1901,8 @@ final class ControlFlowExprEmitter {
                 + em.emitFigurativeSingleChar(lFig)
                 + ", "
                 + em.emitFigurativeSingleChar(rFig)
+                + ", "
+                + em.collationExpr()
                 + ") "
                 + opSym
                 + " 0)";
@@ -1817,17 +1911,44 @@ final class ControlFlowExprEmitter {
           && isDynamicAlphaOperand(rOperand)) {
         String pat = em.emitFigurativeSingleChar(lFig);
         String rightStr = emitAlphaCompareOperand(rOperand, null);
-        result = "(CblData.cmpAlphaFigurative(" + pat + ", " + rightStr + ") " + opSym + " 0)";
+        result =
+            "(CblData.cmpAlphaFigurative("
+                + pat
+                + ", "
+                + rightStr
+                + ", "
+                + em.collationExpr()
+                + ") "
+                + opSym
+                + " 0)";
       } else if (rOperand instanceof FigurativeLiteral rFig
           && isNonSpaceFigurative(rFig)
           && isDynamicAlphaOperand(lOperand)) {
         String leftStr = emitAlphaCompareOperand(lOperand, null);
         String pat = em.emitFigurativeSingleChar(rFig);
-        result = "(CblData.cmpAlphaToFigurative(" + leftStr + ", " + pat + ") " + opSym + " 0)";
+        result =
+            "(CblData.cmpAlphaToFigurative("
+                + leftStr
+                + ", "
+                + pat
+                + ", "
+                + em.collationExpr()
+                + ") "
+                + opSym
+                + " 0)";
       } else {
         String leftStr = emitAlphaCompareOperand(lOperand, rOperand);
         String rightStr = emitAlphaCompareOperand(rOperand, lOperand);
-        result = "(CblData.cmpAlpha(" + leftStr + ", " + rightStr + ") " + opSym + " 0)";
+        result =
+            "(CblData.cmpAlpha("
+                + leftStr
+                + ", "
+                + rightStr
+                + ", "
+                + em.collationExpr()
+                + ") "
+                + opSym
+                + " 0)";
       }
     }
 
@@ -1909,7 +2030,7 @@ final class ControlFlowExprEmitter {
         }
         ResolvedRef resolved = em.resolveRef(ref);
         if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
-          yield "((long) " + idx.javaFieldName() + ")";
+          yield "((long) " + em.indexFieldExpr(idx) + ")";
         }
         ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
         if (item.javaType() == JavaTypeKind.INT) {

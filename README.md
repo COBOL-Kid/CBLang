@@ -2,7 +2,7 @@
 
 **A modern approach to COBOL — transpiled to Java.**
 
-> **Status:** Phase 1, Phase 2 & Phase 3 implemented — fixed-format and free-format COBOL-to-Java transpiler and runner with `:cblang-runtime`, `cblang.toml` configuration & profiles, `COPY`/`REPLACE` copybooks, enterprise COBOL (edited `PIC`, `STRING`/`UNSTRING`/`INSPECT`, `SEARCH ALL`, intrinsic `FUNCTION`s), Java interop (`REPOSITORY`/`INVOKE`, `--package`, `-cp`), and unified `SEQUENTIAL`/`RELATIVE`/`INDEXED` file I/O. See [docs/phase-1-design.md](docs/phase-1-design.md), [docs/phase-2-design.md](docs/phase-2-design.md), and [docs/phase-3-design.md](docs/phase-3-design.md) for the implemented specifications.
+> **Status:** Phase 1, Phase 2, Phase 3 & Phase 4 implemented — fixed-format and free-format COBOL-to-Java transpiler and runner with `:cblang-runtime`, `cblang.toml` configuration & profiles, `COPY`/`REPLACE` copybooks, enterprise COBOL, Java interop (`REPOSITORY`/`INVOKE`, `--package`, `-cp`), unified `SEQUENTIAL`/`RELATIVE`/`INDEXED` file I/O (incl. extended raw unsigned keys and prefix `START`), subprograms/nested programs (`IS GLOBAL`/`COMMON`/`INITIAL`/`RECURSIVE` + typed Java record views), runtime EBCDIC (`IBM-037`/`IBM-1047`) & `SPECIAL-NAMES`, and bounded Complex ODO. See [docs/phase-1-design.md](docs/phase-1-design.md), [docs/phase-2-design.md](docs/phase-2-design.md), [docs/phase-3-design.md](docs/phase-3-design.md), and [docs/phase-4-design.md](docs/phase-4-design.md) for the implemented specifications.
 
 ## Overview
 
@@ -26,16 +26,16 @@ COBOL Source (.cbl) + Copybooks (.cpy / JAR) + cblang.toml
 Source Preprocessor & Copybook Expander (>>SOURCE FORMAT, COPY/REPLACE, include stack)
         │
         ▼
-Lexer & Recursive Descent Parser ──▶ Typed AST
+Lexer & Recursive Descent Parser ──▶ CompilationUnit AST (batched & nested programs)
         │
         ▼
-Semantic Analyzer & Classpath Resolver (Symbol Table, Byte Layout, File I/O, REPOSITORY/INVOKE)
+Multi-Program Semantic Analyzer & Classpath Resolver (GLOBAL/COMMON, Complex ODO, Extended Keys, Interop)
         │
         ▼
-Java Code Generator (Hybrid Storage, 3-Mode Control Flow, --package, cblang-runtime imports)
+Java Code Generator (Hybrid Storage, Typed Record Views, CblEncoding/CblCollation, --package)
         │
         ▼
-Multi-Unit javac / --compile / --jar ──▶ JVM Execution (with cblang-runtime.jar)
+Multi-Unit javac / --compile / --jar (+ META-INF/cblang/programs) ──▶ JVM Execution (with cblang-runtime.jar)
 ```
 
 ## Build, Usage & Testing
@@ -60,11 +60,12 @@ This installs the executable CLI distribution at `build/install/cblang/bin/cblan
     [--config <file> | --no-config] [--profile <name>] \
     [--compile | --jar <out.jar>] [--copy-runtime]
 
-# Transpile in memory, compile via javac, and execute (with optional program arguments)
-./build/install/cblang/bin/cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>] \
+# Transpile in memory, compile via javac, and execute (one or more .cbl units, optional --encoding and program args)
+./build/install/cblang/bin/cblang run [<file.cbl>...] [--free | --fixed | --format <fixed|free>] \
     [-I <dir> | --copybook-path <dir>]... [--package <java.pkg>] \
     [-cp <classpath> | --classpath <classpath>]... \
-    [--config <file> | --no-config] [--profile <name>] [-- <program-args>...]
+    [--config <file> | --no-config] [--profile <name>] \
+    [--encoding <ascii|ibm-037|ibm-1047>] [-- <program-args>...]
 
 # Print the absolute path to the bundled cblang-runtime.jar (for external javac/java)
 ./build/install/cblang/bin/cblang classpath
@@ -94,7 +95,7 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
 ### Phase 3 compatibility boundaries
 
 - `COPY ... REPLACING` and `REPLACE` can match a complete `PIC` mask (`==X(4)==`), but a bare `==X==` or `==4==` does not match inside it.
-- `OCCURS DEPENDING ON` may end a group, including a nested nonrepeating group. Receiving operations, including `STRING`, use maximum capacity for a group with its own ODO count and effective length when the count is external. Associated figurative constants (including `ALL`, Level-88 `VALUE`/`THRU`, `EVALUATE`, and `SEARCH ALL`) expand to `max(1, associated item effective length)`, while unassociated figurative-to-figurative comparisons compare periodic patterns directly. Variable-length rows inside another `OCCURS` are deferred to Phase 4.
+- `OCCURS DEPENDING ON` supports all four bounded Complex ODO forms (variably located items/groups, variably located tables, multiple ODOs in one `01`, and tables with variable-length elements plus `INDEXED BY`). Receiving operations, including `STRING`, use maximum capacity for a group with its own ODO count and effective length when the count is external (`CALL BY REFERENCE`/`RETURNING` pass allocated capacity `item.byteLength()`, while `CALL BY CONTENT` passes effective length). Associated figurative constants (including `ALL`, Level-88 `VALUE`/`THRU`, `EVALUATE`, and `SEARCH ALL`) expand to `max(1, associated item effective length)`, while unassociated figurative-to-figurative comparisons compare periodic patterns directly. `OCCURS ... TO UNBOUNDED` remains deferred to Phase 5+.
 - `STRING` treats `USAGE DISPLAY` integer numeric senders and delimiters as their alphanumeric storage representations (original buffer bytes when buffer-backed, including non-canonical data, and matching zoned encoding with overpunch or separate signs when standalone) and rejects `P`-scaled numeric senders and delimiters. `UNSTRING` uses receiver locations and variable widths from statement entry. Without a delimiter, numeric receivers consume only their integer digit positions, and zero-width receivers consume no input. `STRING` and `UNSTRING` `WITH POINTER` items must be unscaled integers able to hold the target or source length plus 1 (using native binary capacity for `COMP-5`, statically known slice widths when constant, and the declared maximum when slice bounds are dynamic). `STRING` senders/delimiters, `STRING`/`UNSTRING` pointers, `UNSTRING COUNT IN` and `TALLYING`, and `INSPECT TALLYING` counters reject `P`-scaled `PIC` items (`INSPECT TALLYING` still allows fractional and floating-point counters).
 - As a CBLang extension, `INSPECT` accepts variable-length ODO group patterns and uses their effective lengths at runtime. A no-match `INSPECT` preserves the target bytes.
 - `INITIALIZE ... REPLACING` updates only elementary items whose category matches a specified `REPLACING` phrase, leaving unmatched categories untouched (ordinary `INITIALIZE` without `REPLACING` still initializes all eligible categories to spaces/zeros). `INITIALIZE` traverses `FILLER` groups (including `OCCURS` and ODO tables) while continuing to skip elementary `FILLER` items and `REDEFINES` items, and fits snapshotted dynamic ODO `REPLACING` sender values (including zero-width values) to each receiver's fixed width.
@@ -166,11 +167,11 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
   - Copybooks & multi-file builds (`COPY`/`REPLACE`, `-I`/`--copybook-path`, `cblang.toml` library mappings, JAR-bundled copybooks under `META-INF/cblang/copybooks/`, include-stack diagnostics)
   - Enterprise COBOL completion & batch ergonomics (edited `PIC` masks, `STRING`/`UNSTRING`/`INSPECT`, reference modification, `CORRESPONDING`, `SEARCH`/`SEARCH ALL`, core intrinsic `FUNCTION`s, remaining figuratives/conditions/clauses, `RETURN-CODE`, `STOP RUN [RETURNING]`, single-program `GOBACK`, `DISPLAY UPON SYSERR`, `ACCEPT FROM COMMAND-LINE`/`ENVIRONMENT-VALUE`)
   - Java library interoperability & unified File I/O (`--package`, `-cp`/`--classpath`, standard OO COBOL `REPOSITORY`/`INVOKE`, compile-time classpath type checking, `CblRuntimeContext`, standard JAR package convention with `ServiceLoader` SPI, and `RELATIVE`/`INDEXED`/`VARYING`/`OPTIONAL` File I/O)
-- **Phase 4 — Subprograms, Runtime EBCDIC & Advanced Data/Key Semantics *(Planned — [design spec](docs/phase-4-design.md))***
-  - Full subprogram model & modular linkage (separate units, batched top-level programs, nested programs with `COMMON` and `IS GLOBAL`, `IS INITIAL`/`IS RECURSIVE`, `CALL`/`CANCEL`/`EXIT PROGRAM`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, `PROCEDURE DIVISION USING`/`RETURNING`, `OMITTED`, plain-field `BY REFERENCE` promotion, dynamic `CALL` registry, and generated typed Java record views + dual `call(...)` overloads)
-  - Runtime-configurable EBCDIC codepages (`IBM-037`/`IBM-1047` via pure-`java.base` `CblEncoding`, `cblang.toml` `[runtime].encoding`, `-Dcblang.encoding`, and `cblang run --encoding`), EBCDIC zoned decimal encoding, and `SPECIAL-NAMES` `ALPHABET` / `PROGRAM COLLATING SEQUENCE`
-  - Bounded Complex `OCCURS DEPENDING ON` (variably located items/groups/tables, multiple ODOs, and tables with variable-length elements plus `INDEXED BY`)
-  - Extended `INDEXED` file keys (all fixed-offset non-repeating non-ODO categories under IBM Enterprise COBOL 6.4 / VSAM KSDS raw unsigned byte collation, `CBLI` v2 compatible, plus prefix `START` support)
+- **Phase 4 — Subprograms, Runtime EBCDIC & Advanced Data/Key Semantics *(Implemented — [design spec](docs/phase-4-design.md))***
+  - Full subprogram model & modular linkage (separate units, batched top-level programs, nested programs with `COMMON` and `IS GLOBAL`, `IS INITIAL`/`IS RECURSIVE`, `CALL`/`CANCEL`/`EXIT PROGRAM`, `LINKAGE SECTION`, `LOCAL-STORAGE SECTION`, `PROCEDURE DIVISION USING`/`RETURNING`, `OMITTED`, plain-field `BY REFERENCE` promotion, dynamic `CALL` registry in `dev.cblang.runtime.call`, `cblang.toml` `[runtime.programs]`, `META-INF/cblang/programs`, and generated typed Java record views + dual `call(...)` overloads)
+  - Runtime-configurable EBCDIC codepages (`IBM-037`/`IBM-1047` via pure-`java.base` `CblEncoding`, `cblang.toml` `[runtime].encoding`, `-Dcblang.encoding`, `CBLANG_ENCODING`, and `cblang run --encoding`), EBCDIC zoned decimal encoding, and `SPECIAL-NAMES` `ALPHABET` / `PROGRAM COLLATING SEQUENCE` (`CblCollation`)
+  - Bounded Complex `OCCURS DEPENDING ON` (variably located items/groups/tables, multiple ODOs, and tables with variable-length elements plus `INDEXED BY` via `OffsetExpr`/`LengthExpr`)
+  - Extended `INDEXED` file keys (all fixed-offset non-repeating non-ODO categories under IBM Enterprise COBOL 6.4 / VSAM KSDS raw unsigned byte collation, `CBLI` v2 compatible, plus generic/prefix `START` via subordinate prefix items and `key(1:<len>)` reference modification with `0x00`/`0xFF` bounds)
 - **Phase 5+ — Modern Hybrid Syntax, Concrete z/OS Modules & Mainframe Subsystems *(Planned)***
   - Modern hybrid CBLang syntax extensions layered alongside classic fixed-format and free-format COBOL compatibility (including ergonomic shorthand over Phase 3's `REPOSITORY`/`INVOKE` interop backend)
   - Concrete IBM z/OS modules (`cblang-zos-jzos` implementing `CblFileBackend` over JZOS `ZFile`/QSAM/PDS/VSAM + JZOS utility facades, `cblang-zos-cics` JCICS adapter package + copybooks, HFP considerations)
@@ -178,11 +179,8 @@ When `cblang.toml` is loaded during `cblang build --jar`, the unmerged config is
 
 ## Key Design Hurdles Ahead
 
-Core challenges to address in Phase 4 and Phase 5+:
+Core challenges remaining for Phase 5+:
 
-- **Multi-program linkage, nested scoping & `BY REFERENCE` aliasing (Phase 4):** Binding `LINKAGE SECTION` buffer slices cleanly across `CALL` boundaries, enforcing nested `COMMON`/`IS GLOBAL` visibility and `INITIAL`/`RECURSIVE` lifecycles, promoting Phase 2's plain-field `01`/`77` items when passed `BY REFERENCE`, and generating typed Java record views.
-- **Runtime EBCDIC & `SPECIAL-NAMES` collation (Phase 4):** Supporting pure-`java.base` `IBM-037`/`IBM-1047` codepages, EBCDIC zoned decimal codecs, encoding-aware I/O padding/transcoding, and `PROGRAM COLLATING SEQUENCE` without `jdk.charsets` or breaking raw unsigned `INDEXED` key order.
-- **Bounded Complex ODO dynamic layout (Phase 4):** Computing dynamic offsets and uniform runtime element strides cleanly across statements, file I/O, `INVOKE`/`CALL`, and typed Java record views while preserving zero-overhead constant offsets for fixed items.
 - **Modern hybrid syntax (Phase 5+):** Layering ergonomic modern extensions cleanly alongside classic fixed-format and free-format COBOL compatibility.
 - **Concrete z/OS modules & HFP interchange (Phase 5+):** Implementing JZOS/JCICS modules and HFP `COMP-1`/`COMP-2` interchange atop Phase 3's `CblFileBackend` SPI / JAR package convention and Phase 4's `CblEncoding`, `CblSlice`, and `CblSubprogramProvider` foundations.
 

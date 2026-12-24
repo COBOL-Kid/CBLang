@@ -1,5 +1,8 @@
 package dev.cblang.semantic;
 
+import dev.cblang.ast.Alphabet;
+import dev.cblang.ast.CallStmt;
+import dev.cblang.ast.CancelStmt;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.IdentifierRef;
@@ -8,6 +11,7 @@ import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.SearchStmt;
 import dev.cblang.ast.Statement;
+import dev.cblang.ast.UsingParam;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
@@ -31,7 +35,40 @@ public record AnalyzedProgram(
     boolean usesExceptionObject,
     String targetPackage,
     Set<FunctionCall> longRangeIntegerCalls,
-    List<ReferencedInteropType> referencedInteropTypes) {
+    List<ReferencedInteropType> referencedInteropTypes,
+    Alphabet resolvedCollatingAlphabet,
+    List<ResolvedUsingParam> resolvedUsingParams,
+    ResolvedDataItem resolvedReturningItem,
+    boolean hasCalls,
+    boolean hasExitProgram,
+    List<AnalyzedProgram> nestedPrograms,
+    Map<CallStmt, ResolvedNestedCall> resolvedNestedCalls,
+    Map<CancelStmt, ResolvedNestedCall> resolvedNestedCancels,
+    String enclosingClassName,
+    int nestingDepth) {
+
+  public record ResolvedNestedCall(
+      String targetProgramId,
+      String targetJavaType,
+      String cacheFieldBase,
+      int ancestorHops,
+      boolean isDirectChild,
+      boolean isCommon,
+      boolean isInitial,
+      boolean isRecursive) {
+    public ResolvedNestedCall {
+      Objects.requireNonNull(targetProgramId, "targetProgramId");
+      Objects.requireNonNull(targetJavaType, "targetJavaType");
+      Objects.requireNonNull(cacheFieldBase, "cacheFieldBase");
+    }
+  }
+
+  public record ResolvedUsingParam(ResolvedDataItem item, UsingParam.ParamMode mode) {
+    public ResolvedUsingParam {
+      Objects.requireNonNull(item, "item");
+      Objects.requireNonNull(mode, "mode");
+    }
+  }
 
   public record ReferencedInteropType(String javaSourceTypeName, String binaryName) {
     public ReferencedInteropType {
@@ -116,6 +153,180 @@ public record AnalyzedProgram(
       allInteropTypes.addAll(referencedInteropTypes);
     }
     referencedInteropTypes = List.copyOf(allInteropTypes);
+    resolvedUsingParams =
+        resolvedUsingParams == null ? List.of() : List.copyOf(resolvedUsingParams);
+    nestedPrograms = nestedPrograms == null ? List.of() : List.copyOf(nestedPrograms);
+    if (resolvedNestedCalls == null || resolvedNestedCalls.isEmpty()) {
+      resolvedNestedCalls = Map.of();
+    } else {
+      IdentityHashMap<CallStmt, ResolvedNestedCall> ncCopy =
+          new IdentityHashMap<>(resolvedNestedCalls);
+      resolvedNestedCalls = Collections.unmodifiableMap(ncCopy);
+    }
+    if (resolvedNestedCancels == null || resolvedNestedCancels.isEmpty()) {
+      resolvedNestedCancels = Map.of();
+    } else {
+      IdentityHashMap<CancelStmt, ResolvedNestedCall> ncCopy =
+          new IdentityHashMap<>(resolvedNestedCancels);
+      resolvedNestedCancels = Collections.unmodifiableMap(ncCopy);
+    }
+  }
+
+  public boolean hasSubprogramFeatures() {
+    return ast.hasSubprogramFeatures() || hasExitProgram;
+  }
+
+  public boolean isNested() {
+    return nestingDepth > 0;
+  }
+
+  public ResolvedNestedCall resolvedNestedCall(CallStmt stmt) {
+    return resolvedNestedCalls.get(stmt);
+  }
+
+  public ResolvedNestedCall resolvedNestedCancel(CancelStmt stmt) {
+    return resolvedNestedCancels.get(stmt);
+  }
+
+  public List<ResolvedDataItem> linkageRootGroups() {
+    return symbols.rootItems().stream()
+        .filter(item ->
+            item.isLinkage()
+                && item.ast().level() == 1
+                && item.isGroup()
+                && !item.isFiller()
+                && item.redefinesTarget() == null)
+        .toList();
+  }
+
+  public boolean hasTypedJavaApi() {
+    return !linkageRootGroups().isEmpty()
+        || !resolvedUsingParams.isEmpty()
+        || resolvedReturningItem != null;
+  }
+
+  public AnalyzedProgram(
+      Program ast,
+      String javaClassName,
+      SymbolTable symbols,
+      Map<IdentifierRef, ResolvedRef> resolvedRefs,
+      ProcedureTable procedures,
+      Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures,
+      FileTable files,
+      Map<Statement, List<CorrespondingPair>> correspondingPairs,
+      Map<SearchStmt, ResolvedSearch> resolvedSearches,
+      Map<String, ResolvedClass> resolvedClasses,
+      Map<InvokeStmt, ResolvedInvoke> resolvedInvokes,
+      boolean usesExceptionObject,
+      String targetPackage,
+      Set<FunctionCall> longRangeIntegerCalls,
+      List<ReferencedInteropType> referencedInteropTypes,
+      Alphabet resolvedCollatingAlphabet,
+      List<ResolvedUsingParam> resolvedUsingParams,
+      ResolvedDataItem resolvedReturningItem,
+      boolean hasCalls,
+      boolean hasExitProgram) {
+    this(
+        ast,
+        javaClassName,
+        symbols,
+        resolvedRefs,
+        procedures,
+        resolvedProcedures,
+        files,
+        correspondingPairs,
+        resolvedSearches,
+        resolvedClasses,
+        resolvedInvokes,
+        usesExceptionObject,
+        targetPackage,
+        longRangeIntegerCalls,
+        referencedInteropTypes,
+        resolvedCollatingAlphabet,
+        resolvedUsingParams,
+        resolvedReturningItem,
+        hasCalls,
+        hasExitProgram,
+        List.of(),
+        Map.of(),
+        Map.of(),
+        null,
+        0);
+  }
+
+  public AnalyzedProgram(
+      Program ast,
+      String javaClassName,
+      SymbolTable symbols,
+      Map<IdentifierRef, ResolvedRef> resolvedRefs,
+      ProcedureTable procedures,
+      Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures,
+      FileTable files,
+      Map<Statement, List<CorrespondingPair>> correspondingPairs,
+      Map<SearchStmt, ResolvedSearch> resolvedSearches,
+      Map<String, ResolvedClass> resolvedClasses,
+      Map<InvokeStmt, ResolvedInvoke> resolvedInvokes,
+      boolean usesExceptionObject,
+      String targetPackage,
+      Set<FunctionCall> longRangeIntegerCalls,
+      List<ReferencedInteropType> referencedInteropTypes,
+      Alphabet resolvedCollatingAlphabet) {
+    this(
+        ast,
+        javaClassName,
+        symbols,
+        resolvedRefs,
+        procedures,
+        resolvedProcedures,
+        files,
+        correspondingPairs,
+        resolvedSearches,
+        resolvedClasses,
+        resolvedInvokes,
+        usesExceptionObject,
+        targetPackage,
+        longRangeIntegerCalls,
+        referencedInteropTypes,
+        resolvedCollatingAlphabet,
+        List.of(),
+        null,
+        false,
+        false);
+  }
+
+  public AnalyzedProgram(
+      Program ast,
+      String javaClassName,
+      SymbolTable symbols,
+      Map<IdentifierRef, ResolvedRef> resolvedRefs,
+      ProcedureTable procedures,
+      Map<ProcedureRef, ProcedureTable.ResolvedProcedure> resolvedProcedures,
+      FileTable files,
+      Map<Statement, List<CorrespondingPair>> correspondingPairs,
+      Map<SearchStmt, ResolvedSearch> resolvedSearches,
+      Map<String, ResolvedClass> resolvedClasses,
+      Map<InvokeStmt, ResolvedInvoke> resolvedInvokes,
+      boolean usesExceptionObject,
+      String targetPackage,
+      Set<FunctionCall> longRangeIntegerCalls,
+      List<ReferencedInteropType> referencedInteropTypes) {
+    this(
+        ast,
+        javaClassName,
+        symbols,
+        resolvedRefs,
+        procedures,
+        resolvedProcedures,
+        files,
+        correspondingPairs,
+        resolvedSearches,
+        resolvedClasses,
+        resolvedInvokes,
+        usesExceptionObject,
+        targetPackage,
+        longRangeIntegerCalls,
+        referencedInteropTypes,
+        null);
   }
 
   public AnalyzedProgram(
@@ -148,7 +359,8 @@ public record AnalyzedProgram(
         usesExceptionObject,
         targetPackage,
         longRangeIntegerCalls,
-        List.of());
+        List.of(),
+        null);
   }
 
   public AnalyzedProgram(

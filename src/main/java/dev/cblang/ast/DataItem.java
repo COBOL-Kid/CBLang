@@ -21,6 +21,7 @@ public record DataItem(
     boolean blankWhenZero,
     String objectClassAlias,
     SourceSpan objectClassAliasSpan,
+    boolean global,
     SourceSpan span) {
   public DataItem {
     if (!filler) {
@@ -56,6 +57,45 @@ public record DataItem(
       List<ConditionValue> conditionValues,
       boolean justifiedRight,
       boolean blankWhenZero,
+      String objectClassAlias,
+      SourceSpan objectClassAliasSpan,
+      SourceSpan span) {
+    this(
+        level,
+        name,
+        filler,
+        pic,
+        usage,
+        usageExplicit,
+        initialValue,
+        sign,
+        redefinesTarget,
+        redefinesTargetSpan,
+        occurs,
+        conditionValues,
+        justifiedRight,
+        blankWhenZero,
+        objectClassAlias,
+        objectClassAliasSpan,
+        false,
+        span);
+  }
+
+  public DataItem(
+      int level,
+      String name,
+      boolean filler,
+      PicClause pic,
+      Usage usage,
+      boolean usageExplicit,
+      Literal initialValue,
+      SignClause sign,
+      String redefinesTarget,
+      SourceSpan redefinesTargetSpan,
+      OccursClause occurs,
+      List<ConditionValue> conditionValues,
+      boolean justifiedRight,
+      boolean blankWhenZero,
       SourceSpan span) {
     this(
         level,
@@ -74,6 +114,7 @@ public record DataItem(
         blankWhenZero,
         null,
         null,
+        false,
         span);
   }
 

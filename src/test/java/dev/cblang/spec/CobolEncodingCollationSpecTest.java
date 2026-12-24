@@ -1,0 +1,438 @@
+package dev.cblang.spec;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import dev.cblang.compiler.JavaSourceCompiler;
+import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.runtime.config.CblRuntimeContext;
+import dev.cblang.runtime.data.CblEncoding;
+import dev.cblang.runtime.io.CblConsole;
+import dev.cblang.support.CobolTestHarness;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.lang.reflect.Constructor;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Conformance tests for Phase 4.1 runtime EBCDIC encodings and SPECIAL-NAMES collating order. */
+@Tag("spec")
+class CobolEncodingCollationSpecTest {
+
+  @TempDir Path tempDir;
+
+  @Test
+  void sameCompiledProgramRunsUnderAsciiIbm037AndIbm1047() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BUILD-ONCE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REC.
+           05 WS-TXT PIC X(4) VALUE "A1".
+           05 WS-NUM PIC S9(4) VALUE -123.
+           05 WS-SEP PIC S9(2) SIGN LEADING SEPARATE VALUE -5.
+        01 WS-LOW PIC X VALUE "a".
+        01 WS-UPP PIC X VALUE "A".
+           88 IS-HIGH-LET VALUES "A" THRU "Z".
+        01 WS-DIG PIC X VALUE "0".
+        PROCEDURE DIVISION.
+            IF WS-UPP < WS-DIG
+                DISPLAY "ORDER=EBCDIC"
+            ELSE
+                DISPLAY "ORDER=ASCII"
+            END-IF.
+            IF WS-LOW < WS-UPP
+                DISPLAY "CASE=LOWER-FIRST"
+            ELSE
+                DISPLAY "CASE=UPPER-FIRST"
+            END-IF.
+            DISPLAY "MAX=" FUNCTION MAX(WS-LOW WS-UPP WS-DIG).
+            DISPLAY "MIN=" FUNCTION MIN(WS-LOW WS-UPP WS-DIG).
+            DISPLAY "NUM=" WS-NUM.
+            DISPLAY "SEP=" WS-SEP.
+            EVALUATE WS-UPP
+                WHEN "0" THRU "9"
+                    DISPLAY "EVAL=DIGIT"
+                WHEN "a" THRU "z"
+                    DISPLAY "EVAL=LOWER"
+                WHEN OTHER
+                    DISPLAY "EVAL=OTHER"
+            END-EVALUATE.
+            STOP RUN.
+        """;
+
+    var gen =
+        CobolTestHarness.transpile(
+            src,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            new DiagnosticBag());
+    Path outDir = Files.createTempDirectory(tempDir, "build-once-");
+    var compiled = JavaSourceCompiler.compile(gen, outDir);
+    assertTrue(compiled.success(), () -> compiled.diagnostics().toString());
+
+    // Execute the exact same compiled class under ASCII, IBM-037, and IBM-1047.
+    assertEquals(
+        List.of(
+            "ORDER=ASCII",
+            "CASE=UPPER-FIRST",
+            "MAX=a",
+            "MIN=0",
+            "NUM=-0123",
+            "SEP=-05",
+            "EVAL=OTHER"),
+        runWithEncoding(outDir, gen.className(), CblEncoding.ASCII));
+
+    for (CblEncoding enc : new CblEncoding[] {CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(
+          List.of(
+              "ORDER=EBCDIC",
+              "CASE=LOWER-FIRST",
+              "MAX=0",
+              "MIN=a",
+              "NUM=-0123",
+              "SEP=-05",
+              "EVAL=OTHER"),
+          runWithEncoding(outDir, gen.className(), enc),
+          enc.name());
+    }
+  }
+
+  @Test
+  void honorsCustomAlphabetAndKeepsDataDivisionHighValueRawUnderStandard1() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CUSTOM-COL.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS REV-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET REV-SEQ IS "Z" THRU "A", "x" ALSO "y", "0" THRU "9".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X VALUE "A".
+        01 WS-Z PIC X VALUE "Z".
+        01 WS-LO-X PIC X VALUE "x".
+        01 WS-HI-X PIC X VALUE "y".
+        01 WS-CODE PIC X VALUE "M".
+           88 IN-REV-RANGE VALUES "Z" THRU "A".
+        PROCEDURE DIVISION.
+            IF WS-Z < WS-A
+                DISPLAY "REV=YES"
+            ELSE
+                DISPLAY "REV=NO"
+            END-IF.
+            IF WS-LO-X = WS-HI-X
+                DISPLAY "ALSO=EQ"
+            ELSE
+                DISPLAY "ALSO=NE"
+            END-IF.
+            IF IN-REV-RANGE
+                DISPLAY "L88=YES"
+            ELSE
+                DISPLAY "L88=NO"
+            END-IF.
+            DISPLAY "MIN=" FUNCTION MIN("A" "Z" "M").
+            STOP RUN.
+        """;
+
+    var gen =
+        CobolTestHarness.transpile(
+            src,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            new DiagnosticBag());
+    Path outDir = Files.createTempDirectory(tempDir, "custom-col-");
+    var compiled = JavaSourceCompiler.compile(gen, outDir);
+    assertTrue(compiled.success(), () -> compiled.diagnostics().toString());
+
+    assertEquals(
+        List.of("REV=YES", "ALSO=EQ", "L88=YES", "MIN=Z"),
+        runWithEncoding(outDir, gen.className(), CblEncoding.IBM_1047));
+
+    // VALUE HIGH-VALUE stays raw 0xFF (decodes to U+009F under IBM-1047), while procedural
+    // HIGH-VALUE under STANDARD-1 resolves to U+00FF.
+    String splitHighLowSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SPLIT-HV.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS STD1.
+        SPECIAL-NAMES.
+            ALPHABET STD1 IS STANDARD-1.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-GRP.
+           05 WS-HV PIC X VALUE HIGH-VALUE.
+           05 WS-LV PIC X VALUE LOW-VALUE.
+        01 WS-PROC-HV PIC X VALUE SPACE.
+        PROCEDURE DIVISION.
+            MOVE HIGH-VALUE TO WS-PROC-HV.
+            IF WS-HV = HIGH-VALUE
+                DISPLAY "SAME"
+            ELSE
+                DISPLAY "SPLIT"
+            END-IF.
+            IF WS-LV = LOW-VALUE
+                DISPLAY "LV-SAME"
+            ELSE
+                DISPLAY "LV-SPLIT"
+            END-IF.
+            STOP RUN.
+        """;
+    var hvGen =
+        CobolTestHarness.transpile(
+            splitHighLowSrc,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            new DiagnosticBag());
+    Path hvOutDir = Files.createTempDirectory(tempDir, "split-hv-");
+    var hvCompiled = JavaSourceCompiler.compile(hvGen, hvOutDir);
+    assertTrue(hvCompiled.success(), () -> hvCompiled.diagnostics().toString());
+    assertEquals(
+        List.of("SPLIT", "LV-SAME"),
+        runWithEncoding(hvOutDir, hvGen.className(), CblEncoding.IBM_1047));
+  }
+
+  @Test
+  void preservesPlainBinaryNumericBytesWhenMovedToGroupAcrossEncodings() throws Exception {
+    Path outFile = tempDir.resolve("plain_bin_group.dat");
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PLAIN-BIN-GRP.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT OUT-FILE ASSIGN TO "%s"
+                ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD OUT-FILE.
+        01 OUT-REC PIC X(32).
+        WORKING-STORAGE SECTION.
+        77 PLAIN-C3    PIC S9(5) COMP-3 VALUE -12345.
+        77 PLAIN-C3D   PIC S9(3)V9(2) COMP-3 VALUE -12.34.
+        77 PLAIN-BIN32 PIC S9(9) COMP VALUE 32.
+        77 PLAIN-BIN65 PIC S9(9) COMP-5 VALUE 65.
+        77 PLAIN-C1    COMP-1 VALUE 1.5.
+        77 PLAIN-C2    COMP-2 VALUE 2.5.
+        77 PLAIN-DISP  PIC S9(5) DISPLAY VALUE -12345.
+        01 DST-C3-GRP.
+           05 DST-C3   PIC S9(5) COMP-3 VALUE 0.
+        01 DST-C3-PAD.
+           05 DST-C3P  PIC S9(5) COMP-3 VALUE 0.
+           05 FILLER   PIC XX VALUE LOW-VALUE.
+        01 DST-C3D-GRP.
+           05 DST-C3D  PIC S9(3)V9(2) COMP-3 VALUE 0.
+        01 DST-B32-GRP.
+           05 DST-B32  PIC S9(9) COMP VALUE 0.
+        01 DST-B65-GRP.
+           05 DST-B65  PIC S9(9) COMP-5 VALUE 0.
+        01 DST-C1-GRP.
+           05 DST-C1   COMP-1.
+        01 DST-C2-GRP.
+           05 DST-C2   COMP-2.
+        01 DST-DSP-GRP.
+           05 DST-DSP  PIC S9(5) DISPLAY VALUE 0.
+        01 OUT-BYTES.
+           05 O-C3     PIC X(3).
+           05 O-C3D    PIC X(3).
+           05 O-B32    PIC X(4).
+           05 O-B65    PIC X(4).
+           05 O-C1     PIC X(4).
+           05 O-C2     PIC X(8).
+           05 O-DSP    PIC X(5).
+           05 O-PAD    PIC X.
+        PROCEDURE DIVISION.
+            MOVE PLAIN-C3 TO DST-C3-GRP.
+            MOVE PLAIN-C3 TO DST-C3-PAD.
+            MOVE PLAIN-C3D TO DST-C3D-GRP.
+            MOVE PLAIN-BIN32 TO DST-B32-GRP.
+            MOVE PLAIN-BIN65 TO DST-B65-GRP.
+            MOVE PLAIN-C1 TO DST-C1-GRP.
+            MOVE PLAIN-C2 TO DST-C2-GRP.
+            MOVE PLAIN-DISP TO DST-DSP-GRP.
+            DISPLAY "C3=" DST-C3.
+            IF DST-C3 IS NUMERIC
+                DISPLAY "C3NUM=Y"
+            ELSE
+                DISPLAY "C3NUM=N"
+            END-IF.
+            DISPLAY "C3D=" DST-C3D.
+            DISPLAY "BIN32=" DST-B32.
+            DISPLAY "BIN65=" DST-B65.
+            DISPLAY "C1=" DST-C1.
+            DISPLAY "C2=" DST-C2.
+            DISPLAY "DISP=" DST-DSP.
+            MOVE DST-C3-GRP TO O-C3.
+            MOVE DST-C3D-GRP TO O-C3D.
+            MOVE DST-B32-GRP TO O-B32.
+            MOVE DST-B65-GRP TO O-B65.
+            MOVE DST-C1-GRP TO O-C1.
+            MOVE DST-C2-GRP TO O-C2.
+            MOVE DST-DSP-GRP TO O-DSP.
+            MOVE DST-C3-PAD(4:1) TO O-PAD.
+            OPEN OUTPUT OUT-FILE.
+            MOVE OUT-BYTES TO OUT-REC.
+            WRITE OUT-REC.
+            CLOSE OUT-FILE.
+            STOP RUN.
+        """
+            .formatted(outFile.toAbsolutePath().toString().replace("\\", "\\\\"));
+
+    var gen =
+        CobolTestHarness.transpile(
+            src,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            new DiagnosticBag());
+    Path outDir = Files.createTempDirectory(tempDir, "plain-bin-grp-");
+    var compiled = JavaSourceCompiler.compile(gen, outDir);
+    assertTrue(compiled.success(), () -> compiled.diagnostics().toString());
+
+    List<String> expectedDisplay =
+        List.of(
+            "C3=-12345",
+            "C3NUM=Y",
+            "C3D=-012.34",
+            "BIN32=000000032",
+            "BIN65=000000065",
+            "C1=1.5",
+            "C2=2.5",
+            "DISP=-12345");
+    byte[] expectedBinaryPrefix =
+        new byte[] {
+          0x12,
+          0x34,
+          0x5D, // C3=-12345
+          0x01,
+          0x23,
+          0x4D, // C3D=-012.34
+          0x00,
+          0x00,
+          0x00,
+          0x20, // BIN32=32
+          0x00,
+          0x00,
+          0x00,
+          0x41, // BIN65=65
+          0x3F,
+          (byte) 0xC0,
+          0x00,
+          0x00, // COMP-1=1.5
+          0x40,
+          0x04,
+          0x00,
+          0x00,
+          0x00,
+          0x00,
+          0x00,
+          0x00 // COMP-2=2.5
+        };
+
+    for (CblEncoding enc :
+        new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(expectedDisplay, runWithEncoding(outDir, gen.className(), enc), enc.name());
+      byte[] raw = Files.readAllBytes(outFile);
+      assertEquals(32, raw.length, enc.name());
+      org.junit.jupiter.api.Assertions.assertArrayEquals(
+          expectedBinaryPrefix, java.util.Arrays.copyOfRange(raw, 0, 26), enc.name());
+      byte[] expectedDisp =
+          enc.isEbcdic()
+              ? new byte[] {(byte) 0xF1, (byte) 0xF2, (byte) 0xF3, (byte) 0xF4, (byte) 0xD5}
+              : new byte[] {0x31, 0x32, 0x33, 0x34, 0x4E};
+      org.junit.jupiter.api.Assertions.assertArrayEquals(
+          expectedDisp, java.util.Arrays.copyOfRange(raw, 26, 31), enc.name());
+      assertEquals(enc.spaceByte(), raw[31], enc.name());
+    }
+  }
+
+  @Test
+  void alphabetIsEbcdicUsesFixedIbm037TableAcrossAllRuntimeEncodings() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FIXED-EBCDIC.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS EBC.
+        SPECIAL-NAMES.
+            ALPHABET EBC IS EBCDIC.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-LB  PIC X VALUE "[".
+        01 WS-NOT PIC X VALUE "¬".
+        01 WS-RB  PIC X VALUE "]".
+        01 WS-UML PIC X VALUE "¨".
+        01 WS-CH  PIC X VALUE "¬".
+           88 IN-NOT-CARET VALUES "¬" THRU "^".
+        PROCEDURE DIVISION.
+            IF WS-LB < WS-NOT
+                DISPLAY "LB<NOT:T"
+            ELSE
+                DISPLAY "LB<NOT:F"
+            END-IF.
+            IF WS-RB < WS-UML
+                DISPLAY "RB<UML:T"
+            ELSE
+                DISPLAY "RB<UML:F"
+            END-IF.
+            IF IN-NOT-CARET
+                DISPLAY "L88=T"
+            ELSE
+                DISPLAY "L88=F"
+            END-IF.
+            STOP RUN.
+        """;
+    var gen =
+        CobolTestHarness.transpile(
+            src,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            new DiagnosticBag());
+    Path outDir = Files.createTempDirectory(tempDir, "fixed-ebcdic-");
+    var compiled = JavaSourceCompiler.compile(gen, outDir);
+    assertTrue(compiled.success(), () -> compiled.diagnostics().toString());
+
+    List<String> expected = List.of("LB<NOT:F", "RB<UML:T", "L88=T");
+    for (CblEncoding enc :
+        new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(expected, runWithEncoding(outDir, gen.className(), enc), enc.name());
+    }
+  }
+
+  private static List<String> runWithEncoding(
+      Path classesDir, String className, CblEncoding encoding) throws Exception {
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try (PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+        URLClassLoader cl =
+            new URLClassLoader(
+                new URL[] {classesDir.toUri().toURL()},
+                CobolEncodingCollationSpecTest.class.getClassLoader())) {
+      Class<?> cls = cl.loadClass(className);
+      CblRuntimeContext ctx =
+          CblRuntimeContext.builder()
+              .encoding(encoding)
+              .console(new CblConsole(new ByteArrayInputStream(new byte[0]), ps, ps))
+              .build();
+      Constructor<?> ctor = cls.getConstructor(CblRuntimeContext.class);
+      Object instance = ctor.newInstance(ctx);
+      cls.getMethod("run").invoke(instance);
+    }
+    String raw = baos.toString(StandardCharsets.UTF_8).stripTrailing();
+    return raw.isEmpty() ? List.of() : List.of(raw.split("\\R"));
+  }
+}

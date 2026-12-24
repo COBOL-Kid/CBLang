@@ -1,6 +1,7 @@
 package dev.cblang.runtime.io;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
+import dev.cblang.runtime.data.CblEncoding;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -38,14 +39,16 @@ public final class LocalFileBackend implements CblFileBackend {
     if (spec == null || openMode == null || resolvedTarget == null || resolvedTarget.isEmpty()) {
       return OpenResult.error("30");
     }
+    CblEncoding encoding = context == null ? CblEncoding.ASCII : context.encoding();
     return switch (spec.organization()) {
-      case LINE_SEQUENTIAL, SEQUENTIAL -> openSequential(spec, openMode, resolvedTarget);
-      case RELATIVE -> openRelative(spec, openMode, resolvedTarget);
-      case INDEXED -> openIndexed(spec, openMode, resolvedTarget);
+      case LINE_SEQUENTIAL, SEQUENTIAL -> openSequential(spec, openMode, resolvedTarget, encoding);
+      case RELATIVE -> openRelative(spec, openMode, resolvedTarget, encoding);
+      case INDEXED -> openIndexed(spec, openMode, resolvedTarget, encoding);
     };
   }
 
-  private OpenResult openSequential(CblFileSpec spec, CblOpenMode openMode, String resolvedTarget) {
+  private OpenResult openSequential(
+      CblFileSpec spec, CblOpenMode openMode, String resolvedTarget, CblEncoding encoding) {
     boolean lineSeq = spec.isLineSequential();
     if (lineSeq && openMode == CblOpenMode.IO) {
       return OpenResult.error("30");
@@ -152,8 +155,9 @@ public final class LocalFileBackend implements CblFileBackend {
       }
       CblFileHandle handle =
           lineSeq
-              ? new LocalLineSequentialHandle(spec, openMode, reader, writer, initialCarriage)
-              : new LocalSequentialHandle(spec, openMode, raf);
+              ? new LocalLineSequentialHandle(
+                  spec, openMode, reader, writer, initialCarriage, encoding)
+              : new LocalSequentialHandle(spec, openMode, raf, encoding);
       return OpenResult.ok(okStatus, handle);
     } catch (IOException | IllegalArgumentException e) {
       closeSilently(reader, writer, raf);
@@ -188,7 +192,8 @@ public final class LocalFileBackend implements CblFileBackend {
     return true;
   }
 
-  private OpenResult openRelative(CblFileSpec spec, CblOpenMode openMode, String resolvedTarget) {
+  private OpenResult openRelative(
+      CblFileSpec spec, CblOpenMode openMode, String resolvedTarget, CblEncoding encoding) {
     if (openMode == CblOpenMode.EXTEND) {
       return OpenResult.error("30");
     }
@@ -260,7 +265,8 @@ public final class LocalFileBackend implements CblFileBackend {
         }
       }
       return OpenResult.ok(
-          okStatus, new LocalRelativeHandle(spec, openMode, raf, slotRecLen, enforceMinLength));
+          okStatus,
+          new LocalRelativeHandle(spec, openMode, raf, slotRecLen, enforceMinLength, encoding));
     } catch (IOException | IllegalArgumentException e) {
       closeSilently(null, null, raf);
       return OpenResult.error("30");
@@ -319,7 +325,8 @@ public final class LocalFileBackend implements CblFileBackend {
     };
   }
 
-  private OpenResult openIndexed(CblFileSpec spec, CblOpenMode openMode, String resolvedTarget) {
+  private OpenResult openIndexed(
+      CblFileSpec spec, CblOpenMode openMode, String resolvedTarget, CblEncoding encoding) {
     if (openMode == CblOpenMode.EXTEND || spec.primaryKey() == null) {
       return OpenResult.error("30");
     }
@@ -338,7 +345,7 @@ public final class LocalFileBackend implements CblFileBackend {
           if (LocalIndexedHandle.isWriterLockPath(target) || Files.isDirectory(target)) {
             return OpenResult.error("30");
           }
-          LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, target);
+          LocalIndexedHandle handle = new LocalIndexedHandle(spec, openMode, target, encoding);
           try {
             if (!handle.hasValidKeyBounds()) {
               handle.closeQuietly();
@@ -356,7 +363,7 @@ public final class LocalFileBackend implements CblFileBackend {
           }
         }
         case OUTPUT, IO -> {
-          return openWritableIndexed(spec, openMode, p);
+          return openWritableIndexed(spec, openMode, p, encoding);
         }
         default -> {
           return OpenResult.error("30");
@@ -367,14 +374,14 @@ public final class LocalFileBackend implements CblFileBackend {
     }
   }
 
-  private OpenResult openWritableIndexed(CblFileSpec spec, CblOpenMode mode, Path path)
-      throws IOException {
+  private OpenResult openWritableIndexed(
+      CblFileSpec spec, CblOpenMode mode, Path path, CblEncoding encoding) throws IOException {
     // Reject-only: a missing required file needs no sidecar, even if its parent is absent.
     boolean requiredIo = mode == CblOpenMode.IO && !spec.optional();
     if (requiredIo && !Files.exists(path)) {
       return OpenResult.error("35");
     }
-    LocalIndexedHandle handle = new LocalIndexedHandle(spec, mode, path);
+    LocalIndexedHandle handle = new LocalIndexedHandle(spec, mode, path, encoding);
     boolean opened = false;
     try {
       if (!handle.hasValidKeyBounds()) {

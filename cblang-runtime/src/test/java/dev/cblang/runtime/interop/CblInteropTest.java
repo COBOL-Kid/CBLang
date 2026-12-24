@@ -110,4 +110,25 @@ class CblInteropTest {
     assertEquals("QBRDEF", new String(buf1, StandardCharsets.ISO_8859_1));
     assertEquals("9234", new String(buf2, StandardCharsets.ISO_8859_1));
   }
+
+  @Test
+  void supportsEbcdicStringByteConversionAndSpacePadding() {
+    byte[] ebcdic = dev.cblang.runtime.data.CblEncoding.IBM_1047.encode("ABCD");
+    assertArrayEquals(
+        ebcdic, CblInterop.stringToBytes("ABCD", dev.cblang.runtime.data.CblEncoding.IBM_1047));
+    assertEquals(
+        "ABCD", CblInterop.bytesToString(ebcdic, dev.cblang.runtime.data.CblEncoding.IBM_1047));
+
+    byte[] dst = new byte[] {1, 2, 3, 4, 5, 6};
+    CblInterop.copyBackBytes(
+        new byte[] {(byte) 0xC1, (byte) 0xC2},
+        dst,
+        1,
+        4,
+        dev.cblang.runtime.data.CblEncoding.IBM_1047);
+    assertArrayEquals(new byte[] {1, (byte) 0xC1, (byte) 0xC2, 0x40, 0x40, 6}, dst);
+
+    CblInterop.copyBackBytes(null, dst, 1, 4, dev.cblang.runtime.data.CblEncoding.IBM_037);
+    assertArrayEquals(new byte[] {1, 0x40, 0x40, 0x40, 0x40, 6}, dst);
+  }
 }

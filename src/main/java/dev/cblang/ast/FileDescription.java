@@ -9,6 +9,7 @@ public record FileDescription(
     SourceSpan fileNameSpan,
     List<DataItem> records,
     RecordVaryingClause recordVarying,
+    boolean global,
     SourceSpan span) {
   public FileDescription {
     Objects.requireNonNull(fileName, "fileName");
@@ -22,11 +23,20 @@ public record FileDescription(
   }
 
   public FileDescription(
+      String fileName,
+      SourceSpan fileNameSpan,
+      List<DataItem> records,
+      RecordVaryingClause recordVarying,
+      SourceSpan span) {
+    this(fileName, fileNameSpan, records, recordVarying, false, span);
+  }
+
+  public FileDescription(
       String fileName, SourceSpan fileNameSpan, List<DataItem> records, SourceSpan span) {
-    this(fileName, fileNameSpan, records, null, span);
+    this(fileName, fileNameSpan, records, null, false, span);
   }
 
   public FileDescription(String fileName, List<DataItem> records, SourceSpan span) {
-    this(fileName, span, records, null, span);
+    this(fileName, span, records, null, false, span);
   }
 }

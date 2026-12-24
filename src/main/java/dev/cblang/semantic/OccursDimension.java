@@ -15,11 +15,21 @@ public final class OccursDimension {
   private final int minTimes;
   private final int maxTimes;
   private final IdentifierRef dependingOnRef;
+  private final LengthExpr elementLengthExpr;
   private ResolvedDataItem dependingOnItem;
   private List<ResolvedOccursKey> keys = List.of();
 
   public OccursDimension(
       int elementStride, int minTimes, int maxTimes, IdentifierRef dependingOnRef) {
+    this(elementStride, minTimes, maxTimes, dependingOnRef, LengthExpr.constant(elementStride));
+  }
+
+  public OccursDimension(
+      int elementStride,
+      int minTimes,
+      int maxTimes,
+      IdentifierRef dependingOnRef,
+      LengthExpr elementLengthExpr) {
     if (elementStride < 0) {
       throw new IllegalArgumentException("elementStride must be >= 0");
     }
@@ -31,10 +41,19 @@ public final class OccursDimension {
     this.minTimes = minTimes;
     this.maxTimes = maxTimes;
     this.dependingOnRef = dependingOnRef;
+    this.elementLengthExpr = Objects.requireNonNull(elementLengthExpr, "elementLengthExpr");
   }
 
   public int elementStride() {
     return elementStride;
+  }
+
+  public LengthExpr elementLengthExpr() {
+    return elementLengthExpr;
+  }
+
+  public boolean hasVariableElementLength() {
+    return !elementLengthExpr.isConstant();
   }
 
   public int minTimes() {

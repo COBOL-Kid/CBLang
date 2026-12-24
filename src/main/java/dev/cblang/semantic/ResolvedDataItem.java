@@ -26,8 +26,15 @@ public final class ResolvedDataItem {
   private final ResolvedDataItem parent;
   private final ResolvedDataItem redefinesTarget;
   private final String objectClassTypeName;
+  private Class<?> resolvedObjectClass;
+  private DataSection section = DataSection.WORKING_STORAGE;
+  private boolean global;
   private List<ResolvedDataItem> children = List.of();
   private List<ResolvedConditionName> conditionNames = List.of();
+  private LengthExpr relativeOffsetExpr = LengthExpr.constant(0);
+  private LengthExpr elementLengthExpr;
+  private LengthExpr totalLengthExpr;
+  private boolean variablyLocated;
 
   public ResolvedDataItem(
       DataItem ast,
@@ -376,6 +383,53 @@ public final class ResolvedDataItem {
     return dimensions;
   }
 
+  public OccursDimension ownDimension() {
+    return ast.occurs() != null && !dimensions.isEmpty() ? dimensions.getLast() : null;
+  }
+
+  public LengthExpr relativeOffsetExpr() {
+    return relativeOffsetExpr;
+  }
+
+  public LengthExpr elementLengthExpr() {
+    return elementLengthExpr != null ? elementLengthExpr : LengthExpr.constant(byteLength);
+  }
+
+  public LengthExpr totalLengthExpr() {
+    return totalLengthExpr != null ? totalLengthExpr : LengthExpr.constant(byteLength);
+  }
+
+  public boolean isVariablyLocated() {
+    return variablyLocated;
+  }
+
+  public boolean hasVariableElementLength() {
+    return isBufferBacked() && !elementLengthExpr().isConstant();
+  }
+
+  public OffsetExpr offsetExpr() {
+    return OffsetExpr.of(this);
+  }
+
+  public OffsetExpr offsetExprFrom(ResolvedDataItem ancestor) {
+    return OffsetExpr.relative(ancestor, this);
+  }
+
+  public boolean isFixedOffsetFrom(ResolvedDataItem ancestor) {
+    return OffsetExpr.relative(ancestor, this).isConstant();
+  }
+
+  void setLayoutMetadata(
+      LengthExpr relativeOffsetExpr,
+      LengthExpr elementLengthExpr,
+      LengthExpr totalLengthExpr,
+      boolean variablyLocated) {
+    this.relativeOffsetExpr = Objects.requireNonNull(relativeOffsetExpr, "relativeOffsetExpr");
+    this.elementLengthExpr = Objects.requireNonNull(elementLengthExpr, "elementLengthExpr");
+    this.totalLengthExpr = Objects.requireNonNull(totalLengthExpr, "totalLengthExpr");
+    this.variablyLocated = variablyLocated;
+  }
+
   public ResolvedDataItem parent() {
     return parent;
   }
@@ -444,6 +498,14 @@ public final class ResolvedDataItem {
 
   public String objectClassTypeName() {
     return objectClassTypeName;
+  }
+
+  Class<?> resolvedObjectClass() {
+    return resolvedObjectClass;
+  }
+
+  void setResolvedObjectClass(Class<?> resolvedObjectClass) {
+    this.resolvedObjectClass = resolvedObjectClass;
   }
 
   public boolean isNumeric() {
@@ -553,6 +615,30 @@ public final class ResolvedDataItem {
       case INDEX -> 4;
       case OBJECT_REFERENCE -> 0;
     };
+  }
+
+  public DataSection section() {
+    return section;
+  }
+
+  void setSection(DataSection section) {
+    this.section = Objects.requireNonNull(section, "section");
+  }
+
+  public boolean isLinkage() {
+    return section == DataSection.LINKAGE;
+  }
+
+  public boolean isLocalStorage() {
+    return section == DataSection.LOCAL_STORAGE;
+  }
+
+  public boolean isGlobal() {
+    return global;
+  }
+
+  void setGlobal(boolean global) {
+    this.global = global;
   }
 
   @Override

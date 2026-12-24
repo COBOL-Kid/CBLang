@@ -22,6 +22,7 @@ public record ResolvedFile(
     int minRecordLength,
     int maxRecordLength,
     ResolvedDataItem varyingDependingOn,
+    boolean global,
     SourceSpan span) {
 
   public record ResolvedFileKey(
@@ -51,6 +52,43 @@ public record ResolvedFile(
     alternateKeys = alternateKeys != null ? List.copyOf(alternateKeys) : List.of();
     Objects.requireNonNull(span, "span");
     records = List.copyOf(records);
+  }
+
+  public ResolvedFile(
+      String cobolName,
+      String javaFieldName,
+      FileOrganization organization,
+      FileAccessMode accessMode,
+      boolean optional,
+      ResolvedAssign assign,
+      RecordBuffer recordBuffer,
+      List<ResolvedDataItem> records,
+      ResolvedDataItem fileStatus,
+      ResolvedDataItem relativeKey,
+      ResolvedFileKey primaryKey,
+      List<ResolvedFileKey> alternateKeys,
+      int minRecordLength,
+      int maxRecordLength,
+      ResolvedDataItem varyingDependingOn,
+      SourceSpan span) {
+    this(
+        cobolName,
+        javaFieldName,
+        organization,
+        accessMode,
+        optional,
+        assign,
+        recordBuffer,
+        records,
+        fileStatus,
+        relativeKey,
+        primaryKey,
+        alternateKeys,
+        minRecordLength,
+        maxRecordLength,
+        varyingDependingOn,
+        false,
+        span);
   }
 
   public ResolvedFile(
@@ -98,6 +136,45 @@ public record ResolvedFile(
     }
     for (ResolvedFileKey alt : alternateKeys) {
       if (alt.item() == item) {
+        return alt;
+      }
+    }
+    return null;
+  }
+
+  public ResolvedFileKey findPrefixKey(ResolvedDataItem item) {
+    if (item == null
+        || item.recordBuffer() != recordBuffer
+        || item.byteLength() <= 0
+        || !item.dimensions().isEmpty()
+        || item.isVariablyLocated()
+        || item.isObjectRef()
+        || item.isUsageIndex()) {
+      return null;
+    }
+    // Prefer the closest enclosing declared key when multiple keys share the starting offset.
+    for (ResolvedDataItem anc = item.parent(); anc != null; anc = anc.parent()) {
+      if (primaryKey != null
+          && primaryKey.item() == anc
+          && item.byteOffset() == primaryKey.byteOffset()
+          && item.byteLength() <= primaryKey.byteLength()) {
+        return primaryKey;
+      }
+      for (ResolvedFileKey alt : alternateKeys) {
+        if (alt.item() == anc
+            && item.byteOffset() == alt.byteOffset()
+            && item.byteLength() <= alt.byteLength()) {
+          return alt;
+        }
+      }
+    }
+    if (primaryKey != null
+        && item.byteOffset() == primaryKey.byteOffset()
+        && item.byteLength() <= primaryKey.byteLength()) {
+      return primaryKey;
+    }
+    for (ResolvedFileKey alt : alternateKeys) {
+      if (item.byteOffset() == alt.byteOffset() && item.byteLength() <= alt.byteLength()) {
         return alt;
       }
     }

@@ -138,6 +138,25 @@ final class OptionalEmptyHandle implements CblFileHandle {
   }
 
   @Override
+  public String startIndexed(byte[] buf, String keyName, int keyPrefixLength, CblStartOp op) {
+    CblFileSpec.KeySpec ks = resolveIndexedKey(keyName);
+    if (spec.organization() != CblFileSpec.Organization.INDEXED
+        || spec.accessMode() == CblFileSpec.AccessMode.RANDOM
+        || buf == null
+        || op == null
+        || ks == null
+        || buf.length < ks.endOffset()) {
+      return "30";
+    }
+    if (keyPrefixLength < 1 || keyPrefixLength > ks.byteLength()) {
+      throw new IllegalArgumentException(
+          "Invalid key prefix length " + keyPrefixLength + " for key length " + ks.byteLength());
+    }
+    atEof = true;
+    return "23";
+  }
+
+  @Override
   public String close() {
     atEof = false;
     return "00";

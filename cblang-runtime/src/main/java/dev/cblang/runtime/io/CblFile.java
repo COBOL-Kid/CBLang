@@ -394,6 +394,14 @@ public final class CblFile {
     return handle.startIndexed(buf, keyName, op);
   }
 
+  public String startIndexed(String keyName, int keyPrefixLength, CblStartOp op) {
+    if (handle == null) {
+      return "47";
+    }
+    sequentialReadAuthorized = false;
+    return handle.startIndexed(buf, keyName, keyPrefixLength, op);
+  }
+
   public int lastReadLength() {
     if (handle == null) {
       return 0;

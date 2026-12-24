@@ -22,6 +22,7 @@ final class DataLayoutCalculator {
     final List<BuildNode> children = new ArrayList<>();
     final List<DataItem> conditionItems = new ArrayList<>();
     Usage effectiveUsage = Usage.DISPLAY;
+    DataSection section = DataSection.WORKING_STORAGE;
     boolean valid = true;
     boolean insideRedefines = false;
     BuildNode redefinesTarget;
@@ -29,6 +30,10 @@ final class DataLayoutCalculator {
     int totalByteSize;
     int byteOffset;
     OccursDimension ownDimension;
+    LengthExpr relativeOffsetExpr = LengthExpr.constant(0);
+    LengthExpr elementLengthExpr = LengthExpr.constant(0);
+    LengthExpr totalLengthExpr = LengthExpr.constant(0);
+    boolean variablyLocated;
 
     BuildNode(DataItem ast, BuildNode parent) {
       this.ast = ast;
@@ -59,6 +64,7 @@ final class DataLayoutCalculator {
   private final Map<String, ResolvedClass> resolvedClasses;
   private final Set<String> refModTargetKeys;
   private final Set<BuildNode> rawTransferTargets;
+  private final Set<BuildNode> byRefPromotionTargets;
   private final Set<String> reservedPackageRoots;
   private final DiagnosticBag diagnostics;
 
@@ -78,6 +84,7 @@ final class DataLayoutCalculator {
       Map<String, ResolvedClass> resolvedClasses,
       Set<String> refModTargetKeys,
       Set<BuildNode> rawTransferTargets,
+      Set<BuildNode> byRefPromotionTargets,
       Set<String> reservedPackageRoots,
       DiagnosticBag diagnostics) {
     this.usedJavaFieldNames = usedJavaFieldNames;
@@ -85,6 +92,7 @@ final class DataLayoutCalculator {
     this.resolvedClasses = resolvedClasses;
     this.refModTargetKeys = refModTargetKeys;
     this.rawTransferTargets = rawTransferTargets;
+    this.byRefPromotionTargets = byRefPromotionTargets;
     this.reservedPackageRoots = reservedPackageRoots;
     this.diagnostics = diagnostics;
   }
@@ -105,6 +113,7 @@ final class DataLayoutCalculator {
         Set.of(),
         Set.of(),
         Set.of(),
+        Set.of(),
         diagnostics);
   }
 
@@ -118,12 +127,37 @@ final class DataLayoutCalculator {
       Set<BuildNode> rawTransferTargets,
       Set<String> reservedPackageRoots,
       DiagnosticBag diagnostics) {
+    return compute(
+        roots,
+        fdGroups,
+        usedJavaFieldNames,
+        invalidSymbols,
+        resolvedClasses,
+        refModTargetKeys,
+        rawTransferTargets,
+        Set.of(),
+        reservedPackageRoots,
+        diagnostics);
+  }
+
+  static LayoutResult compute(
+      List<BuildNode> roots,
+      List<FdBuildGroup> fdGroups,
+      Set<String> usedJavaFieldNames,
+      Set<String> invalidSymbols,
+      Map<String, ResolvedClass> resolvedClasses,
+      Set<String> refModTargetKeys,
+      Set<BuildNode> rawTransferTargets,
+      Set<BuildNode> byRefPromotionTargets,
+      Set<String> reservedPackageRoots,
+      DiagnosticBag diagnostics) {
     return new DataLayoutCalculator(
             usedJavaFieldNames,
             invalidSymbols,
             resolvedClasses,
             refModTargetKeys,
             rawTransferTargets,
+            byRefPromotionTargets,
             reservedPackageRoots,
             diagnostics)
         .computeAll(roots, fdGroups);
@@ -141,7 +175,10 @@ final class DataLayoutCalculator {
       if (root.ast.redefinesTarget() != null) {
         if (!root.valid) {
           markInvalidSubtree(root);
-        } else if (validateRedefinesTarget(root, currentBase, currentRedefKeys)) {
+        } else if (validateRedefinesTarget(
+            root,
+            (currentBase != null && currentBase.section == root.section) ? currentBase : null,
+            currentRedefKeys)) {
           root.redefinesTarget = currentBase;
           markInsideRedefines(root);
           currentCluster.add(root);
@@ -176,8 +213,11 @@ final class DataLayoutCalculator {
               && !base.isGroup()
               && base.ast.occurs() == null
               && base.ast.redefinesTarget() == null
+              && !(base.section == DataSection.LINKAGE
+                  && base.effectiveUsage != Usage.OBJECT_REFERENCE)
               && !isRefModDisplayNumeric(base)
-              && !isRawTransferNumeric(base);
+              && !isRawTransferNumeric(base)
+              && !isByRefPromoted(base);
       if (isPlain) {
         ResolvedDataItem plainItem = buildPlainItem(base);
         rootItems.add(plainItem);
@@ -219,6 +259,13 @@ final class DataLayoutCalculator {
     JavaTypeKind javaType =
         resolveJavaType(base.effectiveUsage, base.ast.pic(), base.ast.blankWhenZero());
     return javaType.isNumeric() && base.effectiveUsage != Usage.INDEX;
+  }
+
+  private boolean isByRefPromoted(BuildNode base) {
+    // Decision #7: promote BOTH numeric and non-numeric standalone items passed BY REFERENCE.
+    return byRefPromotionTargets.contains(base)
+        && base.effectiveUsage != Usage.OBJECT_REFERENCE
+        && base.effectiveUsage != Usage.INDEX;
   }
 
   private void layoutAndBuildFdGroup(FdBuildGroup fdGroup) {
@@ -298,24 +345,27 @@ final class DataLayoutCalculator {
       }
     }
 
-    return new ResolvedDataItem(
-        ast,
-        javaType,
-        javaFieldName,
-        intDigits,
-        fracDigits,
-        signed,
-        length,
-        usage,
-        StorageKind.PLAIN,
-        false,
-        null,
-        0,
-        0,
-        List.of(),
-        null,
-        null,
-        objectClassTypeName);
+    ResolvedDataItem item =
+        new ResolvedDataItem(
+            ast,
+            javaType,
+            javaFieldName,
+            intDigits,
+            fracDigits,
+            signed,
+            length,
+            usage,
+            StorageKind.PLAIN,
+            false,
+            null,
+            0,
+            0,
+            List.of(),
+            null,
+            null,
+            objectClassTypeName);
+    item.setSection(node.section);
+    return item;
   }
 
   private void layoutAndBuildCluster(List<BuildNode> cluster) {
@@ -356,28 +406,23 @@ final class DataLayoutCalculator {
     }
   }
 
+  private record SiblingLayout(int maxByteSize, LengthExpr lengthExpr) {}
+
   private void layoutNode(BuildNode node, int offset) {
     node.byteOffset = offset;
     if (node.isGroup()) {
-      node.elementByteSize = layoutSiblings(node.children, offset);
+      SiblingLayout sl = layoutSiblings(node.children, offset, node.variablyLocated);
+      node.elementByteSize = sl.maxByteSize();
+      node.elementLengthExpr = sl.lengthExpr();
     } else {
       node.elementByteSize = computeElementaryByteSize(node);
+      node.elementLengthExpr = LengthExpr.constant(node.elementByteSize);
     }
     if (!node.valid) {
       return;
     }
     OccursClause occurs = node.ast.occurs();
     if (occurs != null) {
-      if (node.children.stream().anyMatch(DataLayoutCalculator::containsOdo)) {
-        diagnostics.error(
-            occurs.span(),
-            "Complex OCCURS DEPENDING ON (Complex ODO) is deferred to Phase 4: table '"
-                + node.ast.displayName()
-                + "' cannot contain variable-length elements");
-        node.valid = false;
-        markInvalidSubtree(node);
-        return;
-      }
       int min = occurs.minTimes();
       int max = occurs.maxTimes();
       boolean validBounds = true;
@@ -422,32 +467,27 @@ final class DataLayoutCalculator {
         return;
       }
       node.totalByteSize = (int) totalLong;
-      node.ownDimension = new OccursDimension(node.elementByteSize, min, max, occurs.dependingOn());
+      node.ownDimension =
+          new OccursDimension(
+              node.elementByteSize, min, max, occurs.dependingOn(), node.elementLengthExpr);
+      node.totalLengthExpr = LengthExpr.occurs(node.ownDimension, node.elementLengthExpr);
     } else {
       node.totalByteSize = node.elementByteSize;
+      node.totalLengthExpr = node.elementLengthExpr;
     }
   }
 
-  private int layoutSiblings(List<BuildNode> siblings, int startOffset) {
+  private SiblingLayout layoutSiblings(
+      List<BuildNode> siblings, int startOffset, boolean ancestorVariablyLocated) {
     BuildNode lastBase = null;
-    BuildNode odoSibling = null;
     Set<String> clusterRedefKeys = new HashSet<>();
     int clusterStart = startOffset;
     int clusterMaxEnd = startOffset;
+    LengthExpr runningRelExpr = LengthExpr.constant(0);
+    LengthExpr clusterStartRelExpr = LengthExpr.constant(0);
+    LengthExpr currentClusterMaxLenExpr = LengthExpr.constant(0);
 
     for (BuildNode child : siblings) {
-      if (odoSibling != null) {
-        diagnostics.error(
-            child.ast.span(),
-            "Complex OCCURS DEPENDING ON (Complex ODO) is deferred to Phase 4: item '"
-                + child.ast.displayName()
-                + "' cannot follow OCCURS DEPENDING ON item '"
-                + odoSibling.ast.displayName()
-                + "' in the same group");
-        child.valid = false;
-        markInvalidSubtree(child);
-        continue;
-      }
       if (!child.valid) {
         if (child.ast.redefinesTarget() == null) {
           lastBase = child;
@@ -464,8 +504,26 @@ final class DataLayoutCalculator {
           }
           child.redefinesTarget = lastBase;
           markInsideRedefines(child);
+          child.relativeOffsetExpr = clusterStartRelExpr;
+          child.variablyLocated = ancestorVariablyLocated || !clusterStartRelExpr.isConstant();
           layoutNode(child, clusterStart);
           if (child.valid) {
+            if (child.variablyLocated && child.totalByteSize > lastBase.totalByteSize) {
+              diagnostics.error(
+                  child.ast.span(),
+                  "REDEFINES item '"
+                      + child.ast.displayName()
+                      + "' ("
+                      + child.totalByteSize
+                      + " bytes) cannot exceed length of variably located target '"
+                      + lastBase.ast.displayName()
+                      + "' ("
+                      + lastBase.totalByteSize
+                      + " bytes)");
+              child.valid = false;
+              markInvalidSubtree(child);
+              continue;
+            }
             long end = (long) clusterStart + child.totalByteSize;
             if (end > MAX_RECORD_BUFFER_BYTES) {
               diagnostics.error(
@@ -477,6 +535,8 @@ final class DataLayoutCalculator {
               markInvalidSubtree(child);
             } else {
               clusterMaxEnd = Math.max(clusterMaxEnd, (int) end);
+              currentClusterMaxLenExpr =
+                  LengthExpr.max(currentClusterMaxLenExpr, child.totalLengthExpr);
             }
           }
           if (!child.ast.filler() && child.ast.name() != null) {
@@ -487,10 +547,15 @@ final class DataLayoutCalculator {
           markInvalidSubtree(child);
         }
       } else {
+        runningRelExpr = LengthExpr.add(runningRelExpr, currentClusterMaxLenExpr);
         clusterStart = clusterMaxEnd;
+        clusterStartRelExpr = runningRelExpr;
+        child.relativeOffsetExpr = clusterStartRelExpr;
+        child.variablyLocated = ancestorVariablyLocated || !clusterStartRelExpr.isConstant();
         layoutNode(child, clusterStart);
         lastBase = child;
         clusterRedefKeys = new HashSet<>();
+        currentClusterMaxLenExpr = LengthExpr.constant(0);
         if (child.valid) {
           long end = (long) clusterStart + child.totalByteSize;
           if (end > MAX_RECORD_BUFFER_BYTES) {
@@ -503,14 +568,13 @@ final class DataLayoutCalculator {
             markInvalidSubtree(child);
           } else {
             clusterMaxEnd = (int) end;
-          }
-          if (child.valid && containsOdo(child)) {
-            odoSibling = child;
+            currentClusterMaxLenExpr = child.totalLengthExpr;
           }
         }
       }
     }
-    return clusterMaxEnd - startOffset;
+    LengthExpr totalLengthExpr = LengthExpr.add(runningRelExpr, currentClusterMaxLenExpr);
+    return new SiblingLayout(clusterMaxEnd - startOffset, totalLengthExpr);
   }
 
   private boolean validateRedefinesTarget(
@@ -707,6 +771,12 @@ final class DataLayoutCalculator {
             dims,
             parent,
             redefTarget);
+    item.setSection(node.section);
+    item.setLayoutMetadata(
+        node.relativeOffsetExpr,
+        node.elementLengthExpr,
+        node.totalLengthExpr,
+        node.variablyLocated);
 
     builtMap.put(node, item);
     allItems.add(item);

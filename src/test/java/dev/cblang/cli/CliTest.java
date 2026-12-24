@@ -247,7 +247,6 @@ class CliTest {
             new String[] {"build"},
             new String[] {"run"},
             new String[] {"build", "-o", "out"},
-            new String[] {"run", "a.cbl", "b.cbl"},
             new String[] {"build", "-o", "d1", "-o", "d2", "a.cbl"},
             new String[] {"build", "a.cbl", "-o"},
             new String[] {"build", "-o"},
@@ -4632,5 +4631,52 @@ class CliTest {
             classesDir);
     assertTrue(cr.success(), () -> "Api compile failed: " + cr.diagnostics());
     JarPackager.packageJar(classesDir, jarPath, null, null);
+  }
+
+  @Test
+  void supportsEncodingFlagOnRunAndRejectsInvalidOrBuildUsage() throws Exception {
+    CliOptions parsed = CliOptions.parse(new String[] {"run", "--encoding", "CP1047", "a.cbl"});
+    assertEquals("ibm-1047", parsed.encoding());
+    CliOptions parsedEq = CliOptions.parse(new String[] {"run", "--encoding=cp037", "a.cbl"});
+    assertEquals("ibm-037", parsedEq.encoding());
+
+    assertThrows(
+        CliOptions.ParseException.class,
+        () -> CliOptions.parse(new String[] {"run", "--encoding", "bad-enc", "a.cbl"}));
+    assertThrows(
+        CliOptions.ParseException.class,
+        () -> CliOptions.parse(new String[] {"build", "--encoding", "ibm-1047", "a.cbl"}));
+
+    // Build once, run under ASCII vs IBM-1047 via --encoding.
+    Path workDir = tempDir.resolve("encoding-cli");
+    Files.createDirectories(workDir);
+    Path src = workDir.resolve("ENCORDER.cbl");
+    Files.writeString(
+        src,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ENCORDER.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X VALUE "A".
+        01 WS-1 PIC X VALUE "1".
+        PROCEDURE DIVISION.
+            IF WS-A < WS-1
+                DISPLAY "EBCDIC"
+            ELSE
+                DISPLAY "ASCII"
+            END-IF.
+            STOP RUN.
+        """);
+
+    CliResult asciiRun =
+        spawnMainJvm(workDir, null, "run", "--free", "--encoding", "ascii", "ENCORDER.cbl");
+    assertEquals(0, asciiRun.exitCode(), () -> asciiRun.stderr());
+    assertEquals("ASCII", asciiRun.stdout().trim());
+
+    CliResult ebcdicRun =
+        spawnMainJvm(workDir, null, "run", "--free", "--encoding=ibm-1047", "ENCORDER.cbl");
+    assertEquals(0, ebcdicRun.exitCode(), () -> ebcdicRun.stderr());
+    assertEquals("EBCDIC", ebcdicRun.stdout().trim());
   }
 }

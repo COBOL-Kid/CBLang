@@ -3077,11 +3077,17 @@ class JavaCodeGeneratorTest {
     GeneratedJava gen = transpile(src);
     assertNoUnusedImports(gen);
     assertTrue(
-        gen.sourceCode().contains("CblData.cmpFigurativeToFigurative(\"0\", \"00\")"),
-        () -> "Expected cmpFigurativeToFigurative(\"0\", \"00\"):\n" + gen.sourceCode());
+        gen.sourceCode()
+            .contains("CblData.cmpFigurativeToFigurative(\"0\", \"00\", _cblCollation)"),
+        () ->
+            "Expected cmpFigurativeToFigurative(\"0\", \"00\", _cblCollation):\n"
+                + gen.sourceCode());
     assertTrue(
-        gen.sourceCode().contains("CblData.cmpFigurativeToFigurative(\"00\", \"0\")"),
-        () -> "Expected cmpFigurativeToFigurative(\"00\", \"0\"):\n" + gen.sourceCode());
+        gen.sourceCode()
+            .contains("CblData.cmpFigurativeToFigurative(\"00\", \"0\", _cblCollation)"),
+        () ->
+            "Expected cmpFigurativeToFigurative(\"00\", \"0\", _cblCollation):\n"
+                + gen.sourceCode());
     assertEquals(
         String.join(
                 "\n",

@@ -1,5 +1,6 @@
 package dev.cblang.runtime.config;
 
+import dev.cblang.runtime.data.CblEncoding;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -31,7 +32,8 @@ public record CblangConfig(
   private static final Set<String> COMPILER_KEYS = Set.of("format", "package", "output-dir");
   private static final Set<String> COPYBOOKS_KEYS = Set.of("paths", "libraries");
   private static final Set<String> LIBRARIES_KEYS = Set.of("classpath", "lib-dirs");
-  private static final Set<String> RUNTIME_KEYS = Set.of("file-backend", "files");
+  private static final Set<String> RUNTIME_KEYS =
+      Set.of("file-backend", "encoding", "files", "programs");
   private static final Set<String> PROFILE_SUBSECTIONS =
       Set.of("project", "compiler", "copybooks", "libraries", "runtime");
 
@@ -93,11 +95,27 @@ public record CblangConfig(
     }
   }
 
-  public record RuntimeConfig(String fileBackend, Map<String, String> files) {
-    public static final RuntimeConfig EMPTY = new RuntimeConfig(null, Map.of());
+  public record RuntimeConfig(
+      String fileBackend,
+      String encoding,
+      Map<String, String> files,
+      Map<String, String> programs) {
+    public static final RuntimeConfig EMPTY = new RuntimeConfig(null, null, Map.of(), Map.of());
+
+    public RuntimeConfig(String fileBackend, Map<String, String> files) {
+      this(fileBackend, null, files, Map.of());
+    }
+
+    public RuntimeConfig(String fileBackend, String encoding, Map<String, String> files) {
+      this(fileBackend, encoding, files, Map.of());
+    }
 
     public RuntimeConfig {
+      if (encoding != null) {
+        CblEncoding.of(encoding);
+      }
       files = copyNonNullStringMap(files);
+      programs = copyNonNullStringMap(programs);
     }
   }
 
@@ -226,9 +244,14 @@ public record CblangConfig(
     } else {
       Map<String, String> mergedFiles =
           mergeMapCaseInsensitive(runtime.files(), prof.runtime().files());
+      Map<String, String> mergedPrograms =
+          mergeMapCaseInsensitive(runtime.programs(), prof.runtime().programs());
       mergedRuntime =
           new RuntimeConfig(
-              firstNonNull(prof.runtime().fileBackend(), runtime.fileBackend()), mergedFiles);
+              firstNonNull(prof.runtime().fileBackend(), runtime.fileBackend()),
+              firstNonNull(prof.runtime().encoding(), runtime.encoding()),
+              mergedFiles,
+              mergedPrograms);
     }
 
     return new CblangConfig(
@@ -281,13 +304,22 @@ public record CblangConfig(
       }
     }
 
-    if (runtime.fileBackend() != null) {
+    if (runtime.fileBackend() != null || runtime.encoding() != null) {
       appendSectionHeader(sb, "runtime");
-      appendStringEntry(sb, "file-backend", runtime.fileBackend());
+      if (runtime.fileBackend() != null) {
+        appendStringEntry(sb, "file-backend", runtime.fileBackend());
+      }
+      if (runtime.encoding() != null) {
+        appendStringEntry(sb, "encoding", runtime.encoding());
+      }
     }
     if (!runtime.files().isEmpty()) {
       appendSectionHeader(sb, "runtime.files");
       appendSortedStringEntries(sb, runtime.files());
+    }
+    if (!runtime.programs().isEmpty()) {
+      appendSectionHeader(sb, "runtime.programs");
+      appendSortedStringEntries(sb, runtime.programs());
     }
 
     if (!profiles.isEmpty()) {
@@ -346,15 +378,24 @@ public record CblangConfig(
         if (p.runtime() != null) {
           emittedSubsection = true;
           RuntimeConfig rt = p.runtime();
-          if (rt.fileBackend() != null || rt.files().isEmpty()) {
+          if (rt.fileBackend() != null
+              || rt.encoding() != null
+              || (rt.files().isEmpty() && rt.programs().isEmpty())) {
             appendSectionHeader(sb, profPrefix + ".runtime");
             if (rt.fileBackend() != null) {
               appendStringEntry(sb, "file-backend", rt.fileBackend());
+            }
+            if (rt.encoding() != null) {
+              appendStringEntry(sb, "encoding", rt.encoding());
             }
           }
           if (!rt.files().isEmpty()) {
             appendSectionHeader(sb, profPrefix + ".runtime.files");
             appendSortedStringEntries(sb, rt.files());
+          }
+          if (!rt.programs().isEmpty()) {
+            appendSectionHeader(sb, profPrefix + ".runtime.programs");
+            appendSortedStringEntries(sb, rt.programs());
           }
         }
 
@@ -406,7 +447,9 @@ public record CblangConfig(
     RuntimeConfig resolvedRuntime =
         new RuntimeConfig(
             runtime.fileBackend(),
-            resolveFileMapValues(baseDir, runtime.files(), allowLeadingParentCollapse));
+            runtime.encoding(),
+            resolveFileMapValues(baseDir, runtime.files(), allowLeadingParentCollapse),
+            runtime.programs());
 
     Map<String, ProfileConfig> resolvedProfiles = new LinkedHashMap<>(profiles.size());
     for (Map.Entry<String, ProfileConfig> entry : profiles.entrySet()) {
@@ -423,7 +466,9 @@ public record CblangConfig(
               ? null
               : new RuntimeConfig(
                   p.runtime().fileBackend(),
-                  resolveFileMapValues(baseDir, p.runtime().files(), allowLeadingParentCollapse));
+                  p.runtime().encoding(),
+                  resolveFileMapValues(baseDir, p.runtime().files(), allowLeadingParentCollapse),
+                  p.runtime().programs());
       resolvedProfiles.put(
           entry.getKey(),
           new ProfileConfig(
@@ -790,11 +835,26 @@ public record CblangConfig(
     String section = String.join(".", path);
     validateAllowedKeys(table, RUNTIME_KEYS, path, lines, "key");
     String backend = getString(table, "file-backend", section, path, lines);
+    String encoding = getString(table, "encoding", section, path, lines);
+    if (encoding != null) {
+      try {
+        CblEncoding.of(encoding);
+      } catch (IllegalArgumentException e) {
+        throw new TomlParseException(lineOf(lines, appendPath(path, "encoding")), e.getMessage());
+      }
+    }
     List<String> filesPath = appendPath(path, "files");
     Map<String, String> files =
         getStringMap(
             getTable(table, "files", filesPath, lines), section + ".files", filesPath, lines);
-    return new RuntimeConfig(backend, files);
+    List<String> programsPath = appendPath(path, "programs");
+    Map<String, String> programs =
+        getStringMap(
+            getTable(table, "programs", programsPath, lines),
+            section + ".programs",
+            programsPath,
+            lines);
+    return new RuntimeConfig(backend, encoding, files, programs);
   }
 
   private static Map<String, ProfileConfig> parseProfiles(

@@ -134,6 +134,9 @@ public final class Lexer {
     kw.put("END-SEARCH", TokenType.END_SEARCH);
     kw.put("INVOKE", TokenType.INVOKE);
     kw.put("END-INVOKE", TokenType.END_INVOKE);
+    kw.put("CALL", TokenType.CALL);
+    kw.put("END-CALL", TokenType.END_CALL);
+    kw.put("CANCEL", TokenType.CANCEL);
     // Relational / Logical (7)
     kw.put("EQUAL", TokenType.EQUAL);
     kw.put("GREATER", TokenType.GREATER);

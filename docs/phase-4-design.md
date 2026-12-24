@@ -1,6 +1,6 @@
 # CBLang — Phase 4 Design Specification
 
-> **Status:** Planned (Design Specification).
+> **Status:** Implemented.
 
 This document records the agreed architecture, scope, and design decisions for **Phase 4 (Subprograms, Runtime EBCDIC & Advanced Data/Key Semantics)**, building on [docs/phase-1-design.md](phase-1-design.md), [docs/phase-2-design.md](phase-2-design.md), and [docs/phase-3-design.md](phase-3-design.md) while guaranteeing 100% Phase 1–3 COBOL source, CLI, and binary file backward compatibility.
 
@@ -276,7 +276,7 @@ Phase 4 removes Phase 3's Simple-ODO layout gate in `DataLayoutCalculator` and i
   - Effective vs. maximum length rules match IBM Enterprise COBOL 6.4 across every statement:
     - **Sending items** (`MOVE` source, `DISPLAY`, `STRING` sender, `INSPECT` pattern/source, `FUNCTION LENGTH`, `WRITE` without `RECORD VARYING`, `INVOKE BY VALUE byte[]`, `CALL BY CONTENT`) use the **effective** dynamic byte length.
     - **Receiving groups containing their own ODO object** (`MOVE`, `ACCEPT`, `READ INTO`, `STRING INTO`, `UNSTRING INTO`, `INVOKE BY REFERENCE byte[]`, `CALL BY REFERENCE`) use the **maximum** allocated capacity.
-    - **Receiving groups whose ODO object is external** use the **effective** length computed at statement entry.
+    - **Receiving groups whose ODO object is external** use the **effective** length computed at statement entry (`CALL BY REFERENCE` and `CALL RETURNING` pass allocated capacity `item.byteLength()` to satisfy callee fixed-minimum bounds checks, while `CALL BY CONTENT` passes the effective length).
   - `INITIALIZE` traverses actual effective offsets for variably located items and tables (initializing up to each table's current clamped ODO count or fixed `maxTimes` per IBM rules).
   - `SEARCH` / `SEARCH ALL` compute element offsets dynamically using the uniform runtime element stride for tables with variable-length elements.
   - Generated typed Java record views (Section 4) delegate `get`/`set` offset calculation to the same runtime `OffsetExpr` helpers so Java callers read and write variably located fields transparently.
@@ -300,7 +300,7 @@ Phase 4 removes the key-category restriction in `DataDivisionValidator` while ke
   - `CblFileSpec.KeySpec` and the local `CBLI` v2 file header/journal format remain completely unchanged and backward compatible with Phase 3 files (record padding in `LocalIndexedHandle` uses `encoding.spaceByte()` under EBCDIC).
   - *Note:* Algebraic signed numeric collation (where e.g. `-10 < 0 < 5` in `COMP`/`COMP-3` instead of raw two's-complement/BCD byte order) is intentionally **not** used in Phase 4 so Phase 5's `cblang-zos-jzos` VSAM backend produces identical key ordering to the local backend without semantic drift.
 - **Generic / Prefix `START` Key Support:**
-  - `START <file> KEY <op> <subkey>` accepts a subordinate non-repeating item whose `byteOffset` equals the start offset of a declared `RECORD KEY` or `ALTERNATE RECORD KEY` and whose `byteLength <= keySpec.byteLength()`.
+  - `START <file> KEY <op> <subkey>` accepts a subordinate non-repeating item whose `byteOffset` equals the start offset of a declared `RECORD KEY` or `ALTERNATE RECORD KEY` and whose `byteLength <= keySpec.byteLength()`, as well as a leading reference-modified key starting at position `1` (`key(1:<len>)`, static or dynamic length, while `READ KEY IS` remains strictly exact-match).
   - Adds a backward-compatible default method to `CblFileHandle`:
     ```java
     default String startIndexed(
@@ -308,7 +308,7 @@ Phase 4 removes the key-category restriction in `DataDivisionValidator` while ke
       return startIndexed(buf, keyName, op);
     }
     ```
-  - `LocalIndexedHandle` implements prefix comparison using `Arrays.compareUnsigned` over the first `keyPrefixLength` bytes (with proper positioning semantics across `=`, `>`, `>=`, `NOT <`, `<`, and `<=`).
+  - `LocalIndexedHandle` implements prefix comparison using `Arrays.compareUnsigned` over `0x00`-padded `lowKey` and `0xFF`-padded `highKey` bounds across `=`, `>`, `>=`, `NOT <`, `<`, and `<=`.
 
 ## 8. Configuration, CLI Evolution & 5-Milestone Delivery Plan
 

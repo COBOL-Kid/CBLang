@@ -1,0 +1,2705 @@
+package dev.cblang.spec;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import dev.cblang.codegen.GeneratedJava;
+import dev.cblang.codegen.JavaCodeGenerator;
+import dev.cblang.compiler.CompileResult;
+import dev.cblang.compiler.JavaSourceCompiler;
+import dev.cblang.compiler.RuntimeClasspath;
+import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.frontend.Lexer;
+import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.SourceFormat;
+import dev.cblang.frontend.SourcePreprocessor;
+import dev.cblang.frontend.Token;
+import dev.cblang.parser.Parser;
+import dev.cblang.runtime.call.CblArg;
+import dev.cblang.runtime.call.CblLinkageException;
+import dev.cblang.runtime.call.CblObjectRef;
+import dev.cblang.runtime.call.CblSlice;
+import dev.cblang.runtime.call.CblSubprogram;
+import dev.cblang.runtime.config.CblRuntimeContext;
+import dev.cblang.runtime.data.CblEncoding;
+import dev.cblang.runtime.io.CblConsole;
+import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.SemanticAnalyzer;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.io.StringWriter;
+import java.lang.reflect.Constructor;
+import java.math.BigInteger;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAccumulator;
+import java.util.concurrent.atomic.LongAdder;
+import javax.tools.DiagnosticCollector;
+import javax.tools.JavaCompiler;
+import javax.tools.JavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.StandardLocation;
+import javax.tools.ToolProvider;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** End-to-end COBOL subprogram and CALL conformance tests (Phase 4 Milestone 4.2). */
+@Tag("spec")
+class CobolSubprogramSpecTest {
+
+  @TempDir Path tempDir;
+
+  private String compileAndRun(
+      String entryProgramId, Map<String, String> cobolPrograms, CblEncoding encoding)
+      throws Exception {
+    List<GeneratedJava> generated = new ArrayList<>();
+    StringBuilder index = new StringBuilder();
+    for (Map.Entry<String, String> entry : cobolPrograms.entrySet()) {
+      String src = entry.getValue();
+      DiagnosticBag diags = new DiagnosticBag();
+      PreprocessedSource pp =
+          SourcePreprocessor.preprocess(entry.getKey() + ".cbl", src, SourceFormat.FREE, diags);
+      assertFalse(
+          diags.hasErrors(),
+          () -> "Preprocess errors in " + entry.getKey() + ": " + diags.errors());
+      List<Token> tokens = Lexer.tokenize(pp, diags);
+      assertFalse(
+          diags.hasErrors(), () -> "Lex errors in " + entry.getKey() + ": " + diags.errors());
+      var ast = Parser.parse(tokens, diags);
+      assertFalse(
+          diags.hasErrors(), () -> "Parse errors in " + entry.getKey() + ": " + diags.errors());
+      AnalyzedProgram analyzed = SemanticAnalyzer.analyze(ast, diags);
+      assertFalse(
+          diags.hasErrors(), () -> "Semantic errors in " + entry.getKey() + ": " + diags.errors());
+      GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+      generated.add(gen);
+      index
+          .append(ast.programId().trim().toUpperCase(Locale.ROOT))
+          .append('=')
+          .append(gen.fqcn())
+          .append('\n');
+    }
+
+    Path classesDir = Files.createDirectory(tempDir.resolve("classes-" + System.nanoTime()));
+    CompileResult cr = JavaSourceCompiler.compile(generated, classesDir, List.of());
+    assertTrue(cr.success(), () -> "Java compile failed: " + cr.diagnostics());
+
+    Path metaDir = classesDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    Files.writeString(metaDir.resolve("programs"), index.toString(), StandardCharsets.UTF_8);
+
+    String entryClass = null;
+    for (String line : index.toString().split("\n")) {
+      if (line.startsWith(entryProgramId.toUpperCase(Locale.ROOT) + "=")) {
+        entryClass = line.substring(line.indexOf('=') + 1);
+      }
+    }
+    assertNotNull(entryClass, "Entry program not found: " + entryProgramId);
+
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+    CblConsole console = new CblConsole(new java.io.ByteArrayInputStream(new byte[0]), ps, ps);
+    CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(encoding).console(console).build();
+
+    URL[] urls =
+        new URL[] {classesDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()};
+    try (URLClassLoader loader =
+        new URLClassLoader(urls, CblRuntimeContext.class.getClassLoader())) {
+      Class<?> cls = loader.loadClass(entryClass);
+      Constructor<?> ctor = cls.getConstructor(CblRuntimeContext.class);
+      Object instance = ctor.newInstance(ctx);
+      cls.getMethod("run").invoke(instance);
+    }
+    return baos.toString(StandardCharsets.UTF_8);
+  }
+
+  @Test
+  void byReferenceAliasingByContentIsolationAndByValue() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-CALLER.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-NUM       PIC 9(4) VALUE 10.
+        01 WS-TXT       PIC X(6) VALUE "HELLO ".
+        01 WS-COPY      PIC X(6) VALUE "SAFE  ".
+        01 WS-RET       PIC 9(4) VALUE 0.
+        01 WS-PROG      PIC X(12) VALUE "  SUB-ARG   ".
+        PROCEDURE DIVISION.
+            CALL WS-PROG USING BY REFERENCE WS-NUM WS-TXT
+                               BY CONTENT WS-COPY
+                               BY VALUE 5
+                         RETURNING WS-RET
+            END-CALL.
+            DISPLAY WS-NUM "|" WS-TXT "|" WS-COPY "|" WS-RET.
+            STOP RUN.
+        """;
+    String sub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-ARG.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-NUM       PIC 9(4).
+        01 LK-TXT       PIC X(6).
+        01 LK-COPY      PIC X(6).
+        01 LK-VAL       PIC 9(4).
+        01 LK-RET       PIC 9(4).
+        PROCEDURE DIVISION USING LK-NUM LK-TXT LK-COPY BY VALUE LK-VAL RETURNING LK-RET.
+            ADD LK-VAL TO LK-NUM.
+            MOVE "WORLD!" TO LK-TXT.
+            MOVE "DIRTY!" TO LK-COPY.
+            COMPUTE LK-RET = LK-NUM + LK-VAL.
+            GOBACK.
+        """;
+    String out = compileAndRun("MAIN-CALLER", Map.of("main", main, "sub", sub), CblEncoding.ASCII);
+    assertEquals("0015|WORLD!|SAFE  |0020\n", out);
+  }
+
+  @Test
+  void omittedParameterAndExceptionOverflowHandlers() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-OPT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OUT       PIC X(10) VALUE SPACES.
+        01 WS-STATUS    PIC X(4) VALUE SPACES.
+        PROCEDURE DIVISION.
+            CALL "SUB-OPT" USING BY REFERENCE OMITTED WS-OUT
+            END-CALL.
+            DISPLAY "A=" WS-OUT.
+            CALL "NO-SUCH-PGM"
+                ON EXCEPTION MOVE "ERR1" TO WS-STATUS
+                NOT ON EXCEPTION MOVE "OK1 " TO WS-STATUS
+            END-CALL.
+            DISPLAY "B=" WS-STATUS.
+            CALL "NO-SUCH-PGM"
+                ON OVERFLOW MOVE "OVF1" TO WS-STATUS
+                NOT ON OVERFLOW MOVE "OK2 " TO WS-STATUS
+            END-CALL.
+            DISPLAY "C=" WS-STATUS.
+            STOP RUN.
+        """;
+    String sub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-OPT.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-MAYBE     PIC X(10).
+        01 LK-OUT       PIC X(10).
+        PROCEDURE DIVISION USING LK-MAYBE LK-OUT.
+            IF LK-MAYBE IS OMITTED
+                MOVE "MISSING" TO LK-OUT
+            ELSE
+                MOVE LK-MAYBE TO LK-OUT
+            END-IF.
+            EXIT PROGRAM.
+        """;
+    String out = compileAndRun("MAIN-OPT", Map.of("main", main, "sub", sub), CblEncoding.ASCII);
+    assertEquals("A=MISSING   \nB=ERR1\nC=OVF1\n", out);
+  }
+
+  @Test
+  void cancelResetsWorkingStorageAndInitialResetsEveryCall() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-LIFE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-VAL       PIC 9(4) VALUE 0.
+        PROCEDURE DIVISION.
+            CALL "SUB-DEF" USING BY REFERENCE WS-VAL.
+            DISPLAY "D1=" WS-VAL.
+            CALL "SUB-DEF" USING BY REFERENCE WS-VAL.
+            DISPLAY "D2=" WS-VAL.
+            CANCEL "SUB-DEF".
+            CALL "SUB-DEF" USING BY REFERENCE WS-VAL.
+            DISPLAY "D3=" WS-VAL.
+            CALL "SUB-INIT" USING BY REFERENCE WS-VAL.
+            DISPLAY "I1=" WS-VAL.
+            CALL "SUB-INIT" USING BY REFERENCE WS-VAL.
+            DISPLAY "I2=" WS-VAL.
+            STOP RUN.
+        """;
+    String subDef =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-DEF.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT       PIC 9(4) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT       PIC 9(4).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-CNT.
+            MOVE WS-CNT TO LK-OUT.
+            EXIT PROGRAM.
+        """;
+    String subInit =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-INIT IS INITIAL PROGRAM.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT       PIC 9(4) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT       PIC 9(4).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-CNT.
+            MOVE WS-CNT TO LK-OUT.
+            EXIT PROGRAM.
+        """;
+    String out =
+        compileAndRun(
+            "MAIN-LIFE",
+            Map.of("main", main, "subdef", subDef, "subinit", subInit),
+            CblEncoding.ASCII);
+    assertEquals("D1=0001\nD2=0002\nD3=0001\nI1=0001\nI2=0001\n", out);
+  }
+
+  @Test
+  void recursiveFactorialWithLocalStorageAndEbcdicSubprogramCall() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-REC.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N         PIC 9(4) VALUE 5.
+        01 WS-RES       PIC 9(6) VALUE 0.
+        01 WS-MSG       PIC X(8) VALUE SPACES.
+        PROCEDURE DIVISION.
+            CALL "FACT" USING BY VALUE WS-N BY REFERENCE WS-RES.
+            CALL "GREET" USING BY REFERENCE WS-MSG.
+            DISPLAY WS-RES "|" WS-MSG.
+            STOP RUN.
+        """;
+    String fact =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FACT IS RECURSIVE.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-SUB       PIC 9(6) VALUE 0.
+        01 LS-N-MINUS1  PIC 9(4) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-N         PIC 9(4).
+        01 LK-RES       PIC 9(6).
+        PROCEDURE DIVISION USING BY VALUE LK-N BY REFERENCE LK-RES.
+            IF LK-N <= 1
+                MOVE 1 TO LK-RES
+                GOBACK
+            END-IF.
+            COMPUTE LS-N-MINUS1 = LK-N - 1.
+            CALL "FACT" USING BY VALUE LS-N-MINUS1 BY REFERENCE LS-SUB.
+            COMPUTE LK-RES = LK-N * LS-SUB.
+            GOBACK.
+        """;
+    String greet =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GREET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-MSG       PIC X(8).
+        PROCEDURE DIVISION USING LK-MSG.
+            MOVE "IBM1047" TO LK-MSG.
+            EXIT PROGRAM.
+        """;
+    String out =
+        compileAndRun(
+            "MAIN-REC", Map.of("main", main, "fact", fact, "greet", greet), CblEncoding.IBM_1047);
+    assertEquals("000120|IBM1047 \n", out);
+  }
+
+  @Test
+  void exitProgramIsNoOpInMainProgram() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-EXIT.
+        PROCEDURE DIVISION.
+            DISPLAY "BEFORE".
+            EXIT PROGRAM.
+            DISPLAY "AFTER".
+            STOP RUN.
+        """;
+    String out = compileAndRun("MAIN-EXIT", Map.of("main", main), CblEncoding.ASCII);
+    assertEquals("BEFORE\nAFTER\n", out);
+  }
+
+  @Test
+  void objectReferenceByReferenceMutatesCallerSlot() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-OBJ.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTRING IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ OBJECT REFERENCE JSTRING.
+        01 WS-OUT PIC X(10) VALUE SPACES.
+        PROCEDURE DIVISION.
+            INVOKE JSTRING "NEW" USING "FIRST" RETURNING WS-OBJ.
+            CALL "SUB-OBJ" USING BY REFERENCE WS-OBJ.
+            INVOKE WS-OBJ "toString" RETURNING WS-OUT.
+            DISPLAY WS-OUT.
+            STOP RUN.
+        """;
+    String sub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-OBJ.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OBJ OBJECT REFERENCE JSTRING.
+        PROCEDURE DIVISION USING LK-OBJ.
+            INVOKE JSTRING "NEW" USING "SECOND" RETURNING LK-OBJ.
+            EXIT PROGRAM.
+        """;
+    String out = compileAndRun("MAIN-OBJ", Map.of("main", main, "sub", sub), CblEncoding.ASCII);
+    assertEquals("SECOND    \n", out);
+  }
+
+  @Test
+  void omittedAccessThrowsLinkageExceptionCaughtByOnException() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-OMIT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-STATUS PIC X(6) VALUE "NONE  ".
+        PROCEDURE DIVISION.
+            CALL "SUB-BOOM" USING BY REFERENCE OMITTED
+                ON EXCEPTION MOVE "CAUGHT" TO WS-STATUS
+            END-CALL.
+            DISPLAY WS-STATUS.
+            STOP RUN.
+        """;
+    String sub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-BOOM.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-BAD PIC X(4).
+        PROCEDURE DIVISION USING LK-BAD.
+            MOVE "NOPE" TO LK-BAD.
+            EXIT PROGRAM.
+        """;
+    String out = compileAndRun("MAIN-OMIT", Map.of("main", main, "sub", sub), CblEncoding.ASCII);
+    assertEquals("CAUGHT\n", out);
+  }
+
+  @Test
+  void stopRunClosesCalleeOpenFilesAndFlushesOutput() throws Exception {
+    Path outFile = tempDir.resolve("callee-out.txt");
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-CLOSE.
+        PROCEDURE DIVISION.
+            CALL "SUB-WRITER".
+            STOP RUN.
+        """;
+    String sub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-WRITER.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT OUT-F ASSIGN TO "%s"
+                ORGANIZATION IS LINE SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD OUT-F.
+        01 OUT-REC PIC X(8).
+        LINKAGE SECTION.
+        01 LK-UNUSED PIC X.
+        PROCEDURE DIVISION.
+            OPEN OUTPUT OUT-F.
+            MOVE "FLUSHED!" TO OUT-REC.
+            WRITE OUT-REC.
+            EXIT PROGRAM.
+        """
+            .formatted(outFile.toAbsolutePath().toString().replace("\\", "\\\\"));
+    compileAndRun("MAIN-CLOSE", Map.of("main", main, "sub", sub), CblEncoding.ASCII);
+    assertEquals("FLUSHED!\n", Files.readString(outFile, StandardCharsets.UTF_8));
+  }
+
+  @Test
+  void stopRunUnwindsCallerFromFlatDispatcherAndMinimalSubprograms() throws Exception {
+    // 1. Minimal FLAT subprogram STOP RUN unwinds caller without running NOT ON EXCEPTION.
+    String callerMin =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STOP-CALLER.
+        PROCEDURE DIVISION.
+            CALL "BOOM-STOP"
+                ON EXCEPTION DISPLAY "SWALLOWED-BAD"
+                NOT ON EXCEPTION DISPLAY "NOT-EX-BAD"
+            END-CALL.
+            DISPLAY "AFTER-BAD".
+            STOP RUN RETURNING 1.
+        """;
+    String minBoom =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BOOM-STOP.
+        PROCEDURE DIVISION.
+            DISPLAY "BOOM-STOP".
+            STOP RUN RETURNING 42.
+            DISPLAY "UNREACHABLE".
+        """;
+    assertEquals(
+        "BOOM-STOP\n",
+        compileAndRun(
+            "STOP-CALLER", Map.of("caller", callerMin, "boom", minBoom), CblEncoding.ASCII));
+
+    // 2. DISPATCHER CblSubprogram STOP RUN unwinds caller.
+    String callerDisp =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DISP-CALLER.
+        PROCEDURE DIVISION.
+            CALL "DISP-STOP"
+                NOT ON EXCEPTION DISPLAY "NOT-EX-BAD"
+            END-CALL.
+            DISPLAY "AFTER-BAD".
+        """;
+    String dispStop =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DISP-STOP.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-X PIC 9 VALUE 1.
+        PROCEDURE DIVISION.
+        P-START.
+            GO TO P-STOP.
+        P-STOP.
+            DISPLAY "DISP-STOP".
+            STOP RUN RETURNING 7.
+        """;
+    assertEquals(
+        "DISP-STOP\n",
+        compileAndRun(
+            "DISP-CALLER", Map.of("caller", callerDisp, "sub", dispStop), CblEncoding.ASCII));
+
+    // 3. Minimal subprogram with EXIT PROGRAM stops execution cleanly.
+    String exitCaller =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXIT-CALLER.
+        PROCEDURE DIVISION.
+            CALL "EXIT-MIN".
+            DISPLAY "DONE".
+        """;
+    String exitMin =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXIT-MIN.
+        PROCEDURE DIVISION.
+            DISPLAY "BEFORE".
+            EXIT PROGRAM.
+            DISPLAY "AFTER-BAD".
+        """;
+    assertEquals(
+        "BEFORE\nDONE\n",
+        compileAndRun(
+            "EXIT-CALLER", Map.of("caller", exitCaller, "sub", exitMin), CblEncoding.ASCII));
+  }
+
+  @Test
+  void minimalDefaultFileSubprogramKeepsFileOpenAcrossCalls() throws Exception {
+    Path outFile = tempDir.resolve("keep-open.txt");
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-FILE-KEEP.
+        PROCEDURE DIVISION.
+            CALL "FILE-SUB".
+            CALL "FILE-SUB".
+            CANCEL "FILE-SUB".
+            STOP RUN.
+        """;
+    String sub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FILE-SUB.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT OUT-F ASSIGN TO "%s"
+                ORGANIZATION IS LINE SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD OUT-F.
+        01 OUT-REC PIC X(5).
+        WORKING-STORAGE SECTION.
+        01 WS-OPEN PIC 9 VALUE 0.
+        PROCEDURE DIVISION.
+            IF WS-OPEN = 0
+                OPEN OUTPUT OUT-F
+                MOVE 1 TO WS-OPEN
+            END-IF.
+            MOVE "HELLO" TO OUT-REC.
+            WRITE OUT-REC.
+        """
+            .formatted(outFile.toAbsolutePath().toString().replace("\\", "\\\\"));
+    compileAndRun("MAIN-FILE-KEEP", Map.of("main", main, "sub", sub), CblEncoding.ASCII);
+    assertEquals("HELLO\nHELLO\n", Files.readString(outFile, StandardCharsets.UTF_8));
+  }
+
+  @Test
+  void recursiveFrameIndexAndPlainRefModAndTopLevelRegistration() throws Exception {
+    String recIdx =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-IDX IS RECURSIVE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-LVL PIC 9(2) VALUE 0.
+        LOCAL-STORAGE SECTION.
+        01 LS-MY PIC 9(2) VALUE 0.
+        01 LS-SRC PIC X(3) VALUE "A,B".
+        01 LS-DST PIC X(4) VALUE "XXXX".
+        01 LS-TBL.
+           05 LS-EL PIC X(2) OCCURS 3 TIMES INDEXED BY LS-IX.
+        PROCEDURE DIVISION.
+            ADD 1 TO WS-LVL.
+            MOVE WS-LVL TO LS-MY.
+            SET LS-IX TO 1.
+            PERFORM VARYING LS-IX FROM 1 BY 1 UNTIL LS-IX > 3
+                MOVE "OK" TO LS-EL(LS-IX)
+            END-PERFORM.
+            UNSTRING LS-SRC DELIMITED BY "," INTO LS-DST(1:1).
+            DISPLAY "LVL=" LS-MY " D=" LS-DST.
+            IF LS-MY < 2
+                CALL "REC-IDX"
+            END-IF.
+            GOBACK.
+        """;
+    assertEquals(
+        "LVL=01 D=AXXX\nLVL=02 D=AXXX\n",
+        compileAndRun("REC-IDX", Map.of("rec", recIdx), CblEncoding.ASCII));
+
+    String selfDef =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SELF-DEF.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT PIC 9(2) VALUE 0.
+        LOCAL-STORAGE SECTION.
+        01 LS-DUMMY PIC X VALUE SPACE.
+        PROCEDURE DIVISION.
+            ADD 1 TO WS-CNT.
+            DISPLAY "CNT=" WS-CNT.
+            CALL "SELF-DEF"
+                ON EXCEPTION DISPLAY "CAUGHT-FIRST"
+            END-CALL.
+            STOP RUN.
+        """;
+    assertEquals(
+        "CNT=01\nCAUGHT-FIRST\n",
+        compileAndRun("SELF-DEF", Map.of("self", selfDef), CblEncoding.ASCII));
+  }
+
+  @Test
+  void byContentPlainNumericLiteralsBigDecimalByValueAndExprs() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-NUM.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-DISP  PIC 9(4) VALUE 42.
+        01 WS-C3    PIC S9(5) COMP-3 VALUE 123.
+        01 WS-AMT   PIC 9(4)V99 VALUE 123.45.
+        01 WS-A     PIC 9(2) VALUE 3.
+        01 WS-B     PIC 9(2) VALUE 4.
+        01 WS-STR   PIC X(8) VALUE "AABBCCDD".
+        01 WS-EXPR  PIC 9(4) VALUE 0.
+        PROCEDURE DIVISION.
+            CALL "NUM-SUB" USING BY CONTENT WS-DISP WS-C3 42
+                                 BY VALUE WS-AMT
+                                 BY VALUE (WS-A + WS-B * 2)
+                                 BY REFERENCE WS-STR(3:4).
+            DISPLAY "CALLER=" WS-DISP "|" WS-C3 "|" WS-STR.
+            STOP RUN.
+        """;
+    String sub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NUM-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-DISP  PIC 9(4).
+        01 LK-C3    PIC S9(5) COMP-3.
+        01 LK-LIT   PIC 9(4).
+        01 LK-AMT   PIC 9(4)V99.
+        01 LK-EXPR  PIC 9(4).
+        01 LK-SLICE PIC X(4).
+        PROCEDURE DIVISION USING LK-DISP LK-C3 LK-LIT
+                                 BY VALUE LK-AMT LK-EXPR
+                                 BY REFERENCE LK-SLICE.
+            ADD 10 TO LK-DISP.
+            ADD 10 TO LK-C3.
+            MOVE "ZZZZ" TO LK-SLICE.
+            DISPLAY "SUB=" LK-DISP "|" LK-C3 "|" LK-LIT "|" LK-AMT "|" LK-EXPR.
+            EXIT PROGRAM.
+        """;
+    assertEquals(
+        "SUB=0052|00133|0042|0123.45|0011\nCALLER=0042|00123|AAZZZZDD\n",
+        compileAndRun("MAIN-NUM", Map.of("main", main, "sub", sub), CblEncoding.IBM_1047));
+  }
+
+  @Test
+  void exitPerformInsideCallAndNestedOnException() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-NEST.
+        PROCEDURE DIVISION.
+            PERFORM 3 TIMES
+                CALL "NO-PGM-1"
+                    ON EXCEPTION
+                        CALL "NO-PGM-2"
+                            ON EXCEPTION
+                                CALL "NO-PGM-3"
+                                    ON EXCEPTION
+                                        DISPLAY "NESTED-EX"
+                                        EXIT PERFORM
+                                END-CALL
+                        END-CALL
+                END-CALL
+                DISPLAY "SHOULD-NOT-PRINT"
+            END-PERFORM.
+            DISPLAY "DONE".
+            STOP RUN.
+        """;
+    assertEquals(
+        "NESTED-EX\nDONE\n", compileAndRun("MAIN-NEST", Map.of("main", main), CblEncoding.ASCII));
+  }
+
+  @Test
+  void minimalGobackSubprogramReturnsToCallerAcrossFlatAndDispatcher() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-GB.
+        PROCEDURE DIVISION.
+            CALL "MIN-FLAT".
+            DISPLAY "AFTER-FLAT".
+            CALL "MIN-DISP".
+            DISPLAY "AFTER-DISP".
+            STOP RUN.
+        """;
+    String minFlat =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIN-FLAT.
+        PROCEDURE DIVISION.
+            DISPLAY "IN-FLAT".
+            GOBACK.
+        """;
+    String minDisp =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIN-DISP.
+        PROCEDURE DIVISION.
+        P1.
+            DISPLAY "IN-DISP".
+            GO TO P2.
+        P2.
+            GOBACK.
+        """;
+    assertEquals(
+        "IN-FLAT\nAFTER-FLAT\nIN-DISP\nAFTER-DISP\n",
+        compileAndRun(
+            "MAIN-GB", Map.of("main", main, "flat", minFlat, "disp", minDisp), CblEncoding.ASCII));
+
+    // Also verify no dead CblStopRun check is emitted after GOBACK in non-STRUCTURED subprograms.
+    String subGoback =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-GB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-X PIC X.
+        PROCEDURE DIVISION USING LK-X.
+            GOBACK.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    List<Token> tokens =
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("sub_gb.cbl", subGoback, SourceFormat.FREE, bag), bag);
+    AnalyzedProgram analyzed = SemanticAnalyzer.analyze(Parser.parse(tokens, bag), bag);
+    assertFalse(bag.hasErrors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    assertFalse(gen.sourceCode().contains("throw CblStopRun.INSTANCE;"), gen::sourceCode);
+  }
+
+  @Test
+  void callByContentRefModAndContentLiteralToValueAndFunctionsZeroIndex() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-ARGS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REC.
+           05 WS-PART PIC X(6) VALUE "ABCDEF".
+        01 WS-NUM PIC 9(6) VALUE 123456.
+        01 WS-STR PIC X(5) VALUE "HELLO".
+        01 WS-TBL.
+           05 WS-E PIC X(2) OCCURS 4 TIMES INDEXED BY IX.
+        PROCEDURE DIVISION.
+            CALL "SLICE3" USING BY CONTENT WS-REC(2:3).
+            CALL "SLICE3" USING BY CONTENT WS-NUM(2:3).
+            DISPLAY "CALLER=" WS-REC "|" WS-NUM.
+            CALL "VAL4" USING BY CONTENT 42.
+            CALL "VAL4" USING BY CONTENT ZERO.
+            CALL "VAL4" USING BY VALUE FUNCTION LENGTH(WS-STR).
+            CALL "VAL4" USING BY VALUE ZERO.
+            CALL "VAL4" USING BY VALUE ZEROES.
+            SET IX TO 3.
+            CALL "VAL4" USING BY VALUE IX.
+            STOP RUN.
+        """;
+    String slice3 =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SLICE3.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-S PIC X(3).
+        PROCEDURE DIVISION USING LK-S.
+            DISPLAY "S=[" LK-S "]".
+            MOVE "ZZZ" TO LK-S.
+            EXIT PROGRAM.
+        """;
+    String val4 =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VAL4.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC 9(4).
+        PROCEDURE DIVISION USING BY VALUE LK-N.
+            DISPLAY "V=" LK-N.
+            EXIT PROGRAM.
+        """;
+    assertEquals(
+        "S=[BCD]\nS=[234]\nCALLER=ABCDEF|123456\nV=0042\nV=0000\nV=0005\nV=0000\nV=0000\nV=0003\n",
+        compileAndRun(
+            "MAIN-ARGS",
+            Map.of("main", main, "slice3", slice3, "val4", val4),
+            CblEncoding.IBM_1047));
+
+    // Direct Java BigInteger BY VALUE and BY CONTENT dispatch.
+    Path outDir = tempDir.resolve("bigint-out");
+    Files.createDirectories(outDir);
+    String bigSub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BIG-VAL.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-B PIC 9(18).
+        PROCEDURE DIVISION USING BY VALUE LK-B.
+            DISPLAY "BIG=" LK-B.
+            EXIT PROGRAM.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("big.cbl", bigSub, SourceFormat.FREE, bag), bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    CompileResult cr = JavaSourceCompiler.compile(List.of(gen), outDir, List.of());
+    assertTrue(cr.success(), () -> cr.diagnostics().toString());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    PrintStream ps = new PrintStream(out, true, StandardCharsets.UTF_8);
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {outDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()},
+            CblRuntimeContext.class.getClassLoader())) {
+      CblRuntimeContext ctx =
+          CblRuntimeContext.builder()
+              .console(new CblConsole(new java.io.ByteArrayInputStream(new byte[0]), ps, ps))
+              .build();
+      CblSubprogram sub =
+          (CblSubprogram)
+              loader.loadClass(gen.fqcn()).getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      sub.invoke(new CblArg[] {CblArg.byValue(new BigInteger("123456789012345678"))}, false);
+      sub.invoke(new CblArg[] {CblArg.byContentValue(new BigInteger("987654321098765432"))}, false);
+    }
+    assertEquals(
+        "BIG=123456789012345678\nBIG=987654321098765432\n", out.toString(StandardCharsets.UTF_8));
+  }
+
+  @Test
+  void minimalDefaultMainRegistersSelfAndRecursiveLinkageIndexIsFrameIsolated() throws Exception {
+    // 1. Minimal DEFAULT main with CALL catches recursion on first self-call.
+    String selfRec =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DEF-MAIN.
+        PROCEDURE DIVISION.
+            DISPLAY "ENTER".
+            CALL "DEF-MAIN"
+                ON EXCEPTION DISPLAY "CAUGHT-REC"
+            END-CALL.
+            STOP RUN.
+        """;
+    assertEquals(
+        "ENTER\nCAUGHT-REC\n",
+        compileAndRun("DEF-MAIN", Map.of("main", selfRec), CblEncoding.ASCII));
+
+    // 2. Callee cannot CANCEL active minimal DEFAULT main.
+    String mainCancel =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CAN-MAIN.
+        PROCEDURE DIVISION.
+            CALL "TRY-CAN"
+                ON EXCEPTION DISPLAY "CANCEL-BLOCKED"
+            END-CALL.
+            STOP RUN.
+        """;
+    String tryCan =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. TRY-CAN.
+        PROCEDURE DIVISION.
+            CANCEL "CAN-MAIN".
+            DISPLAY "CANCEL-OK-BAD".
+            EXIT PROGRAM.
+        """;
+    assertEquals(
+        "CANCEL-BLOCKED\n",
+        compileAndRun("CAN-MAIN", Map.of("main", mainCancel, "tryCan", tryCan), CblEncoding.ASCII));
+
+    // 3. IS RECURSIVE LINKAGE SECTION table INDEXED BY index is isolated per _Frame.
+    String recMain =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-DRV.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TAB.
+           05 WS-ITEM PIC X(2) OCCURS 3 TIMES.
+        01 WS-DEPTH PIC 9(2) VALUE 1.
+        PROCEDURE DIVISION.
+            MOVE "AA" TO WS-ITEM(1).
+            MOVE "BB" TO WS-ITEM(2).
+            MOVE "CC" TO WS-ITEM(3).
+            CALL "REC-LK" USING WS-TAB WS-DEPTH.
+            STOP RUN.
+        """;
+    String recLk =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-LK IS RECURSIVE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-NEXT PIC 9(2).
+        LINKAGE SECTION.
+        01 LK-TAB.
+           05 LK-ITEM PIC X(2) OCCURS 3 TIMES INDEXED BY LK-IX.
+        01 LK-DEPTH PIC 9(2).
+        PROCEDURE DIVISION USING LK-TAB LK-DEPTH.
+            SET LK-IX TO LK-DEPTH.
+            IF LK-DEPTH < 3
+                COMPUTE WS-NEXT = LK-DEPTH + 1
+                CALL "REC-LK" USING LK-TAB BY CONTENT WS-NEXT
+            END-IF.
+            DISPLAY "D=" LK-DEPTH " V=" LK-ITEM(LK-IX).
+            GOBACK.
+        """;
+    assertEquals(
+        "D=03 V=CC\nD=02 V=BB\nD=01 V=AA\n",
+        compileAndRun("REC-DRV", Map.of("main", recMain, "recLk", recLk), CblEncoding.ASCII));
+  }
+
+  @Test
+  void byContentIndexNameAndFunctionsAndBigIntegerReturning() throws Exception {
+    String main =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-CNT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TBL.
+           05 WS-EL PIC X(2) OCCURS 5 TIMES INDEXED BY IDX-1.
+        01 WS-STR PIC X(3) VALUE "abc".
+        PROCEDURE DIVISION.
+            SET IDX-1 TO 3.
+            CALL "N-REF" USING BY CONTENT IDX-1.
+            CALL "N-VAL" USING BY CONTENT IDX-1.
+            CALL "N-REF" USING BY CONTENT FUNCTION LENGTH(WS-STR).
+            CALL "N-VAL" USING BY CONTENT FUNCTION LENGTH(WS-STR).
+            CALL "S-REF" USING BY CONTENT FUNCTION UPPER-CASE(WS-STR).
+            CALL "S-VAL" USING BY CONTENT FUNCTION UPPER-CASE(WS-STR).
+            DISPLAY "IDX-OK=" WS-STR.
+            STOP RUN.
+        """;
+    String nRef =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. N-REF.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC 9(4).
+        PROCEDURE DIVISION USING LK-N.
+            DISPLAY "NR=" LK-N.
+            ADD 10 TO LK-N.
+            EXIT PROGRAM.
+        """;
+    String nVal =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. N-VAL.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC 9(4).
+        PROCEDURE DIVISION USING BY VALUE LK-N.
+            DISPLAY "NV=" LK-N.
+            EXIT PROGRAM.
+        """;
+    String sRef =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. S-REF.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-S PIC X(3).
+        PROCEDURE DIVISION USING LK-S.
+            DISPLAY "SR=[" LK-S "]".
+            MOVE "ZZZ" TO LK-S.
+            EXIT PROGRAM.
+        """;
+    String sVal =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. S-VAL.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-S PIC X(3).
+        PROCEDURE DIVISION USING BY VALUE LK-S.
+            DISPLAY "SV=[" LK-S "]".
+            EXIT PROGRAM.
+        """;
+    assertEquals(
+        "NR=0003\nNV=0003\nNR=0003\nNV=0003\nSR=[ABC]\nSV=[ABC]\nIDX-OK=abc\n",
+        compileAndRun(
+            "MAIN-CNT",
+            Map.of("main", main, "nRef", nRef, "nVal", nVal, "sRef", sRef, "sVal", sVal),
+            CblEncoding.IBM_1047));
+
+    // Verify BigInteger RETURNING preserves exact precision beyond long/double.
+    String retMain =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-BIG-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-BIG PIC 9(23) VALUE 0.
+        PROCEDURE DIVISION.
+            CALL "BIG-RET" RETURNING WS-BIG.
+            DISPLAY "RET=" WS-BIG.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("retbig.cbl", retMain, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors());
+    GeneratedJava mainGen = JavaCodeGenerator.generate(analyzed);
+    GeneratedJava subGen =
+        new GeneratedJava(
+            "BigIntRetSub",
+            """
+            import dev.cblang.runtime.call.CblArg;
+            import dev.cblang.runtime.call.CblSubprogram;
+            import dev.cblang.runtime.config.CblRuntimeContext;
+            import java.math.BigInteger;
+            public final class BigIntRetSub implements CblSubprogram {
+              public BigIntRetSub(CblRuntimeContext ctx) {}
+              @Override public String programId() { return "BIG-RET"; }
+              @Override public Object invoke(CblArg[] args, boolean hasReturning) {
+                return new BigInteger("12345678901234567890123");
+              }
+            }
+            """);
+    Path outDir = Files.createDirectory(tempDir.resolve("ret-big-" + System.nanoTime()));
+    CompileResult cr = JavaSourceCompiler.compile(List.of(mainGen, subGen), outDir, List.of());
+    assertTrue(cr.success(), () -> cr.diagnostics().toString());
+    Path metaDir = outDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    Files.writeString(
+        metaDir.resolve("programs"),
+        "RET-BIG-MAIN=" + mainGen.fqcn() + "\nBIG-RET=BigIntRetSub\n",
+        StandardCharsets.UTF_8);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    PrintStream ps = new PrintStream(out, true, StandardCharsets.UTF_8);
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {outDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()},
+            CblRuntimeContext.class.getClassLoader())) {
+      CblRuntimeContext ctx =
+          CblRuntimeContext.builder()
+              .encoding(CblEncoding.IBM_1047)
+              .console(new CblConsole(new java.io.ByteArrayInputStream(new byte[0]), ps, ps))
+              .build();
+      Class<?> cls = loader.loadClass(mainGen.fqcn());
+      Object instance = cls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      cls.getMethod("run").invoke(instance);
+    }
+    assertEquals("RET=12345678901234567890123\n", out.toString(StandardCharsets.UTF_8));
+  }
+
+  @Test
+  void longBackedReturningAndByContentValueApplyCobolMoveSemantics() throws Exception {
+    // 1. RETURNING BigInteger / BigDecimal / negative Long into LONG-backed targets.
+    String retMain =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-LONG-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-U4        PIC 9(4).
+        01 WS-S4        PIC S9(4).
+        01 WS-U10       PIC 9(10).
+        01 WS-U15       PIC 9(15).
+        01 WS-U18       PIC 9(18).
+        01 WS-S10C      PIC S9(10) COMP.
+        01 WS-U9C       PIC 9(9) COMP.
+        01 WS-U9C5      PIC 9(9) COMP-5.
+        01 WS-U18C      PIC 9(18) COMP.
+        01 WS-U10PP     PIC 9(10)PP.
+        01 WS-S10PP     PIC S9(10)PP.
+        01 WS-U10PPC    PIC 9(10)PP COMP.
+        01 WS-U4C5      PIC 9(4) COMP-5.
+        PROCEDURE DIVISION.
+            CALL "R-POW19" RETURNING WS-U4.
+            CALL "R-POW19" RETURNING WS-S4.
+            CALL "R-POW19" RETURNING WS-U10.
+            CALL "R-POW19" RETURNING WS-U15.
+            CALL "R-POW19" RETURNING WS-U18.
+            CALL "R-POW19" RETURNING WS-U18C.
+            CALL "R-POW19" RETURNING WS-U10PP.
+            CALL "R-POW19" RETURNING WS-U10PPC.
+            DISPLAY "P19=" WS-U4 "|" WS-S4 "|" WS-U10 "|" WS-U15 "|" WS-U18
+                "|" WS-U18C "|" WS-U10PP "|" WS-U10PPC.
+            CALL "R-POS23" RETURNING WS-U4.
+            CALL "R-POS23" RETURNING WS-S4.
+            CALL "R-POS23" RETURNING WS-U10.
+            CALL "R-POS23" RETURNING WS-U15.
+            CALL "R-POS23" RETURNING WS-U18.
+            CALL "R-POS23" RETURNING WS-S10C.
+            CALL "R-POS23" RETURNING WS-U18C.
+            CALL "R-POS23" RETURNING WS-U10PP.
+            CALL "R-POS23" RETURNING WS-U10PPC.
+            CALL "R-POS23" RETURNING WS-U4C5.
+            DISPLAY "POS23=" WS-U4 "|" WS-S4 "|" WS-U10 "|" WS-U15 "|" WS-U18
+                "|" WS-S10C "|" WS-U18C "|" WS-U10PP "|" WS-U10PPC "|" WS-U4C5.
+            CALL "R-NEG23" RETURNING WS-U4.
+            CALL "R-NEG23" RETURNING WS-S4.
+            CALL "R-NEG23" RETURNING WS-U18C.
+            CALL "R-NEG23" RETURNING WS-S10PP.
+            CALL "R-NEG23" RETURNING WS-U10PPC.
+            DISPLAY "NEG23=" WS-U4 "|" WS-S4 "|" WS-U18C "|" WS-S10PP "|" WS-U10PPC.
+            CALL "R-NEG42" RETURNING WS-U4.
+            CALL "R-NEG42" RETURNING WS-S4.
+            CALL "R-NEG42" RETURNING WS-U9C.
+            CALL "R-NEG42" RETURNING WS-U9C5.
+            CALL "R-NEG42" RETURNING WS-U18C.
+            CALL "R-NEG42" RETURNING WS-U4C5.
+            CALL "R-NEG42" RETURNING WS-U10PPC.
+            DISPLAY "N42=" WS-U4 "|" WS-S4 "|" WS-U9C "|" WS-U9C5
+                "|" WS-U18C "|" WS-U4C5 "|" WS-U10PPC.
+            CALL "R-LNEG42" RETURNING WS-U18C.
+            CALL "R-LNEG42" RETURNING WS-U9C5.
+            DISPLAY "LN42=" WS-U18C "|" WS-U9C5.
+            CALL "R-BD23" RETURNING WS-U4.
+            CALL "R-BD23" RETURNING WS-S4.
+            CALL "R-BD23" RETURNING WS-U10.
+            CALL "R-BD23" RETURNING WS-U18.
+            CALL "R-BD23" RETURNING WS-U10PPC.
+            DISPLAY "BD23=" WS-U4 "|" WS-S4 "|" WS-U10 "|" WS-U18 "|" WS-U10PPC.
+            CALL "R-NBD23" RETURNING WS-S4.
+            CALL "R-NBD23" RETURNING WS-U18C.
+            DISPLAY "NBD23=" WS-S4 "|" WS-U18C.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("retlong.cbl", retMain, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors());
+    GeneratedJava mainGen = JavaCodeGenerator.generate(analyzed);
+    GeneratedJava subGen =
+        new GeneratedJava(
+            "LongRetSubs",
+            """
+            import dev.cblang.runtime.call.CblArg;
+            import dev.cblang.runtime.call.CblSubprogram;
+            import dev.cblang.runtime.config.CblRuntimeContext;
+            import java.math.BigDecimal;
+            import java.math.BigInteger;
+            public final class LongRetSubs {
+              private abstract static class Base implements CblSubprogram {
+                private final String id;
+                Base(String id) { this.id = id; }
+                @Override public String programId() { return id; }
+              }
+              public static final class Pow19 extends Base {
+                public Pow19(CblRuntimeContext ctx) { super("R-POW19"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return new BigInteger("10000000000000000000");
+                }
+              }
+              public static final class Pos23 extends Base {
+                public Pos23(CblRuntimeContext ctx) { super("R-POS23"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return new BigInteger("12345678901234567890123");
+                }
+              }
+              public static final class Neg23 extends Base {
+                public Neg23(CblRuntimeContext ctx) { super("R-NEG23"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return new BigInteger("-12345678901234567890123");
+                }
+              }
+              public static final class Neg42 extends Base {
+                public Neg42(CblRuntimeContext ctx) { super("R-NEG42"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return BigInteger.valueOf(-42);
+                }
+              }
+              public static final class LNeg42 extends Base {
+                public LNeg42(CblRuntimeContext ctx) { super("R-LNEG42"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return -42L;
+                }
+              }
+              public static final class Bd23 extends Base {
+                public Bd23(CblRuntimeContext ctx) { super("R-BD23"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return new BigDecimal("12345678901234567890123.45");
+                }
+              }
+              public static final class NBd23 extends Base {
+                public NBd23(CblRuntimeContext ctx) { super("R-NBD23"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return new BigDecimal("-12345678901234567890123.45");
+                }
+              }
+            }
+            """);
+    Path outDir = Files.createDirectory(tempDir.resolve("ret-long-" + System.nanoTime()));
+    CompileResult cr = JavaSourceCompiler.compile(List.of(mainGen, subGen), outDir, List.of());
+    assertTrue(cr.success(), () -> cr.diagnostics().toString());
+    Path metaDir = outDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    Files.writeString(
+        metaDir.resolve("programs"),
+        String.join(
+                "\n",
+                "RET-LONG-MAIN=" + mainGen.fqcn(),
+                "R-POW19=LongRetSubs$Pow19",
+                "R-POS23=LongRetSubs$Pos23",
+                "R-NEG23=LongRetSubs$Neg23",
+                "R-NEG42=LongRetSubs$Neg42",
+                "R-LNEG42=LongRetSubs$LNeg42",
+                "R-BD23=LongRetSubs$Bd23",
+                "R-NBD23=LongRetSubs$NBd23")
+            + "\n",
+        StandardCharsets.UTF_8);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    PrintStream ps = new PrintStream(out, true, StandardCharsets.UTF_8);
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {outDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()},
+            CblRuntimeContext.class.getClassLoader())) {
+      CblRuntimeContext ctx =
+          CblRuntimeContext.builder()
+              .encoding(CblEncoding.IBM_1047)
+              .console(new CblConsole(new java.io.ByteArrayInputStream(new byte[0]), ps, ps))
+              .build();
+      Class<?> cls = loader.loadClass(mainGen.fqcn());
+      Object instance = cls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      cls.getMethod("run").invoke(instance);
+    }
+    assertEquals(
+        String.join(
+                "\n",
+                "P19=0000|0000|0000000000|000000000000000|000000000000000000"
+                    + "|000000000000000000|000000000000|000000000000",
+                "POS23=0123|0123|4567890123|901234567890123|678901234567890123"
+                    + "|4567890123|678901234567890123|234567890100|234567890100|17611",
+                "NEG23=0123|-0123|678901234567890123|-234567890100|234567890100",
+                "N42=0042|-0042|000000042|000000042|000000000000000042|0042|000000000000",
+                "LN42=000000000000000042|000000042",
+                "BD23=0123|0123|4567890123|678901234567890123|234567890100",
+                "NBD23=-0123|678901234567890123")
+            + "\n",
+        out.toString(StandardCharsets.UTF_8));
+
+    // 2. Pure COBOL BY CONTENT / BY VALUE FUNCTION NUMVAL(...) into LONG-backed callees.
+    String drv =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ARG-LONG-DRV.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-BIG PIC X(23) VALUE "12345678901234567890123".
+        01 WS-NEG PIC X(3)  VALUE "-42".
+        PROCEDURE DIVISION.
+            CALL "CR-U4"    USING BY CONTENT FUNCTION NUMVAL(WS-BIG).
+            CALL "CV-U4"    USING BY VALUE   FUNCTION NUMVAL(WS-BIG).
+            CALL "CR-S4"    USING BY CONTENT FUNCTION NUMVAL(WS-BIG).
+            CALL "CR-U18C"  USING BY CONTENT FUNCTION NUMVAL(WS-BIG).
+            CALL "CR-U10PP" USING BY CONTENT FUNCTION NUMVAL(WS-BIG).
+            CALL "CV-U4"    USING BY VALUE   FUNCTION NUMVAL(WS-NEG).
+            CALL "CR-S4"    USING BY CONTENT FUNCTION NUMVAL(WS-NEG).
+            CALL "CR-U18C"  USING BY CONTENT FUNCTION NUMVAL(WS-NEG).
+            CALL "CV-U18C"  USING BY VALUE   FUNCTION NUMVAL(WS-NEG).
+            CALL "CR-U10PP" USING BY CONTENT FUNCTION NUMVAL(WS-NEG).
+            STOP RUN.
+        """;
+    String crU4 =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CR-U4.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-X PIC 9(4).
+        PROCEDURE DIVISION USING LK-X.
+            DISPLAY "RU4=" LK-X.
+            EXIT PROGRAM.
+        """;
+    String cvU4 =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CV-U4.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-X PIC 9(4).
+        PROCEDURE DIVISION USING BY VALUE LK-X.
+            DISPLAY "VU4=" LK-X.
+            EXIT PROGRAM.
+        """;
+    String crS4 =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CR-S4.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-X PIC S9(4).
+        PROCEDURE DIVISION USING LK-X.
+            DISPLAY "RS4=" LK-X.
+            EXIT PROGRAM.
+        """;
+    String crU18c =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CR-U18C.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-X PIC 9(18) COMP.
+        PROCEDURE DIVISION USING LK-X.
+            DISPLAY "RU18C=" LK-X.
+            EXIT PROGRAM.
+        """;
+    String cvU18c =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CV-U18C.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-X PIC 9(18) COMP.
+        PROCEDURE DIVISION USING BY VALUE LK-X.
+            DISPLAY "VU18C=" LK-X.
+            EXIT PROGRAM.
+        """;
+    String crU10pp =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CR-U10PP.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-X PIC 9(10)PP COMP.
+        PROCEDURE DIVISION USING LK-X.
+            DISPLAY "RU10PP=" LK-X.
+            EXIT PROGRAM.
+        """;
+    assertEquals(
+        String.join(
+                "\n",
+                "RU4=0123",
+                "VU4=0123",
+                "RS4=0123",
+                "RU18C=678901234567890123",
+                "RU10PP=234567890100",
+                "VU4=0042",
+                "RS4=-0042",
+                "RU18C=000000000000000042",
+                "VU18C=000000000000000042",
+                "RU10PP=000000000000")
+            + "\n",
+        compileAndRun(
+            "ARG-LONG-DRV",
+            Map.of(
+                "drv", drv,
+                "crU4", crU4,
+                "cvU4", cvU4,
+                "crS4", crS4,
+                "crU18c", crU18c,
+                "cvU18c", cvU18c,
+                "crU10pp", crU10pp),
+            CblEncoding.IBM_1047));
+  }
+
+  @Test
+  void atomicAndAdderNumbersPreserveExactPrecisionOnReturningAndByValue() throws Exception {
+    String retMain =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-ATOM-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-U4     PIC 9(4).
+        01 WS-U18    PIC 9(18).
+        01 WS-U18C   PIC 9(18) COMP.
+        01 WS-S18C5  PIC S9(18) COMP-5.
+        01 WS-U18C5  PIC 9(18) COMP-5.
+        01 WS-U4C5   PIC 9(4) COMP-5.
+        01 WS-S4C5   PIC S9(4) COMP-5.
+        01 WS-S4     PIC S9(4).
+        PROCEDURE DIVISION.
+            CALL "R-AL-MAX" RETURNING WS-U4.
+            CALL "R-AL-MAX" RETURNING WS-U18.
+            CALL "R-AL-MAX" RETURNING WS-U18C.
+            CALL "R-AL-MAX" RETURNING WS-S18C5.
+            CALL "R-AL-MAX" RETURNING WS-U18C5.
+            CALL "R-AL-MAX" RETURNING WS-U4C5.
+            CALL "R-AL-MAX" RETURNING WS-S4C5.
+            DISPLAY "ALMAX=" WS-U4 "|" WS-U18 "|" WS-U18C "|" WS-S18C5
+                "|" WS-U18C5 "|" WS-U4C5 "|" WS-S4C5.
+            CALL "R-AL-2P53" RETURNING WS-U18.
+            CALL "R-AL-2P53" RETURNING WS-U4C5.
+            DISPLAY "AL2P53=" WS-U18 "|" WS-U4C5.
+            CALL "R-LA-2P53" RETURNING WS-U18.
+            CALL "R-LA-2P53" RETURNING WS-U4C5.
+            DISPLAY "LA2P53=" WS-U18 "|" WS-U4C5.
+            CALL "R-ACC-MAX" RETURNING WS-U18.
+            CALL "R-ACC-MAX" RETURNING WS-S18C5.
+            DISPLAY "ACCMAX=" WS-U18 "|" WS-S18C5.
+            CALL "R-AI-NEG42" RETURNING WS-S4.
+            CALL "R-AI-NEG42" RETURNING WS-U18C.
+            DISPLAY "AINEG42=" WS-S4 "|" WS-U18C.
+            STOP RUN.
+        """;
+    String bvTarget =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BV-ATOM.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-U18   PIC 9(18).
+        01 LK-U18C  PIC 9(18) COMP.
+        01 LK-U4C5  PIC 9(4) COMP-5.
+        01 LK-S18C5 PIC S9(18) COMP-5.
+        PROCEDURE DIVISION USING
+            BY VALUE LK-U18
+            BY VALUE LK-U18C
+            BY VALUE LK-U4C5
+            BY VALUE LK-S18C5.
+            DISPLAY LK-U18 "|" LK-U18C "|" LK-U4C5 "|" LK-S18C5.
+            GOBACK.
+        """;
+    GeneratedJava retMainGen = generateUnit("retAtomMain.cbl", retMain);
+    GeneratedJava bvTargetGen = generateUnit("bvAtom.cbl", bvTarget);
+    GeneratedJava subGen =
+        new GeneratedJava(
+            "AtomicRetSubs",
+            """
+            import dev.cblang.runtime.call.CblArg;
+            import dev.cblang.runtime.call.CblSubprogram;
+            import dev.cblang.runtime.config.CblRuntimeContext;
+            import java.util.concurrent.atomic.AtomicInteger;
+            import java.util.concurrent.atomic.AtomicLong;
+            import java.util.concurrent.atomic.LongAccumulator;
+            import java.util.concurrent.atomic.LongAdder;
+
+            public final class AtomicRetSubs {
+              private AtomicRetSubs() {}
+              private abstract static class Base implements CblSubprogram {
+                private final String id;
+                Base(String id) { this.id = id; }
+                @Override public String programId() { return id; }
+              }
+              public static final class AlMax extends Base {
+                public AlMax(CblRuntimeContext ctx) { super("R-AL-MAX"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return new AtomicLong(Long.MAX_VALUE);
+                }
+              }
+              public static final class Al2p53 extends Base {
+                public Al2p53(CblRuntimeContext ctx) { super("R-AL-2P53"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return new AtomicLong(9007199254740993L);
+                }
+              }
+              public static final class La2p53 extends Base {
+                public La2p53(CblRuntimeContext ctx) { super("R-LA-2P53"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  LongAdder la = new LongAdder();
+                  la.add(9007199254740993L);
+                  return la;
+                }
+              }
+              public static final class AccMax extends Base {
+                public AccMax(CblRuntimeContext ctx) { super("R-ACC-MAX"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  LongAccumulator acc = new LongAccumulator(Long::sum, 0L);
+                  acc.accumulate(Long.MAX_VALUE);
+                  return acc;
+                }
+              }
+              public static final class AiNeg42 extends Base {
+                public AiNeg42(CblRuntimeContext ctx) { super("R-AI-NEG42"); }
+                @Override public Object invoke(CblArg[] a, boolean r) {
+                  return new AtomicInteger(-42);
+                }
+              }
+            }
+            """);
+    Path outDir = Files.createDirectory(tempDir.resolve("atomic-num-" + System.nanoTime()));
+    CompileResult cr =
+        JavaSourceCompiler.compile(List.of(retMainGen, bvTargetGen, subGen), outDir, List.of());
+    assertTrue(cr.success(), () -> cr.diagnostics().toString());
+    Path metaDir = outDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    Files.writeString(
+        metaDir.resolve("programs"),
+        String.join(
+                "\n",
+                "RET-ATOM-MAIN=" + retMainGen.fqcn(),
+                "BV-ATOM=" + bvTargetGen.fqcn(),
+                "R-AL-MAX=AtomicRetSubs$AlMax",
+                "R-AL-2P53=AtomicRetSubs$Al2p53",
+                "R-LA-2P53=AtomicRetSubs$La2p53",
+                "R-ACC-MAX=AtomicRetSubs$AccMax",
+                "R-AI-NEG42=AtomicRetSubs$AiNeg42")
+            + "\n",
+        StandardCharsets.UTF_8);
+
+    ByteArrayOutputStream retOut = new ByteArrayOutputStream();
+    PrintStream retPs = new PrintStream(retOut, true, StandardCharsets.UTF_8);
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {outDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()},
+            CblRuntimeContext.class.getClassLoader())) {
+      CblRuntimeContext retCtx =
+          CblRuntimeContext.builder()
+              .encoding(CblEncoding.IBM_1047)
+              .console(new CblConsole(new java.io.ByteArrayInputStream(new byte[0]), retPs, retPs))
+              .build();
+      Class<?> mainCls = loader.loadClass(retMainGen.fqcn());
+      Object mainInst = mainCls.getConstructor(CblRuntimeContext.class).newInstance(retCtx);
+      mainCls.getMethod("run").invoke(mainInst);
+
+      assertEquals(
+          String.join(
+                  "\n",
+                  "ALMAX=5807|223372036854775807|223372036854775807|9223372036854775807"
+                      + "|9223372036854775807|65535|-0001",
+                  "AL2P53=009007199254740993|0001",
+                  "LA2P53=009007199254740993|0001",
+                  "ACCMAX=223372036854775807|9223372036854775807",
+                  "AINEG42=-0042|000000000000000042")
+              + "\n",
+          retOut.toString(StandardCharsets.UTF_8));
+
+      // Verify BY VALUE (Object) matches Long / Integer / byContentValue exactly.
+      LongAdder adder2p53 = new LongAdder();
+      adder2p53.add(9007199254740993L);
+      LongAccumulator accMax = new LongAccumulator(Long::sum, 0L);
+      accMax.accumulate(Long.MAX_VALUE);
+      Number[][] cases = {
+        {Long.MAX_VALUE, new AtomicLong(Long.MAX_VALUE), accMax},
+        {9007199254740993L, new AtomicLong(9007199254740993L), adder2p53},
+        {-42, new AtomicInteger(-42)}
+      };
+      String[] expectedLines = {
+        "223372036854775807|223372036854775807|65535|9223372036854775807\n",
+        "009007199254740993|009007199254740993|0001|009007199254740993\n",
+        "000000000000000042|000000000000000042|0042|-000000000000000042\n"
+      };
+      Class<?> bvCls = loader.loadClass(bvTargetGen.fqcn());
+      Constructor<?> bvCtor = bvCls.getConstructor(CblRuntimeContext.class);
+      for (int i = 0; i < cases.length; i++) {
+        for (Number num : cases[i]) {
+          for (boolean contentVal : new boolean[] {false, true}) {
+            ByteArrayOutputStream bvOut = new ByteArrayOutputStream();
+            PrintStream bvPs = new PrintStream(bvOut, true, StandardCharsets.UTF_8);
+            CblRuntimeContext bvCtx =
+                CblRuntimeContext.builder()
+                    .encoding(CblEncoding.IBM_1047)
+                    .console(
+                        new CblConsole(new java.io.ByteArrayInputStream(new byte[0]), bvPs, bvPs))
+                    .build();
+            CblSubprogram sub = (CblSubprogram) bvCtor.newInstance(bvCtx);
+            CblArg arg = contentVal ? CblArg.byContentValue(num) : CblArg.byValue((Object) num);
+            sub.invoke(new CblArg[] {arg, arg, arg, arg}, false);
+            assertEquals(
+                expectedLines[i],
+                bvOut.toString(StandardCharsets.UTF_8),
+                () -> "Mismatch for " + num.getClass().getSimpleName() + " content=" + contentVal);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void concurrentRecursiveSubprogramCallsIsolatePerThreadFrames() throws Exception {
+    String fact =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FACT IS RECURSIVE.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-SUB       PIC 9(14) VALUE 0.
+        01 LS-N-MINUS1  PIC 9(4) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-N         PIC 9(4).
+        01 LK-RES       PIC 9(14).
+        PROCEDURE DIVISION USING BY VALUE LK-N BY REFERENCE LK-RES.
+            IF LK-N <= 1
+                MOVE 1 TO LK-RES
+                GOBACK
+            END-IF.
+            COMPUTE LS-N-MINUS1 = LK-N - 1.
+            CALL "FACT" USING BY VALUE LS-N-MINUS1 BY REFERENCE LS-SUB.
+            COMPUTE LK-RES = LK-N * LS-SUB.
+            GOBACK.
+        """;
+    GeneratedJava factGen = generateUnit("factConcurrent.cbl", fact);
+    Path outDir = Files.createDirectory(tempDir.resolve("fact-conc-" + System.nanoTime()));
+    CompileResult cr = JavaSourceCompiler.compile(List.of(factGen), outDir, List.of());
+    assertTrue(cr.success(), () -> cr.diagnostics().toString());
+    Path metaDir = outDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    Files.writeString(
+        metaDir.resolve("programs"), "FACT=" + factGen.fqcn() + "\n", StandardCharsets.UTF_8);
+
+    long[] expected = new long[16];
+    expected[0] = 1L;
+    expected[1] = 1L;
+    for (int n = 2; n <= 15; n++) {
+      expected[n] = expected[n - 1] * n;
+    }
+
+    int threads = 8;
+    int tasks = 48;
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {outDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()},
+            CblRuntimeContext.class.getClassLoader())) {
+      Thread.currentThread().setContextClassLoader(loader);
+      CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(CblEncoding.IBM_1047).build();
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      try {
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Long>> futures = new ArrayList<>();
+        for (int t = 0; t < tasks; t++) {
+          final int n = (t % 15) + 1;
+          final boolean firstWave = t < threads;
+          futures.add(
+              pool.submit(() -> {
+                Thread.currentThread().setContextClassLoader(loader);
+                if (firstWave) {
+                  ready.countDown();
+                  start.await(10, TimeUnit.SECONDS);
+                }
+                byte[] resBuf = new byte[14];
+                ctx.programRegistry()
+                    .call(
+                        "FACT",
+                        new CblArg[] {
+                          CblArg.byValue((long) n), CblArg.byReference(CblSlice.of(resBuf))
+                        },
+                        false);
+                String digits = CblEncoding.IBM_1047.decode(resBuf);
+                return Long.parseLong(digits.trim());
+              }));
+        }
+        assertTrue(ready.await(10, TimeUnit.SECONDS));
+        start.countDown();
+        for (int t = 0; t < tasks; t++) {
+          int n = (t % 15) + 1;
+          assertEquals(
+              expected[n],
+              futures.get(t).get(15, TimeUnit.SECONDS),
+              "FACT(" + n + ") mismatch on task " + t);
+        }
+      } finally {
+        pool.shutdownNow();
+        assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+      }
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+  }
+
+  @Test
+  void linkageObjectRefSubprogramsCompileWithXlintAllWerror() throws Exception {
+    String recObj =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-OBJ-XLINT IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-LEN PIC 9(4) VALUE 0.
+        01 LS-COPY OBJECT REFERENCE J-STRING.
+        LINKAGE SECTION.
+        01 LK-REF OBJECT REFERENCE J-STRING.
+        01 LK-VAL OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-REF BY VALUE LK-VAL.
+            IF LK-REF = NULL
+                EXIT PROGRAM
+            END-IF.
+            IF LK-VAL NOT = NULL
+                INVOKE LK-REF "length" RETURNING LS-LEN
+                INVOKE LK-REF "concat" USING LK-VAL RETURNING LS-COPY
+                SET LK-REF TO LS-COPY
+            END-IF.
+            EXIT PROGRAM.
+        """;
+    String nonRecObj =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NONREC-OBJ-XLINT.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-LEN PIC 9(4) VALUE 0.
+        01 WS-COPY OBJECT REFERENCE J-STRING.
+        LINKAGE SECTION.
+        01 LK-REF OBJECT REFERENCE J-STRING.
+        01 LK-VAL OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-REF BY VALUE LK-VAL.
+            IF LK-REF = NULL
+                EXIT PROGRAM
+            END-IF.
+            IF LK-VAL NOT = NULL
+                INVOKE LK-REF "length" RETURNING WS-LEN
+                INVOKE LK-REF "concat" USING LK-VAL RETURNING WS-COPY
+                SET LK-REF TO WS-COPY
+            END-IF.
+            EXIT PROGRAM.
+        """;
+
+    String recObjAny =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-OBJ-ANY-XLINT IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-OBJECT IS "java.lang.Object".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-O-REF OBJECT REFERENCE J-OBJECT.
+        01 LK-O-VAL OBJECT REFERENCE J-OBJECT.
+        01 LK-U-REF OBJECT REFERENCE.
+        01 LK-U-VAL OBJECT REFERENCE.
+        PROCEDURE DIVISION USING BY REFERENCE LK-O-REF
+                                 BY VALUE LK-O-VAL
+                                 BY REFERENCE LK-U-REF
+                                 BY VALUE LK-U-VAL.
+            IF LK-O-REF = NULL
+                SET LK-O-REF TO LK-O-VAL
+                CALL "MAKE-OBJ" RETURNING LK-O-REF
+            END-IF.
+            IF LK-U-REF = NULL
+                SET LK-U-REF TO LK-U-VAL
+                CALL "MAKE-OBJ" RETURNING LK-U-REF
+            END-IF.
+            EXIT PROGRAM.
+        """;
+    String nonRecObjAny =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NONREC-OBJ-ANY-XLINT.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-OBJECT IS "java.lang.Object".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-O OBJECT REFERENCE J-OBJECT.
+        01 WS-U OBJECT REFERENCE.
+        LINKAGE SECTION.
+        01 LK-O-VAL OBJECT REFERENCE J-OBJECT.
+        01 LK-U-VAL OBJECT REFERENCE.
+        PROCEDURE DIVISION USING BY VALUE LK-O-VAL BY VALUE LK-U-VAL.
+            SET WS-O TO LK-O-VAL.
+            SET WS-U TO LK-U-VAL.
+            CALL "MAKE-OBJ" RETURNING WS-O.
+            CALL "MAKE-OBJ" RETURNING WS-U.
+            EXIT PROGRAM.
+        """;
+    String retStrRec =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-STR-REC-XLINT IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-RET OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION RETURNING LK-RET.
+            INVOKE J-STRING "valueOf" USING "RET-STR" RETURNING LK-RET.
+            EXIT PROGRAM.
+        """;
+    String retSbNonRec =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-SB-NONREC-XLINT.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-SB IS "java.lang.StringBuilder".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-RET OBJECT REFERENCE J-SB.
+        PROCEDURE DIVISION RETURNING LK-RET.
+            INVOKE J-SB "NEW" USING "RET-SB" RETURNING LK-RET.
+            EXIT PROGRAM.
+        """;
+    String retObjRec =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-OBJ-REC-XLINT IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-OBJECT IS "java.lang.Object".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-VAL OBJECT REFERENCE J-OBJECT.
+        01 LK-RET OBJECT REFERENCE J-OBJECT.
+        PROCEDURE DIVISION USING BY VALUE LK-VAL RETURNING LK-RET.
+            SET LK-RET TO LK-VAL.
+            EXIT PROGRAM.
+        """;
+    String retUntypedNonRec =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-UNTYPED-NONREC-XLINT.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-VAL OBJECT REFERENCE.
+        01 LK-RET OBJECT REFERENCE.
+        PROCEDURE DIVISION USING BY VALUE LK-VAL RETURNING LK-RET.
+            SET LK-RET TO LK-VAL.
+            EXIT PROGRAM.
+        """;
+    String arrDescXlint =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ARR-DESC-XLINT IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-ARR IS "[Ljava.lang.String;".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REF OBJECT REFERENCE J-ARR.
+        01 LK-VAL OBJECT REFERENCE J-ARR.
+        PROCEDURE DIVISION USING BY REFERENCE LK-REF BY VALUE LK-VAL.
+            IF LK-REF = NULL
+                SET LK-REF TO LK-VAL
+            END-IF.
+            EXIT PROGRAM.
+        """;
+
+    List<GeneratedJava> units =
+        List.of(
+            generateUnit("recObjXlint.cbl", recObj),
+            generateUnit("nonRecObjXlint.cbl", nonRecObj),
+            generateUnit("recObjAnyXlint.cbl", recObjAny),
+            generateUnit("nonRecObjAnyXlint.cbl", nonRecObjAny),
+            generateUnit("retStrRecXlint.cbl", retStrRec),
+            generateUnit("retSbNonRecXlint.cbl", retSbNonRec),
+            generateUnit("retObjRecXlint.cbl", retObjRec),
+            generateUnit("retUntypedNonRecXlint.cbl", retUntypedNonRec),
+            generateUnit("arrDescXlint.cbl", arrDescXlint));
+
+    Path outDir = compileWithXlintAllWerror(units);
+    assertTrue(Files.isDirectory(outDir));
+  }
+
+  @Test
+  void returningObjectRefSubprogramsExecuteProperly() throws Exception {
+    String retStrRec =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-STR-REC IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-RET OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION RETURNING LK-RET.
+            INVOKE J-STRING "valueOf" USING "OK-REC" RETURNING LK-RET.
+            EXIT PROGRAM.
+        """;
+    String retSbNonRec =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-SB-NONREC.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-SB IS "java.lang.StringBuilder".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-RET OBJECT REFERENCE J-SB.
+        PROCEDURE DIVISION RETURNING LK-RET.
+            INVOKE J-SB "NEW" USING "SB-VAL" RETURNING LK-RET.
+            EXIT PROGRAM.
+        """;
+    String retObjRec =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-OBJ-REC IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-OBJECT IS "java.lang.Object".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-VAL OBJECT REFERENCE J-OBJECT.
+        01 LK-RET OBJECT REFERENCE J-OBJECT.
+        PROCEDURE DIVISION USING BY VALUE LK-VAL RETURNING LK-RET.
+            SET LK-RET TO LK-VAL.
+            EXIT PROGRAM.
+        """;
+    String retUntypedNonRec =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-UNTYPED-NONREC.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-VAL OBJECT REFERENCE.
+        01 LK-RET OBJECT REFERENCE.
+        PROCEDURE DIVISION USING BY VALUE LK-VAL RETURNING LK-RET.
+            SET LK-RET TO LK-VAL.
+            EXIT PROGRAM.
+        """;
+
+    List<GeneratedJava> units =
+        List.of(
+            generateUnit("retStrRec.cbl", retStrRec),
+            generateUnit("retSbNonRec.cbl", retSbNonRec),
+            generateUnit("retObjRec.cbl", retObjRec),
+            generateUnit("retUntypedNonRec.cbl", retUntypedNonRec));
+    Path outDir = compileWithXlintAllWerror(units);
+
+    CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(CblEncoding.ASCII).build();
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {outDir.toUri().toURL()}, CobolSubprogramSpecTest.class.getClassLoader())) {
+      CblSubprogram strSub = newSubprogram(loader, "RetStrRec", ctx);
+      assertEquals("OK-REC", strSub.invoke(new CblArg[0], true));
+      assertNull(strSub.invoke(new CblArg[0], false));
+
+      CblSubprogram sbSub = newSubprogram(loader, "RetSbNonrec", ctx);
+      Object sbRes = sbSub.invoke(new CblArg[0], true);
+      assertInstanceOf(StringBuilder.class, sbRes);
+      assertEquals("SB-VAL", sbRes.toString());
+
+      Object sentinel = new Object();
+      CblSubprogram objSub = newSubprogram(loader, "RetObjRec", ctx);
+      assertSame(sentinel, objSub.invoke(new CblArg[] {CblArg.byValue(sentinel)}, true));
+
+      CblSubprogram untypedSub = newSubprogram(loader, "RetUntypedNonrec", ctx);
+      assertSame(sentinel, untypedSub.invoke(new CblArg[] {CblArg.byValue(sentinel)}, true));
+    }
+  }
+
+  @Test
+  void objectRefParamValidationRejectsWrongRuntimeType() throws Exception {
+    String typedSub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. TYPED-OBJ-SUB IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REF OBJECT REFERENCE J-STRING.
+        01 LK-VAL OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-REF BY VALUE LK-VAL.
+            IF LK-REF = NULL
+                EXIT PROGRAM
+            END-IF.
+            IF LK-VAL NOT = NULL
+                SET LK-REF TO LK-VAL
+            END-IF.
+            EXIT PROGRAM.
+        """;
+    String writeOnlySub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WRITE-ONLY-OBJ IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-STR OBJECT REFERENCE J-STRING.
+        LINKAGE SECTION.
+        01 LK-REF OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-REF.
+            INVOKE J-STRING "valueOf" USING "POLLUTED" RETURNING WS-STR.
+            SET LK-REF TO WS-STR.
+            EXIT PROGRAM.
+        """;
+    String arrSub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ARR-OBJ-SUB IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-ARR IS "[Ljava.lang.String;".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REF OBJECT REFERENCE J-ARR.
+        01 LK-VAL OBJECT REFERENCE J-ARR.
+        PROCEDURE DIVISION USING BY REFERENCE LK-REF BY VALUE LK-VAL.
+            IF LK-REF NOT = NULL
+                SET LK-REF TO LK-VAL
+            END-IF.
+            EXIT PROGRAM.
+        """;
+
+    Path outDir =
+        compileWithXlintAllWerror(
+            List.of(
+                generateUnit("typedObjSub.cbl", typedSub),
+                generateUnit("writeOnlyObj.cbl", writeOnlySub),
+                generateUnit("arrObjSub.cbl", arrSub)));
+
+    CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(CblEncoding.ASCII).build();
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {outDir.toUri().toURL()}, CobolSubprogramSpecTest.class.getClassLoader())) {
+      CblSubprogram typed = newSubprogram(loader, "TypedObjSub", ctx);
+      CblObjectRef<String> validRef = new CblObjectRef<>("init");
+      assertThrows(
+          CblLinkageException.class,
+          () ->
+              typed.invoke(
+                  new CblArg[] {CblArg.objectRef(validRef), CblArg.byValue(Integer.valueOf(42))},
+                  false));
+      assertThrows(
+          CblLinkageException.class,
+          () ->
+              typed.invoke(
+                  new CblArg[] {
+                    CblArg.objectRef(validRef), CblArg.objectRef(new CblObjectRef<>(42))
+                  },
+                  false));
+      assertThrows(
+          CblLinkageException.class,
+          () ->
+              typed.invoke(
+                  new CblArg[] {
+                    CblArg.objectRef(new CblObjectRef<>(42)), CblArg.byValue((Object) null)
+                  },
+                  false));
+      // Null values remain accepted.
+      typed.invoke(
+          new CblArg[] {CblArg.objectRef(new CblObjectRef<>(null)), CblArg.byValue((Object) null)},
+          false);
+
+      // Write-only BY REFERENCE must reject incompatible non-null value without mutating caller
+      // slot.
+      CblSubprogram writeOnly = newSubprogram(loader, "WriteOnlyObj", ctx);
+      CblObjectRef<Integer> intRef = new CblObjectRef<>(7);
+      assertThrows(
+          CblLinkageException.class,
+          () -> writeOnly.invoke(new CblArg[] {CblArg.objectRef(intRef)}, false));
+      assertEquals(Integer.valueOf(7), intRef.get());
+
+      // Array descriptor class accepts String[] and rejects Integer with CblLinkageException.
+      CblSubprogram arr = newSubprogram(loader, "ArrObjSub", ctx);
+      CblObjectRef<String[]> arrRef = new CblObjectRef<>(new String[] {"a"});
+      String[] replacement = new String[] {"b", "c"};
+      arr.invoke(
+          new CblArg[] {CblArg.objectRef(arrRef), CblArg.byValue((Object) replacement)}, false);
+      assertSame(replacement, arrRef.get());
+      assertThrows(
+          CblLinkageException.class,
+          () ->
+              arr.invoke(
+                  new CblArg[] {CblArg.objectRef(arrRef), CblArg.byValue(Integer.valueOf(9))},
+                  false));
+      assertSame(replacement, arrRef.get());
+    }
+  }
+
+  @Test
+  void aliasedObjectRefByRefAndReturningPrefersReturningValue() throws Exception {
+    String aliasKeep =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALIAS-OBJ-KEEP.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-IN OBJECT REFERENCE J-STRING.
+        01 LK-RET OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-IN RETURNING LK-RET.
+            INVOKE J-STRING "NEW" USING "RETURNED" RETURNING LK-RET.
+            EXIT PROGRAM.
+        """;
+    String aliasMutate =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALIAS-OBJ-MUT.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-IN OBJECT REFERENCE J-STRING.
+        01 LK-OTHER OBJECT REFERENCE J-STRING.
+        01 LK-RET OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-IN LK-OTHER RETURNING LK-RET.
+            INVOKE J-STRING "NEW" USING "MUTATED" RETURNING LK-IN.
+            INVOKE J-STRING "NEW" USING "OTHER-NEW" RETURNING LK-OTHER.
+            INVOKE J-STRING "NEW" USING "RETURNED" RETURNING LK-RET.
+            EXIT PROGRAM.
+        """;
+    String aliasNull =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALIAS-OBJ-NULL.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-IN OBJECT REFERENCE J-STRING.
+        01 LK-RET OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-IN RETURNING LK-RET.
+            SET LK-RET TO NULL.
+            EXIT PROGRAM.
+        """;
+    String aliasThrow =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALIAS-OBJ-THROW.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-IN OBJECT REFERENCE J-STRING.
+        01 LK-BAD PIC X.
+        01 LK-RET OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-IN LK-BAD RETURNING LK-RET.
+            INVOKE J-STRING "NEW" USING "PARTIAL" RETURNING LK-IN.
+            INVOKE J-STRING "NEW" USING "NOPE" RETURNING LK-RET.
+            MOVE "X" TO LK-BAD.
+            EXIT PROGRAM.
+        """;
+    String picRetObjRef =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PIC-RET-OBJREF.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OBJ OBJECT REFERENCE J-STRING.
+        01 LK-RET PIC X(8).
+        PROCEDURE DIVISION USING BY REFERENCE LK-OBJ RETURNING LK-RET.
+            INVOKE J-STRING "NEW" USING "OBJ-UPD" RETURNING LK-OBJ.
+            MOVE "PIC-OK  " TO LK-RET.
+            EXIT PROGRAM.
+        """;
+    String recCaller =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-ALIAS-CALLER IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String"
+            CLASS J-OBJECT IS "java.lang.Object".
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-S OBJECT REFERENCE J-STRING.
+        01 LS-O OBJECT REFERENCE J-OBJECT.
+        01 LS-U OBJECT REFERENCE.
+        01 LS-OTHER OBJECT REFERENCE J-STRING.
+        01 LS-PIC PIC X(8) VALUE SPACES.
+        PROCEDURE DIVISION.
+            INVOKE J-STRING "NEW" USING "LS-ORIG" RETURNING LS-S.
+            CALL "ALIAS-OBJ-KEEP" USING BY REFERENCE LS-S RETURNING LS-S.
+            DISPLAY "REC-S=" LS-S.
+            INVOKE J-STRING "NEW" USING "LS-O-ORIG" RETURNING LS-O.
+            CALL "ALIAS-OBJ-KEEP" USING BY REFERENCE LS-O RETURNING LS-O.
+            DISPLAY "REC-O=" LS-O.
+            INVOKE J-STRING "NEW" USING "LS-U-ORIG" RETURNING LS-U.
+            CALL "ALIAS-OBJ-KEEP" USING BY REFERENCE LS-U RETURNING LS-U.
+            DISPLAY "REC-U=" LS-U.
+            INVOKE J-STRING "NEW" USING "LS-INIT" RETURNING LS-OTHER.
+            CALL "PIC-RET-OBJREF" USING BY REFERENCE LS-OTHER RETURNING LS-PIC.
+            DISPLAY "REC-PIC=" LS-PIC "|" LS-OTHER.
+            EXIT PROGRAM.
+        """;
+    String caller =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-ALIAS-OBJ.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String"
+            CLASS J-OBJECT IS "java.lang.Object".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-S OBJECT REFERENCE J-STRING.
+        01 WS-OTHER OBJECT REFERENCE J-STRING.
+        01 WS-O OBJECT REFERENCE J-OBJECT.
+        01 WS-U OBJECT REFERENCE.
+        PROCEDURE DIVISION.
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-S.
+            CALL "ALIAS-OBJ-KEEP" USING BY REFERENCE WS-S RETURNING WS-S.
+            DISPLAY "KEEP=" WS-S.
+
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-S.
+            INVOKE J-STRING "NEW" USING "OTHER-ORIG" RETURNING WS-OTHER.
+            CALL "ALIAS-OBJ-MUT" USING BY REFERENCE WS-S WS-OTHER RETURNING WS-S.
+            DISPLAY "MUT=" WS-S "|" WS-OTHER.
+
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-S.
+            CALL "ALIAS-OBJ-NULL" USING BY REFERENCE WS-S RETURNING WS-S.
+            IF WS-S = NULL
+                DISPLAY "NULL=OK"
+            ELSE
+                DISPLAY "NULL=BAD:" WS-S
+            END-IF.
+
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-S.
+            CALL "ALIAS-OBJ-KEEP" USING BY REFERENCE WS-S RETURNING WS-S
+                ON EXCEPTION DISPLAY "OK-EX-BAD"
+                NOT ON EXCEPTION DISPLAY "OK-NOEX=" WS-S
+            END-CALL.
+
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-S.
+            CALL "ALIAS-OBJ-THROW" USING BY REFERENCE WS-S BY REFERENCE OMITTED RETURNING WS-S
+                ON EXCEPTION DISPLAY "TH-EX=" WS-S
+                NOT ON EXCEPTION DISPLAY "TH-NOEX-BAD"
+            END-CALL.
+
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-S.
+            CALL "NO-SUCH-ALIAS-SUB" USING BY REFERENCE WS-S RETURNING WS-S
+                ON EXCEPTION DISPLAY "MISS-EX=" WS-S
+                NOT ON EXCEPTION DISPLAY "MISS-NOEX-BAD"
+            END-CALL.
+
+            INVOKE J-STRING "NEW" USING "O-ORIG" RETURNING WS-O.
+            CALL "ALIAS-OBJ-KEEP" USING BY REFERENCE WS-O RETURNING WS-O.
+            DISPLAY "OBJ=" WS-O.
+
+            INVOKE J-STRING "NEW" USING "U-ORIG" RETURNING WS-U.
+            CALL "ALIAS-OBJ-KEEP" USING BY REFERENCE WS-U RETURNING WS-U.
+            DISPLAY "UNT=" WS-U.
+
+            CALL "REC-ALIAS-CALLER".
+            STOP RUN.
+        """;
+
+    List<GeneratedJava> units =
+        List.of(
+            generateUnit("aliasKeep.cbl", aliasKeep),
+            generateUnit("aliasMutate.cbl", aliasMutate),
+            generateUnit("aliasNull.cbl", aliasNull),
+            generateUnit("aliasThrow.cbl", aliasThrow),
+            generateUnit("picRetObjRef.cbl", picRetObjRef),
+            generateUnit("recCaller.cbl", recCaller),
+            generateUnit("caller.cbl", caller));
+
+    // Verify zero redundant casts (e.g. (java.lang.Object)) or other warnings under -Xlint:all
+    // -Werror.
+    Path classesDir = compileWithXlintAllWerror(units);
+
+    String index =
+        String.join(
+                "\n",
+                "ALIAS-OBJ-KEEP=AliasObjKeep",
+                "ALIAS-OBJ-MUT=AliasObjMut",
+                "ALIAS-OBJ-NULL=AliasObjNull",
+                "ALIAS-OBJ-THROW=AliasObjThrow",
+                "PIC-RET-OBJREF=PicRetObjref",
+                "REC-ALIAS-CALLER=RecAliasCaller",
+                "MAIN-ALIAS-OBJ=MainAliasObj")
+            + "\n";
+    Path metaDir = classesDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    Files.writeString(metaDir.resolve("programs"), index, StandardCharsets.UTF_8);
+
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+    CblConsole console = new CblConsole(new java.io.ByteArrayInputStream(new byte[0]), ps, ps);
+    CblRuntimeContext ctx =
+        CblRuntimeContext.builder().encoding(CblEncoding.ASCII).console(console).build();
+
+    URL[] urls =
+        new URL[] {classesDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()};
+    try (URLClassLoader loader =
+        new URLClassLoader(urls, CblRuntimeContext.class.getClassLoader())) {
+      Class<?> cls = loader.loadClass("MainAliasObj");
+      Object instance = cls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      cls.getMethod("run").invoke(instance);
+    }
+
+    assertEquals(
+        String.join(
+                "\n",
+                "KEEP=RETURNED",
+                "MUT=RETURNED|OTHER-NEW",
+                "NULL=OK",
+                "OK-NOEX=RETURNED",
+                "TH-EX=PARTIAL",
+                "MISS-EX=ORIG",
+                "OBJ=RETURNED",
+                "UNT=RETURNED",
+                "REC-S=RETURNED",
+                "REC-O=RETURNED",
+                "REC-U=RETURNED",
+                "REC-PIC=PIC-OK  |OBJ-UPD")
+            + "\n",
+        baos.toString(StandardCharsets.UTF_8));
+  }
+
+  @Test
+  void duplicateByReferenceObjectRefSharesHolderAndPreservesMutations() throws Exception {
+    String dupMut =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DUP-MUT-ONE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-1 OBJECT REFERENCE J-STRING.
+        01 LK-2 OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-1 LK-2.
+            INVOKE J-STRING "NEW" USING "FROM-1" RETURNING LK-1.
+            DISPLAY "LK2=" LK-2.
+            EXIT PROGRAM.
+        """;
+    String dupNull =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DUP-NULL-ONE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-1 OBJECT REFERENCE J-STRING.
+        01 LK-2 OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-1 LK-2.
+            SET LK-1 TO NULL.
+            IF LK-2 = NULL
+                DISPLAY "LK2=NULL"
+            ELSE
+                DISPLAY "LK2=BAD:" LK-2
+            END-IF.
+            EXIT PROGRAM.
+        """;
+    String dupThrow =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DUP-THROW-ONE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-1 OBJECT REFERENCE J-STRING.
+        01 LK-2 OBJECT REFERENCE J-STRING.
+        01 LK-BAD PIC X.
+        PROCEDURE DIVISION USING BY REFERENCE LK-1 LK-2 LK-BAD.
+            INVOKE J-STRING "NEW" USING "PARTIAL-1" RETURNING LK-1.
+            MOVE "X" TO LK-BAD.
+            EXIT PROGRAM.
+        """;
+    String dupRet =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DUP-RET-ONE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-1 OBJECT REFERENCE J-STRING.
+        01 LK-2 OBJECT REFERENCE J-STRING.
+        01 LK-RET OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY REFERENCE LK-1 LK-2 RETURNING LK-RET.
+            INVOKE J-STRING "NEW" USING "FROM-1" RETURNING LK-1.
+            DISPLAY "LK2-RET=" LK-2.
+            INVOKE J-STRING "NEW" USING "RET-OK" RETURNING LK-RET.
+            EXIT PROGRAM.
+        """;
+    String recLsCaller =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-DUP-LS IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-A OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION.
+            INVOKE J-STRING "NEW" USING "LS-ORIG" RETURNING LS-A.
+            CALL "CHECK-SAME-HOLDER" USING BY REFERENCE LS-A BY REFERENCE LS-A.
+            CALL "DUP-MUT-ONE" USING BY REFERENCE LS-A BY REFERENCE LS-A.
+            DISPLAY "LS-MUT=" LS-A.
+
+            INVOKE J-STRING "NEW" USING "LS-ORIG" RETURNING LS-A.
+            CALL "DUP-NULL-ONE" USING BY REFERENCE LS-A BY REFERENCE LS-A.
+            IF LS-A = NULL
+                DISPLAY "LS-NULL=NULL"
+            ELSE
+                DISPLAY "LS-NULL=BAD:" LS-A
+            END-IF.
+
+            INVOKE J-STRING "NEW" USING "LS-ORIG" RETURNING LS-A.
+            CALL "DUP-THROW-ONE"
+                USING BY REFERENCE LS-A BY REFERENCE LS-A BY REFERENCE OMITTED
+                ON EXCEPTION DISPLAY "LS-EX=" LS-A
+                NOT ON EXCEPTION DISPLAY "LS-NOEX-BAD"
+            END-CALL.
+            EXIT PROGRAM.
+        """;
+    String lkByValCaller =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DUP-LK-BYVAL.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-VAL OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY VALUE LK-VAL.
+            CALL "CHECK-SAME-HOLDER" USING BY REFERENCE LK-VAL BY REFERENCE LK-VAL.
+            CALL "DUP-MUT-ONE" USING BY REFERENCE LK-VAL BY REFERENCE LK-VAL.
+            DISPLAY "LV-MUT=" LK-VAL.
+
+            CALL "DUP-NULL-ONE" USING BY REFERENCE LK-VAL BY REFERENCE LK-VAL.
+            IF LK-VAL = NULL
+                DISPLAY "LV-NULL=NULL"
+            ELSE
+                DISPLAY "LV-NULL=BAD:" LK-VAL
+            END-IF.
+
+            CALL "DUP-THROW-ONE"
+                USING BY REFERENCE LK-VAL BY REFERENCE LK-VAL BY REFERENCE OMITTED
+                ON EXCEPTION DISPLAY "LV-EX=" LK-VAL
+                NOT ON EXCEPTION DISPLAY "LV-NOEX-BAD"
+            END-CALL.
+            EXIT PROGRAM.
+        """;
+    String mainCaller =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAIN-DUP-OBJ.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION.
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-A.
+            CALL "CHECK-SAME-HOLDER" USING BY REFERENCE WS-A BY REFERENCE WS-A.
+            CALL "DUP-MUT-ONE" USING BY REFERENCE WS-A BY REFERENCE WS-A.
+            DISPLAY "WS-MUT=" WS-A.
+
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-A.
+            CALL "DUP-NULL-ONE" USING BY REFERENCE WS-A BY REFERENCE WS-A.
+            IF WS-A = NULL
+                DISPLAY "WS-NULL=NULL"
+            ELSE
+                DISPLAY "WS-NULL=BAD:" WS-A
+            END-IF.
+
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-A.
+            CALL "DUP-THROW-ONE"
+                USING BY REFERENCE WS-A BY REFERENCE WS-A BY REFERENCE OMITTED
+                ON EXCEPTION DISPLAY "WS-EX=" WS-A
+                NOT ON EXCEPTION DISPLAY "WS-NOEX-BAD"
+            END-CALL.
+
+            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-A.
+            CALL "DUP-RET-ONE" USING BY REFERENCE WS-A BY REFERENCE WS-A RETURNING WS-A.
+            DISPLAY "WS-RET=" WS-A.
+
+            CALL "REC-DUP-LS".
+            INVOKE J-STRING "NEW" USING "LV-ORIG" RETURNING WS-A.
+            CALL "DUP-LK-BYVAL" USING BY VALUE WS-A.
+            STOP RUN.
+        """;
+
+    GeneratedJava mainUnit = generateUnit("mainDup.cbl", mainCaller);
+    List<GeneratedJava> units =
+        List.of(
+            generateUnit("dupMut.cbl", dupMut),
+            generateUnit("dupNull.cbl", dupNull),
+            generateUnit("dupThrow.cbl", dupThrow),
+            generateUnit("dupRet.cbl", dupRet),
+            generateUnit("recDupLs.cbl", recLsCaller),
+            generateUnit("dupLkByVal.cbl", lkByValCaller),
+            mainUnit);
+
+    // Every duplicate BY REFERENCE call in MainDupObj allocates only one CblObjectRef holder.
+    String mainJava = mainUnit.sourceCode();
+    int holderAllocs = mainJava.split("new CblObjectRef<>\\(", -1).length - 1;
+    assertEquals(5, holderAllocs, () -> "Expected 1 holder per CALL, got:\n" + mainJava);
+
+    Path classesDir = compileWithXlintAllWerror(units);
+    String index =
+        String.join(
+                "\n",
+                "DUP-MUT-ONE=DupMutOne",
+                "DUP-NULL-ONE=DupNullOne",
+                "DUP-THROW-ONE=DupThrowOne",
+                "DUP-RET-ONE=DupRetOne",
+                "REC-DUP-LS=RecDupLs",
+                "DUP-LK-BYVAL=DupLkByval",
+                "MAIN-DUP-OBJ=MainDupObj")
+            + "\n";
+    Path metaDir = classesDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    Files.writeString(metaDir.resolve("programs"), index, StandardCharsets.UTF_8);
+
+    List<Boolean> sameHolderChecks = new ArrayList<>();
+    CblSubprogram holderChecker =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "CHECK-SAME-HOLDER";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            CblObjectRef<?> first = ((CblArg.ObjectRef) args[0]).ref();
+            CblObjectRef<?> second = ((CblArg.ObjectRef) args[1]).ref();
+            sameHolderChecks.add(first == second);
+            return null;
+          }
+        };
+
+    String expected =
+        String.join(
+                "\n",
+                "LK2=FROM-1",
+                "WS-MUT=FROM-1",
+                "LK2=NULL",
+                "WS-NULL=NULL",
+                "WS-EX=PARTIAL-1",
+                "LK2-RET=FROM-1",
+                "WS-RET=RET-OK",
+                "LK2=FROM-1",
+                "LS-MUT=FROM-1",
+                "LK2=NULL",
+                "LS-NULL=NULL",
+                "LS-EX=PARTIAL-1",
+                "LK2=FROM-1",
+                "LV-MUT=FROM-1",
+                "LK2=NULL",
+                "LV-NULL=NULL",
+                "LV-EX=PARTIAL-1")
+            + "\n";
+
+    URL[] urls =
+        new URL[] {classesDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()};
+    try (URLClassLoader loader =
+        new URLClassLoader(urls, CblRuntimeContext.class.getClassLoader())) {
+      Class<?> cls = loader.loadClass("MainDupObj");
+      for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_1047)) {
+        sameHolderChecks.clear();
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+        CblConsole console = new CblConsole(new java.io.ByteArrayInputStream(new byte[0]), ps, ps);
+        CblRuntimeContext ctx =
+            CblRuntimeContext.builder()
+                .encoding(enc)
+                .console(console)
+                .registerProgram("CHECK-SAME-HOLDER", holderChecker)
+                .build();
+        Object instance = cls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        cls.getMethod("run").invoke(instance);
+        assertEquals(expected, baos.toString(StandardCharsets.UTF_8), "encoding=" + enc);
+        assertEquals(
+            List.of(true, true, true), sameHolderChecks, "same holder identity for " + enc);
+      }
+    }
+  }
+
+  private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
+    Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
+    Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));
+    List<Path> files = new ArrayList<>(units.size());
+    for (GeneratedJava unit : units) {
+      Path file = srcDir.resolve(unit.relativeJavaPath());
+      Files.createDirectories(file.getParent());
+      Files.writeString(file, unit.sourceCode(), StandardCharsets.UTF_8);
+      files.add(file);
+    }
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertNotNull(compiler, "System JavaCompiler required");
+    DiagnosticCollector<JavaFileObject> collector = new DiagnosticCollector<>();
+    StringWriter out = new StringWriter();
+    boolean ok;
+    try (StandardJavaFileManager fm =
+        compiler.getStandardFileManager(collector, Locale.ROOT, StandardCharsets.UTF_8)) {
+      fm.setLocationFromPaths(StandardLocation.CLASS_OUTPUT, List.of(outDir));
+      fm.setLocationFromPaths(
+          StandardLocation.CLASS_PATH, List.of(RuntimeClasspath.runtimeEntry()));
+      Iterable<? extends JavaFileObject> javaUnits = fm.getJavaFileObjectsFromPaths(files);
+      List<String> options =
+          List.of(
+              "--release",
+              Integer.toString(JavaSourceCompiler.TARGET_RELEASE),
+              "-encoding",
+              "UTF-8",
+              "-proc:none",
+              "-implicit:none",
+              "-Xlint:all",
+              "-Werror");
+      ok =
+          Boolean.TRUE.equals(
+              compiler.getTask(out, fm, collector, options, null, javaUnits).call());
+    }
+    assertTrue(
+        ok && collector.getDiagnostics().isEmpty(),
+        () -> "Expected zero -Xlint:all warnings/errors, got: " + collector.getDiagnostics() + out);
+    return outDir;
+  }
+
+  private static CblSubprogram newSubprogram(
+      URLClassLoader loader, String className, CblRuntimeContext ctx) throws Exception {
+    Class<?> cls = loader.loadClass(className);
+    Constructor<?> ctor = cls.getDeclaredConstructor(CblRuntimeContext.class);
+    return (CblSubprogram) ctor.newInstance(ctx);
+  }
+
+  private static GeneratedJava generateUnit(String fileName, String source) {
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(fileName, source, SourceFormat.FREE, bag), bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> fileName + ": " + bag.all());
+    return JavaCodeGenerator.generate(analyzed);
+  }
+}

@@ -3,6 +3,7 @@ package dev.cblang.cli;
 import dev.cblang.compiler.JavaSourceCompiler;
 import dev.cblang.frontend.SourceFormat;
 import dev.cblang.runtime.config.CblangConfig;
+import dev.cblang.runtime.data.CblEncoding;
 import java.io.File;
 import java.io.Serial;
 import java.nio.file.InvalidPathException;
@@ -30,7 +31,8 @@ public record CliOptions(
     List<Path> copybookPaths,
     List<String> programArgs,
     String packageName,
-    List<Path> classpathEntries) {
+    List<Path> classpathEntries,
+    String encoding) {
   public enum Command {
     BUILD,
     RUN,
@@ -67,7 +69,45 @@ public record CliOptions(
         List.of(),
         List.of(),
         null,
-        List.of());
+        List.of(),
+        null);
+  }
+
+  public CliOptions(
+      Command command,
+      List<String> sourceFiles,
+      Path outputDir,
+      SourceFormat sourceFormat,
+      boolean explicitOutputDir,
+      boolean explicitFormat,
+      Path configFile,
+      boolean noConfig,
+      String profile,
+      boolean compile,
+      Path jarFile,
+      boolean copyRuntime,
+      List<Path> copybookPaths,
+      List<String> programArgs,
+      String packageName,
+      List<Path> classpathEntries) {
+    this(
+        command,
+        sourceFiles,
+        outputDir,
+        sourceFormat,
+        explicitOutputDir,
+        explicitFormat,
+        configFile,
+        noConfig,
+        profile,
+        compile,
+        jarFile,
+        copyRuntime,
+        copybookPaths,
+        programArgs,
+        packageName,
+        classpathEntries,
+        null);
   }
 
   public CliOptions {
@@ -85,16 +125,19 @@ public record CliOptions(
     if (packageName != null && !JavaSourceCompiler.isValidPackageName(packageName)) {
       throw new IllegalArgumentException("Invalid Java package name: '" + packageName + "'");
     }
+    if (encoding != null) {
+      CblEncoding.of(encoding);
+    }
     if (command == Command.BUILD) {
       Objects.requireNonNull(outputDir, "outputDir");
     } else if (outputDir != null) {
       throw new IllegalArgumentException("outputDir must be null for " + command + " command");
     }
-    if (command == Command.RUN && sourceFiles.size() > 1) {
-      throw new IllegalArgumentException("RUN command accepts at most one source file");
-    }
     if (command != Command.RUN && !programArgs.isEmpty()) {
       throw new IllegalArgumentException("programArgs are only supported for RUN command");
+    }
+    if (command != Command.RUN && encoding != null) {
+      throw new IllegalArgumentException("encoding is only supported for RUN command");
     }
     if ((command == Command.CLASSPATH || command == Command.HELP)
         && (!sourceFiles.isEmpty()
@@ -127,7 +170,8 @@ public record CliOptions(
         List.of(),
         List.of(),
         null,
-        List.of());
+        List.of(),
+        null);
   }
 
   public static CliOptions parse(String[] args) throws ParseException {
@@ -186,7 +230,8 @@ public record CliOptions(
           List.of(),
           List.of(),
           null,
-          List.of());
+          List.of(),
+          null);
     }
 
     List<String> sourceFiles = new ArrayList<>();
@@ -204,6 +249,7 @@ public record CliOptions(
     List<String> programArgs = new ArrayList<>();
     String packageName = null;
     List<Path> classpathEntries = new ArrayList<>();
+    String encoding = null;
 
     for (int i = 1; i < args.length; i++) {
       String arg = args[i];
@@ -372,6 +418,22 @@ public record CliOptions(
           throw new ParseException("Duplicate option '--copy-runtime'.");
         }
         copyRuntime = true;
+      } else if (arg.equals("--encoding") || arg.startsWith("--encoding=")) {
+        if (command == Command.BUILD) {
+          throw new ParseException("Option '--encoding' is only supported for the 'run' command.");
+        }
+        if (encoding != null) {
+          throw new ParseException("Duplicate option '--encoding'.");
+        }
+        String val = extractFlagValue(arg, "--encoding", args, i);
+        if (arg.equals("--encoding")) {
+          i++;
+        }
+        try {
+          encoding = CblEncoding.of(val).name();
+        } catch (IllegalArgumentException e) {
+          throw new ParseException(e.getMessage());
+        }
       } else if (arg.equals("-h") || arg.equals("--help")) {
         return helpOptions();
       } else if (arg.startsWith("-")) {
@@ -379,9 +441,6 @@ public record CliOptions(
       } else {
         if (arg.isEmpty()) {
           throw new ParseException("Source file path must not be empty.");
-        }
-        if (command == Command.RUN && !sourceFiles.isEmpty()) {
-          throw new ParseException("Unexpected extra argument '" + arg + "'.");
         }
         sourceFiles.add(arg);
       }
@@ -406,7 +465,8 @@ public record CliOptions(
         copybookPaths,
         programArgs,
         packageName,
-        classpathEntries);
+        classpathEntries,
+        encoding);
   }
 
   private static String extractFlagValue(String arg, String flag, String[] args, int index)
@@ -456,7 +516,7 @@ public record CliOptions(
     return """
     Usage:
       cblang build [<file.cbl>...] [-o <output-dir>] [--free | --fixed | --format <fixed|free>] [-I <dir> | --copybook-path <dir>]... [--package <java.pkg>] [-cp <classpath> | --classpath <classpath>]... [--config <file> | --no-config] [--profile <name>] [--compile | --jar <out.jar>] [--copy-runtime]
-      cblang run [<file.cbl>] [--free | --fixed | --format <fixed|free>] [-I <dir> | --copybook-path <dir>]... [--package <java.pkg>] [-cp <classpath> | --classpath <classpath>]... [--config <file> | --no-config] [--profile <name>] [-- <program-args>...]
+      cblang run [<file.cbl>...] [--free | --fixed | --format <fixed|free>] [-I <dir> | --copybook-path <dir>]... [--package <java.pkg>] [-cp <classpath> | --classpath <classpath>]... [--config <file> | --no-config] [--profile <name>] [--encoding <ascii|ibm-037|ibm-1047>] [-- <program-args>...]
       cblang classpath
       cblang --help | -h\
     """;

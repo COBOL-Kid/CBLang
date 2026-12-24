@@ -58,7 +58,7 @@ final class StringTableEmitter {
       if (!ref.hasRefMod() && item.isNumeric() && item.effectiveUsage() == Usage.DISPLAY) {
         if (item.isBufferBacked()) {
           return em.emitBufferAlphaReadExpr(
-              item.recordBuffer().javaFieldName(),
+              em.bufExpr(item),
               em.emitOffsetExpr(item, ref.subscripts()),
               Integer.toString(item.byteLength()));
         }
@@ -219,7 +219,7 @@ final class StringTableEmitter {
 
   private String snapshotOffset(ResolvedDataItem item, IdentifierRef ref, int indent) {
     String offset = em.emitOffsetExpr(item, ref.subscripts());
-    if (!ref.subscripts().isEmpty()) {
+    if (!ref.subscripts().isEmpty() || item.isVariablyLocated()) {
       offset = snapshot("int", offset, indent);
     }
     return offset;
@@ -474,7 +474,8 @@ final class StringTableEmitter {
     ResolvedDataItem targetItem = em.resolve(targetRef);
     String offExpr =
         targetItem.isBufferBacked() ? em.emitOffsetExpr(targetItem, targetRef.subscripts()) : "0";
-    if (targetItem.isBufferBacked() && !targetRef.subscripts().isEmpty()) {
+    if (targetItem.isBufferBacked()
+        && (!targetRef.subscripts().isEmpty() || targetItem.isVariablyLocated())) {
       String offVar = em.nextTemp();
       em.line(indent, "int " + offVar + " = " + offExpr + ";");
       offExpr = offVar;
@@ -519,7 +520,7 @@ final class StringTableEmitter {
       if (!targetItem.isBufferBacked()) {
         readExpr =
             "CblStringOps.refModGet("
-                + targetItem.javaFieldName()
+                + em.plainFieldExpr(targetItem)
                 + ", "
                 + rmStartVar
                 + lenArg
@@ -527,7 +528,7 @@ final class StringTableEmitter {
       } else {
         readExpr =
             "CblStringOps.refModGet("
-                + targetItem.recordBuffer().javaFieldName()
+                + em.bufExpr(targetItem)
                 + ", "
                 + offExpr
                 + ", "
@@ -535,11 +536,12 @@ final class StringTableEmitter {
                 + ", "
                 + rmStartVar
                 + lenArg
+                + ", "
+                + em.encodingExpr()
                 + ")";
       }
     } else if (dynamicGroup) {
-      readExpr =
-          em.emitBufferAlphaReadExpr(targetItem.recordBuffer().javaFieldName(), offExpr, widthExpr);
+      readExpr = em.emitBufferAlphaReadExpr(em.bufExpr(targetItem), offExpr, widthExpr);
     } else {
       readExpr = em.emitReadAtOffset(targetItem, offExpr);
     }
@@ -866,9 +868,9 @@ final class StringTableEmitter {
       if (!targetItem.isBufferBacked()) {
         em.line(
             indent,
-            targetItem.javaFieldName()
+            em.plainFieldExpr(targetItem)
                 + " = CblStringOps.refModSet("
-                + targetItem.javaFieldName()
+                + em.plainFieldExpr(targetItem)
                 + ", "
                 + rmStartVar
                 + lenArg
@@ -879,7 +881,7 @@ final class StringTableEmitter {
         em.line(
             indent,
             "CblStringOps.refModSet("
-                + targetItem.recordBuffer().javaFieldName()
+                + em.bufExpr(targetItem)
                 + ", "
                 + offExpr
                 + ", "
@@ -889,13 +891,13 @@ final class StringTableEmitter {
                 + lenArg
                 + ", "
                 + sVar
+                + ", "
+                + em.encodingExpr()
                 + ");");
       }
     } else if (widthExpr != null) {
       em.line(
-          indent,
-          em.emitBufferAlphaWriteStmt(
-              targetItem.recordBuffer().javaFieldName(), offExpr, widthExpr, sVar));
+          indent, em.emitBufferAlphaWriteStmt(em.bufExpr(targetItem), offExpr, widthExpr, sVar));
     } else {
       em.line(indent, em.emitWriteStmtAtOffset(targetItem, offExpr, sVar));
     }
@@ -962,7 +964,7 @@ final class StringTableEmitter {
     String foundVar = em.nextTemp();
     em.line(indent, "boolean " + foundVar + " = false;");
 
-    String idxField = rs.primaryIndex().javaFieldName();
+    String idxField = em.indexFieldExpr(rs.primaryIndex());
     List<Expr> outerSubs = stmt.table().subscripts();
     List<String> snapOuterIdxVars = stmt.all() ? new ArrayList<>(outerSubs.size()) : List.of();
     if (!outerSubs.isEmpty()) {
@@ -993,7 +995,7 @@ final class StringTableEmitter {
         ResolvedRef vr = em.resolveRef(stmt.varying());
         if (vr instanceof ResolvedRef.IndexNameRef(ResolvedIndexName vIdx)) {
           if (vIdx.tableItem() == rs.tableItem()) {
-            idxField = vIdx.javaFieldName();
+            idxField = em.indexFieldExpr(vIdx);
             varyingIsSameTableIndex = true;
           } else {
             varyingIndex = vIdx;
@@ -1018,7 +1020,7 @@ final class StringTableEmitter {
       em.line(indent + 1, "}");
       em.line(indent + 1, idxField + "++;");
       if (!varyingIsSameTableIndex && varyingIndex != null) {
-        em.line(indent + 1, varyingIndex.javaFieldName() + "++;");
+        em.line(indent + 1, em.indexFieldExpr(varyingIndex) + "++;");
       } else if (varyingItem != null) {
         emitIncrementItemByLong(stmt.varying(), varyingItem, "1L", indent + 1);
       }
@@ -1092,7 +1094,7 @@ final class StringTableEmitter {
           Operand rhsOp = ((OperandExpr) match.valueExpr()).operand();
           String rhsStr =
               em.controlFlowExprEmitter.emitAlphaCompareOperand(rhsOp, keyItem.length());
-          cmpExpr = "CblData.cmpAlpha(" + keyRead + ", " + rhsStr + ")";
+          cmpExpr = "CblData.cmpAlpha(" + keyRead + ", " + rhsStr + ", " + em.collationExpr() + ")";
         }
         em.line(indent + 1, "if (" + cmpVar + " == 0) {");
         em.line(
@@ -1125,19 +1127,11 @@ final class StringTableEmitter {
   private String emitSearchKeyOffsetExpr(
       ResolvedDataItem keyItem, List<String> snapOuterIdxVars, String idxField) {
     List<OccursDimension> dims = keyItem.dimensions();
-    int base = keyItem.byteOffset();
-    StringBuilder sb = new StringBuilder();
-    sb.append(base);
+    List<String> zeroBased = new ArrayList<>(dims.size());
     for (int i = 0; i < dims.size(); i++) {
-      OccursDimension dim = dims.get(i);
-      String zeroBased =
-          i < snapOuterIdxVars.size() ? snapOuterIdxVars.get(i) : "(" + idxField + " - 1)";
-      if (dim.elementStride() == 1) {
-        sb.append(" + ").append(zeroBased);
-      } else {
-        sb.append(" + ").append(zeroBased).append(" * ").append(dim.elementStride());
-      }
+      zeroBased.add(
+          i < snapOuterIdxVars.size() ? snapOuterIdxVars.get(i) : "(" + idxField + " - 1)");
     }
-    return sb.toString();
+    return em.emitOffsetExprForZeroBased(keyItem, zeroBased);
   }
 }

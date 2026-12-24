@@ -6,6 +6,10 @@ import dev.cblang.ast.AddStmt;
 import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.BinaryOp;
+import dev.cblang.ast.CallArg;
+import dev.cblang.ast.CallArgMode;
+import dev.cblang.ast.CallStmt;
+import dev.cblang.ast.CancelStmt;
 import dev.cblang.ast.ClassCondition;
 import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonCondition;
@@ -38,6 +42,7 @@ import dev.cblang.ast.MoveStmt;
 import dev.cblang.ast.MultiplyStmt;
 import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OmittedCondition;
 import dev.cblang.ast.OpenStmt;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.OperandExpr;
@@ -120,6 +125,8 @@ final class ProcedureStatementAnalyzer {
       case InspectStmt inspectStmt -> analyzeInspect(inspectStmt);
       case SearchStmt searchStmt -> analyzeSearch(searchStmt);
       case InvokeStmt invokeStmt -> sem.fileInteropAnalyzer.analyzeInvoke(invokeStmt);
+      case CallStmt callStmt -> analyzeCall(callStmt);
+      case CancelStmt cancelStmt -> analyzeCancel(cancelStmt);
     }
   }
 
@@ -376,6 +383,7 @@ final class ProcedureStatementAnalyzer {
           sem.hasExitSection = true;
         }
       }
+      case PROGRAM -> sem.hasExitProgram = true;
     }
   }
 
@@ -2094,7 +2102,7 @@ final class ProcedureStatementAnalyzer {
     return maxFromStart;
   }
 
-  private static Long evalStaticLong(Expr expr) {
+  static Long evalStaticLong(Expr expr) {
     return switch (expr) {
       case OperandExpr(Operand op, SourceSpan ignored) ->
           switch (op) {
@@ -2176,17 +2184,19 @@ final class ProcedureStatementAnalyzer {
   }
 
   private static boolean hasVariableGroupWidth(ResolvedDataItem item) {
-    // A trailing ODO inside the group changes its width; subscripting the group
-    // itself selects a single element and does not change that element's width.
-    for (ResolvedDataItem child : item.children().reversed()) {
+    // Any ODO table inside the group (leading, middle, trailing, or nested inside a table
+    // element) changes the group's byte width at runtime.
+    for (ResolvedDataItem child : item.children()) {
       if (child.isRedefines()) {
         continue;
       }
-      if (child.ast().occurs() == null) {
-        return hasVariableGroupWidth(child);
+      OccursDimension dimension = child.ownDimension();
+      if (dimension != null && dimension.isVariable() && child.byteLength() > 0) {
+        return true;
       }
-      OccursDimension dimension = child.dimensions().getLast();
-      return dimension.isVariable() && dimension.elementStride() > 0;
+      if (child.isGroup() && hasVariableGroupWidth(child)) {
+        return true;
+      }
     }
     return false;
   }
@@ -2997,6 +3007,36 @@ final class ProcedureStatementAnalyzer {
         }
       }
       case ClassCondition classCond -> validateClassCondition(classCond);
+      case OmittedCondition omittedCond -> {
+        ResolvedRef resolved = sem.resolveRef(omittedCond.subject());
+        if (omittedCond.subject().hasRefMod()) {
+          sem.diagnostics.error(
+              omittedCond.span(),
+              "Reference modification is not allowed in IS OMITTED condition for '"
+                  + omittedCond.subject().name()
+                  + "'");
+        } else if (!omittedCond.subject().subscripts().isEmpty()) {
+          sem.diagnostics.error(
+              omittedCond.span(),
+              "Subscripts are not allowed in IS OMITTED condition for '"
+                  + omittedCond.subject().name()
+                  + "'");
+        } else if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+          if (!item.isLinkage() || (item.ast().level() != 1 && item.ast().level() != 77)) {
+            sem.diagnostics.error(
+                omittedCond.span(),
+                "IS OMITTED requires a level 01 or 77 LINKAGE SECTION parameter, not '"
+                    + item.cobolName()
+                    + "'");
+          }
+        } else if (resolved != null) {
+          sem.diagnostics.error(
+              omittedCond.span(),
+              "IS OMITTED requires a level 01 or 77 LINKAGE SECTION parameter, not '"
+                  + omittedCond.subject().name()
+                  + "'");
+        }
+      }
       case SignCondition signCond -> {
         SemanticAnalyzer.ExprKind k = analyzeExpr(signCond.operand());
         if (k != SemanticAnalyzer.ExprKind.UNKNOWN && !SemanticAnalyzer.isNumericOrZero(k)) {
@@ -3285,6 +3325,147 @@ final class ProcedureStatementAnalyzer {
       sem.diagnostics.error(
           target.span(),
           statementName + " target '" + target.name() + "' must be numeric or numeric-edited");
+    }
+  }
+
+  private void analyzeCall(CallStmt stmt) {
+    sem.hasCalls = true;
+    sem.recordedCalls.add(stmt);
+    validateProgramTarget(stmt.target(), "CALL");
+    if (stmt.target() instanceof StringLiteral strLit && !strLit.value().isBlank()) {
+      String targetName = strLit.value().trim();
+      String targetKey = NamingUtil.canonicalCobolKey(targetName);
+      AnalyzedProgram.ResolvedNestedCall visible = sem.visibleNestedTargets.get(targetKey);
+      if (visible != null) {
+        sem.resolvedNestedCalls.put(stmt, visible);
+      } else if (sem.enclosingAncestorKeys.contains(targetKey)) {
+        sem.diagnostics.error(
+            strLit.span(),
+            "Nested program '"
+                + sem.currentProgramId
+                + "' cannot CALL enclosing program '"
+                + targetName
+                + "'");
+      } else if (sem.allNestedKeysInUnit.contains(targetKey)
+          && !targetKey.equals(NamingUtil.canonicalCobolKey(sem.currentProgramId.trim()))) {
+        sem.diagnostics.error(
+            strLit.span(),
+            "Nested program '"
+                + targetName
+                + "' is not visible from '"
+                + sem.currentProgramId
+                + "' (must be a direct child or an enclosing IS COMMON sibling)");
+      }
+    }
+    for (CallArg arg : stmt.usingArgs()) {
+      if (arg.omitted()) {
+        if (arg.mode() == CallArgMode.CONTENT) {
+          sem.diagnostics.error(
+              arg.span(), "OMITTED cannot be passed BY CONTENT in CALL statement");
+        }
+        continue;
+      }
+      if (arg.mode() == CallArgMode.REFERENCE) {
+        if (!(arg.value() instanceof IdentifierRef ref)) {
+          sem.diagnostics.error(
+              arg.span(), "CALL BY REFERENCE argument must be a data item identifier");
+        } else {
+          ResolvedDataItem item = sem.resolveDataItemWrite(ref, "CALL BY REFERENCE");
+          if (item != null && item.isUsageIndex()) {
+            sem.diagnostics.error(
+                ref.span(),
+                "USAGE INDEX item '"
+                    + item.cobolName()
+                    + "' cannot be passed BY REFERENCE in CALL statement");
+          }
+        }
+      } else if (arg.value() != null) {
+        analyzeOperand(arg.value());
+      } else {
+        SemanticAnalyzer.ExprKind k = analyzeExpr(arg.valueExpr());
+        if (k != SemanticAnalyzer.ExprKind.UNKNOWN && !SemanticAnalyzer.isNumericOrZero(k)) {
+          sem.diagnostics.error(arg.span(), "CALL BY VALUE arithmetic expression must be numeric");
+        }
+      }
+    }
+    if (stmt.returningTarget() != null) {
+      IdentifierRef retRef = stmt.returningTarget();
+      ResolvedDataItem retItem = sem.resolveDataItemWrite(retRef, "CALL RETURNING");
+      if (retItem != null) {
+        if (retItem.isUsageIndex()) {
+          sem.diagnostics.error(
+              retRef.span(),
+              "USAGE INDEX item '"
+                  + retItem.cobolName()
+                  + "' cannot be used as CALL RETURNING target");
+        } else if (retRef.hasRefMod()) {
+          sem.diagnostics.error(
+              retRef.span(),
+              "Reference-modified item '"
+                  + retRef.name()
+                  + "' cannot be used as CALL RETURNING target");
+        }
+      }
+    }
+    analyzeStatements(stmt.onException());
+    analyzeStatements(stmt.notOnException());
+  }
+
+  private void analyzeCancel(CancelStmt stmt) {
+    sem.hasCalls = true;
+    validateProgramTarget(stmt.target(), "CANCEL");
+    if (stmt.target() instanceof StringLiteral strLit && !strLit.value().isBlank()) {
+      String targetName = strLit.value().trim();
+      String targetKey = NamingUtil.canonicalCobolKey(targetName);
+      String selfKey = NamingUtil.canonicalCobolKey(sem.currentProgramId.trim());
+      if (sem.enclosingAncestorKeys.contains(targetKey)) {
+        sem.diagnostics.error(
+            strLit.span(),
+            "Nested program '"
+                + sem.currentProgramId
+                + "' cannot CANCEL enclosing program '"
+                + targetName
+                + "'");
+      } else if (targetKey.equals(selfKey) && !sem.enclosingAncestorKeys.isEmpty()) {
+        sem.diagnostics.error(
+            strLit.span(), "Nested program '" + sem.currentProgramId + "' cannot CANCEL itself");
+      } else {
+        AnalyzedProgram.ResolvedNestedCall visible = sem.visibleNestedTargets.get(targetKey);
+        if (visible != null) {
+          sem.resolvedNestedCancels.put(stmt, visible);
+        } else if (sem.allNestedKeysInUnit.contains(targetKey)) {
+          sem.diagnostics.error(
+              strLit.span(),
+              "Nested program '"
+                  + targetName
+                  + "' is not visible from '"
+                  + sem.currentProgramId
+                  + "' for CANCEL");
+        }
+      }
+    }
+  }
+
+  private void validateProgramTarget(Operand target, String verb) {
+    if (target instanceof Literal lit) {
+      if (!(lit instanceof StringLiteral str)) {
+        sem.diagnostics.error(
+            target.span(), verb + " target must be an alphanumeric literal or identifier");
+      } else if (str.value().isBlank()) {
+        sem.diagnostics.error(str.span(), verb + " program name must not be blank");
+      }
+    } else if (target instanceof IdentifierRef ref) {
+      SemanticAnalyzer.ExprKind kind = analyzeOperand(ref);
+      if (kind != SemanticAnalyzer.ExprKind.UNKNOWN
+          && kind != SemanticAnalyzer.ExprKind.ALPHANUMERIC
+          && kind != SemanticAnalyzer.ExprKind.ALPHABETIC) {
+        sem.diagnostics.error(
+            ref.span(),
+            verb + " target identifier '" + ref.name() + "' must be alphanumeric or a group item");
+      }
+    } else {
+      sem.diagnostics.error(
+          target.span(), verb + " target must be an alphanumeric literal or identifier");
     }
   }
 }

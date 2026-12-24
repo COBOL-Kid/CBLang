@@ -124,6 +124,9 @@ public enum TokenType {
   END_SEARCH,
   INVOKE,
   END_INVOKE,
+  CALL,
+  END_CALL,
+  CANCEL,
 
   // Relational and logical keywords (7)
   EQUAL,

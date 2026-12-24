@@ -1,5 +1,6 @@
 package dev.cblang.runtime.interop;
 
+import dev.cblang.runtime.data.CblEncoding;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -13,14 +14,19 @@ public final class CblInterop {
   }
 
   public static void copyBackBytes(byte[] src, byte[] dst, int off, int len) {
+    copyBackBytes(src, dst, off, len, CblEncoding.ASCII);
+  }
+
+  public static void copyBackBytes(byte[] src, byte[] dst, int off, int len, CblEncoding encoding) {
+    byte pad = (encoding == null ? CblEncoding.ASCII : encoding).spaceByte();
     if (src == null) {
-      Arrays.fill(dst, off, off + len, (byte) 0x20);
+      Arrays.fill(dst, off, off + len, pad);
       return;
     }
     int n = Math.min(src.length, len);
     System.arraycopy(src, 0, dst, off, n);
     if (n < len) {
-      Arrays.fill(dst, off + n, off + len, (byte) 0x20);
+      Arrays.fill(dst, off + n, off + len, pad);
     }
   }
 
@@ -28,8 +34,28 @@ public final class CblInterop {
     return s == null ? new byte[0] : s.getBytes(StandardCharsets.ISO_8859_1);
   }
 
+  public static byte[] stringToBytes(String s, CblEncoding encoding) {
+    if (s == null) {
+      return new byte[0];
+    }
+    if (encoding == null || !encoding.isEbcdic()) {
+      return s.getBytes(StandardCharsets.ISO_8859_1);
+    }
+    return encoding.encode(s);
+  }
+
   public static String bytesToString(byte[] bytes) {
     return bytes == null ? "" : new String(bytes, StandardCharsets.ISO_8859_1);
+  }
+
+  public static String bytesToString(byte[] bytes, CblEncoding encoding) {
+    if (bytes == null) {
+      return "";
+    }
+    if (encoding == null || !encoding.isEbcdic()) {
+      return new String(bytes, StandardCharsets.ISO_8859_1);
+    }
+    return encoding.decode(bytes);
   }
 
   public static String toStringOrEmpty(CharSequence cs) {
@@ -88,6 +114,7 @@ public final class CblInterop {
    * independent; partially overlapping slices are rejected before invocation.
    */
   public static final class RefSliceTracker {
+    private final CblEncoding encoding;
     private byte[][] buffers;
     private int[] offsets;
     private int[] lengths;
@@ -95,7 +122,12 @@ public final class CblInterop {
     private int size;
 
     public RefSliceTracker(int initialCapacity) {
+      this(initialCapacity, CblEncoding.ASCII);
+    }
+
+    public RefSliceTracker(int initialCapacity, CblEncoding encoding) {
       int cap = Math.max(2, initialCapacity);
+      this.encoding = encoding == null ? CblEncoding.ASCII : encoding;
       this.buffers = new byte[cap][];
       this.offsets = new int[cap];
       this.lengths = new int[cap];
@@ -157,7 +189,7 @@ public final class CblInterop {
 
     public void copyBackAll() {
       for (int i = 0; i < size; i++) {
-        copyBackBytes(slices[i], buffers[i], offsets[i], lengths[i]);
+        copyBackBytes(slices[i], buffers[i], offsets[i], lengths[i], encoding);
       }
     }
   }

@@ -70,7 +70,7 @@ public final class NamingUtil {
 
   // Generated class member/parameter names that instance fields must not shadow.
   private static final Set<String> RESERVED_CLASS_MEMBERS =
-      Set.of("run", "main", "args", "getReturnCode");
+      Set.of("run", "main", "args", "getReturnCode", "invoke", "programId", "call");
 
   // Package root identifiers imported or qualified in generated classes that fields must not
   // shadow.
@@ -153,16 +153,97 @@ public final class NamingUtil {
           "CblEdit",
           "CblStringOps",
           "CblFunctions",
-          "CblInterop");
+          "CblInterop",
+          "CblEncoding",
+          "CblCollation",
+          "CblSubprogram",
+          "CblSubprogramProvider",
+          "CblProgramRegistry",
+          "CblArg",
+          "CblSlice",
+          "CblObjectRef",
+          "CblExitProgram",
+          "CblCallException",
+          "CblLinkageException");
 
   private NamingUtil() {}
 
   public static String toPascalCaseClassName(String programId) {
     Objects.requireNonNull(programId, "programId");
-    StringBuilder sb = new StringBuilder(programId.length());
+    String base = toPascalCaseIdentifier(programId, "CobolProgram", true);
+    if (JAVA_KEYWORDS_AND_RESTRICTED.contains(toAsciiLowerString(base))
+        || JDK_SHADOWED_TYPES.contains(base)
+        || RUNTIME_SHADOWED_TYPES.contains(base)) {
+      return base + "Program";
+    }
+    return base;
+  }
+
+  public static String resolveUniqueNestedClassName(String programId, Set<String> usedTypeNames) {
+    Objects.requireNonNull(programId, "programId");
+    Objects.requireNonNull(usedTypeNames, "usedTypeNames");
+    String base = toPascalCaseClassName(programId);
+    if (!usedTypeNames.contains(base)) {
+      return base;
+    }
+    int suffix = 2;
+    while (true) {
+      String candidate = base + suffix;
+      if (!usedTypeNames.contains(candidate)) {
+        return candidate;
+      }
+      suffix++;
+    }
+  }
+
+  public static String resolveUniqueViewClassName(String cobolName, Set<String> usedTypeNames) {
+    Objects.requireNonNull(cobolName, "cobolName");
+    Objects.requireNonNull(usedTypeNames, "usedTypeNames");
+    String pascal = toPascalCaseIdentifier(cobolName, "Record", true);
+    String base = pascal + "View";
+    if (!usedTypeNames.contains(base)
+        && !JDK_SHADOWED_TYPES.contains(base)
+        && !RUNTIME_SHADOWED_TYPES.contains(base)) {
+      return base;
+    }
+    int suffix = 2;
+    while (true) {
+      String candidate = base + suffix;
+      if (!usedTypeNames.contains(candidate)
+          && !JDK_SHADOWED_TYPES.contains(candidate)
+          && !RUNTIME_SHADOWED_TYPES.contains(candidate)) {
+        return candidate;
+      }
+      suffix++;
+    }
+  }
+
+  public static String resolveUniqueViewMethodName(
+      String prefix, String cobolName, Set<String> usedNames) {
+    Objects.requireNonNull(prefix, "prefix");
+    Objects.requireNonNull(cobolName, "cobolName");
+    Objects.requireNonNull(usedNames, "usedNames");
+    String pascal = toPascalCaseIdentifier(cobolName, "Field", false);
+    String base = prefix + pascal;
+    if (!usedNames.contains(base) && !OBJECT_METHODS.contains(base)) {
+      return base;
+    }
+    int suffix = 2;
+    while (true) {
+      String candidate = base + suffix;
+      if (!usedNames.contains(candidate) && !OBJECT_METHODS.contains(candidate)) {
+        return candidate;
+      }
+      suffix++;
+    }
+  }
+
+  public static String toPascalCaseIdentifier(
+      String cobolName, String fallback, boolean prefixDigitWithP) {
+    StringBuilder sb = new StringBuilder(cobolName.length());
     boolean startOfSegment = true;
-    for (int i = 0; i < programId.length(); i++) {
-      char ch = programId.charAt(i);
+    for (int i = 0; i < cobolName.length(); i++) {
+      char ch = cobolName.charAt(i);
       if (isAsciiAlnum(ch)) {
         sb.append(startOfSegment ? toAsciiUpper(ch) : toAsciiLower(ch));
         startOfSegment = false;
@@ -171,18 +252,12 @@ public final class NamingUtil {
       }
     }
     if (sb.isEmpty()) {
-      return "CobolProgram";
+      return fallback;
     }
-    if (isAsciiDigit(sb.charAt(0))) {
+    if (prefixDigitWithP && isAsciiDigit(sb.charAt(0))) {
       sb.insert(0, 'P');
     }
-    String candidate = sb.toString();
-    if (JAVA_KEYWORDS_AND_RESTRICTED.contains(toAsciiLowerString(candidate))
-        || JDK_SHADOWED_TYPES.contains(candidate)
-        || RUNTIME_SHADOWED_TYPES.contains(candidate)) {
-      return candidate + "Program";
-    }
-    return candidate;
+    return sb.toString();
   }
 
   public static String toCamelCaseFieldName(String cobolName) {

@@ -1312,4 +1312,90 @@ class CblRuntimeContextTest {
       return in.readAllBytes();
     }
   }
+
+  @Test
+  void resolvesEncodingAcrossAllFourTiersAndRejectsInvalidNames() throws IOException {
+    CblangConfig cfg =
+        CblangConfig.parse(
+            """
+            [runtime]
+            encoding = "ibm-037"
+            """);
+
+    // Default -> ASCII
+    assertEquals(
+        dev.cblang.runtime.data.CblEncoding.ASCII,
+        CblRuntimeContext.resolveFromEnvironment(
+                List.of(), new java.util.Properties(), Map.of(), null, null)
+            .encoding());
+
+    // Config -> IBM_037
+    assertEquals(
+        dev.cblang.runtime.data.CblEncoding.IBM_037,
+        CblRuntimeContext.builder().config(cfg).build().encoding());
+
+    // Builder override > config
+    assertEquals(
+        dev.cblang.runtime.data.CblEncoding.IBM_1047,
+        CblRuntimeContext.builder()
+            .config(cfg)
+            .encoding(dev.cblang.runtime.data.CblEncoding.IBM_1047)
+            .build()
+            .encoding());
+
+    // Env overrides default
+    assertEquals(
+        dev.cblang.runtime.data.CblEncoding.IBM_037,
+        CblRuntimeContext.resolveFromEnvironment(
+                List.of(),
+                new java.util.Properties(),
+                Map.of("CBLANG_ENCODING", "cp037"),
+                null,
+                null)
+            .encoding());
+
+    // System property overrides env
+    java.util.Properties props = new java.util.Properties();
+    props.setProperty("cblang.encoding", "cp1047");
+    assertEquals(
+        dev.cblang.runtime.data.CblEncoding.IBM_1047,
+        CblRuntimeContext.resolveFromEnvironment(
+                List.of(), props, Map.of("CBLANG_ENCODING", "cp037"), null, null)
+            .encoding());
+
+    // Config file loaded from working directory resolves to IBM_037.
+    Path cfgDir = Files.createTempDirectory(tempDir, "enc-prec-");
+    Files.writeString(cfgDir.resolve("cblang.toml"), "[runtime]\nencoding = \"ibm-037\"\n");
+    assertEquals(
+        dev.cblang.runtime.data.CblEncoding.IBM_037,
+        CblRuntimeContext.resolveFromEnvironment(
+                List.of(), new java.util.Properties(), Map.of(), cfgDir, null)
+            .encoding());
+
+    // Env overrides config (IBM_037 -> IBM_1047)
+    assertEquals(
+        dev.cblang.runtime.data.CblEncoding.IBM_1047,
+        CblRuntimeContext.resolveFromEnvironment(
+                List.of(),
+                new java.util.Properties(),
+                Map.of("CBLANG_ENCODING", "cp1047"),
+                cfgDir,
+                null)
+            .encoding());
+
+    // System property overrides config (IBM_037 -> ASCII)
+    java.util.Properties asciiProps = new java.util.Properties();
+    asciiProps.setProperty("cblang.encoding", "ascii");
+    assertEquals(
+        dev.cblang.runtime.data.CblEncoding.ASCII,
+        CblRuntimeContext.resolveFromEnvironment(List.of(), asciiProps, Map.of(), cfgDir, null)
+            .encoding());
+
+    // Invalid encoding rejected cleanly
+    java.util.Properties badProps = new java.util.Properties();
+    badProps.setProperty("cblang.encoding", "no-such-cp");
+    org.junit.jupiter.api.Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () -> CblRuntimeContext.resolveFromEnvironment(List.of(), badProps, Map.of(), null, null));
+  }
 }

@@ -23,6 +23,7 @@ public final class JarPackager {
   public static final String DEFAULT_RUNTIME_CLASS_PATH = "cblang-runtime.jar";
   public static final String EMBEDDED_CONFIG_ENTRY = "META-INF/cblang/cblang.toml";
   public static final String EMBEDDED_DEFAULT_PROFILE_ENTRY = "META-INF/cblang/default-profile";
+  public static final String EMBEDDED_PROGRAMS_ENTRY = "META-INF/cblang/programs";
   public static final String MANIFEST_DEFAULT_PROFILE_ATTR = "CBLang-Default-Profile";
 
   private JarPackager() {}

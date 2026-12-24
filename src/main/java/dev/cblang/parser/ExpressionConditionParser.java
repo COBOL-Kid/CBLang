@@ -17,6 +17,7 @@ import dev.cblang.ast.LogicalCondition;
 import dev.cblang.ast.LogicalOp;
 import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OmittedCondition;
 import dev.cblang.ast.Operand;
 import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.SignCondition;
@@ -1120,6 +1121,18 @@ final class ExpressionConditionParser {
       p.lastCondHeight = leftExprHeight;
       return new SignCondition(
           left, signKind, negated, Parser.span(left.span(), p.lastConsumed().span()));
+    }
+
+    if (p.isIdentAt(0, "OMITTED")) {
+      p.advance();
+      p.abbrevContext = null;
+      p.lastCondHeight = leftExprHeight;
+      if (left instanceof OperandExpr(IdentifierRef ref, SourceSpan s)) {
+        return new OmittedCondition(ref, negated, Parser.span(s, p.lastConsumed().span()));
+      }
+      p.diagnostics.error(
+          left.span(), "OMITTED condition requires a LINKAGE SECTION parameter identifier");
+      return null;
     }
 
     return parseComparisonOpAndRight(left, leftExprHeight, seenIs, negated);

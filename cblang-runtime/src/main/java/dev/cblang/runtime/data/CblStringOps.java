@@ -56,10 +56,23 @@ public final class CblStringOps {
     return CblCodec.getAlpha(buf, off + startIdx, totalLen - startIdx);
   }
 
+  public static String refModGet(
+      byte[] buf, int off, int totalLen, long start, CblEncoding encoding) {
+    int startIdx = checkRefModStart(start, totalLen);
+    return CblCodec.getAlpha(buf, off + startIdx, totalLen - startIdx, encoding);
+  }
+
   public static String refModGet(byte[] buf, int off, int totalLen, long start, long len) {
     int startIdx = checkRefModStart(start, totalLen);
     int sliceLen = checkRefModLength(start, len, totalLen);
     return CblCodec.getAlpha(buf, off + startIdx, sliceLen);
+  }
+
+  public static String refModGet(
+      byte[] buf, int off, int totalLen, long start, long len, CblEncoding encoding) {
+    int startIdx = checkRefModStart(start, totalLen);
+    int sliceLen = checkRefModLength(start, len, totalLen);
+    return CblCodec.getAlpha(buf, off + startIdx, sliceLen, encoding);
   }
 
   public static void refModSet(byte[] buf, int off, int totalLen, long start, String value) {
@@ -69,10 +82,24 @@ public final class CblStringOps {
   }
 
   public static void refModSet(
+      byte[] buf, int off, int totalLen, long start, String value, CblEncoding encoding) {
+    int startIdx = checkRefModStart(start, totalLen);
+    int sliceLen = totalLen - startIdx;
+    CblCodec.putAlpha(buf, off + startIdx, sliceLen, value == null ? "" : value, encoding);
+  }
+
+  public static void refModSet(
       byte[] buf, int off, int totalLen, long start, long len, String value) {
     int startIdx = checkRefModStart(start, totalLen);
     int sliceLen = checkRefModLength(start, len, totalLen);
     CblCodec.putAlpha(buf, off + startIdx, sliceLen, value == null ? "" : value);
+  }
+
+  public static void refModSet(
+      byte[] buf, int off, int totalLen, long start, long len, String value, CblEncoding encoding) {
+    int startIdx = checkRefModStart(start, totalLen);
+    int sliceLen = checkRefModLength(start, len, totalLen);
+    CblCodec.putAlpha(buf, off + startIdx, sliceLen, value == null ? "" : value, encoding);
   }
 
   private static int checkRefModStart(long start, int totalLen) {

@@ -5,5 +5,6 @@ public enum ExitKind {
   PERFORM,
   PERFORM_CYCLE,
   PARAGRAPH,
-  SECTION
+  SECTION,
+  PROGRAM
 }

@@ -90,14 +90,31 @@ public final class CblData {
     return 0;
   }
 
+  public static int cmpAlpha(String a, String b, CblCollation collation) {
+    if (collation == null || collation.isNativeAscii()) {
+      return cmpAlpha(a, b);
+    }
+    return collation.compare(a, b);
+  }
+
   public static int cmpAlphaFigurative(String figPattern, String value) {
     String fig = repeatToLength(figPattern, Math.max(1, value.length()));
     return cmpAlpha(fig, value);
   }
 
+  public static int cmpAlphaFigurative(String figPattern, String value, CblCollation collation) {
+    String fig = repeatToLength(figPattern, Math.max(1, value.length()));
+    return cmpAlpha(fig, value, collation);
+  }
+
   public static int cmpAlphaToFigurative(String value, String figPattern) {
     String fig = repeatToLength(figPattern, Math.max(1, value.length()));
     return cmpAlpha(value, fig);
+  }
+
+  public static int cmpAlphaToFigurative(String value, String figPattern, CblCollation collation) {
+    String fig = repeatToLength(figPattern, Math.max(1, value.length()));
+    return cmpAlpha(value, fig, collation);
   }
 
   public static int cmpFigurativeToFigurative(String leftPattern, String rightPattern) {
@@ -111,6 +128,27 @@ public final class CblData {
       char cb = rp.charAt((int) (i % rightLen));
       if (ca != cb) {
         return ca - cb;
+      }
+    }
+    return 0;
+  }
+
+  public static int cmpFigurativeToFigurative(
+      String leftPattern, String rightPattern, CblCollation collation) {
+    if (collation == null || collation.isNativeAscii()) {
+      return cmpFigurativeToFigurative(leftPattern, rightPattern);
+    }
+    String lp = (leftPattern == null || leftPattern.isEmpty()) ? " " : leftPattern;
+    String rp = (rightPattern == null || rightPattern.isEmpty()) ? " " : rightPattern;
+    int leftLen = lp.length();
+    int rightLen = rp.length();
+    long limit = (long) leftLen + rightLen;
+    for (long i = 0L; i < limit; i++) {
+      char ca = lp.charAt((int) (i % leftLen));
+      char cb = rp.charAt((int) (i % rightLen));
+      int cmp = collation.compareChar(ca, cb);
+      if (cmp != 0) {
+        return cmp;
       }
     }
     return 0;

@@ -66,6 +66,10 @@ public interface CblFileHandle {
     return "30";
   }
 
+  default String startIndexed(byte[] buf, String keyName, int keyPrefixLength, CblStartOp op) {
+    return startIndexed(buf, keyName, op);
+  }
+
   default int lastReadLength() {
     return -1;
   }

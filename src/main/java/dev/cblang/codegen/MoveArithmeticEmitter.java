@@ -101,7 +101,7 @@ final class MoveArithmeticEmitter {
       case IdentifierRef ref -> {
         ResolvedRef resolved = em.resolveRef(ref);
         if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
-          yield "String.valueOf(" + idx.javaFieldName() + ")";
+          yield "String.valueOf(" + em.indexFieldExpr(idx) + ")";
         }
         ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
         String readExpr = em.emitRead(ref);
@@ -174,34 +174,45 @@ final class MoveArithmeticEmitter {
         }
         String srcOff =
             srcBaseVar != null
-                ? JavaCodeGenerator.Emitter.addOffset(
-                    srcBaseVar, pair.source().byteOffset() - srcGroup.byteOffset())
+                ? (pair.source().isFixedOffsetFrom(srcGroup)
+                    ? JavaCodeGenerator.Emitter.addOffset(
+                        srcBaseVar, pair.source().byteOffset() - srcGroup.byteOffset())
+                    : JavaCodeGenerator.Emitter.addOffsetExpr(
+                        srcBaseVar, em.emitPathOffsetExpr(srcGroup, pair.source())))
                 : em.emitOffsetExpr(pair.source(), srcRef.subscripts());
+        ResolvedDataItem dstGroup = em.resolve(dstRef);
         String dstOff =
             dstBaseVar != null
-                ? JavaCodeGenerator.Emitter.addOffset(
-                    dstBaseVar, pair.target().byteOffset() - em.resolve(dstRef).byteOffset())
+                ? (pair.target().isFixedOffsetFrom(dstGroup)
+                    ? JavaCodeGenerator.Emitter.addOffset(
+                        dstBaseVar, pair.target().byteOffset() - dstGroup.byteOffset())
+                    : JavaCodeGenerator.Emitter.addOffsetExpr(
+                        dstBaseVar, em.emitPathOffsetExpr(dstGroup, pair.target())))
                 : em.emitOffsetExpr(pair.target(), dstRef.subscripts());
         ResolvedDataItem src = pair.source();
         ResolvedDataItem dst = pair.target();
         if (src.isGroup() || dst.isGroup()) {
           String srcStr;
+          boolean rawBytes = false;
           if (src.isGroup() || src.isString()) {
             srcStr = em.emitReadAtOffset(src, srcOff);
           } else if (src.isBufferBacked()) {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
             srcStr =
                 "CblCodec.getAlpha("
-                    + src.recordBuffer().javaFieldName()
+                    + em.bufExpr(src)
                     + ", "
                     + srcOff
                     + ", "
                     + src.byteLength()
+                    + ", "
+                    + em.encodingExpr()
                     + ")";
           } else {
             srcStr = emitPlainNumericRawAlpha(src, em.emitReadAtOffset(src, srcOff));
+            rawBytes = isRawBinaryPlainNumeric(src);
           }
-          emitMoveGroupAlphaToTargetAtOffset(srcStr, dst, dstOff, indent);
+          emitMoveGroupAlphaToTargetAtOffset(srcStr, dst, dstOff, rawBytes, indent);
         } else {
           emitMoveFromItem(src, em.emitReadAtOffset(src, srcOff), false, dst, dstOff, indent);
         }
@@ -283,11 +294,13 @@ final class MoveArithmeticEmitter {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
         String rawExpr =
             "CblCodec.getAlpha("
-                + src.recordBuffer().javaFieldName()
+                + em.bufExpr(src)
                 + ", "
                 + em.emitOffsetExpr(src, srcRef.subscripts())
                 + ", "
                 + src.byteLength()
+                + ", "
+                + em.encodingExpr()
                 + ")";
         if (targets.size() > 1) {
           String tmp = em.nextTemp();
@@ -311,14 +324,16 @@ final class MoveArithmeticEmitter {
         boolean isGroupTransfer = !srcRefMod && (src.isGroup() || dst.isGroup());
         if (isGroupTransfer) {
           String srcStr;
+          boolean rawBytes = false;
           if (src.isGroup() || src.isString()) {
             srcStr = srcNativeExpr;
           } else if (srcRawAlphaExpr != null) {
             srcStr = srcRawAlphaExpr;
           } else {
             srcStr = emitPlainNumericRawAlpha(src, srcNativeExpr);
+            rawBytes = isRawBinaryPlainNumeric(src);
           }
-          emitMoveGroupAlphaToTarget(srcStr, dstRef, dst, indent);
+          emitMoveGroupAlphaToTarget(srcStr, dstRef, dst, rawBytes, indent);
         } else {
           String dstOff = em.emitOffsetExpr(dst, dstRef.subscripts());
           emitMoveFromItem(src, srcNativeExpr, srcRefMod, dst, dstOff, indent);
@@ -347,6 +362,13 @@ final class MoveArithmeticEmitter {
         }
       }
     }
+  }
+
+  private static boolean isRawBinaryPlainNumeric(ResolvedDataItem item) {
+    return switch (item.effectiveUsage()) {
+      case COMP_3, PACKED_DECIMAL, COMP, COMP_4, COMP_5, BINARY, COMP_1, COMP_2 -> true;
+      default -> false;
+    };
   }
 
   String emitPlainNumericRawAlpha(ResolvedDataItem src, String srcNativeExpr) {
@@ -1262,13 +1284,19 @@ final class MoveArithmeticEmitter {
       for (AnalyzedProgram.CorrespondingPair pair : pairs) {
         String srcOff =
             srcBaseVar != null
-                ? JavaCodeGenerator.Emitter.addOffset(
-                    srcBaseVar, pair.source().byteOffset() - srcGroup.byteOffset())
+                ? (pair.source().isFixedOffsetFrom(srcGroup)
+                    ? JavaCodeGenerator.Emitter.addOffset(
+                        srcBaseVar, pair.source().byteOffset() - srcGroup.byteOffset())
+                    : JavaCodeGenerator.Emitter.addOffsetExpr(
+                        srcBaseVar, em.emitPathOffsetExpr(srcGroup, pair.source())))
                 : em.emitOffsetExpr(pair.source(), srcRef.subscripts());
         String dstOff =
             dstBaseVar != null
-                ? JavaCodeGenerator.Emitter.addOffset(
-                    dstBaseVar, pair.target().byteOffset() - dstGroup.byteOffset())
+                ? (pair.target().isFixedOffsetFrom(dstGroup)
+                    ? JavaCodeGenerator.Emitter.addOffset(
+                        dstBaseVar, pair.target().byteOffset() - dstGroup.byteOffset())
+                    : JavaCodeGenerator.Emitter.addOffsetExpr(
+                        dstBaseVar, em.emitPathOffsetExpr(dstGroup, pair.target())))
                 : em.emitOffsetExpr(pair.target(), dstRef.subscripts());
         emitCorrespondingArithPair(
             pair.source(), srcOff, pair.target(), dstOff, true, rounded, seVar, wrapEach, indent);
@@ -1471,13 +1499,19 @@ final class MoveArithmeticEmitter {
       for (AnalyzedProgram.CorrespondingPair pair : pairs) {
         String srcOff =
             srcBaseVar != null
-                ? JavaCodeGenerator.Emitter.addOffset(
-                    srcBaseVar, pair.source().byteOffset() - srcGroup.byteOffset())
+                ? (pair.source().isFixedOffsetFrom(srcGroup)
+                    ? JavaCodeGenerator.Emitter.addOffset(
+                        srcBaseVar, pair.source().byteOffset() - srcGroup.byteOffset())
+                    : JavaCodeGenerator.Emitter.addOffsetExpr(
+                        srcBaseVar, em.emitPathOffsetExpr(srcGroup, pair.source())))
                 : em.emitOffsetExpr(pair.source(), srcRef.subscripts());
         String dstOff =
             dstBaseVar != null
-                ? JavaCodeGenerator.Emitter.addOffset(
-                    dstBaseVar, pair.target().byteOffset() - dstGroup.byteOffset())
+                ? (pair.target().isFixedOffsetFrom(dstGroup)
+                    ? JavaCodeGenerator.Emitter.addOffset(
+                        dstBaseVar, pair.target().byteOffset() - dstGroup.byteOffset())
+                    : JavaCodeGenerator.Emitter.addOffsetExpr(
+                        dstBaseVar, em.emitPathOffsetExpr(dstGroup, pair.target())))
                 : em.emitOffsetExpr(pair.target(), dstRef.subscripts());
         emitCorrespondingArithPair(
             pair.source(), srcOff, pair.target(), dstOff, false, rounded, seVar, wrapEach, indent);
@@ -2527,12 +2561,22 @@ final class MoveArithmeticEmitter {
 
   void emitMoveGroupAlphaToTarget(
       String srcStr, IdentifierRef dstRef, ResolvedDataItem dst, int indent) {
+    emitMoveGroupAlphaToTarget(srcStr, dstRef, dst, false, indent);
+  }
+
+  void emitMoveGroupAlphaToTarget(
+      String srcStr, IdentifierRef dstRef, ResolvedDataItem dst, boolean rawBytes, int indent) {
     emitMoveGroupAlphaToTargetAtOffset(
-        srcStr, dst, em.emitOffsetExpr(dst, dstRef.subscripts()), indent);
+        srcStr, dst, em.emitOffsetExpr(dst, dstRef.subscripts()), rawBytes, indent);
   }
 
   void emitMoveGroupAlphaToTargetAtOffset(
       String srcStr, ResolvedDataItem dst, String dstOff, int indent) {
+    emitMoveGroupAlphaToTargetAtOffset(srcStr, dst, dstOff, false, indent);
+  }
+
+  void emitMoveGroupAlphaToTargetAtOffset(
+      String srcStr, ResolvedDataItem dst, String dstOff, boolean rawBytes, int indent) {
     if (dst.isJustifiedRight()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
       em.line(
@@ -2541,22 +2585,40 @@ final class MoveArithmeticEmitter {
               dst, dstOff, "CblData.fixAlphaRight(" + srcStr + ", " + dst.length() + ")"));
     } else if (dst.isBufferBacked()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
-      em.line(
-          indent,
-          "CblCodec.putAlpha("
-              + dst.recordBuffer().javaFieldName()
-              + ", "
-              + dstOff
-              + ", "
-              + em.emitGroupEffectiveByteLengthExpr(dst, true)
-              + ", "
-              + srcStr
-              + ");");
+      if (rawBytes) {
+        em.line(
+            indent,
+            "CblCodec.putRawAlpha("
+                + em.bufExpr(dst)
+                + ", "
+                + dstOff
+                + ", "
+                + em.emitGroupEffectiveByteLengthExpr(dst, true)
+                + ", "
+                + srcStr
+                + ", "
+                + em.encodingExpr()
+                + ".spaceByte());");
+      } else {
+        em.line(
+            indent,
+            "CblCodec.putAlpha("
+                + em.bufExpr(dst)
+                + ", "
+                + dstOff
+                + ", "
+                + em.emitGroupEffectiveByteLengthExpr(dst, true)
+                + ", "
+                + srcStr
+                + ", "
+                + em.encodingExpr()
+                + ");");
+      }
     } else if (dst.isString()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
       em.line(
           indent,
-          dst.javaFieldName() + " = CblData.fixAlpha(" + srcStr + ", " + dst.length() + ");");
+          em.plainFieldExpr(dst) + " = CblData.fixAlpha(" + srcStr + ", " + dst.length() + ");");
     } else {
       // Group/alphanumeric MOVE to PLAIN numeric: copy raw left-aligned space-padded bytes
       // into a temporary storage buffer and decode using the exact storage codec for dst.
@@ -2564,7 +2626,31 @@ final class MoveArithmeticEmitter {
       String tmpBuf = em.nextTemp();
       int byteLen = dst.storageByteLength();
       em.line(indent, "byte[] " + tmpBuf + " = new byte[" + byteLen + "];");
-      em.line(indent, "CblCodec.putAlpha(" + tmpBuf + ", 0, " + byteLen + ", " + srcStr + ");");
+      if (rawBytes) {
+        em.line(
+            indent,
+            "CblCodec.putRawAlpha("
+                + tmpBuf
+                + ", 0, "
+                + byteLen
+                + ", "
+                + srcStr
+                + ", "
+                + em.encodingExpr()
+                + ".spaceByte());");
+      } else {
+        em.line(
+            indent,
+            "CblCodec.putAlpha("
+                + tmpBuf
+                + ", 0, "
+                + byteLen
+                + ", "
+                + srcStr
+                + ", "
+                + em.encodingExpr()
+                + ");");
+      }
       em.line(indent, em.emitWriteStmtAtOffset(dst, "0", em.emitBufferReadExpr(dst, tmpBuf, "0")));
     }
   }
@@ -3180,7 +3266,7 @@ final class MoveArithmeticEmitter {
         for (IdentifierRef target : toValue.targets()) {
           ResolvedRef tRef = em.resolveRef(target);
           if (tRef instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
-            em.line(indent, idx.javaFieldName() + " = (int) (" + srcLong + ");");
+            em.line(indent, em.indexFieldExpr(idx) + " = (int) (" + srcLong + ");");
           } else if (tRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
             if (item.isUsageIndex()) {
               em.line(indent, em.emitWriteStmt(target, "(int) (" + srcLong + ")"));
@@ -3241,7 +3327,7 @@ final class MoveArithmeticEmitter {
         for (IdentifierRef target : upDown.targets()) {
           ResolvedRef tRef = em.resolveRef(target);
           if (tRef instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
-            em.line(indent, idx.javaFieldName() + op + deltaExpr + ";");
+            em.line(indent, em.indexFieldExpr(idx) + op + deltaExpr + ";");
           } else if (tRef instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
               && item.isUsageIndex()) {
             em.line(
@@ -3258,7 +3344,7 @@ final class MoveArithmeticEmitter {
       case IdentifierRef ref -> {
         ResolvedRef resolved = em.resolveRef(ref);
         if (resolved instanceof ResolvedRef.IndexNameRef(ResolvedIndexName idx)) {
-          yield "((long) " + idx.javaFieldName() + ")";
+          yield "((long) " + em.indexFieldExpr(idx) + ")";
         }
         ResolvedDataItem item = ((ResolvedRef.DataItemRef) resolved).item();
         if (item.isUsageIndex()) {
@@ -3330,14 +3416,17 @@ final class MoveArithmeticEmitter {
     for (IdentifierRef targetRef : stmt.targets()) {
       ResolvedDataItem target = em.resolve(targetRef);
       String baseOff = em.emitOffsetExpr(target, targetRef.subscripts());
-      if (target.isBufferBacked() && !targetRef.subscripts().isEmpty()) {
+      if (target.isBufferBacked()
+          && (!targetRef.subscripts().isEmpty() || target.isVariablyLocated())) {
         String offVar = em.nextTemp();
         em.line(indent, "int " + offVar + " = " + baseOff + ";");
         baseOff = offVar;
       }
+      boolean numericInitialized =
+          replacing.isEmpty() || replacing.containsKey(DataCategory.NUMERIC);
       Map<OccursDimension, String> odoLimitVars = new IdentityHashMap<>();
-      snapshotInitializeOdoLimits(target, target, odoLimitVars, indent);
-      emitInitializeNode(target, target, baseOff, replacing, odoLimitVars, indent, 0);
+      snapshotInitializeOdoLimits(target, target, odoLimitVars, numericInitialized, indent);
+      emitInitializeNode(target, target, baseOff, replacing, odoLimitVars, indent, 0, false);
     }
   }
 
@@ -3345,19 +3434,23 @@ final class MoveArithmeticEmitter {
       ResolvedDataItem rootTarget,
       ResolvedDataItem item,
       Map<OccursDimension, String> odoLimitVars,
+      boolean numericInitialized,
       int indent) {
     if (!item.isGroup()) {
       return;
     }
     for (ResolvedDataItem child : item.children()) {
-      if (child.isRedefines() || (child.isFiller() && !child.isGroup())) {
+      if (child.isRedefines()) {
         continue;
       }
       if (child.ast().occurs() != null) {
         OccursDimension dim = child.dimensions().getLast();
+        boolean internal =
+            dim.dependingOnItem() != null
+                && JavaCodeGenerator.Emitter.isAncestorOrSelf(rootTarget, dim.dependingOnItem());
         if (dim.isVariable()
             && dim.dependingOnItem() != null
-            && !JavaCodeGenerator.Emitter.isAncestorOrSelf(rootTarget, dim.dependingOnItem())
+            && (!internal || !numericInitialized)
             && !odoLimitVars.containsKey(dim)) {
           String limVar = em.nextTemp();
           em.line(indent, "int " + limVar + " = " + em.emitOccursLimitExpr(dim) + ";");
@@ -3365,7 +3458,7 @@ final class MoveArithmeticEmitter {
         }
       }
       if (child.isGroup()) {
-        snapshotInitializeOdoLimits(rootTarget, child, odoLimitVars, indent);
+        snapshotInitializeOdoLimits(rootTarget, child, odoLimitVars, numericInitialized, indent);
       }
     }
   }
@@ -3377,7 +3470,8 @@ final class MoveArithmeticEmitter {
       Map<DataCategory, ReplacingSnapshot> replacing,
       Map<OccursDimension, String> odoLimitVars,
       int indent,
-      int loopDepth) {
+      int loopDepth,
+      boolean insideVariableElementTable) {
     if (!item.isGroup()) {
       if (item.isUsageIndex() || item.isObjectRef()) {
         return;
@@ -3420,35 +3514,56 @@ final class MoveArithmeticEmitter {
       if (child.isRedefines() || (child.isFiller() && !child.isGroup())) {
         continue;
       }
-      int relOff = child.byteOffset() - item.byteOffset();
-      String childBaseOff = JavaCodeGenerator.Emitter.addOffset(offExpr, relOff);
+      String childBaseOff =
+          child.relativeOffsetExpr().isConstant()
+              ? JavaCodeGenerator.Emitter.addOffset(offExpr, child.byteOffset() - item.byteOffset())
+              : JavaCodeGenerator.Emitter.addOffsetExpr(
+                  offExpr, em.emitLengthExpr(child.relativeOffsetExpr(), odoLimitVars, null));
       if (child.ast().occurs() != null) {
         OccursDimension dim = child.dimensions().getLast();
         String idxVar = "_i" + loopDepth;
+        boolean boundToActive =
+            dim.isVariable()
+                && (JavaCodeGenerator.Emitter.hasVariablyLocatedSiblingAfter(child)
+                    || insideVariableElementTable);
         String limitExpr;
         if (odoLimitVars.containsKey(dim)) {
           limitExpr = odoLimitVars.get(dim);
-        } else if (dim.dependingOnItem() != null
+        } else if (!boundToActive
+            && dim.dependingOnItem() != null
             && JavaCodeGenerator.Emitter.isAncestorOrSelf(rootTarget, dim.dependingOnItem())) {
           limitExpr = String.valueOf(dim.maxTimes());
         } else {
           limitExpr = em.emitOccursLimitExpr(dim);
         }
+        String strideExpr = em.emitElementStrideExpr(dim, odoLimitVars, null);
         em.line(
             indent,
             "for (int " + idxVar + " = 0; " + idxVar + " < " + limitExpr + "; " + idxVar + "++) {");
         String elemOff =
             JavaCodeGenerator.Emitter.addOffsetExpr(
                 childBaseOff,
-                dim.elementStride() == 1
-                    ? idxVar
-                    : "(" + idxVar + " * " + dim.elementStride() + ")");
+                strideExpr.equals("1") ? idxVar : "(" + idxVar + " * " + strideExpr + ")");
         emitInitializeNode(
-            rootTarget, child, elemOff, replacing, odoLimitVars, indent + 1, loopDepth + 1);
+            rootTarget,
+            child,
+            elemOff,
+            replacing,
+            odoLimitVars,
+            indent + 1,
+            loopDepth + 1,
+            insideVariableElementTable || dim.hasVariableElementLength());
         em.line(indent, "}");
       } else {
         emitInitializeNode(
-            rootTarget, child, childBaseOff, replacing, odoLimitVars, indent, loopDepth);
+            rootTarget,
+            child,
+            childBaseOff,
+            replacing,
+            odoLimitVars,
+            indent,
+            loopDepth,
+            insideVariableElementTable);
       }
     }
   }

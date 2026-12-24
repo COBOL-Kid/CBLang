@@ -1,6 +1,11 @@
 package dev.cblang.semantic;
 
+import dev.cblang.ast.Alphabet;
+import dev.cblang.ast.AlphabetEntry;
 import dev.cblang.ast.AlternateKeySpec;
+import dev.cblang.ast.CallArg;
+import dev.cblang.ast.CallArgMode;
+import dev.cblang.ast.CallStmt;
 import dev.cblang.ast.ConditionValue;
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
@@ -24,6 +29,8 @@ import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.Usage;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourceSpan;
+import dev.cblang.runtime.data.CblCollation;
+import dev.cblang.runtime.data.CblEncoding;
 import dev.cblang.semantic.DataLayoutCalculator.BuildNode;
 import dev.cblang.semantic.DataLayoutCalculator.FdBuildGroup;
 import dev.cblang.semantic.DataLayoutCalculator.FdLayoutResult;
@@ -116,7 +123,10 @@ final class DataDivisionValidator {
     roots.add(dot >= 0 ? pkg.substring(0, dot) : pkg);
   }
 
-  record BufferPromotionKeys(Set<String> refModTargetKeys, Set<BuildNode> rawTransferTargets) {}
+  record BufferPromotionKeys(
+      Set<String> refModTargetKeys,
+      Set<BuildNode> rawTransferTargets,
+      Set<BuildNode> byRefPromotionTargets) {}
 
   private record BuildNodeLookup(
       Map<String, List<BuildNode>> dataNodesByName,
@@ -193,6 +203,15 @@ final class DataDivisionValidator {
       List<BuildNode> roots,
       List<FdBuildGroup> fdGroups,
       Map<String, FileDescription> fdsByKey) {
+    return collectBufferPromotionKeys(program, roots, fdGroups, fdsByKey, null);
+  }
+
+  static BufferPromotionKeys collectBufferPromotionKeys(
+      Program program,
+      List<BuildNode> roots,
+      List<FdBuildGroup> fdGroups,
+      Map<String, FileDescription> fdsByKey,
+      SymbolTable parentSymbols) {
     Map<String, List<BuildNode>> dataNodesByName = new HashMap<>();
     Map<String, List<BuildNode>> conditionOwnersByName = new HashMap<>();
     Set<String> indexNames = new HashSet<>();
@@ -213,13 +232,41 @@ final class DataDivisionValidator {
         new BuildNodeLookup(dataNodesByName, conditionOwnersByName, indexNames);
     Set<String> refModKeys = new HashSet<>();
     Set<BuildNode> rawTransferTargets = Collections.newSetFromMap(new IdentityHashMap<>());
+    Set<BuildNode> byRefPromotionTargets = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (BuildNode root : roots) {
+      // Decision #7: promote standalone 01 WORKING-STORAGE IS GLOBAL items to BUFFER.
+      if (root.valid
+          && root.section == DataSection.WORKING_STORAGE
+          && root.ast.level() == 1
+          && root.ast.global()) {
+        byRefPromotionTargets.add(root);
+      }
+    }
     collectBufferPromotionTargets(
-        program.statements(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+        program.statements(),
+        lookup,
+        parentSymbols,
+        rawSendFileKeys,
+        refModKeys,
+        rawTransferTargets,
+        byRefPromotionTargets);
     collectBufferPromotionTargets(
-        program.paragraphs(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+        program.paragraphs(),
+        lookup,
+        parentSymbols,
+        rawSendFileKeys,
+        refModKeys,
+        rawTransferTargets,
+        byRefPromotionTargets);
     collectBufferPromotionTargets(
-        program.sections(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
-    return new BufferPromotionKeys(refModKeys, rawTransferTargets);
+        program.sections(),
+        lookup,
+        parentSymbols,
+        rawSendFileKeys,
+        refModKeys,
+        rawTransferTargets,
+        byRefPromotionTargets);
+    return new BufferPromotionKeys(refModKeys, rawTransferTargets, byRefPromotionTargets);
   }
 
   private static void indexBuildNodes(
@@ -253,18 +300,80 @@ final class DataDivisionValidator {
   private static void collectBufferPromotionTargets(
       Object node,
       BuildNodeLookup lookup,
+      SymbolTable parentSymbols,
       Set<String> rawSendFileKeys,
       Set<String> refModKeys,
-      Set<BuildNode> rawTransferTargets) {
+      Set<BuildNode> rawTransferTargets,
+      Set<BuildNode> byRefPromotionTargets) {
     switch (node) {
       case null -> {}
       case SourceSpan ignored -> {}
+      case CallStmt call -> {
+        for (CallArg arg : call.usingArgs()) {
+          if (!arg.omitted()
+              && arg.mode() == CallArgMode.REFERENCE
+              && arg.value() instanceof IdentifierRef ref) {
+            BuildNode targetNode = lookup.resolveUniqueDataNode(ref);
+            if (targetNode != null) {
+              byRefPromotionTargets.add(targetNode);
+            }
+          }
+          collectBufferPromotionTargets(
+              arg.valueExpr(),
+              lookup,
+              parentSymbols,
+              rawSendFileKeys,
+              refModKeys,
+              rawTransferTargets,
+              byRefPromotionTargets);
+        }
+        if (call.returningTarget() != null && !call.returningTarget().hasRefMod()) {
+          BuildNode retNode = lookup.resolveUniqueDataNode(call.returningTarget());
+          if (retNode != null) {
+            byRefPromotionTargets.add(retNode);
+          }
+        }
+        collectBufferPromotionTargets(
+            call.target(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
+        collectBufferPromotionTargets(
+            call.returningTarget(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
+        collectBufferPromotionTargets(
+            call.onException(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
+        collectBufferPromotionTargets(
+            call.notOnException(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
+      }
       case MoveStmt move -> {
         if (!move.corresponding()
             && move.source() instanceof IdentifierRef srcRef
             && !srcRef.hasRefMod()) {
           BuildNode srcNode = lookup.resolveUniqueDataNode(srcRef);
-          if (srcNode != null && srcNode.isGroup()) {
+          boolean srcIsGroup =
+              srcNode != null ? srcNode.isGroup() : isGlobalAncestorGroup(srcRef, parentSymbols);
+          if (srcIsGroup) {
             for (IdentifierRef target : move.targets()) {
               if (!target.hasRefMod()) {
                 BuildNode targetNode = lookup.resolveUniqueDataNode(target);
@@ -276,9 +385,21 @@ final class DataDivisionValidator {
           }
         }
         collectBufferPromotionTargets(
-            move.source(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            move.source(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
         collectBufferPromotionTargets(
-            move.targets(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            move.targets(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
       }
       case InitializeStmt init -> {
         boolean hasGroupNumericReplacement = false;
@@ -287,7 +408,9 @@ final class DataDivisionValidator {
               && clause.value() instanceof IdentifierRef srcRef
               && !srcRef.hasRefMod()) {
             BuildNode srcNode = lookup.resolveUniqueDataNode(srcRef);
-            if (srcNode != null && srcNode.isGroup()) {
+            if (srcNode != null
+                ? srcNode.isGroup()
+                : isGlobalAncestorGroup(srcRef, parentSymbols)) {
               hasGroupNumericReplacement = true;
               break;
             }
@@ -304,9 +427,21 @@ final class DataDivisionValidator {
           }
         }
         collectBufferPromotionTargets(
-            init.targets(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            init.targets(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
         collectBufferPromotionTargets(
-            init.replacing(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            init.replacing(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
       }
       case ReadStmt read -> {
         if (read.intoTarget() != null
@@ -318,35 +453,95 @@ final class DataDivisionValidator {
           }
         }
         collectBufferPromotionTargets(
-            read.intoTarget(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            read.intoTarget(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
         collectBufferPromotionTargets(
-            read.keyRef(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            read.keyRef(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
         collectBufferPromotionTargets(
-            read.atEnd(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            read.atEnd(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
         collectBufferPromotionTargets(
-            read.notAtEnd(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            read.notAtEnd(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
         collectBufferPromotionTargets(
-            read.invalidKey(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            read.invalidKey(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
         collectBufferPromotionTargets(
-            read.notInvalidKey(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            read.notInvalidKey(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
       }
       case IdentifierRef ref -> {
         if (ref.hasRefMod()) {
           refModKeys.add(NamingUtil.canonicalCobolKey(ref.name()));
         }
         collectBufferPromotionTargets(
-            ref.subscripts(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+            ref.subscripts(),
+            lookup,
+            parentSymbols,
+            rawSendFileKeys,
+            refModKeys,
+            rawTransferTargets,
+            byRefPromotionTargets);
         if (ref.refMod() != null) {
           collectBufferPromotionTargets(
-              ref.refMod().start(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+              ref.refMod().start(),
+              lookup,
+              parentSymbols,
+              rawSendFileKeys,
+              refModKeys,
+              rawTransferTargets,
+              byRefPromotionTargets);
           collectBufferPromotionTargets(
-              ref.refMod().length(), lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+              ref.refMod().length(),
+              lookup,
+              parentSymbols,
+              rawSendFileKeys,
+              refModKeys,
+              rawTransferTargets,
+              byRefPromotionTargets);
         }
       }
       case Iterable<?> list -> {
         for (Object elem : list) {
           collectBufferPromotionTargets(
-              elem, lookup, rawSendFileKeys, refModKeys, rawTransferTargets);
+              elem,
+              lookup,
+              parentSymbols,
+              rawSendFileKeys,
+              refModKeys,
+              rawTransferTargets,
+              byRefPromotionTargets);
         }
       }
       default -> {
@@ -357,15 +552,24 @@ final class DataDivisionValidator {
               collectBufferPromotionTargets(
                   comp.getAccessor().invoke(node),
                   lookup,
+                  parentSymbols,
                   rawSendFileKeys,
                   refModKeys,
-                  rawTransferTargets);
+                  rawTransferTargets,
+                  byRefPromotionTargets);
             } catch (ReflectiveOperationException e) {
               throw new IllegalStateException("Failed to traverse AST node " + cls.getName(), e);
             }
           }
         }
       }
+    }
+  }
+
+  static void markSection(List<BuildNode> nodes, DataSection section) {
+    for (BuildNode node : nodes) {
+      node.section = section;
+      markSection(node.children, section);
     }
   }
 
@@ -643,6 +847,46 @@ final class DataDivisionValidator {
       DataItem item = node.ast;
       Usage effective = item.usageExplicit() ? item.usage() : inheritedUsage;
       node.effectiveUsage = effective;
+      if (item.global()) {
+        if (inFileSection) {
+          diagnostics.error(
+              item.span(),
+              "IS GLOBAL is not allowed on FILE SECTION data item '"
+                  + item.displayName()
+                  + "'; declare IS GLOBAL on the FD entry instead");
+          markNodeInvalid(node, invalidSymbols);
+          continue;
+        }
+        if (node.section != DataSection.WORKING_STORAGE) {
+          diagnostics.error(
+              item.span(),
+              "IS GLOBAL is only allowed on level 01 WORKING-STORAGE items, not in "
+                  + node.section
+                  + " ('"
+                  + item.displayName()
+                  + "')");
+          markNodeInvalid(node, invalidSymbols);
+          continue;
+        }
+        if (item.level() != 1) {
+          diagnostics.error(
+              item.span(),
+              "IS GLOBAL is only allowed on level 01 WORKING-STORAGE items, not level "
+                  + String.format("%02d", item.level())
+                  + " ('"
+                  + item.displayName()
+                  + "')");
+          markNodeInvalid(node, invalidSymbols);
+          continue;
+        }
+        if (item.redefinesTarget() != null) {
+          diagnostics.error(
+              item.span(),
+              "IS GLOBAL cannot be specified on a REDEFINES entry ('" + item.displayName() + "')");
+          markNodeInvalid(node, invalidSymbols);
+          continue;
+        }
+      }
       if ((effective == Usage.OBJECT_REFERENCE || effective == Usage.INDEX)
           && !node.conditionItems.isEmpty()) {
         for (DataItem cond : node.conditionItems) {
@@ -726,7 +970,8 @@ final class DataDivisionValidator {
                 item.span(),
                 "USAGE OBJECT REFERENCE item '"
                     + item.displayName()
-                    + "' must be a level 01 or 77 item in WORKING-STORAGE");
+                    + "' must be a level 01 or 77 item in WORKING-STORAGE, LOCAL-STORAGE, or"
+                    + " LINKAGE SECTION");
             markNodeInvalid(node, invalidSymbols);
             continue;
           }
@@ -1001,6 +1246,14 @@ final class DataDivisionValidator {
                 + "' (only allowed on level 88 condition names)");
         continue;
       }
+      if (item.isLinkage()) {
+        diagnostics.warning(
+            init.span(),
+            "VALUE clause on LINKAGE SECTION item '"
+                + item.cobolName()
+                + "' is ignored (only allowed on level 88 condition names)");
+        continue;
+      }
       if (isInsideRedefines(item)) {
         diagnostics.error(
             init.span(),
@@ -1055,8 +1308,9 @@ final class DataDivisionValidator {
       DataLayoutCalculator.LayoutResult layout,
       Set<String> usedJavaFieldNames,
       Set<String> reservedPackageRoots) {
+    FileTable parentFiles = sem.files.parent();
     if (selectsByKey.isEmpty()) {
-      return FileTable.empty();
+      return parentFiles != null ? new FileTable(List.of(), parentFiles) : FileTable.empty();
     }
     List<ResolvedFile> resolvedFiles = new ArrayList<>();
     for (Map.Entry<String, FileControlEntry> e : selectsByKey.entrySet()) {
@@ -1493,23 +1747,85 @@ final class DataDivisionValidator {
               minRecordLength,
               maxRecordLength,
               varyingDependingOn,
+              fd.global(),
               select.span()));
     }
-    return resolvedFiles.isEmpty() ? FileTable.empty() : new FileTable(resolvedFiles);
+    if (resolvedFiles.isEmpty()) {
+      return parentFiles != null ? new FileTable(List.of(), parentFiles) : FileTable.empty();
+    }
+    return new FileTable(resolvedFiles, parentFiles);
+  }
+
+  static void propagateGlobalFlags(
+      List<ResolvedDataItem> rootItems,
+      Map<String, FileDescription> fdsByKey,
+      DataLayoutCalculator.LayoutResult layout) {
+    for (ResolvedDataItem root : rootItems) {
+      if (root.section() == DataSection.WORKING_STORAGE
+          && root.ast().level() == 1
+          && root.ast().global()
+          && root.redefinesTarget() == null) {
+        markSubtreeGlobal(root);
+      }
+    }
+    for (Map.Entry<String, FdLayoutResult> entry : layout.fdLayouts().entrySet()) {
+      FileDescription fd = fdsByKey.get(entry.getKey());
+      if (fd != null && fd.global()) {
+        for (ResolvedDataItem rec : entry.getValue().records()) {
+          markSubtreeGlobal(rec);
+        }
+      }
+    }
+  }
+
+  private static void markSubtreeGlobal(ResolvedDataItem item) {
+    item.setGlobal(true);
+    for (ResolvedDataItem child : item.children()) {
+      markSubtreeGlobal(child);
+    }
+  }
+
+  private static boolean isGlobalAncestorGroup(IdentifierRef ref, SymbolTable parentSymbols) {
+    if (parentSymbols == null) {
+      return false;
+    }
+    SymbolTable.ResolutionResult res = parentSymbols.resolve(ref.name(), ref.qualifiers());
+    return res
+            instanceof
+            SymbolTable.ResolutionResult.Found(ResolvedRef.DataItemRef(ResolvedDataItem item))
+        && item.isGroup();
   }
 
   private static int unusedOdoByteLength(ResolvedDataItem item) {
-    if (item.ast().occurs() != null) {
-      OccursDimension dim = item.dimensions().getLast();
-      return dim.isVariable() ? (dim.maxTimes() - dim.minTimes()) * dim.elementStride() : 0;
+    return Math.max(0, item.byteLength() - minElementByteLength(item));
+  }
+
+  private static int minElementByteLength(ResolvedDataItem item) {
+    if (!item.isGroup()) {
+      return item.byteLength();
     }
-    // Simple ODO can only vary the trailing base item, never a REDEFINES overlay.
-    for (ResolvedDataItem child : item.children().reversed()) {
-      if (!child.isRedefines()) {
-        return unusedOdoByteLength(child);
+    int total = 0;
+    int clusterMin = 0;
+    boolean hasBase = false;
+    for (ResolvedDataItem child : item.children()) {
+      if (child.isRedefines()) {
+        // REDEFINES targets cannot contain ODOs; preserve the widest fixed overlay in the cluster.
+        clusterMin = Math.max(clusterMin, minTotalByteLength(child));
+      } else {
+        if (hasBase) {
+          total += clusterMin;
+        }
+        clusterMin = minTotalByteLength(child);
+        hasBase = true;
       }
     }
-    return 0;
+    return hasBase ? total + clusterMin : 0;
+  }
+
+  private static int minTotalByteLength(ResolvedDataItem item) {
+    int elemMin = minElementByteLength(item);
+    OccursDimension dim = item.ownDimension();
+    return dim != null ? elemMin * dim.minTimes() : elemMin;
   }
 
   static boolean canHoldRecordLength(ResolvedDataItem item, long maxLength) {
@@ -1561,6 +1877,15 @@ final class DataDivisionValidator {
           keyRef.span(), clauseName + " item '" + item.cobolName() + "' cannot be an OCCURS item");
       return null;
     }
+    if (item.isVariablyLocated()) {
+      sem.diagnostics.error(
+          keyRef.span(),
+          clauseName
+              + " item '"
+              + item.cobolName()
+              + "' cannot be variably located (following an OCCURS DEPENDING ON item)");
+      return null;
+    }
     if (item.isGroup() && containsOdoDescendant(item)) {
       sem.diagnostics.error(
           keyRef.span(),
@@ -1577,34 +1902,6 @@ final class DataDivisionValidator {
               + " item '"
               + item.cobolName()
               + "' cannot be USAGE OBJECT REFERENCE or USAGE INDEX");
-      return null;
-    }
-    if (item.isNumeric()) {
-      if (item.effectiveUsage() != Usage.DISPLAY
-          || item.signed()
-          || item.scalingPositions() != 0
-          || item.fractionalDigits() != 0) {
-        sem.diagnostics.error(
-            keyRef.span(),
-            clauseName
-                + " item '"
-                + item.cobolName()
-                + "' uses unsupported key format ("
-                + SemanticAnalyzer.formatUsage(item.effectiveUsage())
-                + (item.signed() ? " signed" : "")
-                + (item.scalingPositions() != 0 || item.fractionalDigits() != 0 ? " scaled" : "")
-                + "); non-DISPLAY, signed, and scaled/binary INDEXED keys are deferred to"
-                + " Phase 4");
-        return null;
-      }
-    } else if (!item.isGroup() && !item.isAlphanumeric() && !item.isAlphabetic()) {
-      sem.diagnostics.error(
-          keyRef.span(),
-          clauseName
-              + " item '"
-              + item.cobolName()
-              + "' must be GROUP, ALPHANUMERIC, ALPHABETIC, or unsigned unscaled USAGE DISPLAY"
-              + " numeric (extended INDEXED key categories are deferred to Phase 4)");
       return null;
     }
     if (item.byteLength() <= 0 || item.byteOffset() + item.byteLength() > fdBuffer.byteLength()) {
@@ -1700,6 +1997,13 @@ final class DataDivisionValidator {
 
   static void validateAllConditionValues(
       List<ResolvedConditionName> conditionNames, DiagnosticBag diagnostics) {
+    validateAllConditionValues(conditionNames, null, diagnostics);
+  }
+
+  static void validateAllConditionValues(
+      List<ResolvedConditionName> conditionNames,
+      Alphabet collatingAlphabet,
+      DiagnosticBag diagnostics) {
     for (ResolvedConditionName cond : conditionNames) {
       if (cond.parent().isObjectRef() || cond.parent().isUsageIndex()) {
         diagnostics.error(
@@ -1731,7 +2035,8 @@ final class DataDivisionValidator {
                     + "' cannot mix numeric and alphanumeric literals");
             rangeLiteralsValid = false;
           }
-          if (rangeLiteralsValid && isInvertedConditionRange(cond.parent(), cv.low(), cv.high())) {
+          if (rangeLiteralsValid
+              && isInvertedConditionRange(cond.parent(), cv.low(), cv.high(), collatingAlphabet)) {
             diagnostics.error(
                 cv.low().span(),
                 "Level 88 THRU range low value must not exceed high value on '"
@@ -1862,7 +2167,7 @@ final class DataDivisionValidator {
   }
 
   private static boolean isInvertedConditionRange(
-      ResolvedDataItem parent, Literal low, Literal high) {
+      ResolvedDataItem parent, Literal low, Literal high, Alphabet collatingAlphabet) {
     if (parent.isNumeric()
         || (parent.isNumericEdited()
             && isNumericEditedNumericLiteral(low)
@@ -1878,15 +2183,99 @@ final class DataDivisionValidator {
     if (lowStr == null || highStr == null) {
       return false;
     }
-    int cmpLen = Math.max(lowStr.length(), highStr.length());
-    for (int i = 0; i < cmpLen; i++) {
-      char lc = i < lowStr.length() ? lowStr.charAt(i) : ' ';
-      char hc = i < highStr.length() ? highStr.charAt(i) : ' ';
-      if (lc != hc) {
-        return lc > hc;
+    if (collatingAlphabet == null || collatingAlphabet.kind() == Alphabet.Kind.NATIVE) {
+      // Build-once semantics: only reject when inverted under every built-in runtime encoding.
+      return isInvertedWithCollation(
+              low, high, baseWidth, justifiedRight, CblCollation.nativeFor(CblEncoding.ASCII))
+          && isInvertedWithCollation(
+              low, high, baseWidth, justifiedRight, CblCollation.nativeFor(CblEncoding.IBM_037))
+          && isInvertedWithCollation(
+              low, high, baseWidth, justifiedRight, CblCollation.nativeFor(CblEncoding.IBM_1047));
+    }
+    return switch (collatingAlphabet.kind()) {
+      case STANDARD_1 -> CblCollation.standard1().compare(lowStr, highStr) > 0;
+      case STANDARD_2 -> CblCollation.standard2().compare(lowStr, highStr) > 0;
+      case EBCDIC ->
+          isInvertedWithCollation(low, high, baseWidth, justifiedRight, CblCollation.ebcdic());
+      case CUSTOM -> {
+        if (isFigurativeHighLow(low) || isFigurativeHighLow(high)) {
+          yield false;
+        }
+        try {
+          CblCollation asciiCol = buildCollation(collatingAlphabet, CblEncoding.ASCII);
+          CblCollation cp037Col = buildCollation(collatingAlphabet, CblEncoding.IBM_037);
+          CblCollation cp1047Col = buildCollation(collatingAlphabet, CblEncoding.IBM_1047);
+          yield asciiCol.compare(lowStr, highStr) > 0
+              && cp037Col.compare(lowStr, highStr) > 0
+              && cp1047Col.compare(lowStr, highStr) > 0;
+        } catch (IllegalArgumentException ignored) {
+          // Invalid custom alphabet diagnostics are reported in
+          // SemanticAnalyzer.validateCustomAlphabet.
+          yield false;
+        }
+      }
+      case NATIVE -> false;
+    };
+  }
+
+  private static boolean isFigurativeHighLow(Literal lit) {
+    return lit instanceof FigurativeLiteral fig
+        && (fig.kind() == FigurativeKind.HIGH_VALUE || fig.kind() == FigurativeKind.LOW_VALUE);
+  }
+
+  private static boolean isInvertedWithCollation(
+      Literal low, Literal high, int baseWidth, boolean justifiedRight, CblCollation collation) {
+    String lowStr =
+        low instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.HIGH_VALUE
+            ? collation.highValueString(baseWidth)
+            : (low instanceof FigurativeLiteral fig2 && fig2.kind() == FigurativeKind.LOW_VALUE
+                ? collation.lowValueString(baseWidth)
+                : stringLiteralValue(low, baseWidth, justifiedRight));
+    String highStr =
+        high instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.HIGH_VALUE
+            ? collation.highValueString(baseWidth)
+            : (high instanceof FigurativeLiteral fig2 && fig2.kind() == FigurativeKind.LOW_VALUE
+                ? collation.lowValueString(baseWidth)
+                : stringLiteralValue(high, baseWidth, justifiedRight));
+    return lowStr != null && highStr != null && collation.compare(lowStr, highStr) > 0;
+  }
+
+  static CblCollation buildCollation(Alphabet alpha, CblEncoding encoding) {
+    List<CblCollation.Entry> entries = new ArrayList<>();
+    for (AlphabetEntry entry : alpha.entries()) {
+      if (entry instanceof AlphabetEntry.LiteralItem lit) {
+        appendCollationLiteral(lit, entries);
+      } else if (entry instanceof AlphabetEntry.RangeItem range) {
+        if (range.start().numericOrdinal()) {
+          entries.add(
+              new CblCollation.OrdinalRange(
+                  Integer.parseInt(range.start().value()), Integer.parseInt(range.end().value())));
+        } else {
+          entries.add(
+              new CblCollation.CharRange(
+                  range.start().value().charAt(0), range.end().value().charAt(0)));
+        }
+      } else if (entry instanceof AlphabetEntry.AlsoItem also) {
+        List<CblCollation.Entry> members = new ArrayList<>();
+        for (AlphabetEntry.LiteralItem m : also.items()) {
+          appendCollationLiteral(m, members);
+        }
+        entries.add(new CblCollation.Also(members));
       }
     }
-    return false;
+    return CblCollation.custom(encoding, entries);
+  }
+
+  private static void appendCollationLiteral(
+      AlphabetEntry.LiteralItem lit, List<CblCollation.Entry> out) {
+    if (lit.numericOrdinal()) {
+      out.add(new CblCollation.SingleOrdinal(Integer.parseInt(lit.value())));
+      return;
+    }
+    String val = lit.value();
+    for (int i = 0; i < val.length(); i++) {
+      out.add(new CblCollation.SingleChar(val.charAt(i)));
+    }
   }
 
   private static BigDecimal numericLiteralValue(Literal lit) {
@@ -1993,6 +2382,14 @@ final class DataDivisionValidator {
                 + "' cannot be subordinate to the OCCURS item '"
                 + item.cobolName()
                 + "'");
+        continue;
+      }
+      if (depItem.isVariablyLocated()) {
+        sem.diagnostics.error(
+            depRef.span(),
+            "OCCURS DEPENDING ON object '"
+                + depItem.cobolName()
+                + "' cannot be variably located (following an OCCURS DEPENDING ON item)");
         continue;
       }
       dim.setDependingOnItem(depItem);

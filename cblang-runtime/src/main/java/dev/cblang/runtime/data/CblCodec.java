@@ -15,6 +15,13 @@ public final class CblCodec {
     return new String(cs);
   }
 
+  public static String getAlpha(byte[] buf, int off, int len, CblEncoding encoding) {
+    if (encoding == null || !encoding.isEbcdic()) {
+      return getAlpha(buf, off, len);
+    }
+    return encoding.decodeAlpha(buf, off, len);
+  }
+
   public static void putAlpha(byte[] buf, int off, int len, String s) {
     int n = Math.min(s.length(), len);
     for (int i = 0; i < n; i++) {
@@ -22,6 +29,28 @@ public final class CblCodec {
     }
     for (int i = n; i < len; i++) {
       buf[off + i] = (byte) 0x20;
+    }
+  }
+
+  public static void putAlpha(byte[] buf, int off, int len, String s, CblEncoding encoding) {
+    if (encoding == null || !encoding.isEbcdic()) {
+      putAlpha(buf, off, len, s);
+      return;
+    }
+    encoding.encodeAlpha(s, buf, off, len);
+  }
+
+  /**
+   * Copies a raw byte-preserving Latin-1 string (such as output from {@code *ToAlpha}) into {@code
+   * buf} without character transcoding, padding any remaining bytes with {@code padByte}.
+   */
+  public static void putRawAlpha(byte[] buf, int off, int len, String raw, byte padByte) {
+    int n = Math.min(raw.length(), len);
+    for (int i = 0; i < n; i++) {
+      buf[off + i] = (byte) raw.charAt(i);
+    }
+    for (int i = n; i < len; i++) {
+      buf[off + i] = padByte;
     }
   }
 
@@ -39,7 +68,9 @@ public final class CblCodec {
       int d = 0;
       boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
       if (overpunch) {
-        if (c >= 'A' && c <= 'I') {
+        if (c == '{') {
+          d = 0;
+        } else if (c >= 'A' && c <= 'I') {
           d = c - 'A' + 1;
         } else if (c == '}') {
           neg = true;
@@ -51,6 +82,42 @@ public final class CblCodec {
         }
       } else if (c >= '0' && c <= '9') {
         d = c - '0';
+      }
+      v = v * 10L + d;
+    }
+    return neg ? -v : v;
+  }
+
+  public static long getZonedLong(
+      byte[] buf, int off, int digits, int signMode, CblEncoding encoding) {
+    if (encoding == null || !encoding.isEbcdic()) {
+      return getZonedLong(buf, off, digits, signMode);
+    }
+    boolean neg = false;
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    if (signMode == 3) {
+      neg = ((buf[off + digits] & 0xFF) == 0x60);
+    } else if (signMode == 4) {
+      neg = ((buf[off] & 0xFF) == 0x60);
+    }
+    long v = 0L;
+    for (int i = 0; i < digits; i++) {
+      int b = buf[digitOff + i] & 0xFF;
+      int zone = b & 0xF0;
+      int low = b & 0x0F;
+      int d = 0;
+      boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
+      if (overpunch) {
+        if (low <= 9) {
+          if (zone == 0xB0 || zone == 0xD0) {
+            d = low;
+            neg = true;
+          } else if (zone == 0xA0 || zone == 0xC0 || zone == 0xE0 || zone == 0xF0) {
+            d = low;
+          }
+        }
+      } else if (zone == 0xF0 && low <= 9) {
+        d = low;
       }
       v = v * 10L + d;
     }
@@ -84,6 +151,38 @@ public final class CblCodec {
     }
   }
 
+  public static void putZonedLong(
+      byte[] buf, int off, int digits, int signMode, long v, CblEncoding encoding) {
+    if (encoding == null || !encoding.isEbcdic()) {
+      putZonedLong(buf, off, digits, signMode, v);
+      return;
+    }
+    boolean neg = signMode != 0 && v < 0L;
+    long rem = v;
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    boolean anyNonZeroDigit = false;
+    for (int i = digits - 1; i >= 0; i--) {
+      int d = Math.abs((int) (rem % 10L));
+      rem /= 10L;
+      if (d != 0) {
+        anyNonZeroDigit = true;
+      }
+      buf[digitOff + i] = (byte) (0xF0 | d);
+    }
+    if (!anyNonZeroDigit) {
+      neg = false;
+    }
+    if (signMode == 1 || signMode == 2) {
+      int pos = (signMode == 1) ? digitOff + digits - 1 : digitOff;
+      int d = buf[pos] & 0x0F;
+      buf[pos] = (byte) ((neg ? 0xD0 : 0xC0) | d);
+    } else if (signMode == 3) {
+      buf[off + digits] = (byte) (neg ? 0x60 : 0x4E);
+    } else if (signMode == 4) {
+      buf[off] = (byte) (neg ? 0x60 : 0x4E);
+    }
+  }
+
   public static BigDecimal getZonedDec(byte[] buf, int off, int intD, int fracD, int signMode) {
     int digits = intD + fracD;
     boolean neg = false;
@@ -99,7 +198,9 @@ public final class CblCodec {
       int d = 0;
       boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
       if (overpunch) {
-        if (c >= 'A' && c <= 'I') {
+        if (c == '{') {
+          d = 0;
+        } else if (c >= 'A' && c <= 'I') {
           d = c - 'A' + 1;
         } else if (c == '}') {
           neg = true;
@@ -111,6 +212,44 @@ public final class CblCodec {
         }
       } else if (c >= '0' && c <= '9') {
         d = c - '0';
+      }
+      cs[i + 1] = (char) ('0' + d);
+    }
+    cs[0] = neg ? '-' : '+';
+    return new BigDecimal(cs).movePointLeft(fracD);
+  }
+
+  public static BigDecimal getZonedDec(
+      byte[] buf, int off, int intD, int fracD, int signMode, CblEncoding encoding) {
+    if (encoding == null || !encoding.isEbcdic()) {
+      return getZonedDec(buf, off, intD, fracD, signMode);
+    }
+    int digits = intD + fracD;
+    boolean neg = false;
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    if (signMode == 3) {
+      neg = ((buf[off + digits] & 0xFF) == 0x60);
+    } else if (signMode == 4) {
+      neg = ((buf[off] & 0xFF) == 0x60);
+    }
+    char[] cs = new char[digits + 1];
+    for (int i = 0; i < digits; i++) {
+      int b = buf[digitOff + i] & 0xFF;
+      int zone = b & 0xF0;
+      int low = b & 0x0F;
+      int d = 0;
+      boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
+      if (overpunch) {
+        if (low <= 9) {
+          if (zone == 0xB0 || zone == 0xD0) {
+            d = low;
+            neg = true;
+          } else if (zone == 0xA0 || zone == 0xC0 || zone == 0xE0 || zone == 0xF0) {
+            d = low;
+          }
+        }
+      } else if (zone == 0xF0 && low <= 9) {
+        d = low;
       }
       cs[i + 1] = (char) ('0' + d);
     }
@@ -145,6 +284,40 @@ public final class CblCodec {
       buf[off + digits] = (byte) (neg ? '-' : '+');
     } else if (signMode == 4) {
       buf[off] = (byte) (neg ? '-' : '+');
+    }
+  }
+
+  public static void putZonedDec(
+      byte[] buf, int off, int intD, int fracD, int signMode, BigDecimal v, CblEncoding encoding) {
+    if (encoding == null || !encoding.isEbcdic()) {
+      putZonedDec(buf, off, intD, fracD, signMode, v);
+      return;
+    }
+    int digits = intD + fracD;
+    BigDecimal scaled = v.setScale(fracD, RoundingMode.DOWN);
+    boolean neg = signMode != 0 && scaled.signum() < 0;
+    String s = scaled.abs().unscaledValue().toString();
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    int pad = digits - s.length();
+    boolean anyNonZeroDigit = false;
+    for (int i = 0; i < digits; i++) {
+      int d = (i < pad) ? 0 : (s.charAt(i - pad) - '0');
+      if (d != 0) {
+        anyNonZeroDigit = true;
+      }
+      buf[digitOff + i] = (byte) (0xF0 | d);
+    }
+    if (!anyNonZeroDigit) {
+      neg = false;
+    }
+    if (signMode == 1 || signMode == 2) {
+      int pos = (signMode == 1) ? digitOff + digits - 1 : digitOff;
+      int d = buf[pos] & 0x0F;
+      buf[pos] = (byte) ((neg ? 0xD0 : 0xC0) | d);
+    } else if (signMode == 3) {
+      buf[off + digits] = (byte) (neg ? 0x60 : 0x4E);
+    } else if (signMode == 4) {
+      buf[off] = (byte) (neg ? 0x60 : 0x4E);
     }
   }
 
@@ -342,6 +515,47 @@ public final class CblCodec {
           return false;
         }
       } else if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public static boolean isZonedNumeric(
+      byte[] buf, int off, int digits, int signMode, CblEncoding encoding) {
+    if (encoding == null || !encoding.isEbcdic()) {
+      return isZonedNumeric(buf, off, digits, signMode);
+    }
+    int digitOff = (signMode == 4) ? off + 1 : off;
+    if (signMode == 3) {
+      int s = buf[off + digits] & 0xFF;
+      if (s != 0x4E && s != 0x60) {
+        return false;
+      }
+    } else if (signMode == 4) {
+      int s = buf[off] & 0xFF;
+      if (s != 0x4E && s != 0x60) {
+        return false;
+      }
+    }
+    for (int i = 0; i < digits; i++) {
+      int b = buf[digitOff + i] & 0xFF;
+      int zone = b & 0xF0;
+      int low = b & 0x0F;
+      if (low > 9) {
+        return false;
+      }
+      boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
+      if (overpunch) {
+        if (zone != 0xA0
+            && zone != 0xB0
+            && zone != 0xC0
+            && zone != 0xD0
+            && zone != 0xE0
+            && zone != 0xF0) {
+          return false;
+        }
+      } else if (zone != 0xF0) {
         return false;
       }
     }

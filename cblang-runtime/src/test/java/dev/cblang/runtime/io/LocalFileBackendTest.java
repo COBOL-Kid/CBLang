@@ -4104,4 +4104,118 @@ class LocalFileBackendTest {
     assertEquals(
         "ABCD\rREC1\r\nNEXT\n", Files.readString(extendOwnCr, StandardCharsets.ISO_8859_1));
   }
+
+  @Test
+  void transcodesLineSequentialAndUsesEbcdicSpaceByteAcrossAllOrganizations() throws IOException {
+    CblRuntimeContext ebcdicCtx =
+        CblRuntimeContext.builder().encoding(dev.cblang.runtime.data.CblEncoding.IBM_1047).build();
+
+    // LINE SEQUENTIAL: host text lines stay ASCII/ISO-8859-1 with '\n', COBOL buffer is EBCDIC.
+    Path lsFile = tempDir.resolve("ebcdic-ls.txt");
+    CblFileSpec lsSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.LINE_SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            6,
+            0,
+            0,
+            null,
+            List.of());
+    byte[] lsBuf = new byte[6];
+    CblFile lsOut = new CblFile(ebcdicCtx, lsSpec, lsBuf);
+    assertEquals("00", lsOut.open(CblOpenMode.OUTPUT, lsFile.toString(), false));
+    CblCodec.putAlpha(lsBuf, 0, 6, "HI", dev.cblang.runtime.data.CblEncoding.IBM_1047);
+    assertEquals((byte) 0x40, lsBuf[5]);
+    assertEquals("00", lsOut.write(6));
+    assertEquals("00", lsOut.close());
+    // Trailing EBCDIC 0x40 spaces trimmed; host bytes are 'H', 'I', '\n'.
+    assertEquals("HI\n", Files.readString(lsFile, StandardCharsets.ISO_8859_1));
+
+    Arrays.fill(lsBuf, (byte) 0);
+    CblFile lsIn = new CblFile(ebcdicCtx, lsSpec, lsBuf);
+    assertEquals("00", lsIn.open(CblOpenMode.INPUT, lsFile.toString(), false));
+    assertEquals("00", lsIn.read());
+    assertEquals((byte) 0xC8, lsBuf[0]); // EBCDIC 'H'
+    assertEquals((byte) 0xC9, lsBuf[1]); // EBCDIC 'I'
+    assertEquals((byte) 0x40, lsBuf[2]); // EBCDIC space pad
+    assertEquals((byte) 0x40, lsBuf[5]);
+    assertEquals("00", lsIn.close());
+
+    // Fixed binary SEQUENTIAL pads short write with EBCDIC 0x40.
+    Path seqFile = tempDir.resolve("ebcdic-seq.dat");
+    CblFileSpec seqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.SEQUENTIAL,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            6,
+            0,
+            0,
+            null,
+            List.of());
+    byte[] seqBuf = new byte[6];
+    CblFile seqOut = new CblFile(ebcdicCtx, seqSpec, seqBuf);
+    assertEquals("00", seqOut.open(CblOpenMode.OUTPUT, seqFile.toString(), false));
+    seqBuf[0] = (byte) 0xC1;
+    assertEquals("00", seqOut.write(1));
+    assertEquals("00", seqOut.close());
+    assertArrayEquals(
+        new byte[] {(byte) 0xC1, 0x40, 0x40, 0x40, 0x40, 0x40}, Files.readAllBytes(seqFile));
+
+    // RELATIVE fixed slot pads with EBCDIC 0x40.
+    Path relFile = tempDir.resolve("ebcdic-rel.dat");
+    CblFileSpec relSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.RANDOM,
+            false,
+            5,
+            0,
+            0,
+            null,
+            List.of());
+    byte[] relBuf = new byte[5];
+    CblFile relOut = new CblFile(ebcdicCtx, relSpec, relBuf);
+    assertEquals("00", relOut.open(CblOpenMode.OUTPUT, relFile.toString(), false));
+    relBuf[0] = (byte) 0xC2;
+    assertEquals("00", relOut.writeRelative(1, 1L));
+    assertEquals("00", relOut.close());
+    Arrays.fill(relBuf, (byte) 0);
+    CblFile relIn = new CblFile(ebcdicCtx, relSpec, relBuf);
+    assertEquals("00", relIn.open(CblOpenMode.INPUT, relFile.toString(), false));
+    assertEquals("00", relIn.readRelative(1L));
+    assertArrayEquals(new byte[] {(byte) 0xC2, 0x40, 0x40, 0x40, 0x40}, relBuf);
+    assertEquals("00", relIn.close());
+
+    // INDEXED pads short write with EBCDIC 0x40 and collates keys in raw unsigned byte order.
+    Path idxFile = tempDir.resolve("ebcdic-idx.dat");
+    CblFileSpec idxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            6,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 2, false),
+            List.of());
+    byte[] idxBuf = new byte[6];
+    CblFile idxOut = new CblFile(ebcdicCtx, idxSpec, idxBuf);
+    assertEquals("00", idxOut.open(CblOpenMode.OUTPUT, idxFile.toString(), false));
+    // EBCDIC '1' (0xF1) > EBCDIC 'A' (0xC1) in raw unsigned byte order.
+    CblCodec.putAlpha(idxBuf, 0, 2, "1 ", dev.cblang.runtime.data.CblEncoding.IBM_1047);
+    assertEquals("00", idxOut.write(2));
+    CblCodec.putAlpha(idxBuf, 0, 2, "A ", dev.cblang.runtime.data.CblEncoding.IBM_1047);
+    assertEquals("00", idxOut.write(2));
+    assertEquals("00", idxOut.close());
+
+    CblFile idxIn = new CblFile(ebcdicCtx, idxSpec, idxBuf);
+    assertEquals("00", idxIn.open(CblOpenMode.INPUT, idxFile.toString(), false));
+    assertEquals("00", idxIn.read());
+    assertArrayEquals(new byte[] {(byte) 0xC1, 0x40, 0x40, 0x40, 0x40, 0x40}, idxBuf);
+    assertEquals("00", idxIn.read());
+    assertArrayEquals(new byte[] {(byte) 0xF1, 0x40, 0x40, 0x40, 0x40, 0x40}, idxBuf);
+    assertEquals("00", idxIn.close());
+  }
 }

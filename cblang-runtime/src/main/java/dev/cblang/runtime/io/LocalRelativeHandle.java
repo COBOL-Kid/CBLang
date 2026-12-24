@@ -1,5 +1,6 @@
 package dev.cblang.runtime.io;
 
+import dev.cblang.runtime.data.CblEncoding;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.util.Arrays;
@@ -11,6 +12,7 @@ final class LocalRelativeHandle implements CblFileHandle {
   private final int slotRecLen;
   private final long slotStride;
   private final boolean enforceMinLength;
+  private final CblEncoding encoding;
   private RandomAccessFile raf;
 
   private long cursorSlot = 0L;
@@ -27,12 +29,23 @@ final class LocalRelativeHandle implements CblFileHandle {
       RandomAccessFile raf,
       int slotRecLen,
       boolean enforceMinLength) {
+    this(spec, mode, raf, slotRecLen, enforceMinLength, CblEncoding.ASCII);
+  }
+
+  LocalRelativeHandle(
+      CblFileSpec spec,
+      CblOpenMode mode,
+      RandomAccessFile raf,
+      int slotRecLen,
+      boolean enforceMinLength,
+      CblEncoding encoding) {
     this.spec = spec;
     this.mode = mode;
     this.raf = raf;
     this.slotRecLen = slotRecLen;
     this.slotStride = 1L + 4L + slotRecLen;
     this.enforceMinLength = enforceMinLength;
+    this.encoding = encoding == null ? CblEncoding.ASCII : encoding;
   }
 
   private long slotOffset(long slot) {
@@ -84,7 +97,7 @@ final class LocalRelativeHandle implements CblFileHandle {
     int total = Math.min(actualLen, buf.length);
     raf.readFully(buf, 0, total);
     if (total < buf.length) {
-      Arrays.fill(buf, total, buf.length, (byte) 0x20);
+      Arrays.fill(buf, total, buf.length, encoding.spaceByte());
     }
     cursorSlot = slot;
     lastReadSlot = slot;
@@ -109,7 +122,7 @@ final class LocalRelativeHandle implements CblFileHandle {
     slotBuf[3] = (byte) (storedLen >>> 8);
     slotBuf[4] = (byte) storedLen;
     if (!spec.isVariableLength()) {
-      Arrays.fill(slotBuf, 5, slotBuf.length, (byte) 0x20);
+      Arrays.fill(slotBuf, 5, slotBuf.length, encoding.spaceByte());
     }
     if (copyLen > 0) {
       System.arraycopy(buf, 0, slotBuf, 5, Math.min(copyLen, buf.length));

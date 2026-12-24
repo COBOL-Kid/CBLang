@@ -14,12 +14,14 @@ import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.OpenMode;
 import dev.cblang.ast.OpenStmt;
 import dev.cblang.ast.Operand;
+import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.ReadStmt;
 import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.StartStmt;
 import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.SourceSpan;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -39,11 +41,7 @@ final class FileInteropAnalyzer {
     if (item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
       return Throwable.class;
     }
-    String alias = item.ast().objectClassAlias();
-    if (alias == null) {
-      return Object.class;
-    }
-    return sem.loadedClasses.get(NamingUtil.canonicalCobolKey(alias));
+    return item.resolvedObjectClass();
   }
 
   void analyzeInvoke(InvokeStmt stmt) {
@@ -992,23 +990,66 @@ final class FileInteropAnalyzer {
           }
         }
       } else if (org == FileOrganization.INDEXED && stmt.keyRef() != null) {
-        if (stmt.keyRef().isSubscripted() || stmt.keyRef().refMod() != null) {
+        if (stmt.keyRef().isSubscripted()) {
           sem.diagnostics.error(
               stmt.keyRef().span(),
-              "START KEY item '"
-                  + stmt.keyRef().name()
-                  + "' cannot be subscripted or reference-modified");
+              "START KEY item '" + stmt.keyRef().name() + "' cannot be subscripted");
         } else {
-          ResolvedRef foundKey = sem.resolveRefInternal(stmt.keyRef(), true);
+          ResolvedRef foundKey = sem.resolveRefInternal(stmt.keyRef(), stmt.keyRef().hasRefMod());
           if (foundKey instanceof ResolvedRef.DataItemRef(ResolvedDataItem keyItem)) {
-            if (file.findKey(keyItem) == null) {
+            ResolvedFile.ResolvedFileKey matchedKey = file.findKey(keyItem);
+            if (matchedKey == null) {
+              matchedKey = file.findPrefixKey(keyItem);
+            }
+            if (matchedKey == null) {
               sem.diagnostics.error(
                   stmt.keyRef().span(),
                   "START KEY item '"
                       + keyItem.cobolName()
-                      + "' is not a RECORD KEY or ALTERNATE RECORD KEY of file '"
+                      + "' is not a RECORD KEY, ALTERNATE RECORD KEY, or leading key prefix of file '"
                       + file.cobolName()
                       + "'");
+            } else if (stmt.keyRef().hasRefMod()) {
+              IdentifierRef.RefMod rm = stmt.keyRef().refMod();
+              Long staticStart = ProcedureStatementAnalyzer.evalStaticLong(rm.start());
+              if (staticStart != null && staticStart != 1L) {
+                sem.diagnostics.error(
+                    rm.start().span(),
+                    "START KEY reference modification must start at position 1, got "
+                        + staticStart);
+              } else if (staticStart == null
+                  && rm.start() instanceof OperandExpr(NumericLiteral sLit, SourceSpan ignoredS)
+                  && sLit.value().stripTrailingZeros().scale() <= 0
+                  && sLit.value().compareTo(BigDecimal.ONE) != 0) {
+                sem.diagnostics.error(
+                    rm.start().span(),
+                    "START KEY reference modification must start at position 1, got "
+                        + sLit.value().stripTrailingZeros().toPlainString());
+              }
+              if (rm.length() != null) {
+                Long staticLen = ProcedureStatementAnalyzer.evalStaticLong(rm.length());
+                if (staticLen != null && (staticLen < 1L || staticLen > keyItem.byteLength())) {
+                  sem.diagnostics.error(
+                      rm.length().span(),
+                      "START KEY reference modification length must be between 1 and "
+                          + keyItem.byteLength()
+                          + ", got "
+                          + staticLen);
+                } else if (staticLen == null
+                    && rm.length() instanceof OperandExpr(NumericLiteral lLit, SourceSpan ignoredL)
+                    && lLit.value().stripTrailingZeros().scale() <= 0) {
+                  BigDecimal maxLen = BigDecimal.valueOf(keyItem.byteLength());
+                  if (lLit.value().compareTo(BigDecimal.ONE) < 0
+                      || lLit.value().compareTo(maxLen) > 0) {
+                    sem.diagnostics.error(
+                        rm.length().span(),
+                        "START KEY reference modification length must be between 1 and "
+                            + keyItem.byteLength()
+                            + ", got "
+                            + lLit.value().stripTrailingZeros().toPlainString());
+                  }
+                }
+              }
             }
           } else if (foundKey != null) {
             sem.diagnostics.error(

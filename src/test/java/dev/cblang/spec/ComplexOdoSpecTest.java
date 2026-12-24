@@ -1,0 +1,1164 @@
+package dev.cblang.spec;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import dev.cblang.ast.CompilationUnit;
+import dev.cblang.codegen.GeneratedJava;
+import dev.cblang.codegen.JavaCodeGenerator;
+import dev.cblang.compiler.JavaSourceCompiler;
+import dev.cblang.compiler.RuntimeClasspath;
+import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.frontend.Lexer;
+import dev.cblang.frontend.PreprocessedSource;
+import dev.cblang.frontend.SourceFormat;
+import dev.cblang.frontend.SourcePreprocessor;
+import dev.cblang.frontend.Token;
+import dev.cblang.parser.Parser;
+import dev.cblang.runtime.call.CblArg;
+import dev.cblang.runtime.call.CblLinkageException;
+import dev.cblang.runtime.call.CblSlice;
+import dev.cblang.runtime.call.CblSubprogram;
+import dev.cblang.runtime.config.CblRuntimeContext;
+import dev.cblang.runtime.data.CblEncoding;
+import dev.cblang.runtime.io.CblConsole;
+import dev.cblang.semantic.AnalyzedProgram;
+import dev.cblang.semantic.SemanticAnalyzer;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.PrintStream;
+import java.io.StringWriter;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import javax.tools.Diagnostic;
+import javax.tools.DiagnosticCollector;
+import javax.tools.JavaCompiler;
+import javax.tools.JavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.StandardLocation;
+import javax.tools.ToolProvider;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+@Tag("spec")
+final class ComplexOdoSpecTest {
+  @TempDir Path tempDir;
+
+  @Test
+  void allFourComplexOdoFormsWithDynamicGrowingShrinkingAndValueInit() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMPLEX-FORMS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 REC-INIT.
+           05 RI-CNT PIC 9 VALUE 2.
+           05 RI-ARR PIC X(2) OCCURS 1 TO 5 DEPENDING ON RI-CNT VALUE "AB".
+           05 RI-TRL PIC X(3) VALUE "XYZ".
+        01 REC-LATER.
+           05 RL-ARR PIC X(2) OCCURS 1 TO 4 DEPENDING ON RL-CNT VALUE "PQ".
+           05 RL-TRL PIC X(2) VALUE "OK".
+        01 REC-CTL.
+           05 RL-CNT PIC 9 VALUE 2.
+           05 RL-PAD PIC X OCCURS 1 TO 2 DEPENDING ON RL-CNT.
+        01 N1 PIC 9 VALUE 2.
+        01 N2 PIC 9 VALUE 3.
+        01 N3 PIC 9 VALUE 2.
+        01 MULTI-REC.
+           05 HDR PIC X(1) VALUE "H".
+           05 TAB-A PIC X(2) OCCURS 1 TO 4 DEPENDING ON N1.
+           05 FIX-B PIC X(2) OCCURS 2.
+           05 TAB-C PIC X(1) OCCURS 1 TO 4 DEPENDING ON N2.
+           05 TRL-GRP.
+              10 TG-K PIC X(2).
+              10 TG-V PIC 9(3).
+        01 VAR-ELEM-REC.
+           05 OUTER-ROW OCCURS 1 TO 3 DEPENDING ON N3
+              ASCENDING KEY IS ROW-KEY INDEXED BY R-IX.
+              10 ROW-KEY PIC X(2).
+              10 INNER-CELL PIC X(2) OCCURS 1 TO 4 DEPENDING ON N1.
+              10 ROW-TAG PIC X(1).
+        01 WS-DEST PIC X(30) VALUE SPACES.
+        PROCEDURE DIVISION.
+            DISPLAY "INIT=" RI-ARR(1) RI-ARR(2) "|" RI-TRL "|" FUNCTION LENGTH(REC-INIT).
+            DISPLAY "LATER=" RL-ARR(1) RL-ARR(2) "|" RL-TRL "|" FUNCTION LENGTH(REC-LATER).
+            MOVE "A1" TO TAB-A(1).
+            MOVE "A2" TO TAB-A(2).
+            MOVE "B1" TO FIX-B(1).
+            MOVE "B2" TO FIX-B(2).
+            MOVE "X" TO TAB-C(1).
+            MOVE "Y" TO TAB-C(2).
+            MOVE "Z" TO TAB-C(3).
+            MOVE "TK" TO TG-K.
+            MOVE 42 TO TG-V.
+            DISPLAY "MULTI=" MULTI-REC "|L=" FUNCTION LENGTH(MULTI-REC).
+            MOVE 1 TO N1.
+            MOVE 1 TO N2.
+            MOVE "Q1" TO TAB-A(1).
+            MOVE "F1" TO FIX-B(1).
+            MOVE "F2" TO FIX-B(2).
+            MOVE "W" TO TAB-C(1).
+            MOVE "ZZ" TO TG-K.
+            MOVE 7 TO TG-V.
+            DISPLAY "SHRINK=" MULTI-REC "|L=" FUNCTION LENGTH(MULTI-REC).
+            MOVE 2 TO N1.
+            MOVE 3 TO N3.
+            MOVE "AA" TO ROW-KEY(1).
+            MOVE "11" TO INNER-CELL(1, 1).
+            MOVE "12" TO INNER-CELL(1, 2).
+            MOVE "P" TO ROW-TAG(1).
+            MOVE "BB" TO ROW-KEY(2).
+            MOVE "21" TO INNER-CELL(2, 1).
+            MOVE "22" TO INNER-CELL(2, 2).
+            MOVE "Q" TO ROW-TAG(2).
+            MOVE "CC" TO ROW-KEY(3).
+            MOVE "31" TO INNER-CELL(3, 1).
+            MOVE "32" TO INNER-CELL(3, 2).
+            MOVE "R" TO ROW-TAG(3).
+            SET R-IX TO 1.
+            SEARCH OUTER-ROW
+                AT END DISPLAY "LIN=MISS"
+                WHEN ROW-KEY(R-IX) = "BB"
+                    DISPLAY "LIN=" ROW-KEY(R-IX) "|" INNER-CELL(R-IX, 2) "|" ROW-TAG(R-IX)
+            END-SEARCH.
+            SEARCH ALL OUTER-ROW
+                AT END DISPLAY "BIN=MISS"
+                WHEN ROW-KEY(R-IX) = "CC"
+                    DISPLAY "BIN=" ROW-KEY(R-IX) "|" INNER-CELL(R-IX, 1) "|" ROW-TAG(R-IX)
+            END-SEARCH.
+            MOVE 1 TO N1.
+            MOVE 2 TO N3.
+            MOVE "DD" TO ROW-KEY(1).
+            MOVE "91" TO INNER-CELL(1, 1).
+            MOVE "X" TO ROW-TAG(1).
+            MOVE "EE" TO ROW-KEY(2).
+            MOVE "92" TO INNER-CELL(2, 1).
+            MOVE "Y" TO ROW-TAG(2).
+            DISPLAY "VARLEN=" FUNCTION LENGTH(VAR-ELEM-REC) "|" OUTER-ROW(2).
+            STOP RUN.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        INIT=ABAB|XYZ|8
+        LATER=PQPQ|OK|6
+        MULTI=HA1A2B1B2XYZTK042|L=17
+        SHRINK=HQ1F1F2WZZ007|L=13
+        LIN=BB|22|Q
+        BIN=CC|31|R
+        VARLEN=10|EE92Y
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, units.getFirst().className(), enc, Map.of()));
+    }
+  }
+
+  @Test
+  void complexOdoAcrossInitializeCorrespondingStringUnstringInspectAndFileIo() throws Exception {
+    Path seqFile = tempDir.resolve("complex_odo.seq");
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMPLEX-STMTS.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT VF ASSIGN TO VFILE
+                ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD VF
+            RECORD IS VARYING IN SIZE DEPENDING ON WS-VLEN.
+        01 VREC.
+           05 VH PIC X.
+           05 VA PIC X(2) OCCURS 1 TO 4 DEPENDING ON WS-N.
+           05 VT PIC X(2).
+        WORKING-STORAGE SECTION.
+        01 WS-VLEN PIC 9(3) VALUE 0.
+        01 WS-N    PIC 9 VALUE 2.
+        01 WS-EXT-GRP.
+           05 EG-A PIC X(2) OCCURS 1 TO 4 DEPENDING ON WS-N.
+           05 EG-T PIC X(3).
+        01 WS-INT-GRP.
+           05 IG-N PIC 9 VALUE 2.
+           05 IG-A PIC X(2) OCCURS 1 TO 4 DEPENDING ON IG-N.
+           05 IG-T PIC 9(3) VALUE 999.
+        01 CS-SRC.
+           05 CS-A PIC X(2) OCCURS 1 TO 4 DEPENDING ON WS-N.
+           05 CS-K PIC X(2).
+           05 CS-V PIC 9(3).
+        01 CS-DST.
+           05 CS-K PIC X(2).
+           05 CS-V PIC 9(3).
+        01 WS-STR-OUT PIC X(12) VALUE SPACES.
+        01 WS-PTR     PIC 9(2) VALUE 1.
+        01 WS-UN-SRC  PIC X(10) VALUE "1,ZZ".
+        01 WS-INSP-T  PIC 9 VALUE 0.
+        01 WS-T-SRC.
+           05 TS-N PIC 9 VALUE 2.
+           05 TS-A PIC X(2) OCCURS 1 TO 3 DEPENDING ON TS-N.
+           05 TS-TRL PIC X(4).
+        PROCEDURE DIVISION.
+            MOVE "AA" TO EG-A(1).
+            MOVE "BB" TO EG-A(2).
+            MOVE "TTT" TO EG-T.
+            INITIALIZE WS-EXT-GRP REPLACING ALPHANUMERIC DATA BY "X".
+            DISPLAY "INIT-EXT=" EG-A(1) "|" EG-A(2) "|" EG-T.
+            MOVE "11" TO IG-A(1).
+            MOVE "22" TO IG-A(2).
+            MOVE 777 TO IG-T.
+            INITIALIZE WS-INT-GRP REPLACING ALPHANUMERIC DATA BY "Z".
+            DISPLAY "INIT-INT=" IG-N "|" IG-A(1) "|" IG-A(2) "|" IG-T.
+            MOVE "KK" TO CS-K OF CS-SRC.
+            MOVE 55 TO CS-V OF CS-SRC.
+            MOVE CORRESPONDING CS-SRC TO CS-DST.
+            ADD CORRESPONDING CS-SRC TO CS-DST.
+            DISPLAY "CORR=" CS-K OF CS-DST "|" CS-V OF CS-DST.
+            STRING TS-TRL DELIMITED BY SIZE INTO WS-STR-OUT WITH POINTER WS-PTR.
+            UNSTRING WS-UN-SRC DELIMITED BY "," INTO WS-N EG-T.
+            DISPLAY "UNSTR-SNAP=" WS-N "|" EG-T.
+            MOVE 2 TO WS-N.
+            DISPLAY "UNSTR-ORIG=" WS-N "|" EG-T.
+            MOVE "A1A2" TO TS-TRL.
+            INSPECT TS-TRL TALLYING WS-INSP-T FOR ALL "A".
+            DISPLAY "INSP=" WS-INSP-T "|" TS-TRL.
+            MOVE 2 TO WS-N.
+            MOVE "H" TO VH.
+            MOVE "P1" TO VA(1).
+            MOVE "P2" TO VA(2).
+            MOVE "EN" TO VT.
+            MOVE 7 TO WS-VLEN.
+            OPEN OUTPUT VF.
+            WRITE VREC.
+            CLOSE VF.
+            MOVE 0 TO WS-VLEN.
+            MOVE 3 TO WS-N.
+            OPEN INPUT VF.
+            READ VF.
+            CLOSE VF.
+            MOVE 2 TO WS-N.
+            DISPLAY "FILE=" WS-VLEN "|" VH VA(1) VA(2) VT.
+            STOP RUN.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        INIT-EXT=X |X |X \s
+        INIT-INT=2|Z |Z |777
+        CORR=KK|110
+        UNSTR-SNAP=1|X Z
+        UNSTR-ORIG=2|ZZ\s
+        INSP=2|A1A2
+        FILE=007|HP1P2EN
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      Files.deleteIfExists(seqFile);
+      assertEquals(
+          expected,
+          runClass(outDir, units.getFirst().className(), enc, Map.of("VFILE", seqFile.toString())));
+    }
+  }
+
+  @Test
+  void complexOdoWorksWithCallGlobalRecursiveInvokeAndTypedViews() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-MAIN.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String"
+            CLASS J-SB  IS "java.lang.StringBuilder".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 G-CNT PIC 9 VALUE 2 IS GLOBAL.
+        01 G-REC IS GLOBAL.
+           05 G-ARR PIC X(2) OCCURS 1 TO 4 DEPENDING ON G-CNT.
+           05 G-TRL PIC X(3).
+        01 WS-SUB-REC.
+           05 SR-N   PIC 9 VALUE 2.
+           05 SR-ARR PIC X(2) OCCURS 1 TO 4 DEPENDING ON SR-N.
+           05 SR-TRL PIC X(3).
+        01 WS-SB  USAGE OBJECT REFERENCE J-SB.
+        01 WS-RES PIC X(20) VALUE SPACES.
+        PROCEDURE DIVISION.
+            MOVE "G1" TO G-ARR(1).
+            MOVE "G2" TO G-ARR(2).
+            MOVE "GTR" TO G-TRL.
+            CALL "NEST-VIEW".
+            INVOKE J-SB "NEW" USING BY VALUE G-TRL RETURNING WS-SB.
+            INVOKE WS-SB "append" USING BY VALUE G-REC.
+            INVOKE WS-SB "toString" RETURNING WS-RES.
+            DISPLAY "INV=" WS-RES.
+            MOVE "S1" TO SR-ARR(1).
+            MOVE "S2" TO SR-ARR(2).
+            MOVE "STR" TO SR-TRL.
+            CALL "ODO-SUB" USING BY CONTENT WS-SUB-REC.
+            DISPLAY "AFTER-CNT=" SR-N "|" SR-ARR(1) SR-ARR(2) "|" SR-TRL.
+            CALL "ODO-SUB" USING BY REFERENCE WS-SUB-REC.
+            DISPLAY "SUB=" SR-N "|" SR-ARR(1) SR-ARR(2) SR-ARR(3) "|" SR-TRL.
+            CALL "ODO-REC-SUB" USING BY VALUE 2.
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NEST-VIEW.
+        PROCEDURE DIVISION.
+            DISPLAY "GLOB=" G-ARR(1) G-ARR(2) "|" G-TRL.
+            EXIT PROGRAM.
+        END PROGRAM NEST-VIEW.
+        END PROGRAM ODO-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REC.
+           05 LK-N   PIC 9.
+           05 LK-ARR PIC X(2) OCCURS 1 TO 4 DEPENDING ON LK-N.
+           05 LK-TRL PIC X(3).
+        PROCEDURE DIVISION USING LK-REC.
+            MOVE 3 TO LK-N.
+            MOVE "N3" TO LK-ARR(3).
+            MOVE "NEW" TO LK-TRL.
+            EXIT PROGRAM.
+        END PROGRAM ODO-SUB.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-REC-SUB IS RECURSIVE.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-BUF.
+           05 LS-N   PIC 9 VALUE 1.
+           05 LS-ARR PIC X(2) OCCURS 1 TO 3 DEPENDING ON LS-N.
+           05 LS-TRL PIC X(2).
+        LINKAGE SECTION.
+        01 LK-DEPTH PIC 9.
+        PROCEDURE DIVISION USING BY VALUE LK-DEPTH.
+            MOVE LK-DEPTH TO LS-N.
+            MOVE "AA" TO LS-ARR(1).
+            IF LK-DEPTH > 1
+                MOVE "BB" TO LS-ARR(2)
+                MOVE "T2" TO LS-TRL
+                CALL "ODO-REC-SUB" USING BY VALUE 1
+            ELSE
+                MOVE "T1" TO LS-TRL
+            END-IF.
+            DISPLAY "REC=" LK-DEPTH "|" LS-N "|" LS-TRL.
+            EXIT PROGRAM.
+        END PROGRAM ODO-REC-SUB.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        GLOB=G1G2|GTR
+        INV=GTRG1G2GTR         \s
+        AFTER-CNT=2|S1S2|STR
+        SUB=3|S1S2N3|NEW
+        REC=1|1|T1
+        REC=2|2|T2
+        """;
+
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, "OdoMain", enc, Map.of()));
+
+      // Exercise typed Java record view for OdoSub.LkRec with dynamic Complex ODO offsets!
+      try (URLClassLoader loader =
+          new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+        Class<?> subCls = loader.loadClass("OdoSub");
+        Class<?> viewCls = loader.loadClass("OdoSub$LkRecView");
+        Object view = viewCls.getConstructor(CblEncoding.class).newInstance(enc);
+        viewCls.getMethod("setLkN", long.class).invoke(view, 2L);
+        viewCls.getMethod("setLkArr", int.class, String.class).invoke(view, 1, "J1");
+        viewCls.getMethod("setLkArr", int.class, String.class).invoke(view, 2, "J2");
+        viewCls.getMethod("setLkTrl", String.class).invoke(view, "OLD");
+
+        // Dynamic OOB check against LK-N=2 (not static maxTimes=4).
+        InvocationTargetException oob =
+            assertThrows(
+                InvocationTargetException.class,
+                () -> viewCls.getMethod("getLkArr", int.class).invoke(view, 3));
+        assertTrue(oob.getCause() instanceof IndexOutOfBoundsException);
+
+        CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(enc).build();
+        Object sub = subCls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        subCls.getMethod("call", viewCls).invoke(sub, view);
+
+        assertEquals(3L, viewCls.getMethod("getLkN").invoke(view));
+        assertEquals("J1", viewCls.getMethod("getLkArr", int.class).invoke(view, 1));
+        assertEquals("J2", viewCls.getMethod("getLkArr", int.class).invoke(view, 2));
+        assertEquals("N3", viewCls.getMethod("getLkArr", int.class).invoke(view, 3));
+        assertEquals("NEW", viewCls.getMethod("getLkTrl").invoke(view));
+      }
+    }
+  }
+
+  @Test
+  void typedViewNestedVariableElementStrideAndExternalOdoGuard() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VIEW-VAR-ELEM.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-EXT-N PIC 9 VALUE 2.
+        LINKAGE SECTION.
+        01 LK-NEST.
+           05 LN-N PIC 9.
+           05 LN-ROW OCCURS 1 TO 3 DEPENDING ON LN-N.
+              10 LR-KEY PIC X(2).
+              10 LR-CELL PIC X(1) OCCURS 1 TO 4 DEPENDING ON LN-N.
+              10 LR-END PIC X(1).
+        01 LK-EXT.
+           05 LE-ARR PIC X(2) OCCURS 1 TO 3 DEPENDING ON WS-EXT-N.
+           05 LE-TRL PIC X(2).
+        PROCEDURE DIVISION USING LK-NEST LK-EXT.
+            EXIT PROGRAM.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+      Class<?> nestCls = loader.loadClass("ViewVarElem$LkNestView");
+      Class<?> rowCls = loader.loadClass("ViewVarElem$LkNestView$LnRowView");
+      Object nest = nestCls.getConstructor(CblEncoding.class).newInstance(CblEncoding.IBM_1047);
+      nestCls.getMethod("setLnN", long.class).invoke(nest, 2L);
+      Method getRow = nestCls.getMethod("getLnRow", int.class);
+      Object r1 = getRow.invoke(nest, 1);
+      Object r2 = getRow.invoke(nest, 2);
+      rowCls.getMethod("setLrKey", String.class).invoke(r1, "K1");
+      rowCls.getMethod("setLrCell", int.class, String.class).invoke(r1, 1, "A");
+      rowCls.getMethod("setLrCell", int.class, String.class).invoke(r1, 2, "B");
+      rowCls.getMethod("setLrEnd", String.class).invoke(r1, "X");
+      rowCls.getMethod("setLrKey", String.class).invoke(r2, "K2");
+      rowCls.getMethod("setLrCell", int.class, String.class).invoke(r2, 1, "C");
+      rowCls.getMethod("setLrCell", int.class, String.class).invoke(r2, 2, "D");
+      rowCls.getMethod("setLrEnd", String.class).invoke(r2, "Y");
+      assertEquals("K1", rowCls.getMethod("getLrKey").invoke(r1));
+      assertEquals("B", rowCls.getMethod("getLrCell", int.class).invoke(r1, 2));
+      assertEquals("X", rowCls.getMethod("getLrEnd").invoke(r1));
+      assertEquals("K2", rowCls.getMethod("getLrKey").invoke(r2));
+      assertEquals("D", rowCls.getMethod("getLrCell", int.class).invoke(r2, 2));
+      assertEquals("Y", rowCls.getMethod("getLrEnd").invoke(r2));
+
+      Class<?> extCls = loader.loadClass("ViewVarElem$LkExtView");
+      Object ext = extCls.getConstructor().newInstance();
+      InvocationTargetException ex =
+          assertThrows(
+              InvocationTargetException.class, () -> extCls.getMethod("getLeTrl").invoke(ext));
+      assertTrue(ex.getCause() instanceof UnsupportedOperationException);
+    }
+  }
+
+  @Test
+  void nestedOdoWrapperGroupPreservesTrailingValueSiblingAcrossInitModes() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WRAP-INIT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 REC1.
+           05 CNT1 PIC 9 VALUE 2.
+           05 WRAP1.
+              10 TBL1 PIC X(2) OCCURS 0 TO 5 DEPENDING ON CNT1 VALUE "AB".
+           05 TRL1 PIC X(4) VALUE SPACES.
+        01 REC2.
+           05 CNT2 PIC 9 VALUE 1.
+           05 OUTER2.
+              10 INNER2.
+                 15 TBL2 PIC X(2) OCCURS 0 TO 4 DEPENDING ON CNT2 VALUE "CD".
+           05 TRL2 PIC X(4) VALUE SPACES.
+        PROCEDURE DIVISION.
+            DISPLAY "WS1=[" TRL1 "] CNT1=" CNT1.
+            DISPLAY "WS2=[" TRL2 "] CNT2=" CNT2.
+            CALL "WRAP-INITIAL".
+            CALL "WRAP-REC" USING BY VALUE 2.
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WRAP-INITIAL IS INITIAL.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 I-REC.
+           05 I-CNT PIC 9 VALUE 1.
+           05 I-WRAP.
+              10 I-TBL PIC X(3) OCCURS 0 TO 4 DEPENDING ON I-CNT VALUE "BAD".
+           05 I-TRL PIC X(3) VALUE SPACES.
+        PROCEDURE DIVISION.
+            DISPLAY "INIT=[" I-TRL "] I-CNT=" I-CNT.
+            MOVE "OLD" TO I-TRL.
+            EXIT PROGRAM.
+        END PROGRAM WRAP-INITIAL.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WRAP-REC IS RECURSIVE.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 L-REC.
+           05 L-CNT PIC 9 VALUE 1.
+           05 L-WRAP.
+              10 L-TBL PIC X(3) OCCURS 0 TO 4 DEPENDING ON L-CNT VALUE "XYZ".
+           05 L-TRL PIC X(3) VALUE SPACES.
+        LINKAGE SECTION.
+        01 LK-D PIC 9.
+        PROCEDURE DIVISION USING BY VALUE LK-D.
+            DISPLAY "LS=[" L-TRL "] D=" LK-D.
+            IF LK-D > 1
+                CALL "WRAP-REC" USING BY VALUE 1
+            END-IF.
+            EXIT PROGRAM.
+        END PROGRAM WRAP-REC.
+        END PROGRAM WRAP-INIT.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        WS1=[    ] CNT1=2
+        WS2=[    ] CNT2=1
+        INIT=[   ] I-CNT=1
+        LS=[   ] D=2
+        LS=[   ] D=1
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, units.getFirst().className(), enc, Map.of()));
+    }
+  }
+
+  @Test
+  void initializePlainAndReplacingNumericUseActiveEffectiveOffsetsAndStrides() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INIT-NUM-ODO.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 REC1.
+           05 N1   PIC 9 VALUE 2.
+           05 T1   PIC X(4) OCCURS 0 TO 5 DEPENDING ON N1.
+           05 NUM1 PIC 9(4) VALUE 1234.
+        01 REC2.
+           05 N2   PIC 9 VALUE 2.
+           05 T2   PIC X(4) OCCURS 0 TO 9 DEPENDING ON N2.
+           05 NUM2 PIC 9(4) VALUE 1234.
+        01 REC3.
+           05 N3   PIC 9 VALUE 2.
+           05 OUTER3 OCCURS 3.
+              10 IN3  PIC 99 OCCURS 0 TO 4 DEPENDING ON N3.
+              10 TAG3 PIC X(2).
+        01 REC4.
+           05 N4   PIC 9 VALUE 2.
+           05 OUTER4 OCCURS 2.
+              10 IN4  PIC 99 OCCURS 0 TO 4 DEPENDING ON N4.
+              10 TAG4 PIC 99 VALUE 99.
+        PROCEDURE DIVISION.
+            INITIALIZE REC1.
+            IF NUM1 IS NUMERIC
+                DISPLAY "R1=OK|" N1 "|" NUM1
+            ELSE
+                DISPLAY "R1=BAD"
+            END-IF.
+            INITIALIZE REC2 REPLACING NUMERIC DATA BY 5.
+            IF NUM2 IS NUMERIC
+                DISPLAY "R2=OK|" N2 "|" NUM2
+            ELSE
+                DISPLAY "R2=BAD"
+            END-IF.
+            INITIALIZE REC3.
+            DISPLAY "R3=" N3 "|[" TAG3(1) "]|[" TAG3(2) "]|[" TAG3(3) "]".
+            INITIALIZE REC4 REPLACING NUMERIC DATA BY 5.
+            DISPLAY "R4=" N4 "|" TAG4(1) "|" TAG4(2).
+            STOP RUN.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        R1=OK|0|0000
+        R2=OK|5|0005
+        R3=0|[  ]|[  ]|[  ]
+        R4=5|05|05
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, units.getFirst().className(), enc, Map.of()));
+    }
+  }
+
+  @Test
+  void initializeReplacingAlphanumericSnapshotsElementaryFillerOdo() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INIT-FILLER-ODO.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 REC1.
+           05 N1     PIC 9(2) VALUE 2.
+           05 FILLER OCCURS 0 TO 5 DEPENDING ON N1 PIC X(3).
+           05 TAIL1  PIC X(4) VALUE "TAIL".
+           05 AFTER1 PIC X(3) VALUE "END".
+        01 FE-REC.
+           05 FEN    PIC 9(2) VALUE 3.
+           05 SUB-G.
+              10 FILLER OCCURS 0 TO 5 DEPENDING ON FEN PIC X(2).
+              10 S-TAIL PIC X(4) VALUE "ABCD".
+           05 FE-END PIC X(3) VALUE "XYZ".
+        PROCEDURE DIVISION.
+            MOVE 4 TO N1.
+            MOVE "WXYZ" TO TAIL1.
+            MOVE "987" TO AFTER1.
+            INITIALIZE REC1 REPLACING ALPHANUMERIC DATA BY "Q".
+            DISPLAY "R1=" N1 "|[" TAIL1 "]|[" AFTER1 "]".
+            MOVE 3 TO FEN.
+            MOVE "1234" TO S-TAIL.
+            MOVE "XYZ" TO FE-END.
+            INITIALIZE FE-REC REPLACING ALPHANUMERIC DATA BY "Q".
+            DISPLAY "FE=" FEN "|[" S-TAIL "]|[" FE-END "]".
+            STOP RUN.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        R1=04|[Q   ]|[Q  ]
+        FE=03|[Q   ]|[Q  ]
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, units.getFirst().className(), enc, Map.of()));
+    }
+  }
+
+  @Test
+  void callByContentAndByValueAcceptOdoBelowMinTimesWhileRejectingTooShortSlice() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIN-CALLER.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REC.
+           05 WS-N    PIC 9(2) VALUE 0.
+           05 WS-FX   PIC X(2) OCCURS 2.
+           05 WS-T    OCCURS 2 TO 5 DEPENDING ON WS-N.
+              10 WS-E PIC X(4).
+           05 WS-TAIL PIC 9(4) VALUE 1234.
+        PROCEDURE DIVISION.
+            MOVE "F1" TO WS-FX(1).
+            MOVE "F2" TO WS-FX(2).
+            MOVE 0 TO WS-N.
+            MOVE 1234 TO WS-TAIL.
+            CALL "MIN-REF" USING BY CONTENT WS-REC.
+            CALL "MIN-VAL" USING BY VALUE WS-REC.
+            MOVE 1 TO WS-N.
+            MOVE "ABCD" TO WS-E(1).
+            MOVE 5678 TO WS-TAIL.
+            CALL "MIN-REF" USING BY CONTENT WS-REC.
+            CALL "MIN-VAL" USING BY VALUE WS-REC.
+            STOP RUN.
+        END PROGRAM MIN-CALLER.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIN-REF.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REC.
+           05 LK-N    PIC 9(2).
+           05 LK-FX   PIC X(2) OCCURS 2.
+           05 LK-T    OCCURS 2 TO 5 DEPENDING ON LK-N.
+              10 LK-E PIC X(4).
+           05 LK-TAIL PIC 9(4).
+        PROCEDURE DIVISION USING LK-REC.
+            DISPLAY "REF:N=" LK-N "|FX=" LK-FX(1) LK-FX(2) "|TAIL=" LK-TAIL.
+            GOBACK.
+        END PROGRAM MIN-REF.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIN-VAL.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REC.
+           05 LK-N    PIC 9(2).
+           05 LK-FX   PIC X(2) OCCURS 2.
+           05 LK-T    OCCURS 2 TO 5 DEPENDING ON LK-N.
+              10 LK-E PIC X(4).
+           05 LK-TAIL PIC 9(4).
+        PROCEDURE DIVISION USING BY VALUE LK-REC.
+            DISPLAY "VAL:N=" LK-N "|FX=" LK-FX(1) LK-FX(2) "|TAIL=" LK-TAIL.
+            GOBACK.
+        END PROGRAM MIN-VAL.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        REF:N=00|FX=F1F2|TAIL=1234
+        VAL:N=00|FX=F1F2|TAIL=1234
+        REF:N=01|FX=F1F2|TAIL=5678
+        VAL:N=01|FX=F1F2|TAIL=5678
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, "MinCaller", enc, Map.of()));
+
+      // Fixed minimum is 2 (LK-N) + 4 (LK-FX) + 0 (LK-T) + 4 (LK-TAIL) = 10 bytes.
+      try (URLClassLoader loader =
+          new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+        CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(enc).build();
+        CblSubprogram refSub =
+            (CblSubprogram)
+                loader.loadClass("MinRef").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        CblSubprogram valSub =
+            (CblSubprogram)
+                loader.loadClass("MinVal").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        CblArg tooShort = CblArg.byContent(new byte[9], 0, 9);
+        assertThrows(
+            CblLinkageException.class, () -> refSub.invoke(new CblArg[] {tooShort}, false));
+        assertThrows(
+            CblLinkageException.class, () -> valSub.invoke(new CblArg[] {tooShort}, false));
+      }
+    }
+  }
+
+  @Test
+  void typedViewLevel88ThruUsesEncodingCollationAcrossAllBytes() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VIEW-THRU.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REC.
+           05 LK-CNT PIC 9(2).
+           05 LK-TBL OCCURS 0 TO 4 DEPENDING ON LK-CNT.
+              10 LK-E PIC X(2).
+           05 LK-FLG PIC X(1).
+              88 IS-ANY-BYTE VALUE LOW-VALUE THRU HIGH-VALUE.
+              88 IS-EBC-A9   VALUE "A" THRU "9".
+        PROCEDURE DIVISION USING LK-REC.
+            IF IS-ANY-BYTE
+                DISPLAY "ANY=T"
+            ELSE
+                DISPLAY "ANY=F"
+            END-IF.
+            IF IS-EBC-A9
+                DISPLAY "A9=T"
+            ELSE
+                DISPLAY "A9=F"
+            END-IF.
+            EXIT PROGRAM.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+      Class<?> viewCls = loader.loadClass("ViewThru$LkRecView");
+      Method setCnt = viewCls.getMethod("setLkCnt", long.class);
+      Method bytes = viewCls.getMethod("bytes");
+      Method setFlg = viewCls.getMethod("setLkFlg", String.class);
+      Method isAny = viewCls.getMethod("isIsAnyByte");
+      Method isA9 = viewCls.getMethod("isIsEbcA9");
+
+      for (CblEncoding enc :
+          List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+        Object view = viewCls.getConstructor(CblEncoding.class).newInstance(enc);
+        setCnt.invoke(view, 2L);
+        byte[] buf = (byte[]) bytes.invoke(view);
+        for (int b = 0; b < 256; b++) {
+          buf[6] = (byte) b;
+          assertTrue(
+              (Boolean) isAny.invoke(view),
+              "LOW-VALUE THRU HIGH-VALUE should match 0x"
+                  + Integer.toHexString(b)
+                  + " in "
+                  + enc.name());
+        }
+        setFlg.invoke(view, "M");
+        assertEquals(enc.isEbcdic(), isA9.invoke(view));
+        // Double-check COBOL parity for byte 0x90 and char 'M'
+        buf[6] = (byte) 0x90;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+        CblRuntimeContext ctx =
+            CblRuntimeContext.builder()
+                .encoding(enc)
+                .console(new CblConsole(InputStream.nullInputStream(), ps, ps))
+                .build();
+        CblSubprogram sub =
+            (CblSubprogram)
+                loader
+                    .loadClass("ViewThru")
+                    .getConstructor(CblRuntimeContext.class)
+                    .newInstance(ctx);
+        sub.invoke(new CblArg[] {CblArg.byReference(CblSlice.of(buf))}, false);
+        assertTrue(baos.toString(StandardCharsets.UTF_8).contains("ANY=T"));
+        setFlg.invoke(view, "M");
+        baos.reset();
+        sub.invoke(new CblArg[] {CblArg.byReference(CblSlice.of(buf))}, false);
+        assertTrue(
+            baos.toString(StandardCharsets.UTF_8).contains(enc.isEbcdic() ? "A9=T" : "A9=F"));
+      }
+    }
+  }
+
+  @Test
+  void initializeInternalOdoLoopBoundMatchesEffectiveOffsetsAndStrides() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INIT-CONSISTENT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TOP.
+           05 WS-SUB.
+              10 WS-N  PIC 9 VALUE 3.
+              10 WS-T  PIC X(2) OCCURS 0 TO 5 DEPENDING ON WS-N VALUE "AA".
+              10 WS-TA PIC X(2) VALUE "BB".
+           05 WS-AFTER PIC 9(4) VALUE 5678.
+        01 WS-TOP-Z.
+           05 WS-SUB-Z.
+              10 WS-NZ PIC 9 VALUE 0.
+              10 WS-TZ PIC X(2) OCCURS 0 TO 5 DEPENDING ON WS-NZ VALUE "AA".
+              10 WS-TAZ PIC X(2) VALUE "BB".
+           05 WS-AFTER-Z PIC 9(4) VALUE 5678.
+        01 REC-FLAT.
+           05 NF    PIC 9 VALUE 1.
+           05 TF    PIC 9(2) OCCURS 0 TO 5 DEPENDING ON NF.
+           05 TRL-F PIC X(4) VALUE "KEEP".
+        01 REC-NEST.
+           05 NN PIC 9 VALUE 1.
+           05 OUTER-N OCCURS 2.
+              10 TN    PIC 9(2) OCCURS 0 TO 4 DEPENDING ON NN.
+              10 TRL-N PIC X(2) VALUE "OK".
+        01 R-WRAP.
+           05 N1 PIC 9 VALUE 1.
+           05 W1.
+              10 T1 PIC 9(2) OCCURS 0 TO 5 DEPENDING ON N1.
+           05 TRL1 PIC X(4) VALUE "KEEP".
+        01 R-FIL.
+           05 N2 PIC 9 VALUE 1.
+           05 FILLER OCCURS 0 TO 5 DEPENDING ON N2.
+              10 F2-N PIC 9(2).
+           05 T2 PIC X(4) VALUE "KEEP".
+        01 R-C3.
+           05 NC    PIC 9(3) COMP-3 VALUE 1.
+           05 TC    PIC 9(2) OCCURS 0 TO 5 DEPENDING ON NC.
+           05 TRL-C PIC X(4) VALUE "KEEP".
+        01 R-SHR.
+           05 NS    PIC 9 VALUE 3.
+           05 TS    PIC 9(2) OCCURS 0 TO 5 DEPENDING ON NS.
+           05 TRL-S PIC X(4) VALUE "KEEP".
+        01 R-GRW.
+           05 NG PIC 9 VALUE 3.
+           05 OUTER-G OCCURS 2.
+              10 IG PIC 9(2) OCCURS 0 TO 4 DEPENDING ON NG.
+              10 FG PIC X(2) VALUE "ZZ".
+           05 TRL-G PIC X(4) VALUE "KEEP".
+        01 R-DBL.
+           05 N-OUT PIC 9 VALUE 1.
+           05 N-IN  PIC 9 VALUE 1.
+           05 OUTER-D OCCURS 0 TO 3 DEPENDING ON N-OUT.
+              10 INNER-D PIC 9(2) OCCURS 0 TO 4 DEPENDING ON N-IN.
+              10 FIX-D   PIC X(2) VALUE "ZZ".
+           05 TAIL-D PIC X(4) VALUE "KEEP".
+        PROCEDURE DIVISION.
+            INITIALIZE WS-SUB.
+            MOVE 3 TO WS-N.
+            IF WS-AFTER IS NUMERIC
+                DISPLAY "SUB=" WS-AFTER "|Y"
+            ELSE
+                DISPLAY "SUB=" WS-AFTER "|N"
+            END-IF.
+            INITIALIZE WS-SUB-Z.
+            IF WS-AFTER-Z IS NUMERIC
+                DISPLAY "SUBZ=" WS-AFTER-Z "|Y"
+            ELSE
+                DISPLAY "SUBZ=" WS-AFTER-Z "|N"
+            END-IF.
+            INITIALIZE REC-FLAT REPLACING NUMERIC DATA BY 1.
+            DISPLAY "FLAT=" NF "|[" TRL-F "]".
+            INITIALIZE REC-NEST REPLACING NUMERIC DATA BY 1.
+            DISPLAY "NEST=" NN "|[" TRL-N(1) "|" TRL-N(2) "]".
+            INITIALIZE R-WRAP REPLACING NUMERIC DATA BY 1.
+            DISPLAY "WRAP=" N1 "|[" TRL1 "]".
+            INITIALIZE R-FIL REPLACING NUMERIC DATA BY 1.
+            DISPLAY "FIL=" N2 "|[" T2 "]".
+            INITIALIZE R-C3 REPLACING NUMERIC DATA BY 1.
+            DISPLAY "C3=" NC "|[" TRL-C "]".
+            MOVE 3 TO NS.
+            MOVE "KEEP" TO TRL-S.
+            INITIALIZE R-SHR REPLACING NUMERIC DATA BY 1.
+            DISPLAY "SHRN=" NS.
+            MOVE 3 TO NS.
+            DISPLAY "SHRT=[" TRL-S "]".
+            MOVE 3 TO NG.
+            MOVE "Z1" TO FG(1).
+            MOVE "Z2" TO FG(2).
+            MOVE "KEEP" TO TRL-G.
+            MOVE 1 TO NG.
+            INITIALIZE R-GRW REPLACING NUMERIC DATA BY 3.
+            DISPLAY "GRW=" NG "|" IG(1, 3) "|" IG(2, 3) "|[" FG(1) "|" FG(2) "|" TRL-G "]".
+            INITIALIZE R-DBL REPLACING NUMERIC DATA BY 1.
+            DISPLAY "DBL=" N-OUT "|" N-IN "|" INNER-D(1, 1) "|[" FIX-D(1) "|" TAIL-D "]".
+            STOP RUN.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        SUB=5678|Y
+        SUBZ=5678|Y
+        FLAT=1|[KEEP]
+        NEST=1|[OK|OK]
+        WRAP=1|[KEEP]
+        FIL=1|[KEEP]
+        C3=001|[KEEP]
+        SHRN=1
+        SHRT=[KEEP]
+        GRW=3|03|03|[Z1|Z2|KEEP]
+        DBL=1|1|01|[ZZ|KEEP]
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, units.getFirst().className(), enc, Map.of()));
+    }
+  }
+
+  @Test
+  void callByReferenceAndReturningPassAllocatedCapacityForExternalOdoGroups() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXT-CALLER.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-EXT-N PIC 9(2) VALUE 0.
+        01 WS-GRP.
+           05 WS-ITEM PIC X(4) OCCURS 2 TO 5 DEPENDING ON WS-EXT-N.
+           05 WS-TAIL PIC X(4) VALUE SPACES.
+        01 WS-ROOT.
+           05 RS-N    PIC 9(2) VALUE 0.
+           05 RS-GRP.
+              10 RS-ITEM PIC X(4) OCCURS 2 TO 5 DEPENDING ON RS-N.
+              10 RS-TAIL PIC X(4) VALUE SPACES.
+        01 WS-RET-ROOT.
+           05 RR-N    PIC 9(2) VALUE 0.
+           05 RR-GRP.
+              10 RR-ITEM PIC X(4) OCCURS 2 TO 5 DEPENDING ON RR-N.
+              10 RR-TAIL PIC X(4) VALUE SPACES.
+        PROCEDURE DIVISION.
+            MOVE 0 TO WS-EXT-N.
+            MOVE "ET00" TO WS-TAIL.
+            CALL "EXT-CALLEE" USING BY REFERENCE WS-EXT-N BY REFERENCE WS-GRP.
+            DISPLAY "AFTER01-0=" WS-TAIL.
+            MOVE 2 TO WS-EXT-N.
+            MOVE "ET02" TO WS-TAIL.
+            CALL "EXT-CALLEE" USING BY REFERENCE WS-EXT-N BY REFERENCE WS-GRP.
+            DISPLAY "AFTER01-2=" WS-TAIL.
+            MOVE "CT02" TO WS-TAIL.
+            CALL "EXT-CONT" USING BY REFERENCE WS-EXT-N BY CONTENT WS-GRP.
+            DISPLAY "CONT01-2=" WS-TAIL.
+            MOVE 0 TO RS-N.
+            MOVE "ES00" TO RS-TAIL.
+            CALL "EXT-CALLEE" USING BY REFERENCE RS-N BY REFERENCE RS-GRP.
+            DISPLAY "AFTER05-0=" RS-TAIL.
+            MOVE 2 TO RS-N.
+            MOVE "ES02" TO RS-TAIL.
+            CALL "EXT-CALLEE" USING BY REFERENCE RS-N BY REFERENCE RS-GRP.
+            DISPLAY "AFTER05-2=" RS-TAIL.
+            MOVE 0 TO RR-N.
+            MOVE "RT00" TO RR-TAIL.
+            CALL "EXT-RET" USING BY REFERENCE RR-N RETURNING RR-GRP.
+            DISPLAY "RET05-0=" RR-TAIL.
+            MOVE 2 TO RR-N.
+            MOVE "RT02" TO RR-TAIL.
+            CALL "EXT-RET" USING BY REFERENCE RR-N RETURNING RR-GRP.
+            DISPLAY "RET05-2=" RR-TAIL.
+            STOP RUN.
+        END PROGRAM EXT-CALLER.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXT-CALLEE.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-EXT-N PIC 9(2).
+        01 LK-GRP.
+           05 LK-ITEM PIC X(4) OCCURS 2 TO 5 DEPENDING ON LK-EXT-N.
+           05 LK-TAIL PIC X(4).
+        PROCEDURE DIVISION USING BY REFERENCE LK-EXT-N BY REFERENCE LK-GRP.
+            DISPLAY "REF:" LK-EXT-N ":" LK-TAIL.
+            MOVE "MOD!" TO LK-TAIL.
+            GOBACK.
+        END PROGRAM EXT-CALLEE.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXT-CONT.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-EXT-N PIC 9(2).
+        01 LK-GRP.
+           05 LK-ITEM PIC X(4) OCCURS 2 TO 5 DEPENDING ON LK-EXT-N.
+           05 LK-TAIL PIC X(4).
+        PROCEDURE DIVISION USING BY REFERENCE LK-EXT-N BY REFERENCE LK-GRP.
+            DISPLAY "CNT:" LK-EXT-N ":" LK-TAIL.
+            MOVE "CLOB" TO LK-TAIL.
+            GOBACK.
+        END PROGRAM EXT-CONT.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXT-RET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-EXT-N PIC 9(2).
+        01 LK-RET.
+           05 LK-RITEM PIC X(4) OCCURS 2 TO 5 DEPENDING ON LK-EXT-N.
+           05 LK-RTAIL PIC X(4).
+        PROCEDURE DIVISION USING BY REFERENCE LK-EXT-N RETURNING LK-RET.
+            DISPLAY "RET:" LK-EXT-N ":" LK-RTAIL.
+            MOVE "DONE" TO LK-RTAIL.
+            GOBACK.
+        END PROGRAM EXT-RET.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    String callerJava = units.getFirst().sourceCode();
+    assertTrue(
+        callerJava.contains("CblArg.byReference(_buf_wsGrp, 0, 24)"),
+        () -> "01 BY REFERENCE should pass allocated capacity 24:\n" + callerJava);
+    assertTrue(
+        callerJava.contains("CblArg.byReference(_buf_wsRoot, 2, 24)"),
+        () -> "05 BY REFERENCE should pass allocated capacity 24:\n" + callerJava);
+    assertTrue(
+        callerJava.contains("CblArg.byContent(_buf_wsGrp, 0, ("),
+        () -> "BY CONTENT should keep dynamic effective length:\n" + callerJava);
+
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        REF:00:ET00
+        AFTER01-0=MOD!
+        REF:02:ET02
+        AFTER01-2=MOD!
+        CNT:02:CT02
+        CONT01-2=CT02
+        REF:00:ES00
+        AFTER05-0=MOD!
+        REF:02:ES02
+        AFTER05-2=MOD!
+        RET:00:RT00
+        RET05-0=DONE
+        RET:02:RT02
+        RET05-2=DONE
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, "ExtCaller", enc, Map.of()));
+    }
+  }
+
+  private List<GeneratedJava> generateUnits(String cobol) {
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("complex_odo.cbl", cobol, SourceFormat.FREE, bag);
+    List<Token> tokens = Lexer.tokenize(pre, bag);
+    CompilationUnit unit = Parser.parseCompilationUnit(tokens, bag);
+    assertFalse(bag.hasErrors(), () -> "Parse errors: " + bag.errors());
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzeCompilationUnit(
+            unit, bag, List.of(), "", null, JavaSourceCompiler.TARGET_RELEASE);
+    assertFalse(bag.hasErrors(), () -> "Semantic errors: " + bag.errors());
+    List<GeneratedJava> out = new ArrayList<>(analyzed.size());
+    for (AnalyzedProgram ap : analyzed) {
+      out.add(JavaCodeGenerator.generate(ap));
+    }
+    return out;
+  }
+
+  private String runClass(
+      Path classesDir, String className, CblEncoding encoding, Map<String, String> fileBindings)
+      throws Exception {
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {classesDir.toUri().toURL()}, getClass().getClassLoader())) {
+      Class<?> cls = loader.loadClass(className);
+      PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+      CblRuntimeContext.Builder b =
+          CblRuntimeContext.builder()
+              .encoding(encoding)
+              .console(new CblConsole(InputStream.nullInputStream(), ps, ps));
+      for (Map.Entry<String, String> e : fileBindings.entrySet()) {
+        b.bindFile(e.getKey(), e.getValue());
+      }
+      Object inst = cls.getConstructor(CblRuntimeContext.class).newInstance(b.build());
+      cls.getMethod("run").invoke(inst);
+    }
+    return baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+  }
+
+  private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
+    Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
+    Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));
+    List<Path> files = new ArrayList<>(units.size());
+    for (GeneratedJava unit : units) {
+      Path file = srcDir.resolve(unit.relativeJavaPath());
+      Files.createDirectories(file.getParent());
+      Files.writeString(file, unit.sourceCode(), StandardCharsets.UTF_8);
+      files.add(file);
+    }
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertNotNull(compiler, "System JavaCompiler required");
+    DiagnosticCollector<JavaFileObject> collector = new DiagnosticCollector<>();
+    StringWriter out = new StringWriter();
+    boolean ok;
+    try (StandardJavaFileManager fm =
+        compiler.getStandardFileManager(collector, Locale.ROOT, StandardCharsets.UTF_8)) {
+      fm.setLocationFromPaths(StandardLocation.CLASS_OUTPUT, List.of(outDir));
+      fm.setLocationFromPaths(
+          StandardLocation.CLASS_PATH, List.of(RuntimeClasspath.runtimeEntry()));
+      Iterable<? extends JavaFileObject> javaUnits = fm.getJavaFileObjectsFromPaths(files);
+      List<String> options =
+          List.of(
+              "--release",
+              Integer.toString(JavaSourceCompiler.TARGET_RELEASE),
+              "-encoding",
+              "UTF-8",
+              "-proc:none",
+              "-implicit:none",
+              "-Xlint:all",
+              "-Werror");
+      ok = compiler.getTask(out, fm, collector, options, null, javaUnits).call();
+    }
+    if (!ok) {
+      StringBuilder msg = new StringBuilder("javac -Xlint:all -Werror failed:\n").append(out);
+      for (Diagnostic<? extends JavaFileObject> d : collector.getDiagnostics()) {
+        msg.append(d.getKind())
+            .append(" ")
+            .append(d.getLineNumber())
+            .append(":")
+            .append(d.getColumnNumber())
+            .append(" ")
+            .append(d.getMessage(Locale.ROOT))
+            .append('\n');
+      }
+      for (GeneratedJava unit : units) {
+        msg.append("=== ").append(unit.className()).append(" ===\n").append(unit.sourceCode());
+      }
+      throw new AssertionError(msg.toString());
+    }
+    return outDir;
+  }
+}

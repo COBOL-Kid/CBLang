@@ -14,10 +14,12 @@ import dev.cblang.ast.AddStmt;
 import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.BinaryOp;
+import dev.cblang.ast.CallStmt;
 import dev.cblang.ast.ClassCondition;
 import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonCondition;
 import dev.cblang.ast.ComparisonOp;
+import dev.cblang.ast.CompilationUnit;
 import dev.cblang.ast.ComputeStmt;
 import dev.cblang.ast.Condition;
 import dev.cblang.ast.ConditionValue;
@@ -361,7 +363,7 @@ class ParserTest {
             areaA("01 WS-ORPHAN PIC 9."),
             areaA("PROCEDURE DIVISION.")),
         outsideWsBag);
-    assertTrue(hasErrorContaining(outsideWsBag, "WORKING-STORAGE SECTION"));
+    assertTrue(hasErrorContaining(outsideWsBag, "LINKAGE SECTION"));
   }
 
   @Test
@@ -4592,5 +4594,250 @@ class ParserTest {
     assertEquals(1, ev.whenBranches().size());
     assertInstanceOf(SearchStmt.class, ev.whenBranches().get(0).body().get(0));
     assertEquals(1, ev.whenOther().size());
+  }
+
+  @Test
+  void parsesConfigurationSectionComputerAndSpecialNamesAlphabetClauses() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SPEC-NAMES-TEST.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        SOURCE-COMPUTER. IBM-Z WITH DEBUGGING MODE.
+        OBJECT-COMPUTER. IBM-Z
+            MEMORY SIZE 64000 CHARACTERS
+            PROGRAM COLLATING SEQUENCE IS MY-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET STD1 IS STANDARD-1
+            ALPHABET STD2 STANDARD-2
+            ALPHABET NAT IS NATIVE
+            ALPHABET EBC IS EBCDIC
+            ALPHABET MY-SEQ IS "Z" THRU "A", "0" ALSO "1", 33, "xyz".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog = parseFree("spec_names.cbl", src, bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    assertEquals("MY-SEQ", prog.specialNames().collatingSequence());
+    assertEquals(5, prog.specialNames().alphabets().size());
+    assertEquals(
+        dev.cblang.ast.Alphabet.Kind.STANDARD_1, prog.specialNames().alphabets().get(0).kind());
+    assertEquals(
+        dev.cblang.ast.Alphabet.Kind.STANDARD_2, prog.specialNames().alphabets().get(1).kind());
+    assertEquals(
+        dev.cblang.ast.Alphabet.Kind.NATIVE, prog.specialNames().alphabets().get(2).kind());
+    assertEquals(
+        dev.cblang.ast.Alphabet.Kind.EBCDIC, prog.specialNames().alphabets().get(3).kind());
+    dev.cblang.ast.Alphabet custom = prog.specialNames().alphabets().get(4);
+    assertEquals(dev.cblang.ast.Alphabet.Kind.CUSTOM, custom.kind());
+    assertEquals(4, custom.entries().size());
+    assertInstanceOf(dev.cblang.ast.AlphabetEntry.RangeItem.class, custom.entries().get(0));
+    assertInstanceOf(dev.cblang.ast.AlphabetEntry.AlsoItem.class, custom.entries().get(1));
+    assertInstanceOf(dev.cblang.ast.AlphabetEntry.LiteralItem.class, custom.entries().get(2));
+    assertInstanceOf(dev.cblang.ast.AlphabetEntry.LiteralItem.class, custom.entries().get(3));
+  }
+
+  @Test
+  void repositoryParagraphStopsBeforeSpecialNamesParagraph() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REPO-BEFORE-SN.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+        SPECIAL-NAMES.
+            ALPHABET EBC IS EBCDIC.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog = parseFree("repo_before_sn.cbl", src, bag);
+    assertFalse(bag.hasErrors(), () -> "Errors: " + bag.errors());
+    assertEquals(1, prog.specialNames().alphabets().size());
+    assertEquals(
+        dev.cblang.ast.Alphabet.Kind.EBCDIC, prog.specialNames().alphabets().get(0).kind());
+  }
+
+  @Test
+  void rejectsInvalidSubprogramAttributesAndCallClauses() {
+    DiagnosticBag bag1 = new DiagnosticBag();
+    parseFree(
+        "init_rec.cbl",
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-INIT IS INITIAL RECURSIVE.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        bag1);
+    assertTrue(
+        bag1.errors().toString().contains("INITIAL and RECURSIVE"), () -> bag1.errors().toString());
+
+    DiagnosticBag bag2 = new DiagnosticBag();
+    parseFree(
+        "top_common.cbl",
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-COM IS COMMON.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        bag2);
+    assertTrue(bag2.errors().toString().contains("COMMON"), () -> bag2.errors().toString());
+
+    DiagnosticBag bag3 = new DiagnosticBag();
+    parseFree(
+        "by_val_omitted.cbl",
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-CALL.
+        PROCEDURE DIVISION.
+            CALL "SUB" USING BY VALUE OMITTED.
+            STOP RUN.
+        """,
+        bag3);
+    assertTrue(
+        bag3.errors().toString().contains("OMITTED cannot be passed BY VALUE"),
+        () -> bag3.errors().toString());
+
+    DiagnosticBag bag4 = new DiagnosticBag();
+    parseFree(
+        "mixed_ex_ovf.cbl",
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-MIX.
+        PROCEDURE DIVISION.
+            CALL "SUB"
+                ON EXCEPTION DISPLAY "E"
+                NOT ON OVERFLOW DISPLAY "O"
+            END-CALL.
+            STOP RUN.
+        """,
+        bag4);
+    assertTrue(
+        bag4.errors().toString().contains("Cannot mix ON EXCEPTION and ON OVERFLOW"),
+        () -> bag4.errors().toString());
+
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program okProg =
+        parseFree(
+            "by_val_expr.cbl",
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. OK-EXPR.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-A PIC 9(2) VALUE 3.
+            01 WS-B PIC 9(2) VALUE 4.
+            PROCEDURE DIVISION.
+                CALL "SUB" USING BY VALUE WS-A + WS-B * 2 (WS-A + WS-B * 2).
+                STOP RUN.
+            """,
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> okBag.errors().toString());
+    CallStmt call = (CallStmt) okProg.statements().getFirst();
+    assertEquals(2, call.usingArgs().size());
+    assertInstanceOf(BinaryExpr.class, call.usingArgs().get(0).valueExpr());
+    assertInstanceOf(BinaryExpr.class, call.usingArgs().get(1).valueExpr());
+  }
+
+  @Test
+  void parsesCompilationUnitNestedProgramsCommonGlobalAndBalancedEndProgram() {
+    String batched =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FIRST-P.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT G-F ASSIGN TO "gf.txt".
+        DATA DIVISION.
+        FILE SECTION.
+        FD G-F IS GLOBAL.
+        01 G-R PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 G-WS PIC 9(4) IS GLOBAL.
+        PROCEDURE DIVISION.
+            CALL "SUB-C".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-C IS COMMON.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM sub-c.
+        END PROGRAM FIRST-P.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SECOND-P.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM SECOND-P.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("batch.cbl", batched, SourceFormat.FREE, okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> okBag.errors().toString());
+    assertEquals(2, unit.programs().size());
+    Program first = unit.programs().get(0);
+    assertTrue(first.fileDescriptions().get(0).global());
+    assertTrue(first.workingStorage().get(0).global());
+    assertEquals(1, first.nestedPrograms().size());
+    assertTrue(first.nestedPrograms().get(0).attributes().common());
+    assertEquals("SECOND-P", unit.programs().get(1).programId());
+
+    String missingBatchEnd =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. A.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. B.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM B.
+        """;
+    DiagnosticBag missBatchBag = new DiagnosticBag();
+    Parser.parseCompilationUnit(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "miss_batch.cbl", missingBatchEnd, SourceFormat.FREE, missBatchBag),
+            missBatchBag),
+        missBatchBag);
+    assertTrue(
+        hasErrorContaining(missBatchBag, "Missing required END PROGRAM"),
+        () -> missBatchBag.errors().toString());
+
+    String missingNestedEnd =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INNER.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM OUTER.
+        """;
+    DiagnosticBag missNestedBag = new DiagnosticBag();
+    Parser.parseCompilationUnit(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "miss_nested.cbl", missingNestedEnd, SourceFormat.FREE, missNestedBag),
+            missNestedBag),
+        missNestedBag);
+    assertTrue(
+        hasErrorContaining(
+            missNestedBag, "Missing required END PROGRAM for nested program 'INNER'"),
+        () -> missNestedBag.errors().toString());
   }
 }

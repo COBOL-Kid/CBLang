@@ -1,5 +1,6 @@
 package dev.cblang.runtime.io;
 
+import dev.cblang.runtime.data.CblEncoding;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -19,6 +20,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
   private final CblFileSpec spec;
   private final int recLen;
   private final CblOpenMode mode;
+  private final CblEncoding encoding;
   private boolean atEof;
   private CarriageState carriage;
   private int lastReadLength = -1;
@@ -32,9 +34,20 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       BufferedReader reader,
       BufferedWriter writer,
       CarriageState initialCarriage) {
+    this(spec, mode, reader, writer, initialCarriage, CblEncoding.ASCII);
+  }
+
+  LocalLineSequentialHandle(
+      CblFileSpec spec,
+      CblOpenMode mode,
+      BufferedReader reader,
+      BufferedWriter writer,
+      CarriageState initialCarriage,
+      CblEncoding encoding) {
     this.spec = spec;
     this.recLen = spec.recordLength();
     this.mode = mode;
+    this.encoding = encoding == null ? CblEncoding.ASCII : encoding;
     this.reader = reader;
     this.writer = writer;
     this.carriage = initialCarriage;
@@ -83,7 +96,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     boolean exceededMax = false;
     while (c >= 0 && c != '\n' && c != '\r' && c != '\f') {
       if (cappedLen < targetWidth) {
-        prefix[cappedLen] = (byte) c;
+        prefix[cappedLen] = encoding.encodeChar((char) c);
       }
       if (cappedLen < maxAllowed) {
         cappedLen++;
@@ -123,7 +136,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
         System.arraycopy(prefix, 0, buf, 0, n);
       }
       if (n < targetWidth) {
-        Arrays.fill(buf, n, targetWidth, (byte) 0x20);
+        Arrays.fill(buf, n, targetWidth, encoding.spaceByte());
       }
       lastReadLength = line.cappedLength();
       if (spec.isVariableLength()
@@ -150,7 +163,7 @@ final class LocalLineSequentialHandle implements CblFileHandle {
 
   private void writeLineBytes(byte[] buf, int end) throws IOException {
     for (int i = 0; i < end; i++) {
-      writer.write(buf[i] & 0xFF);
+      writer.write(encoding.decodeByte(buf[i]));
     }
   }
 
@@ -165,7 +178,8 @@ final class LocalLineSequentialHandle implements CblFileHandle {
     try {
       int maxAllowed = spec.isVariableLength() ? spec.maxRecordLength() : recLen;
       int end = Math.min(Math.max(0, writeLen), Math.min(maxAllowed, buf.length));
-      while (end > 0 && buf[end - 1] == (byte) 0x20) {
+      byte space = encoding.spaceByte();
+      while (end > 0 && buf[end - 1] == space) {
         end--;
       }
       CblAdvancing adv = advancing == null ? CblAdvancing.NONE : advancing;
@@ -266,7 +280,8 @@ final class LocalLineSequentialHandle implements CblFileHandle {
       }
       int maxAllowed = spec.isVariableLength() ? spec.maxRecordLength() : recLen;
       int end = Math.min(Math.max(0, writeLen), Math.min(maxAllowed, buf.length));
-      while (end > 0 && buf[end - 1] == (byte) 0x20) {
+      byte space = encoding.spaceByte();
+      while (end > 0 && buf[end - 1] == space) {
         end--;
       }
       writeLineBytes(buf, end);

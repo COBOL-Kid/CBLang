@@ -121,4 +121,89 @@ class CblCodecTest {
     CblCodec.putComp3Long(buf, 0, 3, true, -1001L);
     assertEquals(0x1D, buf[1] & 0xFF);
   }
+
+  @Test
+  void supportsEbcdicAlphaZonedOverpunchAltZonesSeparateSignsAndRawToAlpha() {
+    byte[] buf = new byte[32];
+
+    // EBCDIC alpha + 0x40 space padding
+    CblCodec.putAlpha(buf, 0, 5, "AB", CblEncoding.IBM_1047);
+    assertEquals((byte) 0xC1, buf[0]);
+    assertEquals((byte) 0xC2, buf[1]);
+    assertEquals((byte) 0x40, buf[2]);
+    assertEquals((byte) 0x40, buf[4]);
+    assertEquals("AB   ", CblCodec.getAlpha(buf, 0, 5, CblEncoding.IBM_1047));
+
+    // EBCDIC zoned decimal across sign modes 0..4
+    CblCodec.putZonedLong(buf, 0, 3, 0, 123L, CblEncoding.IBM_037);
+    assertEquals((byte) 0xF1, buf[0]);
+    assertEquals((byte) 0xF2, buf[1]);
+    assertEquals((byte) 0xF3, buf[2]);
+    assertEquals(123L, CblCodec.getZonedLong(buf, 0, 3, 0, CblEncoding.IBM_037));
+
+    for (int signMode = 1; signMode <= 4; signMode++) {
+      CblCodec.putZonedLong(buf, 0, 4, signMode, -1230L, CblEncoding.IBM_1047);
+      assertEquals(-1230L, CblCodec.getZonedLong(buf, 0, 4, signMode, CblEncoding.IBM_1047));
+      org.junit.jupiter.api.Assertions.assertTrue(
+          CblCodec.isZonedNumeric(buf, 0, 4, signMode, CblEncoding.IBM_1047));
+
+      CblCodec.putZonedDec(buf, 0, 2, 2, signMode, new BigDecimal("12.34"), CblEncoding.IBM_1047);
+      assertEquals(
+          new BigDecimal("12.34"),
+          CblCodec.getZonedDec(buf, 0, 2, 2, signMode, CblEncoding.IBM_1047));
+    }
+
+    // Separate EBCDIC signs: '+'=0x4E, '-'=0x60
+    CblCodec.putZonedLong(buf, 0, 2, 3, -5L, CblEncoding.IBM_037);
+    assertEquals((byte) 0x60, buf[2]);
+    CblCodec.putZonedLong(buf, 0, 2, 3, 5L, CblEncoding.IBM_037);
+    assertEquals((byte) 0x4E, buf[2]);
+
+    // Positive/negative EBCDIC overpunch zero: 0xC0 / 0xD0
+    CblCodec.putZonedLong(buf, 0, 2, 1, -100L, CblEncoding.IBM_037);
+    assertEquals((byte) 0xC0, buf[1]); // truncated -100 -> +0
+
+    // Alternate decode zones: 0xA/0xE/0xF positive, 0xB negative.
+    buf[0] = (byte) 0xF1;
+    buf[1] = (byte) 0xA2;
+    assertEquals(12L, CblCodec.getZonedLong(buf, 0, 2, 1, CblEncoding.IBM_037));
+    org.junit.jupiter.api.Assertions.assertTrue(
+        CblCodec.isZonedNumeric(buf, 0, 2, 1, CblEncoding.IBM_037));
+    buf[1] = (byte) 0xE3;
+    assertEquals(13L, CblCodec.getZonedLong(buf, 0, 2, 1, CblEncoding.IBM_037));
+    buf[1] = (byte) 0xB4;
+    assertEquals(-14L, CblCodec.getZonedLong(buf, 0, 2, 1, CblEncoding.IBM_037));
+    org.junit.jupiter.api.Assertions.assertTrue(
+        CblCodec.isZonedNumeric(buf, 0, 2, 1, CblEncoding.IBM_037));
+
+    // ASCII explicit '{' (+0) decode
+    CblCodec.putAlpha(buf, 0, 3, "01{");
+    assertEquals(10L, CblCodec.getZonedLong(buf, 0, 3, 1));
+    assertEquals(new BigDecimal("1.0"), CblCodec.getZonedDec(buf, 0, 2, 1, 1));
+
+    // Invalid EBCDIC zoned byte (ASCII '1' = 0x31 is NOT an EBCDIC digit)
+    buf[0] = 0x31;
+    buf[1] = (byte) 0xF2;
+    org.junit.jupiter.api.Assertions.assertFalse(
+        CblCodec.isZonedNumeric(buf, 0, 2, 0, CblEncoding.IBM_1047));
+
+    // *ToAlpha must remain raw byte-preserving Latin-1 (not EBCDIC-transcoded).
+    String comp3Raw = CblCodec.comp3LongToAlpha(3, true, 123L);
+    assertEquals(2, comp3Raw.length());
+    assertEquals(0x12, comp3Raw.charAt(0));
+    assertEquals(0x3C, comp3Raw.charAt(1));
+
+    // putRawAlpha copies raw binary bytes verbatim, pads tail with padByte, and truncates safely.
+    byte[] rawDst = new byte[5];
+    CblCodec.putRawAlpha(rawDst, 1, 4, comp3Raw, CblEncoding.IBM_037.spaceByte());
+    assertEquals((byte) 0x00, rawDst[0]);
+    assertEquals((byte) 0x12, rawDst[1]);
+    assertEquals((byte) 0x3C, rawDst[2]);
+    assertEquals((byte) 0x40, rawDst[3]);
+    assertEquals((byte) 0x40, rawDst[4]);
+
+    byte[] truncDst = new byte[1];
+    CblCodec.putRawAlpha(truncDst, 0, 1, comp3Raw, (byte) 0x40);
+    assertEquals((byte) 0x12, truncDst[0]);
+  }
 }

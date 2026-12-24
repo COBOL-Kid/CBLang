@@ -1,7 +1,10 @@
 package dev.cblang.parser;
 
+import dev.cblang.ast.Alphabet;
+import dev.cblang.ast.AlphabetEntry;
 import dev.cblang.ast.AlternateKeySpec;
 import dev.cblang.ast.ComparisonOp;
+import dev.cblang.ast.CompilationUnit;
 import dev.cblang.ast.ConditionValue;
 import dev.cblang.ast.DataItem;
 import dev.cblang.ast.Expr;
@@ -20,13 +23,16 @@ import dev.cblang.ast.Paragraph;
 import dev.cblang.ast.PicClause;
 import dev.cblang.ast.ProcedureSection;
 import dev.cblang.ast.Program;
+import dev.cblang.ast.ProgramAttributes;
 import dev.cblang.ast.RecordVaryingClause;
 import dev.cblang.ast.RepositoryEntry;
 import dev.cblang.ast.SignClause;
 import dev.cblang.ast.SignPosition;
+import dev.cblang.ast.SpecialNames;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.Usage;
+import dev.cblang.ast.UsingParam;
 import dev.cblang.diagnostic.DiagnosticBag;
 import dev.cblang.diagnostic.SourcePosition;
 import dev.cblang.diagnostic.SourceSpan;
@@ -45,7 +51,7 @@ public final class Parser {
   static final int MAX_NESTING_DEPTH = 128;
 
   private static final Set<String> UNSUPPORTED_DATA_CLAUSES =
-      Set.of("SYNCHRONIZED", "SYNC", "GLOBAL", "EXTERNAL");
+      Set.of("SYNCHRONIZED", "SYNC", "EXTERNAL");
 
   private static final Set<String> ID_METADATA_PARAGRAPHS =
       Set.of("AUTHOR", "INSTALLATION", "DATE-WRITTEN", "DATE-COMPILED", "SECURITY", "REMARKS");
@@ -90,12 +96,15 @@ public final class Parser {
   final Set<String> declaredFileNames = new HashSet<>();
   AbbrevContext abbrevContext;
   boolean inFileSection;
+  boolean inLinkageSection;
+  String dataSectionLabel = "WORKING-STORAGE SECTION";
   boolean inStringOperandList;
   boolean unterminatedBlockAtProcedureEnd;
 
   private boolean seenProgramId;
   private String programId = "";
   private SourceSpan programIdSpan;
+  private ProgramAttributes programAttributes = ProgramAttributes.DEFAULT;
 
   final ExpressionConditionParser exprParser = new ExpressionConditionParser(this);
   final ControlFlowFileIoParser controlFlowParser = new ControlFlowFileIoParser(this);
@@ -110,7 +119,45 @@ public final class Parser {
     Objects.requireNonNull(tokens, "tokens");
     Objects.requireNonNull(diagnostics, "diagnostics");
     List<Token> normalized = normalizeTokens(tokens);
-    return new Parser(normalized, diagnostics).parseProgram();
+    return new Parser(normalized, diagnostics).parseProgram(false, false, Set.of()).program();
+  }
+
+  public static CompilationUnit parseCompilationUnit(
+      List<Token> tokens, DiagnosticBag diagnostics) {
+    Objects.requireNonNull(tokens, "tokens");
+    Objects.requireNonNull(diagnostics, "diagnostics");
+    List<Token> normalized = normalizeTokens(tokens);
+    return new Parser(normalized, diagnostics).parseCompilationUnitInternal();
+  }
+
+  private record ParsedProgramResult(Program program, boolean hadEndProgram) {}
+
+  private CompilationUnit parseCompilationUnitInternal() {
+    List<Program> programs = new ArrayList<>();
+    if (tokens.get(0).type() == TokenType.EOF) {
+      diagnostics.error(tokens.get(0).span(), "Expected IDENTIFICATION DIVISION");
+      return new CompilationUnit(List.of(), tokens.get(0).span());
+    }
+    ParsedProgramResult prev = null;
+    while (!at(TokenType.EOF)) {
+      int before = pos;
+      ParsedProgramResult cur = parseProgram(true, false, Set.of());
+      if (prev != null && !prev.hadEndProgram()) {
+        diagnostics.error(
+            prev.program().programIdSpan(),
+            "Missing required END PROGRAM for program '"
+                + prev.program().programId()
+                + "' before next program '"
+                + cur.program().programId()
+                + "'");
+      }
+      programs.add(cur.program());
+      prev = cur;
+      if (pos == before && !at(TokenType.EOF)) {
+        advance();
+      }
+    }
+    return new CompilationUnit(programs);
   }
 
   private static List<Token> normalizeTokens(List<Token> rawTokens) {
@@ -133,218 +180,316 @@ public final class Parser {
   // Program structure (F10)
   // -------------------------------------------------------------------------
 
-  private Program parseProgram() {
-    List<RepositoryEntry> repositoryEntries = new ArrayList<>();
-    List<FileControlEntry> fileControls = new ArrayList<>();
-    List<FileDescription> fileDescriptions = new ArrayList<>();
-    List<DataItem> workingStorage = new ArrayList<>();
-    List<Statement> statements = new ArrayList<>();
-    List<Paragraph> paragraphs = new ArrayList<>();
-    List<ProcedureSection> sections = new ArrayList<>();
+  private ParsedProgramResult parseProgram(
+      boolean allowMultiAndNested, boolean isNested, Set<String> enclosingIds) {
+    boolean prevSeenProgramId = this.seenProgramId;
+    String prevProgramId = this.programId;
+    SourceSpan prevProgramIdSpan = this.programIdSpan;
+    ProgramAttributes prevProgramAttributes = this.programAttributes;
+    Set<String> prevDeclaredFileNames = new HashSet<>(this.declaredFileNames);
+    boolean prevInFileSection = this.inFileSection;
+    boolean prevInLinkageSection = this.inLinkageSection;
+    String prevDataSectionLabel = this.dataSectionLabel;
+    this.seenProgramId = false;
+    this.programId = "";
+    this.programIdSpan = null;
+    this.programAttributes = ProgramAttributes.DEFAULT;
+    this.declaredFileNames.clear();
+    this.inFileSection = false;
+    this.inLinkageSection = false;
+    this.dataSectionLabel = "WORKING-STORAGE SECTION";
 
-    boolean seenIdentification = false;
-    boolean seenEnvironment = false;
-    boolean seenData = false;
-    boolean seenProcedure = false;
-    boolean seenEndProgram = false;
-    boolean reportedMissingIdentification = false;
-    int maxDivisionOrder = 0;
-    String firstEndProgramId = null;
-    SourceSpan firstEndProgramSpan = null;
+    try {
+      int startPos = pos;
+      SpecialNames[] specialNamesHolder = {SpecialNames.EMPTY};
+      List<RepositoryEntry> repositoryEntries = new ArrayList<>();
+      List<FileControlEntry> fileControls = new ArrayList<>();
+      List<FileDescription> fileDescriptions = new ArrayList<>();
+      List<DataItem> workingStorage = new ArrayList<>();
+      List<DataItem> localStorage = new ArrayList<>();
+      List<DataItem> linkageSection = new ArrayList<>();
+      List<UsingParam> usingParams = new ArrayList<>();
+      IdentifierRef[] returningItemHolder = {null};
+      List<Statement> statements = new ArrayList<>();
+      List<Paragraph> paragraphs = new ArrayList<>();
+      List<ProcedureSection> sections = new ArrayList<>();
+      List<Program> nestedPrograms = new ArrayList<>();
 
-    while (!at(TokenType.EOF)) {
-      if (isEndProgramStart()) {
-        Token endTok = peek();
-        checkAreaA(endTok);
-        advance(); // END
-        advance(); // PROGRAM
-        if (seenEndProgram) {
-          diagnostics.error(endTok.span(), "Duplicate END PROGRAM header");
-        } else if (!seenIdentification || !seenProcedure) {
-          diagnostics.error(
-              endTok.span(),
-              "END PROGRAM must appear after IDENTIFICATION and PROCEDURE divisions");
-        }
-        seenEndProgram = true;
-        String endId = null;
-        SourceSpan endIdSpan = peek().span();
-        if (at(TokenType.IDENT) && !isDivisionOrEndProgramStart()) {
-          Token idTok = advance();
-          endId = idTok.lexeme();
-          endIdSpan = idTok.span();
-        } else if (at(TokenType.STRING)) {
-          Token idTok = advance();
-          endId = idTok.lexeme();
-          endIdSpan = idTok.span();
-        } else {
-          diagnostics.error(
-              peek().span(),
-              "Expected program name after END PROGRAM, found " + describeFound(peek()));
-          // Skip a single unexpected keyword token so a trailing '.' matches cleanly.
-          if (!at(TokenType.PERIOD) && !at(TokenType.EOF) && !isDivisionOrEndProgramStart()) {
-            advance();
-          }
-        }
-        if (endId != null) {
-          if (seenProgramId && !programId.isEmpty() && !endId.equalsIgnoreCase(programId)) {
-            diagnostics.error(
-                endIdSpan,
-                "END PROGRAM name '" + endId + "' does not match PROGRAM-ID '" + programId + "'");
-          } else if (!seenProgramId && firstEndProgramId == null) {
-            firstEndProgramId = endId;
-            firstEndProgramSpan = endIdSpan;
-          }
-        }
-        if (!match(TokenType.PERIOD)) {
-          diagnostics.error(peek().span(), "Expected '.' after END PROGRAM");
-        }
-        continue;
-      }
-      if (at(TokenType.IDENTIFICATION) || isIdDivisionStart()) {
-        if (seenEndProgram) {
-          diagnostics.error(
-              peek().span(), "IDENTIFICATION DIVISION cannot appear after END PROGRAM");
-        }
-        if (seenIdentification) {
-          diagnostics.error(peek().span(), "Duplicate IDENTIFICATION DIVISION");
-        } else if (maxDivisionOrder > 1) {
-          diagnostics.error(
-              peek().span(),
-              "IDENTIFICATION DIVISION is out of order (must be the first division)");
-        }
-        seenIdentification = true;
-        maxDivisionOrder = Math.max(maxDivisionOrder, 1);
-        parseDivisionHeader(at(TokenType.IDENTIFICATION) ? "IDENTIFICATION" : "ID");
-        parseIdentificationDivisionBody();
-        continue;
-      }
-      switch (peek().type()) {
-        case ENVIRONMENT -> {
+      boolean seenIdentification = false;
+      boolean seenEnvironment = false;
+      boolean seenData = false;
+      boolean seenProcedure = false;
+      boolean seenEndProgram = false;
+      boolean reportedMissingIdentification = false;
+      int maxDivisionOrder = 0;
+      String firstEndProgramId = null;
+      SourceSpan firstEndProgramSpan = null;
+
+      while (!at(TokenType.EOF)) {
+        if (isEndProgramStart()) {
+          int endProgStartPos = pos;
+          Token endTok = peek();
+          checkAreaA(endTok);
+          advance(); // END
+          advance(); // PROGRAM
           if (seenEndProgram) {
+            diagnostics.error(endTok.span(), "Duplicate END PROGRAM header");
+          } else if (!seenIdentification || !seenProcedure) {
             diagnostics.error(
-                peek().span(), "ENVIRONMENT DIVISION cannot appear after END PROGRAM");
+                endTok.span(),
+                "END PROGRAM must appear after IDENTIFICATION and PROCEDURE divisions");
           }
-          boolean duplicate = seenEnvironment;
-          if (duplicate) {
-            diagnostics.error(peek().span(), "Duplicate ENVIRONMENT DIVISION");
-          } else if (maxDivisionOrder > 2) {
+          String endId = null;
+          SourceSpan endIdSpan = peek().span();
+          if (at(TokenType.IDENT) && !isDivisionOrEndProgramStart()) {
+            Token idTok = advance();
+            endId = idTok.lexeme();
+            endIdSpan = idTok.span();
+          } else if (at(TokenType.STRING)) {
+            Token idTok = advance();
+            endId = idTok.lexeme();
+            endIdSpan = idTok.span();
+          } else {
             diagnostics.error(
                 peek().span(),
-                "ENVIRONMENT DIVISION is out of order (must precede DATA and PROCEDURE divisions)");
+                "Expected program name after END PROGRAM, found " + describeFound(peek()));
+            // Skip a single unexpected keyword token so a trailing '.' matches cleanly.
+            if (!at(TokenType.PERIOD) && !at(TokenType.EOF) && !isDivisionOrEndProgramStart()) {
+              advance();
+            }
           }
-          seenEnvironment = true;
-          maxDivisionOrder = Math.max(maxDivisionOrder, 2);
-          parseDivisionHeader("ENVIRONMENT");
-          parseEnvironmentDivisionBody(
-              duplicate ? new ArrayList<>() : repositoryEntries,
-              duplicate ? new ArrayList<>() : fileControls);
+          // If this nested program forgot its END PROGRAM and we hit an enclosing program's END
+          // PROGRAM, rewind so the enclosing program consumes it.
+          if (isNested
+              && endId != null
+              && (!seenProgramId || !endId.equalsIgnoreCase(programId))
+              && enclosingIds.contains(endId.toUpperCase(Locale.ROOT))) {
+            pos = endProgStartPos;
+            break;
+          }
+          seenEndProgram = true;
+          if (endId != null) {
+            if (seenProgramId && !programId.isEmpty() && !endId.equalsIgnoreCase(programId)) {
+              diagnostics.error(
+                  endIdSpan,
+                  "END PROGRAM name '" + endId + "' does not match PROGRAM-ID '" + programId + "'");
+            } else if (!seenProgramId && firstEndProgramId == null) {
+              firstEndProgramId = endId;
+              firstEndProgramSpan = endIdSpan;
+            }
+          }
+          if (!match(TokenType.PERIOD)) {
+            diagnostics.error(peek().span(), "Expected '.' after END PROGRAM");
+          }
+          if (allowMultiAndNested && seenIdentification && seenProcedure) {
+            break;
+          }
+          continue;
         }
-        case DATA -> {
-          if (seenEndProgram) {
-            diagnostics.error(peek().span(), "DATA DIVISION cannot appear after END PROGRAM");
+        if (at(TokenType.IDENTIFICATION) || isIdDivisionStart()) {
+          if (allowMultiAndNested && seenIdentification && seenProcedure) {
+            if (!enterNesting(peek())) {
+              while (!at(TokenType.EOF)) {
+                advance();
+              }
+              break;
+            }
+            Set<String> childEnclosing = new HashSet<>(enclosingIds);
+            if (!programId.isEmpty()) {
+              childEnclosing.add(programId.toUpperCase(Locale.ROOT));
+            }
+            try {
+              ParsedProgramResult child = parseProgram(true, true, childEnclosing);
+              nestedPrograms.add(child.program());
+            } finally {
+              nestingDepth--;
+            }
+            continue;
           }
-          boolean duplicate = seenData;
-          if (duplicate) {
-            diagnostics.error(peek().span(), "Duplicate DATA DIVISION");
-          } else if (maxDivisionOrder > 3) {
+          if (seenEndProgram) {
             diagnostics.error(
-                peek().span(), "DATA DIVISION is out of order (must precede PROCEDURE DIVISION)");
+                peek().span(), "IDENTIFICATION DIVISION cannot appear after END PROGRAM");
           }
-          seenData = true;
-          maxDivisionOrder = Math.max(maxDivisionOrder, 3);
-          parseDivisionHeader("DATA");
-          parseDataDivisionBody(
-              duplicate ? new ArrayList<>() : fileDescriptions,
-              duplicate ? new ArrayList<>() : workingStorage);
-        }
-        case PROCEDURE -> {
-          if (seenEndProgram) {
-            diagnostics.error(peek().span(), "PROCEDURE DIVISION cannot appear after END PROGRAM");
-          }
-          boolean duplicate = seenProcedure;
-          if (duplicate) {
-            diagnostics.error(peek().span(), "Duplicate PROCEDURE DIVISION");
-          }
-          seenProcedure = true;
-          maxDivisionOrder = 4;
-          parseDivisionHeader("PROCEDURE");
-          parseProcedureDivisionBody(
-              duplicate ? new ArrayList<>() : statements,
-              duplicate ? new ArrayList<>() : paragraphs,
-              duplicate ? new ArrayList<>() : sections);
-        }
-        case PROGRAM_ID -> {
-          if (seenEndProgram) {
-            diagnostics.error(peek().span(), "PROGRAM-ID cannot appear after END PROGRAM");
-          }
-          if (!seenIdentification && !reportedMissingIdentification) {
+          if (seenIdentification) {
+            diagnostics.error(peek().span(), "Duplicate IDENTIFICATION DIVISION");
+          } else if (maxDivisionOrder > 1) {
             diagnostics.error(
-                peek().span(), "PROGRAM-ID must appear inside IDENTIFICATION DIVISION");
-            reportedMissingIdentification = true;
+                peek().span(),
+                "IDENTIFICATION DIVISION is out of order (must be the first division)");
           }
-          parseProgramIdClause();
+          seenIdentification = true;
+          maxDivisionOrder = Math.max(maxDivisionOrder, 1);
+          parseDivisionHeader(at(TokenType.IDENTIFICATION) ? "IDENTIFICATION" : "ID");
+          parseIdentificationDivisionBody(isNested);
+          continue;
         }
-        default -> {
+        switch (peek().type()) {
+          case ENVIRONMENT -> {
+            if (seenEndProgram) {
+              diagnostics.error(
+                  peek().span(), "ENVIRONMENT DIVISION cannot appear after END PROGRAM");
+            }
+            boolean duplicate = seenEnvironment;
+            if (duplicate) {
+              diagnostics.error(peek().span(), "Duplicate ENVIRONMENT DIVISION");
+            } else if (maxDivisionOrder > 2) {
+              diagnostics.error(
+                  peek().span(),
+                  "ENVIRONMENT DIVISION is out of order (must precede DATA and PROCEDURE divisions)");
+            }
+            seenEnvironment = true;
+            maxDivisionOrder = Math.max(maxDivisionOrder, 2);
+            parseDivisionHeader("ENVIRONMENT");
+            parseEnvironmentDivisionBody(
+                duplicate ? new SpecialNames[] {SpecialNames.EMPTY} : specialNamesHolder,
+                duplicate ? new ArrayList<>() : repositoryEntries,
+                duplicate ? new ArrayList<>() : fileControls);
+          }
+          case DATA -> {
+            if (seenEndProgram) {
+              diagnostics.error(peek().span(), "DATA DIVISION cannot appear after END PROGRAM");
+            }
+            boolean duplicate = seenData;
+            if (duplicate) {
+              diagnostics.error(peek().span(), "Duplicate DATA DIVISION");
+            } else if (maxDivisionOrder > 3) {
+              diagnostics.error(
+                  peek().span(), "DATA DIVISION is out of order (must precede PROCEDURE DIVISION)");
+            }
+            seenData = true;
+            maxDivisionOrder = Math.max(maxDivisionOrder, 3);
+            parseDivisionHeader("DATA");
+            parseDataDivisionBody(
+                duplicate ? new ArrayList<>() : fileDescriptions,
+                duplicate ? new ArrayList<>() : workingStorage,
+                duplicate ? new ArrayList<>() : localStorage,
+                duplicate ? new ArrayList<>() : linkageSection);
+          }
+          case PROCEDURE -> {
+            if (seenEndProgram) {
+              diagnostics.error(
+                  peek().span(), "PROCEDURE DIVISION cannot appear after END PROGRAM");
+            }
+            boolean duplicate = seenProcedure;
+            if (duplicate) {
+              diagnostics.error(peek().span(), "Duplicate PROCEDURE DIVISION");
+            }
+            seenProcedure = true;
+            maxDivisionOrder = 4;
+            parseProcedureDivisionHeader(
+                duplicate ? new ArrayList<>() : usingParams,
+                duplicate ? new IdentifierRef[] {null} : returningItemHolder);
+            parseProcedureDivisionBody(
+                duplicate ? new ArrayList<>() : statements,
+                duplicate ? new ArrayList<>() : paragraphs,
+                duplicate ? new ArrayList<>() : sections);
+          }
+          case PROGRAM_ID -> {
+            if (seenEndProgram) {
+              diagnostics.error(peek().span(), "PROGRAM-ID cannot appear after END PROGRAM");
+            }
+            if (!seenIdentification && !reportedMissingIdentification) {
+              diagnostics.error(
+                  peek().span(), "PROGRAM-ID must appear inside IDENTIFICATION DIVISION");
+              reportedMissingIdentification = true;
+            }
+            parseProgramIdClause(isNested);
+          }
+          default -> {
+            diagnostics.error(
+                peek().span(),
+                "Unexpected " + describeFound(peek()) + "; expected a division header");
+            do {
+              advance();
+            } while (!at(TokenType.EOF)
+                && !isDivisionStart()
+                && !at(TokenType.PROGRAM_ID)
+                && !isEndProgramStart());
+          }
+        }
+      }
+
+      if (seenProgramId
+          && !programId.isEmpty()
+          && firstEndProgramId != null
+          && !firstEndProgramId.equalsIgnoreCase(programId)) {
+        diagnostics.error(
+            firstEndProgramSpan,
+            "END PROGRAM name '"
+                + firstEndProgramId
+                + "' does not match PROGRAM-ID '"
+                + programId
+                + "'");
+      }
+
+      if (tokens.get(startPos).type() == TokenType.EOF) {
+        diagnostics.error(tokens.get(startPos).span(), "Expected IDENTIFICATION DIVISION");
+      } else {
+        if (!seenIdentification && !reportedMissingIdentification) {
           diagnostics.error(
-              peek().span(),
-              "Unexpected " + describeFound(peek()) + "; expected a division header");
-          do {
-            advance();
-          } while (!at(TokenType.EOF)
-              && !isDivisionStart()
-              && !at(TokenType.PROGRAM_ID)
-              && !isEndProgramStart());
+              tokens.get(startPos).span(), "Missing required IDENTIFICATION DIVISION");
+        }
+        if (!seenProcedure) {
+          diagnostics.error(peek().span(), "Missing required PROCEDURE DIVISION");
         }
       }
-    }
 
-    if (seenProgramId
-        && !programId.isEmpty()
-        && firstEndProgramId != null
-        && !firstEndProgramId.equalsIgnoreCase(programId)) {
-      diagnostics.error(
-          firstEndProgramSpan,
-          "END PROGRAM name '"
-              + firstEndProgramId
-              + "' does not match PROGRAM-ID '"
-              + programId
-              + "'");
-    }
-
-    if (tokens.get(0).type() == TokenType.EOF) {
-      diagnostics.error(tokens.get(0).span(), "Expected IDENTIFICATION DIVISION");
-    } else {
-      if (!seenIdentification && !reportedMissingIdentification) {
-        diagnostics.error(tokens.get(0).span(), "Missing required IDENTIFICATION DIVISION");
+      SourceSpan resolvedProgramIdSpan =
+          programIdSpan != null ? programIdSpan : tokens.get(startPos).span();
+      if (isNested && !seenEndProgram) {
+        diagnostics.error(
+            resolvedProgramIdSpan,
+            "Missing required END PROGRAM for nested program '" + programId + "'");
+      } else if (!isNested && !nestedPrograms.isEmpty() && !seenEndProgram) {
+        diagnostics.error(
+            resolvedProgramIdSpan,
+            "Missing required END PROGRAM for program '"
+                + programId
+                + "' containing nested programs");
       }
-      if (!seenProcedure) {
-        diagnostics.error(peek().span(), "Missing required PROCEDURE DIVISION");
-      }
-    }
 
-    SourceSpan resolvedProgramIdSpan = programIdSpan != null ? programIdSpan : tokens.get(0).span();
-    SourceSpan programSpan = computeProgramSpan();
-    return new Program(
-        programId,
-        resolvedProgramIdSpan,
-        repositoryEntries,
-        fileControls,
-        fileDescriptions,
-        workingStorage,
-        statements,
-        paragraphs,
-        sections,
-        programSpan);
+      SourceSpan programSpan = computeProgramSpan(startPos, Math.max(startPos, pos - 1));
+      Program parsed =
+          new Program(
+              programId,
+              resolvedProgramIdSpan,
+              programAttributes,
+              specialNamesHolder[0],
+              repositoryEntries,
+              fileControls,
+              fileDescriptions,
+              workingStorage,
+              localStorage,
+              linkageSection,
+              usingParams,
+              returningItemHolder[0],
+              statements,
+              paragraphs,
+              sections,
+              nestedPrograms,
+              programSpan);
+      return new ParsedProgramResult(parsed, seenEndProgram);
+    } finally {
+      this.seenProgramId = prevSeenProgramId;
+      this.programId = prevProgramId;
+      this.programIdSpan = prevProgramIdSpan;
+      this.programAttributes = prevProgramAttributes;
+      this.declaredFileNames.clear();
+      this.declaredFileNames.addAll(prevDeclaredFileNames);
+      this.inFileSection = prevInFileSection;
+      this.inLinkageSection = prevInLinkageSection;
+      this.dataSectionLabel = prevDataSectionLabel;
+    }
   }
 
-  private SourceSpan computeProgramSpan() {
-    Token first = tokens.get(0);
+  private SourceSpan computeProgramSpan(int startPos, int endPos) {
+    Token first = tokens.get(startPos);
     if (first.type() == TokenType.EOF) {
       return first.span();
     }
     SourceSpan firstSpan = first.span();
     Token lastMatching = first;
-    for (int i = tokens.size() - 1; i >= 0; i--) {
+    for (int i = Math.min(endPos, tokens.size() - 1); i >= startPos; i--) {
       Token tok = tokens.get(i);
       if (tok.type() != TokenType.EOF
           && tok.span().sourceName().equals(firstSpan.sourceName())
@@ -376,15 +521,94 @@ public final class Parser {
     }
   }
 
+  private void parseProcedureDivisionHeader(
+      List<UsingParam> usingParams, IdentifierRef[] returningItemHolder) {
+    Token divKw = peek();
+    checkAreaA(divKw);
+    advance();
+    if (at(TokenType.DIVISION)) {
+      advance();
+    } else {
+      diagnostics.error(
+          peek().span(), "Expected 'DIVISION' after 'PROCEDURE', found " + describeFound(peek()));
+    }
+
+    if (isIdentAt(0, "USING")) {
+      advance();
+      UsingParam.ParamMode mode = UsingParam.ParamMode.REFERENCE;
+      while (!at(TokenType.EOF)
+          && !at(TokenType.PERIOD)
+          && !isIdentAt(0, "RETURNING")
+          && !isDivisionOrEndProgramStart()) {
+        Token paramStart = peek();
+        if (match(TokenType.BY)) {
+          if (match(TokenType.VALUE)) {
+            mode = UsingParam.ParamMode.VALUE;
+          } else if (isIdentAt(0, "REFERENCE")) {
+            advance();
+            mode = UsingParam.ParamMode.REFERENCE;
+          } else {
+            diagnostics.error(
+                peek().span(),
+                "Expected REFERENCE or VALUE after BY in PROCEDURE DIVISION USING, found "
+                    + describeFound(peek()));
+            break;
+          }
+        } else if (match(TokenType.VALUE)) {
+          mode = UsingParam.ParamMode.VALUE;
+        } else if (isIdentAt(0, "REFERENCE") && atOffset(1, TokenType.IDENT)) {
+          advance();
+          mode = UsingParam.ParamMode.REFERENCE;
+        }
+        if (!at(TokenType.IDENT)) {
+          diagnostics.error(
+              peek().span(),
+              "Expected LINKAGE parameter name in PROCEDURE DIVISION USING, found "
+                  + describeFound(peek()));
+          break;
+        }
+        IdentifierRef ref = exprParser.parseIdentifierRef();
+        if (ref == null) {
+          break;
+        }
+        usingParams.add(new UsingParam(ref, mode, span(paramStart.span(), ref.span())));
+      }
+      if (usingParams.isEmpty()) {
+        diagnostics.error(
+            peek().span(), "Expected at least one parameter name after PROCEDURE DIVISION USING");
+      }
+    }
+
+    if (isIdentAt(0, "RETURNING")) {
+      advance();
+      if (!at(TokenType.IDENT)) {
+        diagnostics.error(
+            peek().span(),
+            "Expected LINKAGE item name after PROCEDURE DIVISION RETURNING, found "
+                + describeFound(peek()));
+      } else {
+        returningItemHolder[0] = exprParser.parseIdentifierRef();
+      }
+    }
+
+    if (at(TokenType.PERIOD)) {
+      advance();
+    } else {
+      diagnostics.error(
+          peek().span(),
+          "Expected '.' after PROCEDURE DIVISION header, found " + describeFound(peek()));
+    }
+  }
+
   private boolean isIdMetadataParagraphStart() {
     return at(TokenType.IDENT)
         && ID_METADATA_PARAGRAPHS.contains(peek().lexeme().toUpperCase(Locale.ROOT));
   }
 
-  private void parseIdentificationDivisionBody() {
+  private void parseIdentificationDivisionBody(boolean isNested) {
     while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart()) {
       if (at(TokenType.PROGRAM_ID)) {
-        parseProgramIdClause();
+        parseProgramIdClause(isNested);
       } else if (isIdMetadataParagraphStart()) {
         Token paraTok = peek();
         checkAreaA(paraTok);
@@ -413,7 +637,7 @@ public final class Parser {
     }
   }
 
-  private void parseProgramIdClause() {
+  private void parseProgramIdClause(boolean isNested) {
     Token progIdTok = peek();
     checkAreaA(progIdTok);
     advance();
@@ -451,6 +675,55 @@ public final class Parser {
       }
     }
 
+    boolean isInitial = false;
+    boolean isRecursive = false;
+    boolean isCommon = false;
+    if (parsedName
+        && (at(TokenType.IS)
+            || isIdentAt(0, "INITIAL")
+            || isIdentAt(0, "RECURSIVE")
+            || isIdentAt(0, "COMMON"))) {
+      match(TokenType.IS);
+      while (!at(TokenType.EOF) && !at(TokenType.PERIOD) && !isDivisionOrEndProgramStart()) {
+        if (isIdentAt(0, "INITIAL")) {
+          Token t = advance();
+          if (isInitial) {
+            diagnostics.error(t.span(), "Duplicate INITIAL attribute in PROGRAM-ID");
+          }
+          isInitial = true;
+        } else if (isIdentAt(0, "RECURSIVE")) {
+          Token t = advance();
+          if (isRecursive) {
+            diagnostics.error(t.span(), "Duplicate RECURSIVE attribute in PROGRAM-ID");
+          }
+          isRecursive = true;
+        } else if (isIdentAt(0, "COMMON")) {
+          Token t = advance();
+          if (!isNested) {
+            diagnostics.error(
+                t.span(),
+                "COMMON attribute is only allowed on nested programs, not top-level programs");
+          } else if (isCommon) {
+            diagnostics.error(t.span(), "Duplicate COMMON attribute in PROGRAM-ID");
+          }
+          isCommon = true;
+        } else if (isIdentAt(0, "PROGRAM")) {
+          advance();
+          break;
+        } else {
+          break;
+        }
+      }
+      if (isInitial && isRecursive) {
+        diagnostics.error(
+            progIdTok.span(),
+            "INITIAL and RECURSIVE cannot both be specified on the same PROGRAM-ID");
+      }
+      if (!duplicate) {
+        programAttributes = new ProgramAttributes(isInitial, isRecursive, isCommon);
+      }
+    }
+
     if (at(TokenType.PERIOD)) {
       advance();
     } else if (parsedName) {
@@ -460,7 +733,9 @@ public final class Parser {
   }
 
   private void parseEnvironmentDivisionBody(
-      List<RepositoryEntry> repositoryEntries, List<FileControlEntry> fileControls) {
+      SpecialNames[] specialNamesHolder,
+      List<RepositoryEntry> repositoryEntries,
+      List<FileControlEntry> fileControls) {
     boolean seenConfig = false;
     boolean seenInputOutput = false;
 
@@ -477,9 +752,9 @@ public final class Parser {
         }
         seenConfig = true;
         parseSectionHeaderTail("CONFIGURATION");
-        if (isIdentAt(0, "REPOSITORY")) {
-          parseRepositoryParagraph(duplicateConfig ? new ArrayList<>() : repositoryEntries);
-        }
+        parseConfigurationSectionBody(
+            duplicateConfig ? new SpecialNames[] {SpecialNames.EMPTY} : specialNamesHolder,
+            duplicateConfig ? new ArrayList<>() : repositoryEntries);
       } else if (at(TokenType.INPUT_OUTPUT)) {
         Token tok = peek();
         checkAreaA(tok);
@@ -525,6 +800,398 @@ public final class Parser {
     }
   }
 
+  private boolean isConfigParagraphStart() {
+    return isIdentAt(0, "SOURCE-COMPUTER")
+        || isIdentAt(0, "OBJECT-COMPUTER")
+        || isIdentAt(0, "SPECIAL-NAMES")
+        || isIdentAt(0, "REPOSITORY");
+  }
+
+  private void parseConfigurationSectionBody(
+      SpecialNames[] specialNamesHolder, List<RepositoryEntry> repositoryEntries) {
+    boolean seenSourceComputer = false;
+    boolean seenObjectComputer = false;
+    boolean seenSpecialNames = false;
+    boolean seenRepository = false;
+    String collatingSequence = null;
+    SourceSpan collatingSequenceSpan = null;
+    List<Alphabet> alphabets = new ArrayList<>();
+    SourceSpan specialNamesSpan = null;
+
+    while (!at(TokenType.EOF)
+        && !isDivisionOrEndProgramStart()
+        && !at(TokenType.CONFIGURATION)
+        && !at(TokenType.INPUT_OUTPUT)
+        && !at(TokenType.WORKING_STORAGE)
+        && !(at(TokenType.IDENT) && atOffset(1, TokenType.SECTION))) {
+      if (isIdentAt(0, "SOURCE-COMPUTER")) {
+        if (seenSourceComputer) {
+          diagnostics.error(peek().span(), "Duplicate SOURCE-COMPUTER paragraph");
+        }
+        seenSourceComputer = true;
+        parseSourceComputerParagraph();
+      } else if (isIdentAt(0, "OBJECT-COMPUTER")) {
+        boolean duplicate = seenObjectComputer;
+        if (duplicate) {
+          diagnostics.error(peek().span(), "Duplicate OBJECT-COMPUTER paragraph");
+        }
+        seenObjectComputer = true;
+        ObjectComputerResult result = parseObjectComputerParagraph();
+        if (!duplicate && result.collatingSequence() != null) {
+          collatingSequence = result.collatingSequence();
+          collatingSequenceSpan = result.collatingSequenceSpan();
+        }
+      } else if (isIdentAt(0, "SPECIAL-NAMES")) {
+        boolean duplicate = seenSpecialNames;
+        if (duplicate) {
+          diagnostics.error(peek().span(), "Duplicate SPECIAL-NAMES paragraph");
+        }
+        seenSpecialNames = true;
+        SourceSpan startSpan = peek().span();
+        List<Alphabet> parsed = parseSpecialNamesParagraph();
+        if (!duplicate) {
+          specialNamesSpan = startSpan;
+          alphabets.addAll(parsed);
+        }
+      } else if (isIdentAt(0, "REPOSITORY")) {
+        boolean duplicate = seenRepository;
+        if (duplicate) {
+          diagnostics.error(peek().span(), "Duplicate REPOSITORY paragraph");
+        }
+        seenRepository = true;
+        parseRepositoryParagraph(duplicate ? new ArrayList<>() : repositoryEntries);
+      } else {
+        break;
+      }
+    }
+
+    if (collatingSequence != null || !alphabets.isEmpty()) {
+      SourceSpan span =
+          specialNamesSpan != null
+              ? specialNamesSpan
+              : (collatingSequenceSpan != null ? collatingSequenceSpan : peek().span());
+      specialNamesHolder[0] =
+          new SpecialNames(collatingSequence, collatingSequenceSpan, alphabets, span);
+    }
+  }
+
+  private record ObjectComputerResult(String collatingSequence, SourceSpan collatingSequenceSpan) {}
+
+  private void parseSourceComputerParagraph() {
+    Token tok = peek();
+    checkAreaA(tok);
+    advance(); // SOURCE-COMPUTER
+    if (at(TokenType.PERIOD)) {
+      advance();
+    } else {
+      diagnostics.error(
+          peek().span(), "Expected '.' after 'SOURCE-COMPUTER', found " + describeFound(peek()));
+    }
+    // Optional computer-name [WITH DEBUGGING MODE]. (metadata ignored)
+    boolean sawToken = false;
+    while (!at(TokenType.EOF)
+        && !isDivisionOrEndProgramStart()
+        && !at(TokenType.CONFIGURATION)
+        && !at(TokenType.INPUT_OUTPUT)
+        && !at(TokenType.WORKING_STORAGE)
+        && !isConfigParagraphStart()
+        && !(at(TokenType.IDENT) && atOffset(1, TokenType.SECTION))) {
+      sawToken = true;
+      if (at(TokenType.PERIOD)) {
+        advance();
+        return;
+      }
+      advance();
+    }
+    if (sawToken) {
+      diagnostics.error(peek().span(), "Expected '.' terminating SOURCE-COMPUTER paragraph");
+    }
+  }
+
+  private ObjectComputerResult parseObjectComputerParagraph() {
+    Token tok = peek();
+    checkAreaA(tok);
+    advance(); // OBJECT-COMPUTER
+    if (at(TokenType.PERIOD)) {
+      advance();
+    } else {
+      diagnostics.error(
+          peek().span(), "Expected '.' after 'OBJECT-COMPUTER', found " + describeFound(peek()));
+    }
+    String collatingSequence = null;
+    SourceSpan collatingSequenceSpan = null;
+    boolean sawToken = false;
+    boolean terminated = false;
+    while (!at(TokenType.EOF)
+        && !isDivisionOrEndProgramStart()
+        && !at(TokenType.CONFIGURATION)
+        && !at(TokenType.INPUT_OUTPUT)
+        && !at(TokenType.WORKING_STORAGE)
+        && !isConfigParagraphStart()
+        && !(at(TokenType.IDENT) && atOffset(1, TokenType.SECTION))) {
+      sawToken = true;
+      if (at(TokenType.PERIOD)) {
+        advance();
+        terminated = true;
+        break;
+      }
+      if (isIdentAt(0, "COLLATING") && isIdentAt(1, "SEQUENCE")) {
+        advance(); // COLLATING
+        advance(); // SEQUENCE
+        if (at(TokenType.IS)) {
+          advance();
+        }
+        if (!at(TokenType.IDENT)
+            || isConfigParagraphStart()
+            || isDivisionOrEndProgramStart()
+            || isDataSectionStart()) {
+          diagnostics.error(
+              peek().span(),
+              "Expected alphabet name after 'COLLATING SEQUENCE', found " + describeFound(peek()));
+        } else {
+          Token nameTok = advance();
+          if (collatingSequence != null) {
+            diagnostics.error(
+                nameTok.span(), "Duplicate PROGRAM COLLATING SEQUENCE clause in OBJECT-COMPUTER");
+          } else {
+            collatingSequence = nameTok.lexeme();
+            collatingSequenceSpan = nameTok.span();
+          }
+        }
+      } else {
+        // Skip optional computer-name, PROGRAM keyword, MEMORY, SEGMENT-LIMIT metadata.
+        advance();
+      }
+    }
+    if (sawToken && !terminated) {
+      diagnostics.error(peek().span(), "Expected '.' terminating OBJECT-COMPUTER paragraph");
+    }
+    return new ObjectComputerResult(collatingSequence, collatingSequenceSpan);
+  }
+
+  private List<Alphabet> parseSpecialNamesParagraph() {
+    Token snTok = peek();
+    checkAreaA(snTok);
+    advance(); // SPECIAL-NAMES
+    if (at(TokenType.PERIOD)) {
+      advance();
+    } else {
+      diagnostics.error(
+          peek().span(), "Expected '.' after 'SPECIAL-NAMES', found " + describeFound(peek()));
+    }
+    List<Alphabet> alphabets = new ArrayList<>();
+    boolean sawClause = false;
+    boolean terminated = false;
+    while (!at(TokenType.EOF)
+        && !isDivisionOrEndProgramStart()
+        && !at(TokenType.CONFIGURATION)
+        && !at(TokenType.INPUT_OUTPUT)
+        && !at(TokenType.WORKING_STORAGE)
+        && !isConfigParagraphStart()
+        && !(at(TokenType.IDENT) && atOffset(1, TokenType.SECTION))) {
+      if (at(TokenType.PERIOD)) {
+        advance();
+        terminated = true;
+        break;
+      }
+      if (isIdentAt(0, "ALPHABET")) {
+        sawClause = true;
+        Alphabet alpha = parseAlphabetClause();
+        if (alpha != null) {
+          alphabets.add(alpha);
+        }
+      } else {
+        sawClause = true;
+        diagnostics.error(
+            peek().span(),
+            "Unsupported or unexpected clause "
+                + describeFound(peek())
+                + " in SPECIAL-NAMES (only ALPHABET is supported)");
+        while (!at(TokenType.EOF)
+            && !at(TokenType.PERIOD)
+            && !isIdentAt(0, "ALPHABET")
+            && !isConfigParagraphStart()
+            && !isDivisionOrEndProgramStart()
+            && !at(TokenType.CONFIGURATION)
+            && !at(TokenType.INPUT_OUTPUT)
+            && !at(TokenType.WORKING_STORAGE)
+            && !(at(TokenType.IDENT) && atOffset(1, TokenType.SECTION))) {
+          advance();
+        }
+      }
+    }
+    if (sawClause && !terminated) {
+      diagnostics.error(peek().span(), "Expected '.' terminating SPECIAL-NAMES paragraph");
+    }
+    return alphabets;
+  }
+
+  private Alphabet parseAlphabetClause() {
+    Token kwTok = consumeAreaB(); // ALPHABET
+    if (!at(TokenType.IDENT)
+        || isConfigParagraphStart()
+        || isDivisionOrEndProgramStart()
+        || isDataSectionStart()) {
+      diagnostics.error(
+          peek().span(),
+          "Expected alphabet name after 'ALPHABET' in SPECIAL-NAMES, found "
+              + describeFound(peek()));
+      return null;
+    }
+    Token nameTok = advance();
+    if (at(TokenType.IS)) {
+      advance();
+    }
+    if (isIdentAt(0, "STANDARD-1")) {
+      Token endTok = advance();
+      return new Alphabet(
+          nameTok.lexeme(),
+          nameTok.span(),
+          Alphabet.Kind.STANDARD_1,
+          List.of(),
+          SourceSpan.of(kwTok.span().start(), endTok.span().end()));
+    }
+    if (isIdentAt(0, "STANDARD-2")) {
+      Token endTok = advance();
+      return new Alphabet(
+          nameTok.lexeme(),
+          nameTok.span(),
+          Alphabet.Kind.STANDARD_2,
+          List.of(),
+          SourceSpan.of(kwTok.span().start(), endTok.span().end()));
+    }
+    if (isIdentAt(0, "NATIVE")) {
+      Token endTok = advance();
+      return new Alphabet(
+          nameTok.lexeme(),
+          nameTok.span(),
+          Alphabet.Kind.NATIVE,
+          List.of(),
+          SourceSpan.of(kwTok.span().start(), endTok.span().end()));
+    }
+    if (isIdentAt(0, "EBCDIC")) {
+      Token endTok = advance();
+      return new Alphabet(
+          nameTok.lexeme(),
+          nameTok.span(),
+          Alphabet.Kind.EBCDIC,
+          List.of(),
+          SourceSpan.of(kwTok.span().start(), endTok.span().end()));
+    }
+
+    List<AlphabetEntry> entries = new ArrayList<>();
+    SourceSpan lastSpan = nameTok.span();
+    while (!at(TokenType.EOF)
+        && !at(TokenType.PERIOD)
+        && !isIdentAt(0, "ALPHABET")
+        && !isConfigParagraphStart()
+        && !isDivisionOrEndProgramStart()
+        && !at(TokenType.CONFIGURATION)
+        && !at(TokenType.INPUT_OUTPUT)
+        && !at(TokenType.WORKING_STORAGE)
+        && !(at(TokenType.IDENT) && atOffset(1, TokenType.SECTION))) {
+      AlphabetEntry.LiteralItem first = parseAlphabetLiteral();
+      if (first == null) {
+        diagnostics.error(
+            peek().span(),
+            "Expected literal or ordinal in ALPHABET '"
+                + nameTok.lexeme()
+                + "', found "
+                + describeFound(peek()));
+        advance();
+        continue;
+      }
+      lastSpan = first.span();
+      if (at(TokenType.THROUGH) || at(TokenType.THRU)) {
+        advance();
+        AlphabetEntry.LiteralItem end = parseAlphabetLiteral();
+        if (end == null) {
+          diagnostics.error(
+              peek().span(),
+              "Expected literal or ordinal after 'THRU' in ALPHABET '"
+                  + nameTok.lexeme()
+                  + "', found "
+                  + describeFound(peek()));
+          continue;
+        }
+        lastSpan = end.span();
+        if (at(TokenType.ALSO)) {
+          diagnostics.error(
+              peek().span(),
+              "ALSO cannot be combined with THRU in ALPHABET '" + nameTok.lexeme() + "'");
+        }
+        entries.add(
+            new AlphabetEntry.RangeItem(
+                first, end, SourceSpan.of(first.span().start(), end.span().end())));
+      } else if (at(TokenType.ALSO)) {
+        List<AlphabetEntry.LiteralItem> items = new ArrayList<>();
+        items.add(first);
+        while (at(TokenType.ALSO)) {
+          advance();
+          AlphabetEntry.LiteralItem next = parseAlphabetLiteral();
+          if (next == null) {
+            diagnostics.error(
+                peek().span(),
+                "Expected literal or ordinal after 'ALSO' in ALPHABET '"
+                    + nameTok.lexeme()
+                    + "', found "
+                    + describeFound(peek()));
+            break;
+          }
+          items.add(next);
+          lastSpan = next.span();
+        }
+        if (items.size() >= 2) {
+          entries.add(
+              new AlphabetEntry.AlsoItem(
+                  items, SourceSpan.of(first.span().start(), lastSpan.end())));
+        } else {
+          entries.add(first);
+        }
+      } else {
+        entries.add(first);
+      }
+    }
+    if (entries.isEmpty()) {
+      diagnostics.error(
+          nameTok.span(),
+          "Expected STANDARD-1, STANDARD-2, NATIVE, EBCDIC, or literal sequence in ALPHABET '"
+              + nameTok.lexeme()
+              + "'");
+      return null;
+    }
+    return new Alphabet(
+        nameTok.lexeme(),
+        nameTok.span(),
+        Alphabet.Kind.CUSTOM,
+        entries,
+        SourceSpan.of(kwTok.span().start(), lastSpan.end()));
+  }
+
+  private AlphabetEntry.LiteralItem parseAlphabetLiteral() {
+    if (at(TokenType.STRING)) {
+      Token tok = advance();
+      return new AlphabetEntry.LiteralItem(tok.lexeme(), false, tok.span());
+    }
+    if (at(TokenType.NUMBER)) {
+      Token tok = advance();
+      return new AlphabetEntry.LiteralItem(tok.lexeme(), true, tok.span());
+    }
+    if (at(TokenType.SPACE) || at(TokenType.SPACES)) {
+      Token tok = advance();
+      return new AlphabetEntry.LiteralItem(" ", false, tok.span());
+    }
+    if (at(TokenType.ZERO) || at(TokenType.ZEROS) || at(TokenType.ZEROES)) {
+      Token tok = advance();
+      return new AlphabetEntry.LiteralItem("0", false, tok.span());
+    }
+    if (at(TokenType.QUOTE) || at(TokenType.QUOTES)) {
+      Token tok = advance();
+      return new AlphabetEntry.LiteralItem("\"", false, tok.span());
+    }
+    return null;
+  }
+
   private void parseRepositoryParagraph(List<RepositoryEntry> entries) {
     Token repoTok = peek();
     checkAreaA(repoTok);
@@ -538,6 +1205,7 @@ public final class Parser {
     boolean hadPeriod = false;
     while (!at(TokenType.EOF)
         && !isDivisionOrEndProgramStart()
+        && !isConfigParagraphStart()
         && !at(TokenType.CONFIGURATION)
         && !at(TokenType.INPUT_OUTPUT)
         && !at(TokenType.WORKING_STORAGE)
@@ -545,7 +1213,10 @@ public final class Parser {
       if (isIdentAt(0, "CLASS")) {
         hadPeriod = false;
         Token classTok = consumeAreaB();
-        if (!at(TokenType.IDENT) || isDivisionOrEndProgramStart() || isDataSectionStart()) {
+        if (!at(TokenType.IDENT)
+            || isDivisionOrEndProgramStart()
+            || isDataSectionStart()
+            || isConfigParagraphStart()) {
           diagnostics.error(
               peek().span(),
               "Expected class alias identifier after 'CLASS' in REPOSITORY, found "
@@ -553,6 +1224,7 @@ public final class Parser {
           while (!at(TokenType.EOF)
               && !at(TokenType.PERIOD)
               && !isDivisionOrEndProgramStart()
+              && !isConfigParagraphStart()
               && !at(TokenType.CONFIGURATION)
               && !at(TokenType.INPUT_OUTPUT)
               && !isIdentAt(0, "CLASS")) {
@@ -611,6 +1283,7 @@ public final class Parser {
         } while (!at(TokenType.EOF)
             && !at(TokenType.PERIOD)
             && !isDivisionOrEndProgramStart()
+            && !isConfigParagraphStart()
             && !at(TokenType.CONFIGURATION)
             && !at(TokenType.INPUT_OUTPUT)
             && !isIdentAt(0, "CLASS"));
@@ -955,9 +1628,14 @@ public final class Parser {
   }
 
   private void parseDataDivisionBody(
-      List<FileDescription> fileDescriptions, List<DataItem> workingStorage) {
+      List<FileDescription> fileDescriptions,
+      List<DataItem> workingStorage,
+      List<DataItem> localStorage,
+      List<DataItem> linkageSection) {
     boolean seenFileSection = false;
     boolean seenWorkingStorage = false;
+    boolean seenLocalStorage = false;
+    boolean seenLinkageSection = false;
 
     while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart()) {
       if (at(TokenType.WORKING_STORAGE)) {
@@ -967,18 +1645,85 @@ public final class Parser {
         boolean duplicate = seenWorkingStorage;
         if (duplicate) {
           diagnostics.error(wsTok.span(), "Duplicate WORKING-STORAGE SECTION");
+        } else if (seenLocalStorage || seenLinkageSection) {
+          diagnostics.error(
+              wsTok.span(),
+              "WORKING-STORAGE SECTION must precede LOCAL-STORAGE and LINKAGE SECTION");
         }
         seenWorkingStorage = true;
         parseSectionHeaderTail("WORKING-STORAGE");
-        while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
-          int before = pos;
-          DataItem item = parseDataItem();
-          if (item != null && !duplicate) {
-            workingStorage.add(item);
+        String prevLabel = dataSectionLabel;
+        dataSectionLabel = "WORKING-STORAGE SECTION";
+        try {
+          while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
+            int before = pos;
+            DataItem item = parseDataItem();
+            if (item != null && !duplicate) {
+              workingStorage.add(item);
+            }
+            if (pos == before && !at(TokenType.EOF)) {
+              advance();
+            }
           }
-          if (pos == before && !at(TokenType.EOF)) {
-            advance();
+        } finally {
+          dataSectionLabel = prevLabel;
+        }
+      } else if (isIdentAt(0, "LOCAL-STORAGE") && atOffset(1, TokenType.SECTION)) {
+        Token lsTok = peek();
+        checkAreaA(lsTok);
+        advance();
+        boolean duplicate = seenLocalStorage;
+        if (duplicate) {
+          diagnostics.error(lsTok.span(), "Duplicate LOCAL-STORAGE SECTION");
+        } else if (seenLinkageSection) {
+          diagnostics.error(lsTok.span(), "LOCAL-STORAGE SECTION must precede LINKAGE SECTION");
+        }
+        seenLocalStorage = true;
+        parseSectionHeaderTail("LOCAL-STORAGE");
+        String prevLabel = dataSectionLabel;
+        dataSectionLabel = "LOCAL-STORAGE SECTION";
+        try {
+          while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
+            int before = pos;
+            DataItem item = parseDataItem();
+            if (item != null && !duplicate) {
+              localStorage.add(item);
+            }
+            if (pos == before && !at(TokenType.EOF)) {
+              advance();
+            }
           }
+        } finally {
+          dataSectionLabel = prevLabel;
+        }
+      } else if (isIdentAt(0, "LINKAGE") && atOffset(1, TokenType.SECTION)) {
+        Token lkTok = peek();
+        checkAreaA(lkTok);
+        advance();
+        boolean duplicate = seenLinkageSection;
+        if (duplicate) {
+          diagnostics.error(lkTok.span(), "Duplicate LINKAGE SECTION");
+        }
+        seenLinkageSection = true;
+        parseSectionHeaderTail("LINKAGE");
+        String prevLabel = dataSectionLabel;
+        boolean prevInLinkage = inLinkageSection;
+        dataSectionLabel = "LINKAGE SECTION";
+        inLinkageSection = true;
+        try {
+          while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
+            int before = pos;
+            DataItem item = parseDataItem();
+            if (item != null && !duplicate) {
+              linkageSection.add(item);
+            }
+            if (pos == before && !at(TokenType.EOF)) {
+              advance();
+            }
+          }
+        } finally {
+          dataSectionLabel = prevLabel;
+          inLinkageSection = prevInLinkage;
         }
       } else if (isIdentAt(0, "FILE") && atOffset(1, TokenType.SECTION)) {
         Token fileTok = peek();
@@ -987,7 +1732,7 @@ public final class Parser {
         boolean duplicate = seenFileSection;
         if (duplicate) {
           diagnostics.error(fileTok.span(), "Duplicate FILE SECTION");
-        } else if (seenWorkingStorage) {
+        } else if (seenWorkingStorage || seenLocalStorage || seenLinkageSection) {
           diagnostics.error(fileTok.span(), "FILE SECTION must precede WORKING-STORAGE SECTION");
         }
         seenFileSection = true;
@@ -1036,8 +1781,8 @@ public final class Parser {
         if (at(TokenType.NUMBER)) {
           diagnostics.error(
               peek().span(),
-              "Data items in DATA DIVISION must appear inside FILE SECTION or WORKING-STORAGE"
-                  + " SECTION");
+              "Data items in DATA DIVISION must appear inside FILE, WORKING-STORAGE,"
+                  + " LOCAL-STORAGE, or LINKAGE SECTION");
         } else {
           diagnostics.error(
               peek().span(), "Unexpected " + describeFound(peek()) + " in DATA DIVISION");
@@ -1071,6 +1816,8 @@ public final class Parser {
     Token fileNameTok = advance();
     declaredFileNames.add(fileNameTok.lexeme().toUpperCase(Locale.ROOT));
     RecordVaryingClause recordVarying = null;
+    boolean global = false;
+    boolean seenGlobal = false;
 
     // Parse optional FD clauses until period.
     while (!at(TokenType.EOF)
@@ -1080,7 +1827,18 @@ public final class Parser {
         && !isIdentAt(0, "FD")
         && !(at(TokenType.NUMBER) && startsNewLine(pos) && isCobolLevelLexeme(peek().lexeme()))) {
       int before = pos;
-      if (isIdentAt(0, "LABEL")) {
+      if (isIdentAt(0, "GLOBAL") || (at(TokenType.IS) && isIdentAt(1, "GLOBAL"))) {
+        if (at(TokenType.IS)) {
+          advance();
+        }
+        Token globTok = advance();
+        if (seenGlobal) {
+          diagnostics.error(
+              globTok.span(), "Duplicate GLOBAL clause in FD '" + fileNameTok.lexeme() + "'");
+        }
+        global = true;
+        seenGlobal = true;
+      } else if (isIdentAt(0, "LABEL")) {
         advance();
         if (isIdentAt(0, "RECORD") || isIdentAt(0, "RECORDS")) {
           advance();
@@ -1304,6 +2062,7 @@ public final class Parser {
         fileNameTok.span(),
         records,
         recordVarying,
+        global,
         span(fdTok.span(), endSpan));
   }
 
@@ -1337,7 +2096,7 @@ public final class Parser {
       diagnostics.error(
           bad.span(),
           "Expected level number in "
-              + (inFileSection ? "FILE SECTION" : "WORKING-STORAGE SECTION")
+              + (inFileSection ? "FILE SECTION" : dataSectionLabel)
               + ", found "
               + describeFound(bad));
       if (bad.type() != TokenType.PERIOD) {
@@ -1424,6 +2183,8 @@ public final class Parser {
     boolean seenJustified = false;
     boolean blankWhenZero = false;
     boolean seenBlankWhenZero = false;
+    boolean global = false;
+    boolean seenGlobal = false;
     String objectClassAlias = null;
     SourceSpan objectClassAliasSpan = null;
     List<ConditionValue> conditionValues = new ArrayList<>();
@@ -1608,6 +2369,18 @@ public final class Parser {
                   + describeFound(peek()));
         }
         seenBlankWhenZero = true;
+      } else if (isIdentAt(0, "GLOBAL") || (at(TokenType.IS) && isIdentAt(1, "GLOBAL"))) {
+        checkAreaB(peek());
+        if (at(TokenType.IS)) {
+          advance();
+        }
+        Token globTok = advance();
+        if (seenGlobal) {
+          diagnostics.error(
+              globTok.span(), "Duplicate GLOBAL clause in data item '" + displayName + "'");
+        }
+        global = true;
+        seenGlobal = true;
       } else if (at(TokenType.VALUE) || (level == 88 && isIdentAt(0, "VALUES"))) {
         checkAreaB(peek());
         Token valueKw = advance();
@@ -1663,6 +2436,7 @@ public final class Parser {
         blankWhenZero,
         objectClassAlias,
         objectClassAliasSpan,
+        global,
         span(levelTok.span(), lastConsumed().span()));
   }
 
@@ -2139,6 +2913,9 @@ public final class Parser {
   }
 
   private boolean isContextualDataClauseStartAt(int offset) {
+    if (peekAt(offset).type() == TokenType.IS && isIdentAt(offset + 1, "GLOBAL")) {
+      return true;
+    }
     if (!atOffset(offset, TokenType.IDENT)) {
       return false;
     }
@@ -2156,7 +2933,8 @@ public final class Parser {
           || atOffset(offset + 1, TokenType.ZEROES);
     }
     return switch (u) {
-      case "COMPUTATIONAL",
+      case "GLOBAL",
+          "COMPUTATIONAL",
           "COMPUTATIONAL-1",
           "COMPUTATIONAL-2",
           "COMPUTATIONAL-3",
@@ -2447,11 +3225,13 @@ public final class Parser {
     }
     if (ownEndToken != TokenType.END_STRING
         && ownEndToken != TokenType.END_UNSTRING
+        && ownEndToken != TokenType.END_CALL
         && isNotOnOverflowStart()
         && openOverflowAwaitingNot > 0) {
       return true;
     }
     if (ownEndToken != TokenType.END_INVOKE
+        && ownEndToken != TokenType.END_CALL
         && isNotOnExceptionStart()
         && openExceptionAwaitingNot > 0) {
       return true;
@@ -2698,20 +3478,33 @@ public final class Parser {
     return false;
   }
 
+  boolean isOnOverflowStartAt(int offset) {
+    return (isIdentAt(offset, "ON") && isIdentAt(offset + 1, "OVERFLOW"))
+        || (isIdentAt(offset, "OVERFLOW") && isUnprefixedHandlerBodyStartAt(offset + 1));
+  }
+
   boolean isOnOverflowStart() {
-    return (isIdentAt(0, "ON") && isIdentAt(1, "OVERFLOW"))
-        || (isIdentAt(0, "OVERFLOW") && isUnprefixedHandlerBodyStartAt(1));
+    return isOnOverflowStartAt(0);
+  }
+
+  boolean isNotOnOverflowStartAt(int offset) {
+    if (!atOffset(offset, TokenType.NOT)) {
+      return false;
+    }
+    return (isIdentAt(offset + 1, "ON") && isIdentAt(offset + 2, "OVERFLOW"))
+        || isIdentAt(offset + 1, "OVERFLOW");
   }
 
   boolean isNotOnOverflowStart() {
-    if (!at(TokenType.NOT)) {
-      return false;
-    }
-    return (isIdentAt(1, "ON") && isIdentAt(2, "OVERFLOW")) || isIdentAt(1, "OVERFLOW");
+    return isNotOnOverflowStartAt(0);
+  }
+
+  boolean isOverflowStartAt(int offset) {
+    return isOnOverflowStartAt(offset) || isNotOnOverflowStartAt(offset);
   }
 
   boolean isOverflowStart() {
-    return isOnOverflowStart() || isNotOnOverflowStart();
+    return isOverflowStartAt(0);
   }
 
   Token consumeOverflowHeader() {
@@ -2827,6 +3620,7 @@ public final class Parser {
       case END_UNSTRING -> "UNSTRING";
       case END_SEARCH -> "SEARCH";
       case END_INVOKE -> "INVOKE";
+      case END_CALL -> "CALL";
       default -> null;
     };
   }
@@ -2851,6 +3645,7 @@ public final class Parser {
       case END_UNSTRING -> "END-UNSTRING";
       case END_SEARCH -> "END-SEARCH";
       case END_INVOKE -> "END-INVOKE";
+      case END_CALL -> "END-CALL";
       default -> type.name();
     };
   }
@@ -2898,7 +3693,9 @@ public final class Parser {
           UNSTRING,
           INSPECT,
           SEARCH,
-          INVOKE ->
+          INVOKE,
+          CALL,
+          CANCEL ->
           true;
       default ->
           (isIdentAt(offset, "GO") && atOffset(offset + 1, TokenType.TO))
@@ -2969,10 +3766,13 @@ public final class Parser {
             INSPECT,
             SEARCH,
             INVOKE,
+            CALL,
+            CANCEL,
             END_STRING,
             END_UNSTRING,
             END_SEARCH,
             END_INVOKE,
+            END_CALL,
             END_DISPLAY,
             END_ADD,
             END_SUBTRACT,

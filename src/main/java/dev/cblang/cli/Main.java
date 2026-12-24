@@ -1,5 +1,6 @@
 package dev.cblang.cli;
 
+import dev.cblang.ast.CompilationUnit;
 import dev.cblang.ast.Program;
 import dev.cblang.codegen.GeneratedJava;
 import dev.cblang.codegen.JavaCodeGenerator;
@@ -306,7 +307,7 @@ public final class Main {
     } else {
       if (!options.sourceFiles().isEmpty()) {
         runEntrySource = options.sourceFiles().get(0);
-        sourceFiles = List.of(runEntrySource);
+        sourceFiles = deduplicateSources(options.sourceFiles(), runEntrySource);
       } else {
         List<String> dedupedConfigSources = deduplicateSources(config.project().sources(), null);
         if (config.project().entrypoint() != null && !config.project().entrypoint().isBlank()) {
@@ -331,12 +332,11 @@ public final class Main {
       }
     }
 
-    // Transpile all resolved source files before creating output dirs or writing any files.
-    List<TranspiledUnit> transpiledUnits = new ArrayList<>(sourceFiles.size());
-    List<GeneratedJava> generatedUnits = new ArrayList<>(sourceFiles.size());
+    // Parse all source files into CompilationUnits before semantic analysis so batched and
+    // multi-file builds share FQCN collision checks and cross-program static CALL validation.
+    List<ParsedSourceProgram> parsedPrograms = new ArrayList<>();
     Set<Path> consumedCopybooks = new LinkedHashSet<>();
     Set<Path> consumedDependencies = new LinkedHashSet<>();
-    Map<String, TranspiledUnit> seenClasses = new LinkedHashMap<>();
     int targetRelease =
         (options.command() == CliOptions.Command.RUN
                 || options.compile()
@@ -344,21 +344,41 @@ public final class Main {
             ? JavaSourceCompiler.TARGET_RELEASE
             : 0;
     for (String sourceFile : sourceFiles) {
-      TranspiledUnit unit =
-          transpileSource(
-              sourceFile,
-              effectiveFormat,
-              copybookResolver,
-              extraClasspath.lookupPaths(),
-              effectivePackage,
-              targetRelease,
-              consumedCopybooks,
-              consumedDependencies,
-              err);
-      if (unit == null) {
+      List<ParsedSourceProgram> fromFile =
+          parseSourceFile(sourceFile, effectiveFormat, copybookResolver, consumedCopybooks, err);
+      if (fromFile == null) {
         return EXIT_ERROR;
       }
-      GeneratedJava generated = unit.generated();
+      parsedPrograms.addAll(fromFile);
+    }
+
+    DiagnosticBag batchDiagnostics = new DiagnosticBag();
+    List<Program> allTopPrograms = new ArrayList<>(parsedPrograms.size());
+    for (ParsedSourceProgram p : parsedPrograms) {
+      allTopPrograms.add(p.program());
+    }
+    List<AnalyzedProgram> analyzedPrograms =
+        SemanticAnalyzer.analyzePrograms(
+            allTopPrograms,
+            batchDiagnostics,
+            extraClasspath.lookupPaths(),
+            effectivePackage,
+            consumedDependencies::add,
+            targetRelease);
+    batchDiagnostics.printTo(err);
+    if (batchDiagnostics.hasErrors()) {
+      return EXIT_ERROR;
+    }
+
+    List<TranspiledUnit> transpiledUnits = new ArrayList<>(analyzedPrograms.size());
+    List<GeneratedJava> generatedUnits = new ArrayList<>(analyzedPrograms.size());
+    Map<String, TranspiledUnit> seenClasses = new LinkedHashMap<>();
+    for (int i = 0; i < analyzedPrograms.size(); i++) {
+      ParsedSourceProgram parsed = parsedPrograms.get(i);
+      AnalyzedProgram analyzed = analyzedPrograms.get(i);
+      GeneratedJava generated = JavaCodeGenerator.generate(analyzed, effectivePackage);
+      TranspiledUnit unit =
+          new TranspiledUnit(parsed.sourceFile(), parsed.resolvedSourcePath(), analyzed, generated);
       TranspiledUnit previous =
           seenClasses.putIfAbsent(generated.fqcn().toLowerCase(Locale.ROOT), unit);
       if (previous != null) {
@@ -366,7 +386,7 @@ public final class Main {
             "error: duplicate generated Java class '"
                 + generated.fqcn()
                 + "' produced by '"
-                + sourceFile
+                + parsed.sourceFile()
                 + "' conflicts with '"
                 + previous.generated().fqcn()
                 + "' produced by '"
@@ -410,7 +430,7 @@ public final class Main {
 
     if (options.command() == CliOptions.Command.BUILD) {
       String mainClass = null;
-      if (generatedUnits.size() == 1) {
+      if (generatedUnits.size() == 1 || sourceFiles.size() == 1) {
         mainClass = generatedUnits.get(0).fqcn();
       } else if (options.sourceFiles().isEmpty()
           && config.project().entrypoint() != null
@@ -433,6 +453,7 @@ public final class Main {
 
       return executeBuild(
           options,
+          transpiledUnits,
           generatedUnits,
           effectiveOutputDir,
           outputJar,
@@ -459,11 +480,15 @@ public final class Main {
     if (options.profile() != null) {
       forwardedProps.put("cblang.profile", options.profile());
     }
+    if (options.encoding() != null) {
+      forwardedProps.put("cblang.encoding", options.encoding());
+    }
     ProgramRunner.RunOptions runOptions =
         new ProgramRunner.RunOptions(
             extraClasspath.lookupPaths(), forwardedProps, options.programArgs());
 
     return executeRun(
+        transpiledUnits,
         generatedUnits,
         entryClassName,
         extraClasspath.entries(),
@@ -1664,21 +1689,19 @@ public final class Main {
     }
   }
 
+  private record ParsedSourceProgram(String sourceFile, Path resolvedSourcePath, Program program) {}
+
   private record TranspiledUnit(
       String sourceFile,
       Path resolvedSourcePath,
       AnalyzedProgram analyzed,
       GeneratedJava generated) {}
 
-  private static TranspiledUnit transpileSource(
+  private static List<ParsedSourceProgram> parseSourceFile(
       String sourceFile,
       SourceFormat format,
       CopybookResolver copybookResolver,
-      List<Path> extraClasspath,
-      String packageName,
-      int targetRelease,
       Set<Path> consumedCopybooks,
-      Set<Path> consumedDependencies,
       PrintStream err) {
     Path sourcePath;
     try {
@@ -1731,34 +1754,24 @@ public final class Main {
             diagnostics,
             consumedCopybooks::add);
     List<Token> tokens = Lexer.tokenize(preprocessed, diagnostics);
-    Program ast = Parser.parse(tokens, diagnostics);
-
-    AnalyzedProgram analyzed = null;
-    if (!diagnostics.hasErrors()) {
-      analyzed =
-          SemanticAnalyzer.analyze(
-              ast,
-              diagnostics,
-              extraClasspath,
-              packageName,
-              consumedDependencies::add,
-              targetRelease);
-    }
+    CompilationUnit unit = Parser.parseCompilationUnit(tokens, diagnostics);
 
     diagnostics.printTo(err);
     if (diagnostics.hasErrors()) {
       return null;
     }
 
-    return new TranspiledUnit(
-        sourceFile,
-        toIdentityPath(sourcePath),
-        analyzed,
-        JavaCodeGenerator.generate(analyzed, packageName));
+    Path resolvedPath = toIdentityPath(sourcePath);
+    List<ParsedSourceProgram> result = new ArrayList<>(unit.programs().size());
+    for (Program prog : unit.programs()) {
+      result.add(new ParsedSourceProgram(sourceFile, resolvedPath, prog));
+    }
+    return result;
   }
 
   private static int executeBuild(
       CliOptions options,
+      List<TranspiledUnit> transpiledUnits,
       List<GeneratedJava> generatedUnits,
       Path outputDir,
       Path outputJar,
@@ -1792,6 +1805,7 @@ public final class Main {
           }
           return EXIT_ERROR;
         }
+        writeProgramsIndex(tempDir, transpiledUnits);
         List<Path> emittedRelativePaths = collectEmittedClassFiles(tempDir);
         List<Path> actualClassOutputs = new ArrayList<>(emittedRelativePaths.size());
         for (Path rel : emittedRelativePaths) {
@@ -1900,6 +1914,7 @@ public final class Main {
           }
           return EXIT_ERROR;
         }
+        writeProgramsIndex(tempDir, transpiledUnits);
         byte[] embeddedConfigBytes =
             prepareEmbeddedConfig(loadedConfigPath, unmergedConfig, Path.of(""));
         JarPackager.packageJar(
@@ -1968,6 +1983,7 @@ public final class Main {
   }
 
   private static int executeRun(
+      List<TranspiledUnit> transpiledUnits,
       List<GeneratedJava> generatedUnits,
       String entryClassName,
       List<ClasspathEntry> extraClasspathEntries,
@@ -2001,6 +2017,7 @@ public final class Main {
         }
         return EXIT_ERROR;
       }
+      writeProgramsIndex(classesDir, transpiledUnits);
 
       ProgramRunner.RunOptions effectiveRunOptions = runOptions;
       if (useClasspathJar) {
@@ -2030,6 +2047,32 @@ public final class Main {
     } finally {
       TempDirectories.deleteRecursively(tempDir);
     }
+  }
+
+  private static void writeProgramsIndex(Path classesDir, List<TranspiledUnit> transpiledUnits)
+      throws IOException {
+    if (transpiledUnits == null || transpiledUnits.isEmpty()) {
+      return;
+    }
+    java.util.TreeMap<String, String> entries = new java.util.TreeMap<>();
+    for (TranspiledUnit unit : transpiledUnits) {
+      String id = unit.analyzed().ast().programId().trim().toUpperCase(Locale.ROOT);
+      String fqcn = unit.generated().fqcn();
+      entries.put(id, fqcn);
+    }
+    if (entries.isEmpty()) {
+      return;
+    }
+    Path indexPath = classesDir.resolve(JarPackager.EMBEDDED_PROGRAMS_ENTRY);
+    Path parent = indexPath.getParent();
+    if (parent != null) {
+      Files.createDirectories(parent);
+    }
+    StringBuilder sb = new StringBuilder();
+    for (Map.Entry<String, String> entry : entries.entrySet()) {
+      sb.append(entry.getKey()).append('=').append(entry.getValue()).append('\n');
+    }
+    Files.writeString(indexPath, sb.toString(), StandardCharsets.UTF_8);
   }
 
   private static boolean hasAliasJar(List<ClasspathEntry> entries) {

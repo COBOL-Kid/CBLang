@@ -8,6 +8,7 @@ public sealed interface Condition
         LogicalCondition,
         ConditionNameCondition,
         ClassCondition,
-        SignCondition {
+        SignCondition,
+        OmittedCondition {
   SourceSpan span();
 }

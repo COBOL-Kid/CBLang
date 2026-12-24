@@ -55,7 +55,7 @@ class LexerTest {
 
   @Test
   void lexesAllKeywordsCaseInsensitivelyAndKeepsNonReservedIdentifiers() {
-    assertEquals(142, TokenType.values().length);
+    assertEquals(145, TokenType.values().length);
 
     Map<String, TokenType> allKeywords =
         Map.ofEntries(
@@ -181,8 +181,11 @@ class LexerTest {
             Map.entry("SEARCH", TokenType.SEARCH),
             Map.entry("END-SEARCH", TokenType.END_SEARCH),
             Map.entry("INVOKE", TokenType.INVOKE),
-            Map.entry("END-INVOKE", TokenType.END_INVOKE));
-    assertEquals(123, allKeywords.size());
+            Map.entry("END-INVOKE", TokenType.END_INVOKE),
+            Map.entry("CALL", TokenType.CALL),
+            Map.entry("END-CALL", TokenType.END_CALL),
+            Map.entry("CANCEL", TokenType.CANCEL));
+    assertEquals(126, allKeywords.size());
 
     // Verify Locale.ROOT case folding even under Turkish default locale ('i' -> 'I').
     Locale originalLocale = Locale.getDefault();

@@ -65,6 +65,8 @@ final class StatementParser {
       case INSPECT -> parseInspectStmt();
       case SEARCH -> parseSearchStmt();
       case INVOKE -> p.controlFlowParser.parseInvokeStmt();
+      case CALL -> p.controlFlowParser.parseCallStmt();
+      case CANCEL -> p.controlFlowParser.parseCancelStmt();
       default -> {
         if (p.isIdentAt(0, "GO") && p.atOffset(1, TokenType.TO)) {
           yield p.controlFlowParser.parseGoToStmt();

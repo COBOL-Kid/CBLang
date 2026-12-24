@@ -1,5 +1,6 @@
 package dev.cblang.runtime.io;
 
+import dev.cblang.runtime.data.CblEncoding;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.util.Arrays;
@@ -12,6 +13,7 @@ final class LocalSequentialHandle implements CblFileHandle {
   private final boolean variableLength;
   private final int recLen;
   private final CblOpenMode mode;
+  private final CblEncoding encoding;
   private boolean atEof;
   private long lastReadPos = -1L;
   private int lastReadLength = -1;
@@ -19,10 +21,16 @@ final class LocalSequentialHandle implements CblFileHandle {
   private RandomAccessFile raf;
 
   LocalSequentialHandle(CblFileSpec spec, CblOpenMode mode, RandomAccessFile raf) {
+    this(spec, mode, raf, CblEncoding.ASCII);
+  }
+
+  LocalSequentialHandle(
+      CblFileSpec spec, CblOpenMode mode, RandomAccessFile raf, CblEncoding encoding) {
     this.spec = spec;
     this.variableLength = spec.isVariableLength();
     this.recLen = spec.recordLength();
     this.mode = mode;
+    this.encoding = encoding == null ? CblEncoding.ASCII : encoding;
     this.raf = raf;
   }
 
@@ -70,7 +78,7 @@ final class LocalSequentialHandle implements CblFileHandle {
           raf.seek(pos + 4L + len);
         }
         if (toCopy < buf.length) {
-          Arrays.fill(buf, toCopy, buf.length, (byte) 0x20);
+          Arrays.fill(buf, toCopy, buf.length, encoding.spaceByte());
         }
         lastReadPos = pos;
         lastReadLength = effectiveLen;
@@ -101,7 +109,7 @@ final class LocalSequentialHandle implements CblFileHandle {
         return "10";
       }
       if (total < targetWidth) {
-        Arrays.fill(buf, total, targetWidth, (byte) 0x20);
+        Arrays.fill(buf, total, targetWidth, encoding.spaceByte());
       }
       lastReadPos = pos;
       lastReadLength = recordBytesRead;
@@ -128,7 +136,7 @@ final class LocalSequentialHandle implements CblFileHandle {
     }
     if (copyLen < recLen) {
       byte[] pad = new byte[recLen - copyLen];
-      Arrays.fill(pad, (byte) 0x20);
+      Arrays.fill(pad, encoding.spaceByte());
       raf.write(pad);
     }
   }

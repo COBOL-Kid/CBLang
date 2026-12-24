@@ -1,0 +1,246 @@
+package dev.cblang.runtime.io;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import dev.cblang.runtime.config.CblRuntimeContext;
+import dev.cblang.runtime.data.CblEncoding;
+import java.nio.file.Path;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+final class LocalIndexedHandlePrefixAndKeysTest {
+  @TempDir Path tempDir;
+
+  @Test
+  void prefixStartUsesRawZeroAndFfBoundsAcrossEncodingsAndOperators() {
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_1047)) {
+      Path filePath = tempDir.resolve("pfx-" + enc.name() + ".cbli");
+      CblFileSpec spec =
+          new CblFileSpec(
+              CblFileSpec.Organization.INDEXED,
+              CblFileSpec.AccessMode.DYNAMIC,
+              false,
+              6,
+              0,
+              0,
+              new CblFileSpec.KeySpec("PK", 0, 4, false),
+              List.of(new CblFileSpec.KeySpec("AK", 4, 2, true)));
+      CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(enc).build();
+      byte[] buf = new byte[6];
+      CblFile file = new CblFile(ctx, spec, buf);
+
+      assertEquals("00", file.open(CblOpenMode.OUTPUT, filePath.toString(), false));
+      byte[][] recs = {
+        {0x41, 0x41, (byte) 0xFF, (byte) 0xFF, 0x01, 0x00},
+        {0x41, 0x42, 0x00, 0x00, 0x10, 0x01},
+        {0x41, 0x42, 0x20, 0x20, 0x10, 0x02},
+        {0x41, 0x42, 0x40, 0x40, 0x10, 0x03},
+        {0x41, 0x42, (byte) 0xFF, (byte) 0xFF, 0x10, 0x04},
+        {0x41, 0x43, 0x00, 0x00, 0x20, 0x00},
+      };
+      for (byte[] rec : recs) {
+        System.arraycopy(rec, 0, buf, 0, 6);
+        assertEquals("00", file.write(6));
+      }
+      assertEquals("00", file.close());
+
+      assertEquals("00", file.open(CblOpenMode.IO, filePath.toString(), false));
+      // Prefix = {0x41, 0x42} (len 2)
+      buf[0] = 0x41;
+      buf[1] = 0x42;
+      buf[2] = 0x55;
+      buf[3] = 0x55;
+
+      // EQUAL -> 0x41420000
+      assertEquals("00", file.startIndexed(null, 2, CblStartOp.EQUAL));
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[1], buf);
+
+      // GREATER_EQUAL -> 0x41420000
+      buf[0] = 0x41;
+      buf[1] = 0x42;
+      assertEquals("00", file.startIndexed(null, 2, CblStartOp.GREATER_EQUAL));
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[1], buf);
+
+      // GREATER -> must skip 0x41422020, 0x41424040, AND 0x4142FFFF -> 0x41430000
+      buf[0] = 0x41;
+      buf[1] = 0x42;
+      assertEquals("00", file.startIndexed(null, 2, CblStartOp.GREATER));
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[5], buf);
+
+      // LESS -> 0x4141FFFF (strictly < 0x41420000)
+      buf[0] = 0x41;
+      buf[1] = 0x42;
+      assertEquals("00", file.startIndexed(null, 2, CblStartOp.LESS));
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[0], buf);
+
+      // LESS_EQUAL -> 0x4142FFFF (greatest <= 0x4142FFFF)
+      buf[0] = 0x41;
+      buf[1] = 0x42;
+      assertEquals("00", file.startIndexed(null, 2, CblStartOp.LESS_EQUAL));
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[4], buf);
+
+      // EQUAL on missing prefix -> 23
+      buf[0] = 0x41;
+      buf[1] = 0x44;
+      assertEquals("23", file.startIndexed(null, 2, CblStartOp.EQUAL));
+
+      // Single-byte prefix (keyPrefixLength == 1)
+      buf[0] = 0x41;
+      assertEquals("00", file.startIndexed(null, 1, CblStartOp.EQUAL));
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[0], buf);
+
+      // Full-key prefix delegates identically to exact startIndexed
+      System.arraycopy(recs[3], 0, buf, 0, 6);
+      assertEquals("00", file.startIndexed(null, 4, CblStartOp.EQUAL));
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[3], buf);
+
+      // Invalid prefix lengths throw IllegalArgumentException
+      assertThrows(
+          IllegalArgumentException.class, () -> file.startIndexed(null, 0, CblStartOp.EQUAL));
+      assertThrows(
+          IllegalArgumentException.class, () -> file.startIndexed(null, -1, CblStartOp.EQUAL));
+      assertThrows(
+          IllegalArgumentException.class, () -> file.startIndexed(null, 5, CblStartOp.EQUAL));
+
+      // Alternate key prefix with duplicates (prefix = {0x10}, len 1)
+      buf[4] = 0x10;
+      buf[5] = (byte) 0x99;
+      assertEquals("00", file.startIndexed("AK", 1, CblStartOp.EQUAL));
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[1], buf);
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[2], buf);
+
+      buf[4] = 0x10;
+      assertEquals("00", file.startIndexed("AK", 1, CblStartOp.LESS_EQUAL));
+      assertEquals("00", file.readPrevious());
+      assertArrayEquals(recs[4], buf);
+      assertEquals("00", file.readPrevious());
+      assertArrayEquals(recs[3], buf);
+
+      buf[4] = 0x10;
+      assertEquals("00", file.startIndexed("AK", 1, CblStartOp.GREATER));
+      assertEquals("00", file.read());
+      assertArrayEquals(recs[5], buf);
+
+      buf[4] = 0x10;
+      assertEquals("00", file.startIndexed("AK", 1, CblStartOp.LESS));
+      assertEquals("00", file.readPrevious());
+      assertArrayEquals(recs[0], buf);
+
+      // Delete & Rewrite after prefix START work cleanly in DYNAMIC mode
+      buf[0] = 0x41;
+      buf[1] = 0x43;
+      assertEquals("00", file.startIndexed(null, 2, CblStartOp.EQUAL));
+      assertEquals("00", file.read());
+      buf[4] = 0x77;
+      assertEquals("00", file.rewrite());
+      assertEquals("00", file.readByKey(null));
+      assertEquals(0x77, buf[4]);
+      assertEquals("00", file.delete());
+      assertEquals("23", file.readByKey(null));
+
+      assertEquals("00", file.close());
+    }
+  }
+
+  @Test
+  void rawUnsignedBinaryKeyOrderAndSequentialReadGateAndOptionalEmptyAndDefaultMethod() {
+    Path filePath = tempDir.resolve("signed-bin.cbli");
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            true,
+            4,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 2, false),
+            List.of());
+    CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(CblEncoding.ASCII).build();
+    byte[] buf = new byte[4];
+
+    // Optional missing file returns 23 on valid prefix and throws on invalid prefix
+    CblFile opt = new CblFile(ctx, spec, buf);
+    assertEquals("05", opt.open(CblOpenMode.INPUT, filePath.toString(), false));
+    assertEquals("23", opt.startIndexed(null, 1, CblStartOp.GREATER_EQUAL));
+    assertThrows(IllegalArgumentException.class, () -> opt.startIndexed(null, 0, CblStartOp.EQUAL));
+    assertThrows(IllegalArgumentException.class, () -> opt.startIndexed(null, 3, CblStartOp.EQUAL));
+    assertEquals("00", opt.close());
+
+    // Raw unsigned order: 0x0001 (+1) < 0x7FFF (+32767) < 0x8000 (-32768) < 0xFFFF (-1)
+    CblFile out = new CblFile(ctx, spec, buf);
+    assertEquals("00", out.open(CblOpenMode.OUTPUT, filePath.toString(), false));
+    byte[][] ordered = {
+      {0x00, 0x01, 'A', '1'},
+      {0x7F, (byte) 0xFF, 'A', '2'},
+      {(byte) 0x80, 0x00, 'A', '3'},
+      {(byte) 0xFF, (byte) 0xFF, 'A', '4'},
+    };
+    for (byte[] rec : ordered) {
+      System.arraycopy(rec, 0, buf, 0, 4);
+      assertEquals("00", out.write(4));
+    }
+    assertEquals("00", out.close());
+
+    // Reopen I-O SEQUENTIAL: prefix START clears prior READ eligibility (43 until READ)
+    assertEquals("00", out.open(CblOpenMode.IO, filePath.toString(), false));
+    buf[0] = (byte) 0x80;
+    assertEquals("00", out.startIndexed(null, 1, CblStartOp.GREATER_EQUAL));
+    assertEquals("43", out.rewrite());
+    assertEquals("43", out.delete());
+    assertEquals("00", out.read());
+    assertArrayEquals(ordered[2], buf);
+    buf[3] = 'Z';
+    assertEquals("00", out.rewrite());
+    assertEquals("00", out.read());
+    assertArrayEquals(ordered[3], buf);
+    assertEquals("00", out.delete());
+    assertEquals("00", out.close());
+
+    // Default CblFileHandle.startIndexed overload delegates to 3-arg overload
+    CblFileHandle delegating =
+        new CblFileHandle() {
+          @Override
+          public String read(byte[] b) {
+            return "00";
+          }
+
+          @Override
+          public String write(byte[] b, int len, int ba, int aa) {
+            return "00";
+          }
+
+          @Override
+          public String rewrite(byte[] b) {
+            return "00";
+          }
+
+          @Override
+          public String close() {
+            return "00";
+          }
+
+          @Override
+          public void closeQuietly() {}
+
+          @Override
+          public String startIndexed(byte[] b, String keyName, CblStartOp op) {
+            return "DELEGATED:" + keyName + ":" + op;
+          }
+        };
+    assertEquals(
+        "DELEGATED:ALT:GREATER",
+        delegating.startIndexed(new byte[4], "ALT", 2, CblStartOp.GREATER));
+  }
+}

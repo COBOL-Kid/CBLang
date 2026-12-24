@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.CompilationUnit;
 import dev.cblang.ast.ComputeStmt;
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
@@ -3962,14 +3963,15 @@ class SemanticAnalyzerTest {
         simpleOdoBag);
     assertFalse(simpleOdoBag.hasErrors(), () -> "Errors: " + simpleOdoBag.errors());
 
-    // 3. Complex ODO (sibling, REDEFINES, or DEPENDING ON object after ODO sibling) rejected.
-    String complexOdoSrc =
+    // 3. Phase 4 bounded Complex ODO: all 4 forms accepted; invalid placements rejected.
+    String complexOdoOkSrc =
         """
         IDENTIFICATION DIVISION.
-        PROGRAM-ID. COMPLEX-ODO.
+        PROGRAM-ID. COMPLEX-ODO-OK.
         DATA DIVISION.
         WORKING-STORAGE SECTION.
-        01 CNT PIC 9(2) VALUE 2.
+        01 CNT  PIC 9(2) VALUE 2.
+        01 CNT2 PIC 9(2) VALUE 1.
         01 G1.
            05 ARR1 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.
            05 TAIL1 PIC X(2).
@@ -3979,36 +3981,130 @@ class SemanticAnalyzerTest {
            05 AFTER-SUB2 PIC X(2).
         01 G3.
            05 ARR3 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.
-           05 ALT3 REDEFINES ARR3 PIC X(6).
+           05 FIXED-AFTER PIC X(2) OCCURS 2.
+           05 ODO-AFTER PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT2.
+           05 TAIL3 PIC X(4).
+           05 TAIL3-ALT REDEFINES TAIL3 PIC 9(4).
         01 G4.
-           05 ARR4 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT-AFTER.
-           05 CNT-AFTER PIC 9(2) VALUE 1.
-        01 G5.
            05 FIXED-ROWS OCCURS 3.
               10 CELLS PIC X OCCURS 1 TO 5 DEPENDING ON CNT.
-        01 G6.
+        01 G5.
            05 VARIABLE-ROWS OCCURS 1 TO 3 DEPENDING ON CNT.
               10 CELL-GROUP.
-                 15 CELLS PIC X OCCURS 1 TO 5 DEPENDING ON CNT.
+                 15 CELLS PIC X OCCURS 1 TO 5 DEPENDING ON CNT2.
         PROCEDURE DIVISION.
             STOP RUN.
         """;
-    DiagnosticBag complexOdoBag = new DiagnosticBag();
+    DiagnosticBag complexOdoOkBag = new DiagnosticBag();
+    AnalyzedProgram complexOdoAnalyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "complex_odo_ok.cbl", complexOdoOkSrc, SourceFormat.FREE, complexOdoOkBag),
+                    complexOdoOkBag),
+                complexOdoOkBag),
+            complexOdoOkBag);
+    assertFalse(complexOdoOkBag.hasErrors(), () -> "Errors: " + complexOdoOkBag.errors());
+    java.util.function.Function<String, ResolvedDataItem> find =
+        name ->
+            ((ResolvedRef.DataItemRef)
+                    ((SymbolTable.ResolutionResult.Found)
+                            complexOdoAnalyzed.symbols().resolve(name, List.of()))
+                        .ref())
+                .item();
+    assertTrue(find.apply("TAIL1").isVariablyLocated());
+    assertTrue(find.apply("AFTER-SUB2").isVariablyLocated());
+    assertTrue(find.apply("FIXED-AFTER").isVariablyLocated());
+    assertTrue(find.apply("ODO-AFTER").isVariablyLocated());
+    assertTrue(find.apply("TAIL3").isVariablyLocated());
+    assertTrue(find.apply("TAIL3-ALT").isVariablyLocated());
+    assertTrue(find.apply("FIXED-ROWS").hasVariableElementLength());
+    assertTrue(find.apply("VARIABLE-ROWS").hasVariableElementLength());
+    assertFalse(find.apply("CNT").isVariablyLocated());
+    assertFalse(find.apply("TAIL1").offsetExpr().isConstant());
+    assertTrue(find.apply("CNT").offsetExpr().isConstant());
+    assertFalse(find.apply("G3").totalLengthExpr().isConstant());
+    assertFalse(find.apply("G4").totalLengthExpr().isConstant());
+    assertFalse(find.apply("G5").totalLengthExpr().isConstant());
+
+    // Invalid Complex ODO placements: REDEFINES on ODO, REDEFINES larger than variably located
+    // target, variably located ODO object (direct & nested), variable-element ODO object, and
+    // variably located INDEXED RECORD KEY.
+    String complexOdoBadSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMPLEX-ODO-BAD.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-VAR-KEY ASSIGN TO "vk.idx"
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS K-AFTER.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-VAR-KEY.
+        01 VK-REC.
+           05 VK-CNT PIC 9 VALUE 1.
+           05 VK-ARR PIC X(2) OCCURS 1 TO 3 DEPENDING ON VK-CNT.
+           05 K-AFTER PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 CNT PIC 9(2) VALUE 2.
+        01 B1.
+           05 ARR1 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.
+           05 ALT1 REDEFINES ARR1 PIC X(6).
+        01 B2.
+           05 ARR2 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT-AFTER.
+           05 CNT-AFTER PIC 9(2) VALUE 1.
+        01 B3.
+           05 ARR3 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.
+           05 SUB3.
+              10 NEST-CNT PIC 9(2) VALUE 1.
+              10 NEST-ARR PIC X(2) OCCURS 1 TO 3 DEPENDING ON NEST-CNT.
+        01 B4.
+           05 ARR4 PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.
+           05 TRL4 PIC X(2).
+           05 TRL4-BIG REDEFINES TRL4 PIC X(4).
+        01 B5.
+           05 OUTER5 OCCURS 2.
+              10 O-CNT PIC 9(2) VALUE 1.
+              10 INNER5 PIC X(2) OCCURS 1 TO 3 DEPENDING ON O-CNT.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag complexOdoBadBag = new DiagnosticBag();
     SemanticAnalyzer.analyze(
         Parser.parse(
             Lexer.tokenize(
                 SourcePreprocessor.preprocess(
-                    "complex_odo.cbl", complexOdoSrc, SourceFormat.FREE, complexOdoBag),
-                complexOdoBag),
-            complexOdoBag),
-        complexOdoBag);
-    long complexCount =
-        complexOdoBag.errors().stream()
-            .filter(d -> d.message().contains("Complex OCCURS DEPENDING ON (Complex ODO)"))
-            .count();
-    assertEquals(6, complexCount, () -> "Errors: " + complexOdoBag.errors());
-    assertTrue(hasErrorContaining(complexOdoBag, "FIXED-ROWS"));
-    assertTrue(hasErrorContaining(complexOdoBag, "VARIABLE-ROWS"));
+                    "complex_odo_bad.cbl", complexOdoBadSrc, SourceFormat.FREE, complexOdoBadBag),
+                complexOdoBadBag),
+            complexOdoBadBag),
+        complexOdoBadBag);
+    assertTrue(
+        hasErrorContaining(complexOdoBadBag, "Cannot REDEFINES data item 'ARR1'"),
+        () -> "Errors: " + complexOdoBadBag.errors());
+    assertTrue(
+        hasErrorContaining(complexOdoBadBag, "CNT-AFTER")
+            && hasErrorContaining(complexOdoBadBag, "variably located"),
+        () -> "Errors: " + complexOdoBadBag.errors());
+    assertTrue(
+        hasErrorContaining(complexOdoBadBag, "NEST-CNT")
+            && hasErrorContaining(complexOdoBadBag, "variably located"),
+        () -> "Errors: " + complexOdoBadBag.errors());
+    assertTrue(
+        hasErrorContaining(complexOdoBadBag, "TRL4-BIG")
+            && hasErrorContaining(complexOdoBadBag, "cannot exceed length of variably located"),
+        () -> "Errors: " + complexOdoBadBag.errors());
+    assertTrue(
+        hasErrorContaining(complexOdoBadBag, "O-CNT")
+            && hasErrorContaining(complexOdoBadBag, "OCCURS"),
+        () -> "Errors: " + complexOdoBadBag.errors());
+    assertTrue(
+        hasErrorContaining(complexOdoBadBag, "K-AFTER")
+            && hasErrorContaining(complexOdoBadBag, "variably located"),
+        () -> "Errors: " + complexOdoBadBag.errors());
 
     // 4. INDEXED key categories, duplicate (byteOffset, byteLength) slices, and RECORD VARYING.
     String okKeysSrc =
@@ -4059,6 +4155,12 @@ class SemanticAnalyzerTest {
             SELECT F-COMP ASSIGN TO "c.idx" ORGANIZATION IS INDEXED RECORD KEY IS KC.
             SELECT F-C3   ASSIGN TO "p.idx" ORGANIZATION IS INDEXED RECORD KEY IS KP.
             SELECT F-FLT  ASSIGN TO "f.idx" ORGANIZATION IS INDEXED RECORD KEY IS KF.
+            SELECT F-EDIT ASSIGN TO "e.idx" ORGANIZATION IS INDEXED
+                RECORD KEY IS KE
+                ALTERNATE RECORD KEY IS KAE WITH DUPLICATES.
+            SELECT F-C5   ASSIGN TO "b.idx" ORGANIZATION IS INDEXED
+                RECORD KEY IS KC5
+                ALTERNATE RECORD KEY IS KF2 WITH DUPLICATES.
             SELECT F-DUP  ASSIGN TO "dup.idx"
                 ORGANIZATION IS INDEXED
                 RECORD KEY IS PK-1
@@ -4082,6 +4184,14 @@ class SemanticAnalyzerTest {
         FD F-FLT.
         01 R-FLT.
            05 KF COMP-1.
+        FD F-EDIT.
+        01 R-EDIT.
+           05 KE  PIC ZZ9.99.
+           05 KAE PIC XX/XX.
+        FD F-C5.
+        01 R-C5.
+           05 KC5 PIC S9(9) COMP-5.
+           05 KF2 COMP-2.
         FD F-DUP.
         01 R-DUP-1.
            05 PK-1 PIC X(4).
@@ -4107,9 +4217,15 @@ class SemanticAnalyzerTest {
             badKvBag),
         badKvBag);
     assertEquals(
-        5,
-        badKvBag.errors().stream().filter(d -> d.message().contains("deferred to Phase 4")).count(),
-        () -> "Errors: " + badKvBag.errors());
+        4,
+        badKvBag.errors().size(),
+        () -> "Expected only 2 duplicate-slice and 2 RECORD VARYING errors: " + badKvBag.errors());
+    assertEquals(
+        0,
+        badKvBag.errors().stream()
+            .filter(d -> d.message().contains("unsupported key format"))
+            .count(),
+        () -> "Extended keys should be accepted: " + badKvBag.errors());
     assertEquals(
         2,
         badKvBag.errors().stream().filter(d -> d.message().contains("Duplicate key slice")).count(),
@@ -4120,6 +4236,86 @@ class SemanticAnalyzerTest {
     assertTrue(
         hasErrorContaining(badKvBag, "Level 01 record 'VAR-LONG' length (12) falls outside"),
         () -> "Errors: " + badKvBag.errors());
+
+    // Prefix START validation & READ KEY IS exact-match enforcement.
+    String startPrefixBadSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. START-PFX-BAD.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT IDX-F ASSIGN TO "pf.idx"
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS PK.
+        DATA DIVISION.
+        FILE SECTION.
+        FD IDX-F.
+        01 IDX-REC.
+           05 PK.
+              10 PK-HEAD PIC X(2).
+              10 PK-MID  PIC X(2).
+              10 PK-TAIL PIC X(2).
+           05 PAYLOAD PIC X(4).
+        PROCEDURE DIVISION.
+            READ IDX-F KEY IS PK-HEAD END-READ.
+            READ IDX-F KEY IS PK(1:2) END-READ.
+            START IDX-F KEY >= PK-MID END-START.
+            START IDX-F KEY >= PK(2:2) END-START.
+            START IDX-F KEY >= PK(1:0) END-START.
+            START IDX-F KEY >= PK(1:7) END-START.
+            START IDX-F KEY >= PK-HEAD(1:3) END-START.
+            START IDX-F KEY >= PK(1:9223372036854775808) END-START.
+            START IDX-F KEY >= PK(1:100000000000000000000) END-START.
+            START IDX-F KEY >= PK(1:99999999999999999999.0) END-START.
+            START IDX-F KEY >= PK(100000000000000000000:2) END-START.
+            STOP RUN.
+        """;
+    DiagnosticBag pfxBadBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "pfx_bad.cbl", startPrefixBadSrc, SourceFormat.FREE, pfxBadBag),
+                pfxBadBag),
+            pfxBadBag),
+        pfxBadBag);
+    assertTrue(
+        hasErrorContaining(pfxBadBag, "READ KEY IS item 'PK-HEAD' is not a RECORD KEY"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            pfxBadBag, "READ KEY IS item 'PK' cannot be subscripted or reference-modified"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            pfxBadBag, "not a RECORD KEY, ALTERNATE RECORD KEY, or leading key prefix"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(pfxBadBag, "must start at position 1, got 2"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(pfxBadBag, "between 1 and 6, got 0"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(pfxBadBag, "between 1 and 6, got 7"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(pfxBadBag, "between 1 and 2, got 3"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(pfxBadBag, "between 1 and 6, got 9223372036854775808"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(pfxBadBag, "between 1 and 6, got 100000000000000000000"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(pfxBadBag, "between 1 and 6, got 99999999999999999999"),
+        () -> "Errors: " + pfxBadBag.errors());
+    assertTrue(
+        hasErrorContaining(pfxBadBag, "must start at position 1, got 100000000000000000000"),
+        () -> "Errors: " + pfxBadBag.errors());
 
     // 5. Generated-field shadowing guards for _STOP, _EXIT_SEC, _cblExceptionObject, and _tmp0
     //    (while _tmpABC is allowed).
@@ -4871,5 +5067,380 @@ class SemanticAnalyzerTest {
             .orElseThrow();
     assertFalse(standaloneDup.isBufferBacked(), "unrelated same-name standalone DUP");
     assertEquals(JavaTypeKind.LONG, standaloneDup.javaType());
+  }
+
+  @Test
+  void validatesSpecialNamesAlphabetAndProgramCollatingSequence() {
+    String validSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COL-VALID.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS REV-ALPHA.
+        SPECIAL-NAMES.
+            ALPHABET REV-ALPHA IS "Z" THRU "A" "0" ALSO "1" 33.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag validBag = new DiagnosticBag();
+    AnalyzedProgram validProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "col_valid.cbl", validSrc, SourceFormat.FREE, validBag),
+                    validBag),
+                validBag),
+            validBag);
+    assertFalse(validBag.hasErrors(), () -> "Errors: " + validBag.errors());
+    assertNotNull(validProg.resolvedCollatingAlphabet());
+    assertEquals("REV-ALPHA", validProg.resolvedCollatingAlphabet().name());
+
+    String invalidSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COL-BAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS MISSING-ALPHA.
+        SPECIAL-NAMES.
+            ALPHABET DUP-A IS STANDARD-1
+            ALPHABET DUP-A IS EBCDIC
+            ALPHABET BAD-CUSTOM IS "A" ALSO "AB" "A" 0 257 "X" THRU 100.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("col_bad.cbl", invalidSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    assertTrue(badBag.hasErrors());
+    String errs = badBag.errors().toString();
+    assertTrue(errs.contains("MISSING-ALPHA"), errs);
+    assertTrue(errs.contains("Duplicate ALPHABET"), errs);
+    assertTrue(errs.contains("single character"), errs);
+    assertTrue(errs.contains("between 1 and 256"), errs);
+    assertTrue(errs.contains("both be literals or both be ordinals"), errs);
+
+    // Interior THRU duplicates invalid in all encodings -> compile-time ERROR.
+    for (String badSeq : new String[] {"\"Z\" THRU \"A\", \"X\"", "\"A\" THRU \"C\", \"B\""}) {
+      String dupSrc =
+          """
+          IDENTIFICATION DIVISION.
+          PROGRAM-ID. COL-DUP.
+          ENVIRONMENT DIVISION.
+          CONFIGURATION SECTION.
+          SPECIAL-NAMES.
+              ALPHABET BAD-SEQ IS %s.
+          PROCEDURE DIVISION.
+              STOP RUN.
+          """
+              .formatted(badSeq);
+      DiagnosticBag dupBag = new DiagnosticBag();
+      SemanticAnalyzer.analyze(
+          Parser.parse(
+              Lexer.tokenize(
+                  SourcePreprocessor.preprocess("col_dup.cbl", dupSrc, SourceFormat.FREE, dupBag),
+                  dupBag),
+              dupBag),
+          dupBag);
+      assertTrue(dupBag.hasErrors(), () -> "Expected error for " + badSeq);
+      assertTrue(
+          dupBag.errors().toString().contains("Invalid ALPHABET 'BAD-SEQ'"),
+          () -> dupBag.errors().toString());
+    }
+
+    // Ordinal/char collision invalid only under ASCII -> compile-time WARNING naming ascii.
+    String warnSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COL-WARN.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        SPECIAL-NAMES.
+            ALPHABET ORD-COLLIDE IS 66, "A".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag warnBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("col_warn.cbl", warnSrc, SourceFormat.FREE, warnBag),
+                warnBag),
+            warnBag),
+        warnBag);
+    assertFalse(warnBag.hasErrors(), () -> "Unexpected errors: " + warnBag.errors());
+    assertTrue(warnBag.hasWarnings(), () -> "Expected warning for 66, \"A\"");
+    assertTrue(
+        warnBag.warnings().toString().contains("ascii"), () -> warnBag.warnings().toString());
+  }
+
+  @Test
+  void validatesLinkageValueWarningUsingReturningAndOmitted() {
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LK-WARN.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-FLAG PIC X VALUE "Y".
+           88 IS-YES VALUE "Y".
+        01 LK-RET  PIC 9(4).
+        PROCEDURE DIVISION USING LK-FLAG RETURNING LK-RET.
+            IF LK-FLAG IS NOT OMITTED AND IS-YES
+                MOVE 1 TO LK-RET
+            END-IF.
+            EXIT PROGRAM.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("lk_warn.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag);
+    assertFalse(okBag.hasErrors(), () -> "Errors: " + okBag.errors());
+    assertTrue(okBag.hasWarnings(), () -> "Expected warning for VALUE on LINKAGE item");
+    assertTrue(okBag.warnings().toString().contains("LK-FLAG"), () -> okBag.warnings().toString());
+
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LK-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC X.
+        LINKAGE SECTION.
+        01 LK-A PIC 9(4).
+        01 LK-B REDEFINES LK-A PIC X(4).
+        01 LK-GRP.
+           05 LK-SUB PIC X.
+        PROCEDURE DIVISION USING WS-X LK-B LK-SUB LK-A RETURNING LK-A.
+            IF WS-X IS OMITTED
+                DISPLAY "NO"
+            END-IF.
+            EXIT PROGRAM.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("lk_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    String errs = badBag.errors().toString();
+    assertTrue(errs.contains("LINKAGE SECTION"), () -> errs);
+    assertTrue(errs.contains("REDEFINES"), () -> errs);
+    assertTrue(errs.contains("level 01 or 77"), () -> errs);
+    assertTrue(errs.contains("must not also appear in USING"), () -> errs);
+    assertTrue(errs.contains("IS OMITTED requires a level 01 or 77 LINKAGE SECTION"), () -> errs);
+
+    String badCallSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALL-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-IX USAGE INDEX.
+        01 WS-STR PIC X(8) VALUE "ABCDEFGH".
+        LINKAGE SECTION.
+        01 LK-FLAG PIC X.
+           88 IS-YES VALUE "Y".
+        01 LK-TAB.
+           05 LK-EL PIC X OCCURS 3 TIMES.
+        PROCEDURE DIVISION USING LK-FLAG LK-TAB.
+            IF IS-YES IS OMITTED
+                DISPLAY "BAD"
+            END-IF.
+            IF LK-FLAG(1:1) IS OMITTED
+                DISPLAY "BAD"
+            END-IF.
+            IF LK-TAB(1) IS OMITTED
+                DISPLAY "BAD"
+            END-IF.
+            CALL "SUB" USING BY CONTENT OMITTED.
+            CALL "SUB" USING BY REFERENCE WS-IX.
+            CALL "SUB" RETURNING WS-IX.
+            CALL "SUB" RETURNING WS-STR(1:4).
+            EXIT PROGRAM.
+        """;
+    DiagnosticBag callBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "call_bad.cbl", badCallSrc, SourceFormat.FREE, callBag),
+                callBag),
+            callBag),
+        callBag);
+    String callErrs = callBag.errors().toString();
+    assertTrue(
+        callErrs.contains(
+            "IS OMITTED requires a level 01 or 77 LINKAGE SECTION parameter, not 'IS-YES'"),
+        () -> callErrs);
+    assertTrue(
+        callErrs.contains(
+            "Reference modification is not allowed in IS OMITTED condition for 'LK-FLAG'"),
+        () -> callErrs);
+    assertTrue(
+        callErrs.contains("Subscripts are not allowed in IS OMITTED condition for 'LK-TAB'"),
+        () -> callErrs);
+    assertTrue(callErrs.contains("OMITTED cannot be passed BY CONTENT"), () -> callErrs);
+    assertTrue(
+        callErrs.contains("USAGE INDEX item 'WS-IX' cannot be passed BY REFERENCE"),
+        () -> callErrs);
+    assertTrue(
+        callErrs.contains("USAGE INDEX item 'WS-IX' cannot be used as CALL RETURNING target"),
+        () -> callErrs);
+    assertTrue(
+        callErrs.contains(
+            "Reference-modified item 'WS-STR' cannot be used as CALL RETURNING target"),
+        () -> callErrs);
+  }
+
+  @Test
+  void validatesNestedVisibilityStaticCallSignaturesAndGlobalPlacements() {
+    String visibilitySrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. TOP-VIS.
+        PROCEDURE DIVISION.
+            CALL "GRAND-ONLY".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SIB-A.
+        PROCEDURE DIVISION.
+            CALL "SIB-B".
+            CALL "TOP-VIS".
+            CANCEL "TOP-VIS".
+            EXIT PROGRAM.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GRAND-ONLY.
+        PROCEDURE DIVISION.
+            CALL "SIB-A".
+            EXIT PROGRAM.
+        END PROGRAM GRAND-ONLY.
+        END PROGRAM SIB-A.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SIB-B.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM SIB-B.
+        END PROGRAM TOP-VIS.
+        """;
+    DiagnosticBag visBag = new DiagnosticBag();
+    CompilationUnit visUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("vis.cbl", visibilitySrc, SourceFormat.FREE, visBag),
+                visBag),
+            visBag);
+    SemanticAnalyzer.analyzeCompilationUnit(visUnit, visBag, List.of(), "", null, 0);
+    String visErrs = visBag.errors().toString();
+    assertTrue(visErrs.contains("Nested program 'GRAND-ONLY' is not visible"), () -> visErrs);
+    assertTrue(visErrs.contains("Nested program 'SIB-B' is not visible"), () -> visErrs);
+    assertTrue(visErrs.contains("cannot CALL enclosing program 'TOP-VIS'"), () -> visErrs);
+    assertTrue(visErrs.contains("cannot CANCEL enclosing program 'TOP-VIS'"), () -> visErrs);
+    assertTrue(visErrs.contains("cannot CALL enclosing program 'SIB-A'"), () -> visErrs);
+
+    String badGlobalSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-GLOB.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT GF ASSIGN TO "gf.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD GF.
+        01 G-FD-REC PIC X(4) IS GLOBAL.
+        WORKING-STORAGE SECTION.
+        01 WS-GRP.
+           05 WS-SUB PIC X(4) IS GLOBAL.
+        77 WS-77 PIC X(4) IS GLOBAL.
+        01 WS-BASE PIC X(4).
+        01 WS-RED REDEFINES WS-BASE PIC X(4) IS GLOBAL.
+        LOCAL-STORAGE SECTION.
+        01 LS-G PIC X(4) IS GLOBAL.
+        LINKAGE SECTION.
+        01 LK-G PIC X(4) IS GLOBAL.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag globBag = new DiagnosticBag();
+    CompilationUnit globUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "bad_glob.cbl", badGlobalSrc, SourceFormat.FREE, globBag),
+                globBag),
+            globBag);
+    SemanticAnalyzer.analyzeCompilationUnit(globUnit, globBag, List.of(), "", null, 0);
+    String globErrs = globBag.errors().toString();
+    assertTrue(globErrs.contains("IS GLOBAL is not allowed on FILE SECTION"), () -> globErrs);
+    assertTrue(globErrs.contains("not level 05"), () -> globErrs);
+    assertTrue(globErrs.contains("not level 77"), () -> globErrs);
+    assertTrue(globErrs.contains("REDEFINES entry"), () -> globErrs);
+    assertTrue(globErrs.contains("LOCAL_STORAGE"), () -> globErrs);
+    assertTrue(globErrs.contains("LINKAGE"), () -> globErrs);
+
+    String badCallSigSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALLER-B.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC X(4) VALUE "ABCD".
+        PROCEDURE DIVISION.
+            CALL "CALLEE-B" USING WS-X WS-X.
+            CALL "CALLEE-B" USING BY VALUE OMITTED.
+            CALL "CALLEE-B" USING BY VALUE WS-X RETURNING WS-X.
+            STOP RUN.
+        END PROGRAM CALLER-B.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALLEE-B.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        PROCEDURE DIVISION USING LK-A.
+            EXIT PROGRAM.
+        END PROGRAM CALLEE-B.
+        """;
+    DiagnosticBag sigBag = new DiagnosticBag();
+    CompilationUnit sigUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "bad_sig.cbl", badCallSigSrc, SourceFormat.FREE, sigBag),
+                sigBag),
+            sigBag);
+    SemanticAnalyzer.analyzeCompilationUnit(sigUnit, sigBag, List.of(), "", null, 0);
+    String sigErrs = sigBag.errors().toString();
+    assertTrue(sigErrs.contains("passed 2 argument(s)"), () -> sigErrs);
+    assertTrue(sigErrs.contains("BY VALUE to BY REFERENCE"), () -> sigErrs);
+    assertTrue(sigErrs.contains("does not declare PROCEDURE DIVISION RETURNING"), () -> sigErrs);
+
+    // NamingUtil collision guards for nested classes, view classes, and view methods.
+    assertEquals(
+        "PayReqView2",
+        NamingUtil.resolveUniqueViewClassName("PAY-REQ", java.util.Set.of("PayReqView")));
+    assertEquals(
+        "Child2", NamingUtil.resolveUniqueNestedClassName("CHILD", java.util.Set.of("Child")));
+    assertEquals(
+        "getBytes2",
+        NamingUtil.resolveUniqueViewMethodName("get", "BYTES", java.util.Set.of("getBytes")));
   }
 }

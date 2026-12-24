@@ -787,4 +787,210 @@ class RealWorldScenariosE2eTest {
     assertEquals(0, hostRun.exitCode(), () -> "HostCaller run stderr:\n" + hostRun.stderr());
     assertEquals(expectedLine + "HOST-RC=3\n", hostRun.normalizedStdout());
   }
+
+  @Test
+  void complexOdoVariableRecordScenarioBuildsAndRunsAcrossEncodings(@TempDir Path tmp)
+      throws Exception {
+    Path cblFile = tmp.resolve("ORDERODO.cbl");
+    Path datFile = tmp.resolve("orders.dat");
+    Files.writeString(
+        cblFile,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ORDER-ODO.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT ORD-FILE ASSIGN TO ORDDAT
+                ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD ORD-FILE
+            RECORD IS VARYING IN SIZE DEPENDING ON WS-RLEN.
+        01 ORD-REC.
+           05 OR-ID    PIC X(3).
+           05 OR-CNT   PIC 9.
+           05 OR-ITEM  PIC X(4) OCCURS 1 TO 4 DEPENDING ON OR-CNT.
+           05 OR-NOTE  PIC X(3).
+        WORKING-STORAGE SECTION.
+        01 WS-RLEN PIC 9(3) VALUE 0.
+        PROCEDURE DIVISION.
+            OPEN OUTPUT ORD-FILE.
+            MOVE "A01" TO OR-ID.
+            MOVE 2 TO OR-CNT.
+            MOVE "BOLT" TO OR-ITEM(1).
+            MOVE "NUTS" TO OR-ITEM(2).
+            MOVE "OK!" TO OR-NOTE.
+            MOVE 15 TO WS-RLEN.
+            WRITE ORD-REC.
+            MOVE "B02" TO OR-ID.
+            MOVE 1 TO OR-CNT.
+            MOVE "TAPE" TO OR-ITEM(1).
+            MOVE "END" TO OR-NOTE.
+            MOVE 11 TO WS-RLEN.
+            WRITE ORD-REC.
+            CLOSE ORD-FILE.
+
+            OPEN INPUT ORD-FILE.
+            READ ORD-FILE.
+            DISPLAY OR-ID "|" OR-CNT "|" OR-ITEM(1) "," OR-ITEM(2) "|" OR-NOTE "|" WS-RLEN.
+            READ ORD-FILE.
+            DISPLAY OR-ID "|" OR-CNT "|" OR-ITEM(1) "|" OR-NOTE "|" WS-RLEN.
+            CLOSE ORD-FILE.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    Path jarPath = tmp.resolve("orderodo.jar");
+    ProcessResult build =
+        runRawCli(
+            tmp,
+            "build",
+            "--free",
+            cblFile.toString(),
+            "--jar",
+            jarPath.toString(),
+            "--copy-runtime");
+    assertEquals(0, build.exitCode(), () -> "build failed:\n" + build.stderr());
+
+    String expected =
+        """
+        A01|2|BOLT,NUTS|OK!|015
+        B02|1|TAPE|END|011
+        """;
+    for (String enc : List.of("ascii", "ibm-1047")) {
+      Files.deleteIfExists(datFile);
+      ProcessResult run =
+          exec(
+              List.of(
+                  resolveJdkTool("java").toString(),
+                  "-Dcblang.encoding=" + enc,
+                  "-jar",
+                  jarPath.toString()),
+              tmp,
+              Map.of("DD_ORDDAT", datFile.toAbsolutePath().toString()),
+              true,
+              DEFAULT_TIMEOUT);
+      assertEquals(0, run.exitCode(), () -> "run (" + enc + ") failed:\n" + run.stderr());
+      assertEquals(expected, run.normalizedStdout(), "encoding=" + enc);
+    }
+  }
+
+  @Test
+  void extendedIndexedKeysAndPrefixStartScenarioBuildsAndRunsAcrossEncodings(@TempDir Path tmp)
+      throws Exception {
+    Path cblFile = tmp.resolve("IDXEXT.cbl");
+    Path idxFile = tmp.resolve("idxext.cbli");
+    Files.writeString(
+        cblFile,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. IDX-EXT-E2E.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT ITEM-FILE ASSIGN TO ITEMDAT
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS IT-PK
+                ALTERNATE RECORD KEY IS IT-AMT WITH DUPLICATES.
+        DATA DIVISION.
+        FILE SECTION.
+        FD ITEM-FILE.
+        01 ITEM-REC.
+           05 IT-PK.
+              10 IT-CAT PIC X(2).
+              10 IT-SEQ PIC 9(2) COMP.
+           05 IT-AMT PIC S9(5) COMP-3.
+           05 IT-TAG PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 WS-LEN PIC 9 VALUE 2.
+        PROCEDURE DIVISION.
+            OPEN OUTPUT ITEM-FILE.
+            MOVE "AA" TO IT-CAT.
+            MOVE 1 TO IT-SEQ.
+            MOVE -10 TO IT-AMT.
+            MOVE "ONE " TO IT-TAG.
+            WRITE ITEM-REC.
+            MOVE "AB" TO IT-CAT.
+            MOVE 1 TO IT-SEQ.
+            MOVE 25 TO IT-AMT.
+            MOVE "TWO " TO IT-TAG.
+            WRITE ITEM-REC.
+            MOVE "AB" TO IT-CAT.
+            MOVE 2 TO IT-SEQ.
+            MOVE 50 TO IT-AMT.
+            MOVE "THR " TO IT-TAG.
+            WRITE ITEM-REC.
+            MOVE "AC" TO IT-CAT.
+            MOVE 1 TO IT-SEQ.
+            MOVE 25 TO IT-AMT.
+            MOVE "FOUR" TO IT-TAG.
+            WRITE ITEM-REC.
+            CLOSE ITEM-FILE.
+
+            OPEN INPUT ITEM-FILE.
+            MOVE "AB" TO IT-CAT.
+            START ITEM-FILE KEY = IT-CAT END-START.
+            READ ITEM-FILE NEXT END-READ.
+            DISPLAY "SUB:" IT-CAT "|" IT-TAG.
+            READ ITEM-FILE NEXT END-READ.
+            DISPLAY "NXT:" IT-CAT "|" IT-TAG.
+
+            MOVE "AC" TO IT-CAT.
+            START ITEM-FILE KEY = IT-PK(1:WS-LEN) END-START.
+            READ ITEM-FILE NEXT END-READ.
+            DISPLAY "DYN:" IT-CAT "|" IT-TAG.
+
+            MOVE -10 TO IT-AMT.
+            READ ITEM-FILE KEY IS IT-AMT END-READ.
+            DISPLAY "ALT:" IT-CAT "|" IT-TAG.
+            CLOSE ITEM-FILE.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    Path jarPath = tmp.resolve("idxext.jar");
+    ProcessResult build =
+        runRawCli(
+            tmp,
+            "build",
+            "--free",
+            cblFile.toString(),
+            "--jar",
+            jarPath.toString(),
+            "--copy-runtime");
+    assertEquals(0, build.exitCode(), () -> "build failed:\n" + build.stderr());
+
+    String expected = "SUB:AB|TWO \nNXT:AB|THR \nDYN:AC|FOUR\nALT:AA|ONE \n";
+    for (String enc : List.of("ascii", "ibm-1047")) {
+      Files.deleteIfExists(idxFile);
+      ProcessResult run =
+          exec(
+              List.of(
+                  resolveJdkTool("java").toString(),
+                  "-Dcblang.encoding=" + enc,
+                  "-jar",
+                  jarPath.toString()),
+              tmp,
+              Map.of("DD_ITEMDAT", idxFile.toAbsolutePath().toString()),
+              true,
+              DEFAULT_TIMEOUT);
+      assertEquals(0, run.exitCode(), () -> "run (" + enc + ") failed:\n" + run.stderr());
+      assertEquals(expected, run.normalizedStdout(), "encoding=" + enc);
+    }
+
+    Files.deleteIfExists(idxFile);
+    ProcessResult cliRun =
+        runRawCliWithEnv(
+            tmp,
+            Map.of("DD_ITEMDAT", idxFile.toAbsolutePath().toString()),
+            "run",
+            "--free",
+            "--encoding",
+            "ibm-1047",
+            cblFile.toString());
+    assertEquals(0, cliRun.exitCode(), () -> "cblang run failed:\n" + cliRun.stderr());
+    assertEquals(expected, cliRun.normalizedStdout(), "cblang run --encoding ibm-1047");
+  }
 }

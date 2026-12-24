@@ -292,6 +292,16 @@ public final class CblFunctions {
     return best;
   }
 
+  public static String maxAlpha(CblCollation collation, String... vals) {
+    String best = vals[0];
+    for (int i = 1; i < vals.length; i++) {
+      if (CblData.cmpAlpha(vals[i], best, collation) > 0) {
+        best = vals[i];
+      }
+    }
+    return best;
+  }
+
   public static long min(long... vals) {
     long best = vals[0];
     for (int i = 1; i < vals.length; i++) {
@@ -332,6 +342,16 @@ public final class CblFunctions {
     String best = vals[0];
     for (int i = 1; i < vals.length; i++) {
       if (CblData.cmpAlpha(vals[i], best) < 0) {
+        best = vals[i];
+      }
+    }
+    return best;
+  }
+
+  public static String minAlpha(CblCollation collation, String... vals) {
+    String best = vals[0];
+    for (int i = 1; i < vals.length; i++) {
+      if (CblData.cmpAlpha(vals[i], best, collation) < 0) {
         best = vals[i];
       }
     }

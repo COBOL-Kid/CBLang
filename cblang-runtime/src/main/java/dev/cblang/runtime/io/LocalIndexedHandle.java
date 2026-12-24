@@ -1,5 +1,6 @@
 package dev.cblang.runtime.io;
 
+import dev.cblang.runtime.data.CblEncoding;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -73,6 +74,7 @@ final class LocalIndexedHandle implements CblFileHandle {
 
   private final CblFileSpec spec;
   private final CblOpenMode mode;
+  private final CblEncoding encoding;
   private Path path;
   private final CblFileSpec.KeySpec primarySpec;
   private final String primaryNameUpper;
@@ -105,8 +107,13 @@ final class LocalIndexedHandle implements CblFileHandle {
   private WriterReservation writerReservation = null;
 
   LocalIndexedHandle(CblFileSpec spec, CblOpenMode mode, Path path) {
+    this(spec, mode, path, CblEncoding.ASCII);
+  }
+
+  LocalIndexedHandle(CblFileSpec spec, CblOpenMode mode, Path path, CblEncoding encoding) {
     this.spec = spec;
     this.mode = mode;
+    this.encoding = encoding == null ? CblEncoding.ASCII : encoding;
     this.path = path;
     this.primarySpec = spec.primaryKey();
     this.primaryNameUpper = primarySpec.name().trim().toUpperCase(Locale.ROOT);
@@ -131,9 +138,9 @@ final class LocalIndexedHandle implements CblFileHandle {
     return primarySpec != null && maxKeyEnd <= maxAllowed;
   }
 
-  private static ByteKey extractKey(byte[] buf, CblFileSpec.KeySpec ks) {
+  private ByteKey extractKey(byte[] buf, CblFileSpec.KeySpec ks) {
     byte[] out = new byte[ks.byteLength()];
-    Arrays.fill(out, (byte) 0x20);
+    Arrays.fill(out, encoding.spaceByte());
     if (ks.byteOffset() < buf.length) {
       int available = Math.min(ks.byteLength(), buf.length - ks.byteOffset());
       System.arraycopy(buf, ks.byteOffset(), out, 0, available);
@@ -826,7 +833,7 @@ final class LocalIndexedHandle implements CblFileHandle {
     int toCopy = Math.min(rec.length, buf.length);
     System.arraycopy(rec, 0, buf, 0, toCopy);
     if (toCopy < buf.length) {
-      Arrays.fill(buf, toCopy, buf.length, (byte) 0x20);
+      Arrays.fill(buf, toCopy, buf.length, encoding.spaceByte());
     }
     lastReadRecordId = id;
     lastReadLength = rec.length;
@@ -1119,7 +1126,7 @@ final class LocalIndexedHandle implements CblFileHandle {
     int actualLen = spec.isVariableLength() ? writeLen : spec.recordLength();
     int copyLen = Math.min(Math.max(0, writeLen), actualLen);
     byte[] rec = new byte[actualLen];
-    Arrays.fill(rec, (byte) 0x20);
+    Arrays.fill(rec, encoding.spaceByte());
     if (copyLen > 0) {
       System.arraycopy(buf, 0, rec, 0, Math.min(copyLen, buf.length));
     }
@@ -1225,7 +1232,7 @@ final class LocalIndexedHandle implements CblFileHandle {
     int actualLen = spec.isVariableLength() ? writeLen : spec.recordLength();
     int copyLen = Math.min(Math.max(0, writeLen), actualLen);
     byte[] newRec = new byte[actualLen];
-    Arrays.fill(newRec, (byte) 0x20);
+    Arrays.fill(newRec, encoding.spaceByte());
     if (copyLen > 0) {
       System.arraycopy(buf, 0, newRec, 0, Math.min(copyLen, buf.length));
     }
@@ -1427,6 +1434,96 @@ final class LocalIndexedHandle implements CblFileHandle {
           case LESS -> idx.lowerEntry(target);
           case LESS_EQUAL -> idx.floorEntry(target);
         };
+    if (found == null || found.getValue().isEmpty()) {
+      return "23";
+    }
+    activeKeyName = normalized;
+    currentKey = found.getKey();
+    boolean pickLast = (op == CblStartOp.LESS || op == CblStartOp.LESS_EQUAL);
+    List<AltEntry> entries = found.getValue();
+    AltEntry chosen = pickLast ? entries.get(entries.size() - 1) : entries.get(0);
+    currentRecordId = chosen.recordId();
+    currentAltSeq = chosen.seq();
+    positionedBeforeStart = false;
+    pendingCurrent = true;
+    atEof = false;
+    return "00";
+  }
+
+  private static <V> Map.Entry<ByteKey, V> findPrefixEntry(
+      TreeMap<ByteKey, V> index, byte[] buf, CblFileSpec.KeySpec ks, int prefixLen, CblStartOp op) {
+    // Generic/prefix START bounds use raw 0x00/0xFF padding, not encoding.spaceByte().
+    byte[] lowBytes = new byte[ks.byteLength()];
+    System.arraycopy(buf, ks.byteOffset(), lowBytes, 0, prefixLen);
+    return switch (op) {
+      case EQUAL -> {
+        Map.Entry<ByteKey, V> entry = index.ceilingEntry(new ByteKey(lowBytes));
+        yield (entry != null
+                && Arrays.equals(entry.getKey().bytes, 0, prefixLen, lowBytes, 0, prefixLen))
+            ? entry
+            : null;
+      }
+      case GREATER_EQUAL -> index.ceilingEntry(new ByteKey(lowBytes));
+      case LESS -> index.lowerEntry(new ByteKey(lowBytes));
+      case GREATER -> {
+        byte[] highBytes = Arrays.copyOf(lowBytes, ks.byteLength());
+        Arrays.fill(highBytes, prefixLen, ks.byteLength(), (byte) 0xFF);
+        yield index.higherEntry(new ByteKey(highBytes));
+      }
+      case LESS_EQUAL -> {
+        byte[] highBytes = Arrays.copyOf(lowBytes, ks.byteLength());
+        Arrays.fill(highBytes, prefixLen, ks.byteLength(), (byte) 0xFF);
+        yield index.floorEntry(new ByteKey(highBytes));
+      }
+    };
+  }
+
+  @Override
+  public String startIndexed(byte[] buf, String keyName, int keyPrefixLength, CblStartOp op) {
+    invalidateScanCursor();
+    if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      return "47";
+    }
+    if (spec.accessMode() == CblFileSpec.AccessMode.RANDOM) {
+      return "30";
+    }
+    if (buf == null || op == null) {
+      return "30";
+    }
+    String normalized = normalizeKeyName(keyName);
+    CblFileSpec.KeySpec ks = normalized == null ? primarySpec : altKeySpecs.get(normalized);
+    if (ks == null || buf.length < ks.endOffset()) {
+      return "30";
+    }
+    if (keyPrefixLength < 1 || keyPrefixLength > ks.byteLength()) {
+      throw new IllegalArgumentException(
+          "Invalid key prefix length " + keyPrefixLength + " for key length " + ks.byteLength());
+    }
+    if (keyPrefixLength == ks.byteLength()) {
+      return startIndexed(buf, keyName, op);
+    }
+
+    if (normalized == null) {
+      Map.Entry<ByteKey, Integer> found =
+          findPrefixEntry(primaryIndex, buf, primarySpec, keyPrefixLength, op);
+      if (found == null) {
+        return "23";
+      }
+      activeKeyName = null;
+      currentKey = found.getKey();
+      currentRecordId = found.getValue();
+      currentAltSeq = -1L;
+      positionedBeforeStart = false;
+      pendingCurrent = true;
+      atEof = false;
+      return "00";
+    }
+
+    TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(normalized);
+    if (idx == null) {
+      return "30";
+    }
+    Map.Entry<ByteKey, List<AltEntry>> found = findPrefixEntry(idx, buf, ks, keyPrefixLength, op);
     if (found == null || found.getValue().isEmpty()) {
       return "23";
     }

@@ -31,6 +31,8 @@ public sealed interface Statement
         UnstringStmt,
         InspectStmt,
         SearchStmt,
-        InvokeStmt {
+        InvokeStmt,
+        CallStmt,
+        CancelStmt {
   SourceSpan span();
 }

@@ -1,5 +1,9 @@
 package dev.cblang.parser;
 
+import dev.cblang.ast.CallArg;
+import dev.cblang.ast.CallArgMode;
+import dev.cblang.ast.CallStmt;
+import dev.cblang.ast.CancelStmt;
 import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonOp;
 import dev.cblang.ast.Condition;
@@ -26,6 +30,7 @@ import dev.cblang.ast.RewriteStmt;
 import dev.cblang.ast.StartStmt;
 import dev.cblang.ast.Statement;
 import dev.cblang.ast.StopRunStmt;
+import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.frontend.Token;
@@ -1064,6 +1069,10 @@ final class ControlFlowFileIoParser {
     if (p.match(TokenType.SECTION)) {
       return new ExitStmt(ExitKind.SECTION, Parser.span(startTok, p.lastConsumed()));
     }
+    if (p.isIdentAt(0, "PROGRAM")) {
+      p.advance();
+      return new ExitStmt(ExitKind.PROGRAM, Parser.span(startTok, p.lastConsumed()));
+    }
     return new ExitStmt(ExitKind.PARAGRAPH_NOP, startTok.span());
   }
 
@@ -1768,6 +1777,412 @@ final class ControlFlowFileIoParser {
         p.openExceptionAwaitingNot--;
       }
       p.activeExceptionDepth--;
+      p.activeTerminators.pop();
+      p.nestingDepth--;
+    }
+  }
+
+  Statement parseCancelStmt() {
+    Token startTok = p.consumeAreaB();
+    Operand target;
+    if (p.at(TokenType.STRING)) {
+      Token tok = p.advance();
+      target = new StringLiteral(tok.lexeme(), tok.span());
+    } else if (p.at(TokenType.IDENT) && !p.isStatementStart()) {
+      target = p.exprParser.parseIdentifierRef();
+    } else {
+      p.diagnostics.error(
+          p.peek().span(),
+          "Expected program name literal or identifier after CANCEL, found "
+              + Parser.describeFound(p.peek()));
+      p.synchronizeToStatementOrPeriod();
+      return null;
+    }
+    return new CancelStmt(target, Parser.span(startTok.span(), p.lastConsumed().span()));
+  }
+
+  Statement parseCallStmt() {
+    Token startTok = p.consumeAreaB();
+    Operand target;
+    if (p.at(TokenType.STRING)) {
+      Token tok = p.advance();
+      if (tok.lexeme().isBlank()) {
+        p.diagnostics.error(
+            tok.span(), "Program name in CALL statement must not be empty or blank");
+      }
+      target = new StringLiteral(tok.lexeme(), tok.span());
+    } else if (p.at(TokenType.IDENT)
+        && !p.isDeferredKeywordAtCurrentPos(true, false, true)
+        && !p.isExceptionStart()
+        && !p.isOverflowStart()) {
+      target = p.exprParser.parseIdentifierRef();
+    } else {
+      p.diagnostics.error(
+          p.peek().span(),
+          "Expected program name literal or identifier after CALL, found "
+              + Parser.describeFound(p.peek()));
+      p.synchronizeToStatementOrPeriod();
+      return null;
+    }
+
+    List<CallArg> arguments = new ArrayList<>();
+    if (p.isIdentAt(0, "USING")) {
+      p.checkAreaB(p.peek());
+      Token usingTok = p.advance();
+      CallArgMode currentMode = CallArgMode.REFERENCE;
+      while (!p.at(TokenType.EOF)
+          && !p.at(TokenType.PERIOD)
+          && !p.at(TokenType.END_CALL)
+          && !p.isIdentAt(0, "RETURNING")
+          && !p.at(TokenType.GIVING)
+          && !p.isExceptionStart()
+          && !p.isOverflowStart()
+          && !p.isAtProcedureEnd()
+          && !p.isEnclosingScopeBoundary(TokenType.END_CALL)
+          && !p.isStatementStart()
+          && Parser.matchingVerbForTerminator(p.peek().type()) == null) {
+        Token argStart = p.peek();
+        if (p.match(TokenType.BY)) {
+          if (p.match(TokenType.VALUE)) {
+            currentMode = CallArgMode.VALUE;
+          } else if (p.isIdentAt(0, "REFERENCE")) {
+            p.advance();
+            currentMode = CallArgMode.REFERENCE;
+          } else if (p.isIdentAt(0, "CONTENT")) {
+            p.advance();
+            currentMode = CallArgMode.CONTENT;
+          } else {
+            p.diagnostics.error(
+                p.peek().span(),
+                "Expected REFERENCE, CONTENT, or VALUE after BY in CALL USING, found "
+                    + Parser.describeFound(p.peek()));
+            break;
+          }
+        } else if (p.match(TokenType.VALUE)) {
+          currentMode = CallArgMode.VALUE;
+        } else if (p.isIdentAt(0, "REFERENCE") && isBareCallModeModifier()) {
+          p.advance();
+          currentMode = CallArgMode.REFERENCE;
+        } else if (p.isIdentAt(0, "CONTENT") && isBareCallModeModifier()) {
+          p.advance();
+          currentMode = CallArgMode.CONTENT;
+        }
+
+        if (p.isIdentAt(0, "OMITTED")) {
+          Token omTok = p.advance();
+          if (currentMode == CallArgMode.VALUE) {
+            p.diagnostics.error(
+                omTok.span(), "OMITTED cannot be passed BY VALUE in CALL statement");
+          }
+          arguments.add(CallArg.omitted(currentMode, Parser.span(argStart.span(), omTok.span())));
+          continue;
+        }
+        if (currentMode == CallArgMode.VALUE) {
+          if (p.isExceptionStart()
+              || p.isOverflowStart()
+              || (!p.at(TokenType.LPAREN)
+                  && !p.at(TokenType.PLUS)
+                  && !p.at(TokenType.MINUS)
+                  && !p.exprParser.isRequiredOperandStart(true, false))) {
+            p.diagnostics.error(
+                p.peek().span(),
+                "Expected argument expression or operand in CALL USING BY VALUE, found "
+                    + Parser.describeFound(p.peek()));
+            break;
+          }
+          Expr expr = p.exprParser.parseExpr();
+          if (expr == null) {
+            break;
+          }
+          arguments.add(
+              CallArg.ofExpr(expr, currentMode, Parser.span(argStart.span(), expr.span())));
+          continue;
+        }
+        if (!p.exprParser.isRequiredOperandStart(true, false)
+            || p.isExceptionStart()
+            || p.isOverflowStart()) {
+          p.diagnostics.error(
+              p.peek().span(),
+              "Expected argument operand or OMITTED in CALL USING, found "
+                  + Parser.describeFound(p.peek()));
+          break;
+        }
+        Operand arg = p.exprParser.parseOperand();
+        if (arg == null) {
+          break;
+        }
+        arguments.add(
+            new CallArg(arg, currentMode, false, Parser.span(argStart.span(), arg.span())));
+      }
+      if (arguments.isEmpty()) {
+        p.diagnostics.error(
+            usingTok.span(), "Expected at least one argument after USING in CALL statement");
+      }
+    }
+
+    IdentifierRef returningTarget = null;
+    if (p.isIdentAt(0, "RETURNING") || p.at(TokenType.GIVING)) {
+      p.checkAreaB(p.peek());
+      Token retKw = p.advance();
+      if (!p.at(TokenType.IDENT)
+          || p.isDeferredKeywordAtCurrentPos(true, false, true)
+          || p.isExceptionStart()
+          || p.isOverflowStart()) {
+        p.diagnostics.error(
+            p.peek().span(),
+            "Expected target identifier after "
+                + retKw.lexeme().toUpperCase(java.util.Locale.ROOT)
+                + " in CALL statement, found "
+                + Parser.describeFound(p.peek()));
+        if (!p.at(TokenType.PERIOD)
+            && !p.at(TokenType.EOF)
+            && !p.at(TokenType.END_CALL)
+            && !p.isExceptionStart()
+            && !p.isOverflowStart()
+            && !p.isStatementStart()) {
+          p.advance();
+        }
+      } else {
+        returningTarget = p.exprParser.parseIdentifierRef();
+      }
+    }
+
+    CallExceptionResult ex = parseCallExceptionClauses(startTok);
+    return new CallStmt(
+        target,
+        arguments,
+        returningTarget,
+        ex.onException(),
+        ex.notOnException(),
+        ex.overflowKeyword(),
+        Parser.span(startTok.span(), p.lastConsumed().span()));
+  }
+
+  private record CallExceptionResult(
+      List<Statement> onException, List<Statement> notOnException, boolean overflowKeyword) {}
+
+  private boolean isBareCallModeModifier() {
+    Token next = p.peekAt(1);
+    return switch (next.type()) {
+      case OF, IN, LPAREN, PERIOD, EOF, END_CALL, GIVING -> false;
+      case NUMBER,
+          STRING,
+          SPACE,
+          SPACES,
+          ZERO,
+          ZEROS,
+          ZEROES,
+          HIGH_VALUE,
+          HIGH_VALUES,
+          LOW_VALUE,
+          LOW_VALUES,
+          QUOTE,
+          QUOTES,
+          NULL,
+          NULLS,
+          ALL,
+          PLUS,
+          MINUS ->
+          true;
+      case IDENT ->
+          !p.isIdentAt(1, "RETURNING")
+              && !p.isExceptionStartAt(1)
+              && !p.isOverflowStartAt(1)
+              && !p.isStatementStartAt(1);
+      default -> false;
+    };
+  }
+
+  private CallExceptionResult parseCallExceptionClauses(Token startTok) {
+    boolean startsException = p.isExceptionStart();
+    boolean startsOverflow = p.isOverflowStart();
+    if (!startsException && !startsOverflow) {
+      p.matchAreaBClause(TokenType.END_CALL);
+      return new CallExceptionResult(List.of(), List.of(), false);
+    }
+    if (!p.enterNesting(startTok)) {
+      p.synchronizeToPeriod();
+      return new CallExceptionResult(List.of(), List.of(), startsOverflow);
+    }
+    boolean isOverflow = startsOverflow;
+    p.activeTerminators.push(TokenType.END_CALL);
+    if (isOverflow) {
+      p.activeOverflowDepth++;
+    } else {
+      p.activeExceptionDepth++;
+    }
+    boolean holdingNotSlot = false;
+    try {
+      List<Statement> onClause = new ArrayList<>();
+      List<Statement> notOnClause = new ArrayList<>();
+      boolean sawOn = false;
+
+      if (p.isOnExceptionStart() || p.isOnOverflowStart()) {
+        sawOn = true;
+        boolean onIsOverflow = p.isOnOverflowStart();
+        if (onIsOverflow != isOverflow) {
+          p.diagnostics.error(
+              p.peek().span(),
+              "Cannot mix ON EXCEPTION and ON OVERFLOW in the same CALL statement");
+        }
+        Token clauseStart = onIsOverflow ? p.consumeOverflowHeader() : p.consumeExceptionHeader();
+        boolean onAttempted = false;
+        if (isOverflow) {
+          p.openOverflowAwaitingNot++;
+        } else {
+          p.openExceptionAwaitingNot++;
+        }
+        holdingNotSlot = true;
+        while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
+            && !p.at(TokenType.PERIOD)
+            && !p.at(TokenType.END_CALL)
+            && !p.isNotOnExceptionStart()
+            && !p.isNotOnOverflowStart()
+            && !p.isEnclosingScopeBoundary(TokenType.END_CALL)) {
+          if (p.isOnExceptionStart() || p.isOnOverflowStart()) {
+            boolean dupOverflow = p.isOnOverflowStart();
+            Token dup = dupOverflow ? p.consumeOverflowHeader() : p.consumeExceptionHeader();
+            p.diagnostics.error(
+                dup.span(),
+                dupOverflow != isOverflow
+                    ? "Cannot mix ON EXCEPTION and ON OVERFLOW in the same CALL statement"
+                    : "Duplicate 'ON "
+                        + (isOverflow ? "OVERFLOW" : "EXCEPTION")
+                        + "' clause in CALL statement");
+            onAttempted = true;
+            continue;
+          }
+          int before = p.pos;
+          Statement s = p.stmtParser.parseStatement();
+          if (s != null) {
+            onClause.add(s);
+          }
+          onAttempted = true;
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
+            p.advance();
+          }
+        }
+        if (onClause.isEmpty() && !onAttempted) {
+          p.diagnostics.error(
+              clauseStart.span(),
+              "'ON "
+                  + (isOverflow ? "OVERFLOW" : "EXCEPTION")
+                  + "' clause requires at least one statement");
+        }
+      }
+
+      if (p.isNotOnExceptionStart() || p.isNotOnOverflowStart()) {
+        if (holdingNotSlot) {
+          if (isOverflow) {
+            p.openOverflowAwaitingNot--;
+          } else {
+            p.openExceptionAwaitingNot--;
+          }
+          holdingNotSlot = false;
+        }
+        boolean notIsOverflow = p.isNotOnOverflowStart();
+        if (notIsOverflow != isOverflow) {
+          p.diagnostics.error(
+              p.peek().span(),
+              "Cannot mix ON EXCEPTION and ON OVERFLOW in the same CALL statement");
+        }
+        Token clauseStart = notIsOverflow ? p.consumeOverflowHeader() : p.consumeExceptionHeader();
+        boolean notOnAttempted = false;
+        while (!p.isAtProcedureEnd()
+            && !p.isProcedureHeaderStart()
+            && !p.at(TokenType.PERIOD)
+            && !p.at(TokenType.END_CALL)
+            && !p.isEnclosingScopeBoundary(TokenType.END_CALL)
+            && !(isOverflow && p.isNotOnOverflowStart() && p.openOverflowAwaitingNot > 0)
+            && !(!isOverflow && p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
+          if (p.isOnExceptionStart() || p.isOnOverflowStart()) {
+            boolean badOverflow = p.isOnOverflowStart();
+            Token badOn = badOverflow ? p.consumeOverflowHeader() : p.consumeExceptionHeader();
+            p.diagnostics.error(
+                badOn.span(),
+                badOverflow != isOverflow
+                    ? "Cannot mix ON EXCEPTION and ON OVERFLOW in the same CALL statement"
+                    : sawOn
+                        ? "Duplicate 'ON "
+                            + (isOverflow ? "OVERFLOW" : "EXCEPTION")
+                            + "' clause in CALL statement"
+                        : "'ON "
+                            + (isOverflow ? "OVERFLOW" : "EXCEPTION")
+                            + "' must precede 'NOT ON "
+                            + (isOverflow ? "OVERFLOW" : "EXCEPTION")
+                            + "' in CALL statement");
+            notOnAttempted = true;
+            continue;
+          }
+          if (p.isNotOnExceptionStart() || p.isNotOnOverflowStart()) {
+            boolean dupNotOverflow = p.isNotOnOverflowStart();
+            Token dupNot = dupNotOverflow ? p.consumeOverflowHeader() : p.consumeExceptionHeader();
+            p.diagnostics.error(
+                dupNot.span(),
+                dupNotOverflow != isOverflow
+                    ? "Cannot mix ON EXCEPTION and ON OVERFLOW in the same CALL statement"
+                    : "Duplicate 'NOT ON "
+                        + (isOverflow ? "OVERFLOW" : "EXCEPTION")
+                        + "' clause in CALL statement");
+            notOnAttempted = true;
+            continue;
+          }
+          int before = p.pos;
+          Statement s = p.stmtParser.parseStatement();
+          if (s != null) {
+            notOnClause.add(s);
+          }
+          notOnAttempted = true;
+          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
+            p.advance();
+          }
+        }
+        if (notOnClause.isEmpty() && !notOnAttempted) {
+          p.diagnostics.error(
+              clauseStart.span(),
+              "'NOT ON "
+                  + (isOverflow ? "OVERFLOW" : "EXCEPTION")
+                  + "' clause requires at least one statement");
+        }
+      }
+
+      if (holdingNotSlot) {
+        if (isOverflow) {
+          p.openOverflowAwaitingNot--;
+        } else {
+          p.openExceptionAwaitingNot--;
+        }
+        holdingNotSlot = false;
+      }
+
+      if (p.at(TokenType.END_CALL)) {
+        p.consumeAreaB();
+      } else if (!p.at(TokenType.PERIOD)
+          && !p.isEnclosingScopeBoundary(TokenType.END_CALL)
+          && !(isOverflow && p.isNotOnOverflowStart() && p.openOverflowAwaitingNot > 0)
+          && !(!isOverflow && p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
+        p.diagnostics.error(
+            startTok.span(),
+            "Unterminated CALL statement: expected 'END-CALL' or '.' before "
+                + Parser.describeFound(p.peek()));
+        p.unterminatedBlockAtProcedureEnd = true;
+      }
+
+      return new CallExceptionResult(onClause, notOnClause, isOverflow);
+    } finally {
+      if (holdingNotSlot) {
+        if (isOverflow) {
+          p.openOverflowAwaitingNot--;
+        } else {
+          p.openExceptionAwaitingNot--;
+        }
+      }
+      if (isOverflow) {
+        p.activeOverflowDepth--;
+      } else {
+        p.activeExceptionDepth--;
+      }
       p.activeTerminators.pop();
       p.nestingDepth--;
     }

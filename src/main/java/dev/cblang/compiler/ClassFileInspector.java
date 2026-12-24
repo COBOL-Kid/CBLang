@@ -72,7 +72,8 @@ public final class ClassFileInspector {
       int accessFlags,
       String internalName,
       String superName,
-      int interfacesCount) {
+      int interfacesCount,
+      String soleInterfaceName) {
     // Only ASCII names/descriptors are passed here, so UTF-8 byte length equals expected.length().
     boolean matches(int index, String expected) throws IOException {
       return expected.equals(
@@ -163,10 +164,15 @@ public final class ClassFileInspector {
                           | ACC_ENUM
                           | ACC_MODULE))
                   == 0;
+      boolean hasValidInterfaces =
+          classHeader.interfacesCount() == 0
+              || (classHeader.interfacesCount() == 1
+                  && "dev/cblang/runtime/call/CblSubprogram"
+                      .equals(classHeader.soleInterfaceName()));
       boolean cblangGenerated =
           isPlainPublicClass
               && "java/lang/Object".equals(classHeader.superName())
-              && classHeader.interfacesCount() == 0
+              && hasValidInterfaces
               && hasCtxField
               && hasCtxCtor
               && hasRunMethod
@@ -393,7 +399,14 @@ public final class ClassFileInspector {
             : resolveClassConstant(
                 superClass, classNameIndices, utf8, utf8Offsets, channel, retained);
     int interfacesCount = in.readUnsignedShort();
-    in.skipNBytes((long) interfacesCount * 2L);
+    String soleInterfaceName = null;
+    if (interfacesCount == 1) {
+      int ifaceClass = in.readUnsignedShort();
+      soleInterfaceName =
+          resolveClassConstant(ifaceClass, classNameIndices, utf8, utf8Offsets, channel, retained);
+    } else if (interfacesCount > 1) {
+      in.skipNBytes((long) interfacesCount * 2L);
+    }
     return new ClassHeader(
         utf8,
         utf8Offsets,
@@ -402,7 +415,8 @@ public final class ClassFileInspector {
         accessFlags,
         internalName,
         superName,
-        interfacesCount);
+        interfacesCount,
+        soleInterfaceName);
   }
 
   private static String resolveUtf8(

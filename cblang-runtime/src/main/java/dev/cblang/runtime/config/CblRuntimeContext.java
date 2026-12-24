@@ -1,5 +1,8 @@
 package dev.cblang.runtime.config;
 
+import dev.cblang.runtime.call.CblProgramRegistry;
+import dev.cblang.runtime.call.CblSubprogram;
+import dev.cblang.runtime.data.CblEncoding;
 import dev.cblang.runtime.io.CblConsole;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -25,6 +28,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
@@ -69,8 +74,11 @@ public final class CblRuntimeContext {
   }
 
   private final String fileBackend;
+  private final CblEncoding encoding;
   private final Map<String, String> fileBindings;
   private final Map<String, String> configFiles;
+  private final Map<String, String> configPrograms;
+  private final CblProgramRegistry programRegistry;
   private final List<String> commandLineArgs;
   private final Map<String, String> envOverrides;
   private final CblConsole console;
@@ -78,21 +86,38 @@ public final class CblRuntimeContext {
 
   private CblRuntimeContext(
       String fileBackend,
+      CblEncoding encoding,
       Map<String, String> fileBindings,
       Map<String, String> configFiles,
+      Map<String, String> configPrograms,
+      Map<String, Function<CblRuntimeContext, CblSubprogram>> registeredPrograms,
       List<String> commandLineArgs,
       Map<String, String> envOverrides,
       CblConsole console) {
     String trimmedBackend = trimToNull(fileBackend);
     this.fileBackend = trimmedBackend == null ? DEFAULT_FILE_BACKEND : trimmedBackend;
+    this.encoding = encoding != null ? encoding : CblEncoding.ASCII;
     this.fileBindings = Collections.unmodifiableMap(new LinkedHashMap<>(fileBindings));
     this.configFiles = Collections.unmodifiableMap(new LinkedHashMap<>(configFiles));
+    this.configPrograms =
+        configPrograms == null
+            ? Map.of()
+            : Collections.unmodifiableMap(new LinkedHashMap<>(configPrograms));
+    this.programRegistry = new CblProgramRegistry(this, this.configPrograms, registeredPrograms);
     this.commandLineArgs = List.copyOf(commandLineArgs);
     this.envOverrides =
         envOverrides == null
             ? null
             : Collections.unmodifiableMap(new LinkedHashMap<>(envOverrides));
     this.console = console != null ? console : new CblConsole();
+  }
+
+  public CblProgramRegistry programRegistry() {
+    return programRegistry;
+  }
+
+  public Map<String, String> configuredPrograms() {
+    return configPrograms;
   }
 
   public static CblRuntimeContext resolveDefault() {
@@ -201,7 +226,25 @@ public final class CblRuntimeContext {
       backend = DEFAULT_FILE_BACKEND;
     }
 
-    return new CblRuntimeContext(backend, Map.of(), config.runtime().files(), args, env, console);
+    String encodingName = trimToNull(sysProps.getProperty("cblang.encoding"));
+    if (encodingName == null) {
+      encodingName = trimToNull(lookupEnv(env, "CBLANG_ENCODING"));
+    }
+    if (encodingName == null) {
+      encodingName = trimToNull(config.runtime().encoding());
+    }
+    CblEncoding encoding = encodingName == null ? CblEncoding.ASCII : CblEncoding.of(encodingName);
+
+    return new CblRuntimeContext(
+        backend,
+        encoding,
+        Map.of(),
+        config.runtime().files(),
+        config.runtime().programs(),
+        Map.of(),
+        args,
+        env,
+        console);
   }
 
   private static Path resolveConfigDir(Path dir) {
@@ -595,6 +638,10 @@ public final class CblRuntimeContext {
     return fileBackend;
   }
 
+  public CblEncoding encoding() {
+    return encoding;
+  }
+
   public Map<String, String> fileBindings() {
     return fileBindings;
   }
@@ -772,8 +819,13 @@ public final class CblRuntimeContext {
   public static final class Builder {
     private String fileBackend;
     private String configFileBackend;
+    private CblEncoding encoding;
+    private CblEncoding configEncoding;
     private final Map<String, String> fileBindings = new LinkedHashMap<>();
     private final Map<String, String> configFiles = new LinkedHashMap<>();
+    private final Map<String, String> configPrograms = new LinkedHashMap<>();
+    private final Map<String, Function<CblRuntimeContext, CblSubprogram>> registeredPrograms =
+        new LinkedHashMap<>();
     private List<String> commandLineArgs = List.of();
     private Map<String, String> envOverrides;
     private CblConsole console;
@@ -782,6 +834,11 @@ public final class CblRuntimeContext {
 
     public Builder fileBackend(String fileBackend) {
       this.fileBackend = fileBackend;
+      return this;
+    }
+
+    public Builder encoding(CblEncoding encoding) {
+      this.encoding = Objects.requireNonNull(encoding, "encoding");
       return this;
     }
 
@@ -801,11 +858,37 @@ public final class CblRuntimeContext {
       return this;
     }
 
+    public Builder registerProgram(String programId, CblSubprogram instance) {
+      Objects.requireNonNull(programId, "programId");
+      Objects.requireNonNull(instance, "instance");
+      return registerProgram(programId, ctx -> instance);
+    }
+
+    public Builder registerProgram(String programId, Supplier<CblSubprogram> factory) {
+      Objects.requireNonNull(programId, "programId");
+      Objects.requireNonNull(factory, "factory");
+      return registerProgram(programId, ctx -> factory.get());
+    }
+
+    public Builder registerProgram(
+        String programId, Function<CblRuntimeContext, CblSubprogram> factory) {
+      Objects.requireNonNull(programId, "programId");
+      Objects.requireNonNull(factory, "factory");
+      String key = CblProgramRegistry.canonicalize(programId);
+      this.registeredPrograms.put(key, factory);
+      return this;
+    }
+
     public Builder config(CblangConfig config) {
       if (config != null) {
         this.configFileBackend = config.runtime().fileBackend();
+        String enc = trimToNull(config.runtime().encoding());
+        this.configEncoding = enc == null ? null : CblEncoding.of(enc);
         for (Map.Entry<String, String> entry : config.runtime().files().entrySet()) {
           putCaseInsensitive(this.configFiles, entry.getKey(), entry.getValue());
+        }
+        for (Map.Entry<String, String> entry : config.runtime().programs().entrySet()) {
+          putCaseInsensitive(this.configPrograms, entry.getKey(), entry.getValue());
         }
       }
       return this;
@@ -833,8 +916,17 @@ public final class CblRuntimeContext {
 
     public CblRuntimeContext build() {
       String effectiveBackend = fileBackend != null ? fileBackend : configFileBackend;
+      CblEncoding effectiveEncoding = encoding != null ? encoding : configEncoding;
       return new CblRuntimeContext(
-          effectiveBackend, fileBindings, configFiles, commandLineArgs, envOverrides, console);
+          effectiveBackend,
+          effectiveEncoding,
+          fileBindings,
+          configFiles,
+          configPrograms,
+          registeredPrograms,
+          commandLineArgs,
+          envOverrides,
+          console);
     }
   }
 }

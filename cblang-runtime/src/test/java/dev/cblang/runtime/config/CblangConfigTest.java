@@ -680,4 +680,99 @@ class CblangConfigTest {
         Path.of("/work/cfg").resolve("../shared/common.txt").toString(),
         abs.runtime().files().get("SHARED"));
   }
+
+  @Test
+  void parsesRoundTripsOverridesAndValidatesRuntimeEncoding() {
+    CblangConfig cfg =
+        CblangConfig.parse(
+            """
+            [runtime]
+            file-backend = "local"
+            encoding = "ibm-037"
+
+            [profile.zos.runtime]
+            encoding = "ibm-1047"
+            """);
+
+    assertEquals("ibm-037", cfg.runtime().encoding());
+    assertEquals("ibm-1047", cfg.withProfile("zos").runtime().encoding());
+    assertEquals("local", cfg.withProfile("zos").runtime().fileBackend());
+
+    CblangConfig roundTripped = CblangConfig.parse(cfg.toToml());
+    assertEquals("ibm-037", roundTripped.runtime().encoding());
+    assertEquals("ibm-1047", roundTripped.withProfile("zos").runtime().encoding());
+
+    CblangConfig rebased = cfg.resolveRelativePaths(Path.of("/work"));
+    assertEquals("ibm-037", rebased.runtime().encoding());
+    assertEquals("ibm-1047", rebased.withProfile("zos").runtime().encoding());
+
+    // Profile with only encoding (and non-empty files) still emits [profile.only.runtime].
+    CblangConfig onlyEnc =
+        CblangConfig.parse(
+            """
+            [profile.only.runtime]
+            encoding = "cp1047"
+            [profile.only.runtime.files]
+            F = "data.bin"
+            """);
+    CblangConfig onlyEncRt = CblangConfig.parse(onlyEnc.toToml());
+    assertEquals("cp1047", onlyEncRt.withProfile("only").runtime().encoding());
+    assertEquals("data.bin", onlyEncRt.withProfile("only").runtime().files().get("F"));
+
+    TomlParseException ex =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [runtime]
+                    file-backend = "local"
+                    encoding = "ebcdic-bogus"
+                    """));
+    assertEquals(3, ex.line());
+    assertTrue(ex.getMessage().contains("Unsupported encoding"));
+  }
+
+  @Test
+  void parsesMergesRoundTripsAndPreservesRuntimePrograms() {
+    CblangConfig cfg =
+        CblangConfig.parse(
+            """
+            [runtime.programs]
+            TAX-CALC = "com.acme.TaxCalc"
+
+            [profile.prod.runtime.programs]
+            tax-calc = "com.acme.prod.TaxCalc"
+            AUDIT = "com.acme.Audit"
+            """);
+
+    assertEquals("com.acme.TaxCalc", cfg.runtime().programs().get("TAX-CALC"));
+    CblangConfig prod = cfg.withProfile("prod");
+    assertEquals("com.acme.prod.TaxCalc", prod.runtime().programs().get("tax-calc"));
+    assertEquals("com.acme.Audit", prod.runtime().programs().get("AUDIT"));
+
+    // FQCN values must NOT be rebased as relative filesystem paths!
+    CblangConfig rebased = cfg.resolveRelativePaths(Path.of("/some/project/dir"));
+    assertEquals("com.acme.TaxCalc", rebased.runtime().programs().get("TAX-CALC"));
+    assertEquals(
+        "com.acme.prod.TaxCalc", rebased.withProfile("prod").runtime().programs().get("tax-calc"));
+
+    // Round-trip through toToml()
+    CblangConfig roundTrip = CblangConfig.parse(cfg.toToml());
+    assertEquals("com.acme.TaxCalc", roundTrip.runtime().programs().get("TAX-CALC"));
+    assertEquals("com.acme.Audit", roundTrip.withProfile("prod").runtime().programs().get("AUDIT"));
+
+    // Case-insensitive duplicate key within same table fails with line number
+    TomlParseException dupEx =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [runtime.programs]
+                    SUB-A = "com.acme.SubA"
+                    sub-a = "com.acme.SubA2"
+                    """));
+    assertEquals(3, dupEx.line());
+  }
 }
