@@ -1069,6 +1069,71 @@ final class ComplexOdoSpecTest {
     }
   }
 
+  @Test
+  void correspondingSnapshotsVariablyLocatedOffsetsBeforeOdoMutation() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CORR-ODO.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 SRC-M.
+           05 CNT   PIC 9 VALUE 2.
+           05 TAIL  PIC X(4) VALUE "NEW!".
+        01 DST-M.
+           05 CNT   PIC 9 VALUE 4.
+           05 TBL   PIC X(2) OCCURS 0 TO 5 DEPENDING ON CNT OF DST-M.
+           05 TAIL  PIC X(4) VALUE "OLD!".
+        01 SRC-A.
+           05 CNT   PIC 9 VALUE 1.
+           05 AMT   PIC 9(2) VALUE 10.
+        01 DST-A.
+           05 CNT   PIC 9 VALUE 2.
+           05 TBL   PIC X(2) OCCURS 0 TO 5 DEPENDING ON CNT OF DST-A.
+           05 AMT   PIC 9(2) VALUE 5.
+        PROCEDURE DIVISION.
+            MOVE "11" TO TBL OF DST-M(1).
+            MOVE "22" TO TBL OF DST-M(2).
+            MOVE "33" TO TBL OF DST-M(3).
+            MOVE "44" TO TBL OF DST-M(4).
+            MOVE CORR SRC-M TO DST-M.
+            DISPLAY "AFTER-CNT=" CNT OF DST-M.
+            MOVE 4 TO CNT OF DST-M.
+            DISPLAY "M=" TBL OF DST-M(3) TBL OF DST-M(4) "|" TAIL OF DST-M.
+            MOVE 3 TO CNT OF DST-A.
+            MOVE "AA" TO TBL OF DST-A(1).
+            MOVE "BB" TO TBL OF DST-A(2).
+            MOVE "CC" TO TBL OF DST-A(3).
+            MOVE 99 TO AMT OF DST-A.
+            MOVE 2 TO CNT OF DST-A.
+            MOVE 5 TO AMT OF DST-A.
+            ADD CORR SRC-A TO DST-A.
+            DISPLAY "A3=" CNT OF DST-A "|" AMT OF DST-A.
+            MOVE 2 TO CNT OF DST-A.
+            DISPLAY "A2=" AMT OF DST-A.
+            MOVE 3 TO CNT OF DST-A.
+            SUBTRACT CORR SRC-A FROM DST-A.
+            DISPLAY "S2=" CNT OF DST-A "|" AMT OF DST-A.
+            MOVE 3 TO CNT OF DST-A.
+            DISPLAY "S3=" AMT OF DST-A.
+            STOP RUN.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        AFTER-CNT=2
+        M=3344|NEW!
+        A3=3|99
+        A2=15
+        S2=2|15
+        S3=89
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, "CorrOdo", enc, Map.of()));
+    }
+  }
+
   private List<GeneratedJava> generateUnits(String cobol) {
     DiagnosticBag bag = new DiagnosticBag();
     PreprocessedSource pre =

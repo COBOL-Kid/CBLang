@@ -1166,6 +1166,8 @@ final class RecordViewEmitter {
                     + " == null ? CblArg.OMITTED : CblArg.objectRef(new CblObjectRef<"
                     + item.objectClassTypeName()
                     + ">("
+                    + item.objectClassTypeName()
+                    + ".class, "
                     + pVar
                     + "))";
           } else {

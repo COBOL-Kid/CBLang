@@ -750,7 +750,15 @@ final class SubprogramEmitter {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
           strExpr = "CblData.fixAlphaRight(" + strExpr + ", " + item.length() + ")";
         }
-        em.line(2, "} else if (" + argVar + " instanceof CblArg.ByObject _bo" + index + ") {");
+        em.line(
+            2,
+            "} else if ("
+                + argVar
+                + " instanceof CblArg.ByObject _bo"
+                + index
+                + " && _bo"
+                + index
+                + ".value() != null) {");
         em.line(
             3,
             "CblCodec.putAlpha("
@@ -1040,6 +1048,8 @@ final class SubprogramEmitter {
                         + "> "
                         + holderVar
                         + " = new CblObjectRef<>("
+                        + objType
+                        + ".class, "
                         + em.plainFieldExpr(item)
                         + ");");
                 objRefWriteBacks.add(em.plainFieldExpr(item) + " = " + holderVar + ".get();");
@@ -1390,8 +1400,17 @@ final class SubprogramEmitter {
                   retItem, "0", em.emitBufferReadExpr(retItem, retBufVar, "0")));
         }
       } else if (retItem.isString()) {
-        em.line(indent, "} else if (" + retVar + " instanceof String _rst" + retVar + ") {");
-        em.line(indent + 1, em.emitWriteStmtAtOffset(retItem, retOffVar, "_rst" + retVar));
+        String strVar = "_rst" + retVar;
+        em.line(indent, "} else if (" + retVar + " instanceof String " + strVar + ") {");
+        String valExpr = strVar;
+        if (retItem.isJustifiedRight()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          valExpr = "CblData.fixAlphaRight(" + strVar + ", " + retItem.length() + ")";
+        } else if (!retItem.isBufferBacked()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          valExpr = "CblData.fixAlpha(" + strVar + ", " + retItem.length() + ")";
+        }
+        em.line(indent + 1, em.emitWriteStmtAtOffset(retItem, retOffVar, valExpr));
       }
       em.line(indent, "}");
     }

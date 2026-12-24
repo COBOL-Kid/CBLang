@@ -598,14 +598,14 @@ class CblProgramRegistryTest {
       }
     }
 
-    // 2. ACTIVE_REFLECTIVE is not initialized on read-only checks and removed after invoke().
-    Field tlField = CblProgramRegistry.class.getDeclaredField("ACTIVE_REFLECTIVE");
+    // 2. activeReflective is not initialized on read-only checks and removed after invoke().
+    Field tlField = CblProgramRegistry.class.getDeclaredField("activeReflective");
     tlField.setAccessible(true);
-    ThreadLocal<?> activeTl = (ThreadLocal<?>) tlField.get(null);
     dev.cblang.runtime.config.CblangConfig reflCfg =
         dev.cblang.runtime.config.CblangConfig.parse(
             "[runtime.programs]\nREFL-CLEAN = \"" + SimpleRunnableProg.class.getName() + "\"\n");
     CblRuntimeContext tlCtx = CblRuntimeContext.builder().config(reflCfg).build();
+    ThreadLocal<?> activeTl = (ThreadLocal<?>) tlField.get(tlCtx.programRegistry());
     assertFalse(tlCtx.programRegistry().isSubprogramInvocation(new Object()));
     assertNull(activeTl.get());
     assertNull(tlCtx.programRegistry().call("REFL-CLEAN", new CblArg[0], false));
@@ -785,5 +785,220 @@ class CblProgramRegistryTest {
       resolveCalls.incrementAndGet();
       return Optional.empty();
     }
+  }
+
+  public static class ThrowingProvider implements CblSubprogramProvider {
+    @Override
+    public Optional<CblSubprogram> resolve(String canonicalProgramId, CblRuntimeContext context) {
+      throw new IllegalStateException("provider-boom");
+    }
+  }
+
+  public static class ContextIsolationProbeProg {
+    static CblRuntimeContext otherCtx;
+    static boolean sawOwnActive;
+    static boolean sawOtherActive;
+
+    private final CblRuntimeContext ownCtx;
+
+    public ContextIsolationProbeProg(CblRuntimeContext ownCtx) {
+      this.ownCtx = ownCtx;
+    }
+
+    public void run() {
+      sawOwnActive = ownCtx.programRegistry().isSubprogramInvocation(this);
+      sawOtherActive = otherCtx.programRegistry().isSubprogramInvocation(this);
+    }
+  }
+
+  @Test
+  void callDirectRejectsDuplicateNonInitialInstanceAndAllowsReuseAfterCancel() {
+    AtomicInteger closes1 = new AtomicInteger();
+    AtomicInteger closes2 = new AtomicInteger();
+    AtomicInteger runs1 = new AtomicInteger();
+    AtomicInteger runs2 = new AtomicInteger();
+    CblSubprogram s1 =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "DUP-DIRECT";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return runs1.incrementAndGet();
+          }
+
+          @Override
+          public void closeFiles() {
+            closes1.incrementAndGet();
+          }
+        };
+    CblSubprogram s2 =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "DUP-DIRECT";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return runs2.incrementAndGet();
+          }
+
+          @Override
+          public void closeFiles() {
+            closes2.incrementAndGet();
+          }
+        };
+    CblRuntimeContext ctx =
+        CblRuntimeContext.builder().registerProgram("DUP-DIRECT", c -> s1).build();
+    assertEquals(1, ctx.programRegistry().call("DUP-DIRECT", new CblArg[0], true));
+    // Reusing the cached instance via callDirect succeeds.
+    assertEquals(2, ctx.programRegistry().callDirect(s1, new CblArg[0], true));
+    // A second distinct non-INITIAL instance is rejected before executing or opening files.
+    assertThrows(
+        CblCallException.class, () -> ctx.programRegistry().callDirect(s2, new CblArg[0], true));
+    assertEquals(0, runs2.get());
+    // After CANCEL evicts s1, s2 can become the cached instance and is closed by closeAll().
+    ctx.programRegistry().cancel("DUP-DIRECT");
+    assertEquals(1, closes1.get());
+    assertEquals(1, ctx.programRegistry().callDirect(s2, new CblArg[0], true));
+    ctx.programRegistry().closeAll();
+    assertEquals(1, closes2.get());
+  }
+
+  @Test
+  void tier5ServiceLoaderWrapsProviderRuntimeExceptionInCblCallException(@TempDir Path tempDir)
+      throws Exception {
+    Path svcDir = tempDir.resolve("svc-throw");
+    Files.createDirectories(svcDir.resolve("META-INF/services"));
+    Files.writeString(
+        svcDir.resolve("META-INF/services/" + CblSubprogramProvider.class.getName()),
+        ThrowingProvider.class.getName() + "\n",
+        StandardCharsets.UTF_8);
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {svcDir.toUri().toURL()}, getClass().getClassLoader())) {
+      ClassLoader prev = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(loader);
+      try {
+        CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+        CblCallException ex =
+            assertThrows(
+                CblCallException.class,
+                () -> ctx.programRegistry().call("BOOM-SUB", new CblArg[0], false));
+        assertInstanceOf(IllegalStateException.class, ex.getCause());
+        assertEquals("provider-boom", ex.getCause().getMessage());
+      } finally {
+        Thread.currentThread().setContextClassLoader(prev);
+      }
+    }
+  }
+
+  @Test
+  void activeReflectiveDoesNotLeakAcrossContexts() {
+    dev.cblang.runtime.config.CblangConfig cfg =
+        dev.cblang.runtime.config.CblangConfig.parse(
+            "[runtime.programs]\nISO-PROG = \""
+                + ContextIsolationProbeProg.class.getName()
+                + "\"\n");
+    CblRuntimeContext ctx1 = CblRuntimeContext.builder().config(cfg).build();
+    CblRuntimeContext ctx2 = CblRuntimeContext.builder().build();
+    ContextIsolationProbeProg.otherCtx = ctx2;
+    ContextIsolationProbeProg.sawOwnActive = false;
+    ContextIsolationProbeProg.sawOtherActive = true;
+
+    ctx1.programRegistry().call("ISO-PROG", new CblArg[0], false);
+    assertTrue(ContextIsolationProbeProg.sawOwnActive);
+    assertFalse(ContextIsolationProbeProg.sawOtherActive);
+  }
+
+  @Test
+  void tier6FallbackDoesNotInitializeUnrelatedSamePackageClass() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    assertThrows(
+        CblCallException.class,
+        () ->
+            ctx.programRegistry()
+                .call("UNRELATED-TIER6-PROBE", new CblArg[0], false, CblProgramRegistryTest.class));
+    assertFalse(UnrelatedTier6ProbeState.initialized);
+  }
+
+  @Test
+  void enterMainRejectsReentrantNonRecursiveEntryAndBlankProgramIdDoesNotLeakDepth() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    CblSubprogram main =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "MAIN-NONREC";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return null;
+          }
+        };
+    boolean reg = ctx.programRegistry().enterMain(main);
+    try {
+      assertThrows(CblCallException.class, () -> ctx.programRegistry().enterMain(main));
+    } finally {
+      ctx.programRegistry().exitMain(main, reg);
+    }
+
+    // Blank programId throws before incrementing callDepth.
+    CblSubprogram blank =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "   ";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return null;
+          }
+        };
+    assertThrows(CblCallException.class, () -> ctx.programRegistry().enterMain(blank));
+    // Verify callDepth remained 0 by confirming top-level callDirect catches CblStopRun.
+    CblSubprogram stopSub =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "STOP-AFTER-BLANK";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            throw CblStopRun.INSTANCE;
+          }
+        };
+    assertNull(ctx.programRegistry().callDirect(stopSub, new CblArg[0], false));
+  }
+
+  @Test
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  void cblObjectRefWithElementTypeRejectsIncompatibleSet() {
+    CblObjectRef<String> guarded = new CblObjectRef<>(String.class, "hi");
+    assertEquals(String.class, guarded.elementType());
+    assertEquals("hi", guarded.get());
+    guarded.set("updated");
+    assertEquals("updated", guarded.get());
+    guarded.set(null);
+    assertNull(guarded.get());
+
+    CblObjectRef raw = guarded;
+    assertThrows(CblLinkageException.class, () -> raw.set(Integer.valueOf(42)));
+    assertNull(guarded.get());
+  }
+}
+
+final class UnrelatedTier6ProbeState {
+  static volatile boolean initialized;
+}
+
+class UnrelatedTier6Probe {
+  static {
+    UnrelatedTier6ProbeState.initialized = true;
   }
 }

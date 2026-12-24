@@ -2272,9 +2272,13 @@ final class DataDivisionValidator {
               new CblCollation.OrdinalRange(
                   Integer.parseInt(range.start().value()), Integer.parseInt(range.end().value())));
         } else {
-          entries.add(
-              new CblCollation.CharRange(
-                  range.start().value().charAt(0), range.end().value().charAt(0)));
+          String startVal = range.start().value();
+          String endVal = range.end().value();
+          if (startVal.length() != 1 || endVal.length() != 1) {
+            throw new IllegalArgumentException(
+                "ALPHABET THRU range endpoints must be single-character literals");
+          }
+          entries.add(new CblCollation.CharRange(startVal.charAt(0), endVal.charAt(0)));
         }
       } else if (entry instanceof AlphabetEntry.AlsoItem also) {
         List<CblCollation.Entry> members = new ArrayList<>();
@@ -2379,12 +2383,15 @@ final class DataDivisionValidator {
             "OCCURS DEPENDING ON object '" + depRef.name() + "' must be a data item");
         continue;
       }
-      if (!depItem.isNumeric() || depItem.isFloatingPoint() || depItem.fractionalDigits() != 0) {
+      if (!depItem.isNumeric()
+          || depItem.isFloatingPoint()
+          || depItem.fractionalDigits() != 0
+          || depItem.scalingPositions() != 0) {
         sem.diagnostics.error(
             depRef.span(),
             "OCCURS DEPENDING ON object '"
                 + depItem.cobolName()
-                + "' must be an integer numeric data item");
+                + "' must be an unscaled integer numeric data item");
         continue;
       }
       if (!depItem.dimensions().isEmpty()) {

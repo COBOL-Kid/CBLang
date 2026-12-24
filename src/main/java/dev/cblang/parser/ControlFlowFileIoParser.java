@@ -1994,8 +1994,10 @@ final class ControlFlowFileIoParser {
   }
 
   private CallExceptionResult parseCallExceptionClauses(Token startTok) {
-    boolean startsException = p.isExceptionStart();
-    boolean startsOverflow = p.isOverflowStart();
+    boolean startsException =
+        p.isOnExceptionStart() || (p.isNotOnExceptionStart() && p.openExceptionAwaitingNot == 0);
+    boolean startsOverflow =
+        p.isOnOverflowStart() || (p.isNotOnOverflowStart() && p.openOverflowAwaitingNot == 0);
     if (!startsException && !startsOverflow) {
       p.matchAreaBClause(TokenType.END_CALL);
       return new CallExceptionResult(List.of(), List.of(), false);
@@ -2072,7 +2074,10 @@ final class ControlFlowFileIoParser {
         }
       }
 
-      if (p.isNotOnExceptionStart() || p.isNotOnOverflowStart()) {
+      boolean canConsumeNot =
+          (p.isNotOnExceptionStart() && (!isOverflow || p.openExceptionAwaitingNot == 0))
+              || (p.isNotOnOverflowStart() && (isOverflow || p.openOverflowAwaitingNot == 0));
+      if (canConsumeNot) {
         if (holdingNotSlot) {
           if (isOverflow) {
             p.openOverflowAwaitingNot--;
@@ -2094,8 +2099,8 @@ final class ControlFlowFileIoParser {
             && !p.at(TokenType.PERIOD)
             && !p.at(TokenType.END_CALL)
             && !p.isEnclosingScopeBoundary(TokenType.END_CALL)
-            && !(isOverflow && p.isNotOnOverflowStart() && p.openOverflowAwaitingNot > 0)
-            && !(!isOverflow && p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
+            && !(p.isNotOnOverflowStart() && p.openOverflowAwaitingNot > 0)
+            && !(p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
           if (p.isOnExceptionStart() || p.isOnOverflowStart()) {
             boolean badOverflow = p.isOnOverflowStart();
             Token badOn = badOverflow ? p.consumeOverflowHeader() : p.consumeExceptionHeader();
@@ -2160,8 +2165,8 @@ final class ControlFlowFileIoParser {
         p.consumeAreaB();
       } else if (!p.at(TokenType.PERIOD)
           && !p.isEnclosingScopeBoundary(TokenType.END_CALL)
-          && !(isOverflow && p.isNotOnOverflowStart() && p.openOverflowAwaitingNot > 0)
-          && !(!isOverflow && p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
+          && !(p.isNotOnOverflowStart() && p.openOverflowAwaitingNot > 0)
+          && !(p.isNotOnExceptionStart() && p.openExceptionAwaitingNot > 0)) {
         p.diagnostics.error(
             startTok.span(),
             "Unterminated CALL statement: expected 'END-CALL' or '.' before "

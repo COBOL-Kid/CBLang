@@ -1815,6 +1815,10 @@ public final class Main {
             actualClassOutputs, true, outputDir, runtimeCopy, runtimeJar, buildInputs, err)) {
           return EXIT_ERROR;
         }
+        Path existingProgramsIndex = outputDir.resolve(JarPackager.EMBEDDED_PROGRAMS_ENTRY);
+        if (Files.isRegularFile(existingProgramsIndex)) {
+          writeProgramsIndex(tempDir, transpiledUnits, existingProgramsIndex);
+        }
         Files.createDirectories(outputDir);
         for (int i = 0; i < emittedRelativePaths.size(); i++) {
           Path src = tempDir.resolve(emittedRelativePaths.get(i));
@@ -2051,13 +2055,59 @@ public final class Main {
 
   private static void writeProgramsIndex(Path classesDir, List<TranspiledUnit> transpiledUnits)
       throws IOException {
+    writeProgramsIndex(classesDir, transpiledUnits, null);
+  }
+
+  private static void writeProgramsIndex(
+      Path classesDir, List<TranspiledUnit> transpiledUnits, Path existingIndex)
+      throws IOException {
     if (transpiledUnits == null || transpiledUnits.isEmpty()) {
       return;
     }
     java.util.TreeMap<String, String> entries = new java.util.TreeMap<>();
+    if (existingIndex != null && Files.isRegularFile(existingIndex)) {
+      List<String> existingLines = Files.readAllLines(existingIndex, StandardCharsets.UTF_8);
+      for (int i = 0; i < existingLines.size(); i++) {
+        String line = existingLines.get(i);
+        if (i == 0) {
+          int bomEnd = 0;
+          while (bomEnd < line.length() && line.charAt(bomEnd) == '\uFEFF') {
+            bomEnd++;
+          }
+          if (bomEnd > 0) {
+            line = line.substring(bomEnd);
+          }
+        }
+        String trimmed = line.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+          continue;
+        }
+        int eq = trimmed.indexOf('=');
+        if (eq <= 0 || eq == trimmed.length() - 1) {
+          continue;
+        }
+        String key = trimmed.substring(0, eq).trim().toUpperCase(Locale.ROOT);
+        String fqcn = trimmed.substring(eq + 1).trim();
+        if (!key.isEmpty() && !fqcn.isEmpty()) {
+          entries.putIfAbsent(key, fqcn);
+        }
+      }
+    }
+    Map<String, String> currentBuildEntries = new LinkedHashMap<>();
     for (TranspiledUnit unit : transpiledUnits) {
       String id = unit.analyzed().ast().programId().trim().toUpperCase(Locale.ROOT);
       String fqcn = unit.generated().fqcn();
+      String prev = currentBuildEntries.putIfAbsent(id, fqcn);
+      if (prev != null && !prev.equals(fqcn)) {
+        throw new IOException(
+            "duplicate PROGRAM-ID index key '"
+                + id
+                + "' maps to both '"
+                + prev
+                + "' and '"
+                + fqcn
+                + "'");
+      }
       entries.put(id, fqcn);
     }
     if (entries.isEmpty()) {

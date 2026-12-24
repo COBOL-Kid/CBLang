@@ -5611,4 +5611,149 @@ class SemanticAnalyzerTest {
             .orElseThrow();
     assertTrue(localDest.isBufferBacked(), "Expected LOCAL-DEST to be promoted to BUFFER");
   }
+
+  @Test
+  void emptyAlphabetThruLiteralWithLevel88DoesNotCrash() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-ALPHA-THRU.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. JVM PROGRAM COLLATING SEQUENCE IS BAD-ALPHA.
+        SPECIAL-NAMES.
+            ALPHABET BAD-ALPHA IS "" THRU "Z".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CH PIC X.
+           88 IS-OK VALUE "A" THRU "Z".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("bad_alpha.cbl", src, SourceFormat.FREE, bag), bag),
+            bag),
+        bag);
+    assertTrue(bag.hasErrors());
+    assertTrue(
+        bag.errors().stream().noneMatch(d -> d.message().contains("does not match any ALPHABET")),
+        () -> bag.errors().toString());
+  }
+
+  @Test
+  void staticCallRejectsByReferenceToByValueButAllowsByContentToByValue() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALLER-MODE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC 9(4) VALUE 5.
+        PROCEDURE DIVISION.
+            CALL "CALLEE-VAL" USING BY REFERENCE WS-X.
+            CALL "CALLEE-VAL" USING BY CONTENT WS-X.
+            STOP RUN.
+        END PROGRAM CALLER-MODE.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALLEE-VAL.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-X PIC 9(4).
+        PROCEDURE DIVISION USING BY VALUE LK-X.
+            GOBACK.
+        END PROGRAM CALLEE-VAL.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("call_mode.cbl", src, SourceFormat.FREE, bag), bag),
+            bag);
+    SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertTrue(
+        hasErrorContaining(bag, "passed BY REFERENCE to BY VALUE parameter 'LK-X'"),
+        () -> bag.errors().toString());
+    assertTrue(
+        bag.errors().stream().noneMatch(d -> d.message().contains("BY CONTENT")),
+        () -> bag.errors().toString());
+  }
+
+  @Test
+  void nonVisibleNestedCallDoesNotFallThroughToTopLevelSignatureCheck() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. TOP-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X(4).
+        PROCEDURE DIVISION.
+            CALL "GRAND" USING WS-A.
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MID.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GRAND.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        PROCEDURE DIVISION USING LK-A.
+            EXIT PROGRAM.
+        END PROGRAM GRAND.
+        END PROGRAM MID.
+        END PROGRAM TOP-MAIN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GRAND.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-1 PIC X(4).
+        01 LK-2 PIC X(4).
+        PROCEDURE DIVISION USING LK-1 LK-2.
+            GOBACK.
+        END PROGRAM GRAND.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("nested_shadow.cbl", src, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertTrue(hasErrorContaining(bag, "not visible"), () -> bag.errors().toString());
+    assertTrue(
+        bag.errors().stream().noneMatch(d -> d.message().contains("declares 2 USING parameter")),
+        () -> "Spurious top-level signature mismatch: " + bag.errors());
+  }
+
+  @Test
+  void odoDependingOnRejectsPScaledNumericObjects() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-PSCALED.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT PIC 99P VALUE 10.
+        01 WS-GRP.
+           05 WS-TBL PIC X(2) OCCURS 0 TO 10 DEPENDING ON WS-CNT.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("odo_pscaled.cbl", src, SourceFormat.FREE, bag), bag),
+            bag),
+        bag);
+    assertTrue(
+        hasErrorContaining(bag, "must be an unscaled integer numeric data item"),
+        () -> bag.errors().toString());
+  }
 }

@@ -4868,4 +4868,89 @@ class ParserTest {
     assertNotNull(prog.returningItem());
     assertEquals("RET-VAL", prog.returningItem().name());
   }
+
+  @Test
+  void nestedCallDoesNotStealOuterNotOnOverflowOrException() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NESTED-CALL-HANDLERS.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X(4) VALUE "ABCD".
+        01 WS-B PIC X(4).
+        01 WS-O USAGE OBJECT REFERENCE JSTR.
+        PROCEDURE DIVISION.
+            STRING WS-A DELIMITED BY SIZE INTO WS-B
+                ON OVERFLOW
+                    CALL "SUB" ON EXCEPTION DISPLAY "ERR"
+                NOT ON OVERFLOW
+                    DISPLAY "OK"
+            END-STRING.
+            STRING WS-A DELIMITED BY SIZE INTO WS-B
+                ON OVERFLOW
+                    CALL "SUB"
+                NOT ON OVERFLOW
+                    DISPLAY "OK2"
+            END-STRING.
+            STRING WS-A DELIMITED BY SIZE INTO WS-B
+                ON OVERFLOW
+                    CALL "SUB" ON EXCEPTION DISPLAY "E" NOT ON EXCEPTION DISPLAY "NE"
+                NOT ON OVERFLOW
+                    DISPLAY "OK3"
+            END-STRING.
+            INVOKE JSTR "valueOf" USING WS-A RETURNING WS-O
+                ON EXCEPTION
+                    CALL "SUB" ON OVERFLOW DISPLAY "OVF"
+                NOT ON EXCEPTION
+                    DISPLAY "NO-EX"
+            END-INVOKE.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("nested_call_not.cbl", src, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    assertEquals(5, prog.statements().size());
+    dev.cblang.ast.StringStmt s1 =
+        assertInstanceOf(dev.cblang.ast.StringStmt.class, prog.statements().get(0));
+    assertEquals(1, s1.onOverflow().size());
+    assertEquals(1, s1.notOnOverflow().size());
+    dev.cblang.ast.CallStmt c1 =
+        assertInstanceOf(dev.cblang.ast.CallStmt.class, s1.onOverflow().getFirst());
+    assertEquals(1, c1.onException().size());
+    assertTrue(c1.notOnException().isEmpty());
+
+    dev.cblang.ast.StringStmt s2 =
+        assertInstanceOf(dev.cblang.ast.StringStmt.class, prog.statements().get(1));
+    assertEquals(1, s2.onOverflow().size());
+    assertEquals(1, s2.notOnOverflow().size());
+
+    dev.cblang.ast.StringStmt s3 =
+        assertInstanceOf(dev.cblang.ast.StringStmt.class, prog.statements().get(2));
+    assertEquals(1, s3.onOverflow().size());
+    assertEquals(1, s3.notOnOverflow().size());
+    dev.cblang.ast.CallStmt c3 =
+        assertInstanceOf(dev.cblang.ast.CallStmt.class, s3.onOverflow().getFirst());
+    assertEquals(1, c3.onException().size());
+    assertEquals(1, c3.notOnException().size());
+
+    dev.cblang.ast.InvokeStmt inv =
+        assertInstanceOf(dev.cblang.ast.InvokeStmt.class, prog.statements().get(3));
+    assertEquals(1, inv.onException().size());
+    assertEquals(1, inv.notOnException().size());
+    dev.cblang.ast.CallStmt c4 =
+        assertInstanceOf(dev.cblang.ast.CallStmt.class, inv.onException().getFirst());
+    assertTrue(c4.overflowKeyword());
+    assertEquals(1, c4.onException().size());
+    assertTrue(c4.notOnException().isEmpty());
+  }
 }

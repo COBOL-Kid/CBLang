@@ -329,7 +329,12 @@ public final class SemanticAnalyzer {
       // top-level).
       for (int i = 0; i < analyzedTopLevel.size(); i++) {
         validateStaticCallsRecursive(
-            analyzedTopLevel.get(i), nestedMaps.get(i), topByIdKey, callsByProgram, diagnostics);
+            analyzedTopLevel.get(i),
+            nestedMaps.get(i),
+            Set.of(),
+            topByIdKey,
+            callsByProgram,
+            diagnostics);
       }
 
       return List.copyOf(analyzedTopLevel);
@@ -369,6 +374,7 @@ public final class SemanticAnalyzer {
   private static void validateStaticCallsRecursive(
       AnalyzedProgram prog,
       Map<String, AnalyzedProgram> nestedByKey,
+      Set<String> enclosingKeys,
       Map<String, AnalyzedProgram> topByIdKey,
       Map<Program, List<CallStmt>> callsByProgram,
       DiagnosticBag diagnostics) {
@@ -382,6 +388,10 @@ public final class SemanticAnalyzer {
       AnalyzedProgram.ResolvedNestedCall nestedCall = prog.resolvedNestedCall(call);
       if (nestedCall != null) {
         targetProg = nestedByKey.get(targetKey);
+      } else if (nestedByKey.containsKey(targetKey) || enclosingKeys.contains(targetKey)) {
+        // Non-visible nested program or enclosing ancestor was already diagnosed in
+        // ProcedureStatementAnalyzer; do not fall through to an unrelated top-level program.
+        continue;
       } else {
         targetProg = topByIdKey.get(targetKey);
       }
@@ -390,8 +400,15 @@ public final class SemanticAnalyzer {
       }
       validateStaticCallSignature(prog, call, strLit.value().trim(), targetProg, diagnostics);
     }
-    for (AnalyzedProgram child : prog.nestedPrograms()) {
-      validateStaticCallsRecursive(child, nestedByKey, topByIdKey, callsByProgram, diagnostics);
+    if (!prog.nestedPrograms().isEmpty()) {
+      Set<String> childEnclosing = new HashSet<>(enclosingKeys);
+      if (!prog.ast().programId().isBlank()) {
+        childEnclosing.add(NamingUtil.canonicalCobolKey(prog.ast().programId().trim()));
+      }
+      for (AnalyzedProgram child : prog.nestedPrograms()) {
+        validateStaticCallsRecursive(
+            child, nestedByKey, childEnclosing, topByIdKey, callsByProgram, diagnostics);
+      }
     }
   }
 
@@ -440,6 +457,18 @@ public final class SemanticAnalyzer {
                 + "' argument "
                 + (i + 1)
                 + " passed BY VALUE to BY REFERENCE parameter '"
+                + param.item().cobolName()
+                + "'");
+        continue;
+      }
+      if (arg.mode() == CallArgMode.REFERENCE && param.mode() == UsingParam.ParamMode.VALUE) {
+        diagnostics.error(
+            arg.span(),
+            "CALL '"
+                + targetName
+                + "' argument "
+                + (i + 1)
+                + " passed BY REFERENCE to BY VALUE parameter '"
                 + param.item().cobolName()
                 + "'");
         continue;
@@ -539,7 +568,8 @@ public final class SemanticAnalyzer {
           program.programId().isBlank()
               ? Map.of()
               : Map.of(NamingUtil.canonicalCobolKey(program.programId().trim()), analyzed);
-      validateStaticCallsRecursive(analyzed, nestedByKey, topMap, callsByProgram, diagnostics);
+      validateStaticCallsRecursive(
+          analyzed, nestedByKey, Set.of(), topMap, callsByProgram, diagnostics);
       return analyzed;
     } finally {
       if (dependencyOriginListener != null) {
@@ -1110,6 +1140,7 @@ public final class SemanticAnalyzer {
       return null;
     }
     Map<String, Alphabet> alphabetsByKey = new LinkedHashMap<>();
+    Set<String> invalidCustomAlphabets = new HashSet<>();
     for (Alphabet alpha : specialNames.alphabets()) {
       String key = NamingUtil.canonicalCobolKey(alpha.name());
       if (alphabetsByKey.containsKey(key)) {
@@ -1118,7 +1149,11 @@ public final class SemanticAnalyzer {
         continue;
       }
       if (alpha.kind() == Alphabet.Kind.CUSTOM) {
+        int errorsBefore = diagnostics.errors().size();
         validateCustomAlphabet(alpha, diagnostics);
+        if (diagnostics.errors().size() > errorsBefore) {
+          invalidCustomAlphabets.add(key);
+        }
       }
       alphabetsByKey.put(key, alpha);
     }
@@ -1134,8 +1169,9 @@ public final class SemanticAnalyzer {
           "PROGRAM COLLATING SEQUENCE '"
               + seqName
               + "' does not match any ALPHABET declared in SPECIAL-NAMES");
+      return null;
     }
-    return resolved;
+    return invalidCustomAlphabets.contains(seqKey) ? null : resolved;
   }
 
   private static void validateCustomAlphabet(Alphabet alpha, DiagnosticBag diagnostics) {

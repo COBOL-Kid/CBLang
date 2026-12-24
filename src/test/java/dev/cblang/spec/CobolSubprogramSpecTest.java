@@ -2939,6 +2939,142 @@ class CobolSubprogramSpecTest {
     }
   }
 
+  @Test
+  void objectRefWideningByReferenceThrowsCblLinkageExceptionInsteadOfHeapPollution()
+      throws Exception {
+    String callerSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WIDEN-CALLER.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-STR USAGE OBJECT REFERENCE JSTR.
+        PROCEDURE DIVISION.
+            INVOKE JSTR "valueOf" USING "hi" RETURNING WS-STR.
+            CALL "WIDEN-SUB" USING BY REFERENCE WS-STR.
+            STOP RUN.
+        """;
+    String calleeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. WIDEN-SUB.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JINT IS "java.lang.Integer".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC S9(9) COMP-5 VALUE 42.
+        LINKAGE SECTION.
+        01 LK-OBJ USAGE OBJECT REFERENCE.
+        PROCEDURE DIVISION USING BY REFERENCE LK-OBJ.
+            INVOKE JINT "valueOf" USING WS-N RETURNING LK-OBJ.
+            GOBACK.
+        """;
+    List<GeneratedJava> units =
+        List.of(
+            generateUnit("widen_caller.cbl", callerSrc), generateUnit("widen_sub.cbl", calleeSrc));
+    Path classesDir = compileWithXlintAllWerror(units);
+    try (URLClassLoader cl =
+        new URLClassLoader(new URL[] {classesDir.toUri().toURL()}, getClass().getClassLoader())) {
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      CblSubprogram caller = newSubprogram(cl, "WidenCaller", ctx);
+      assertThrows(CblLinkageException.class, () -> caller.invoke(new CblArg[0], false));
+    }
+  }
+
+  @Test
+  void callReturningStringAppliesJustifiedRight() throws Exception {
+    String callerSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RET-JUST.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-SHORT PIC X(5) JUSTIFIED RIGHT.
+        01 WS-LONG  PIC X(5) JUSTIFIED RIGHT.
+        PROCEDURE DIVISION.
+            CALL "STR-SHORT" RETURNING WS-SHORT.
+            CALL "STR-LONG" RETURNING WS-LONG.
+            DISPLAY "[" WS-SHORT "][" WS-LONG "]".
+            STOP RUN.
+        """;
+    GeneratedJava unit = generateUnit("ret_just.cbl", callerSrc);
+    Path classesDir = compileWithXlintAllWerror(List.of(unit));
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try (URLClassLoader cl =
+        new URLClassLoader(new URL[] {classesDir.toUri().toURL()}, getClass().getClassLoader())) {
+      CblRuntimeContext ctx =
+          CblRuntimeContext.builder()
+              .console(
+                  new CblConsole(
+                      java.io.InputStream.nullInputStream(),
+                      new PrintStream(baos, true, StandardCharsets.UTF_8),
+                      System.err))
+              .registerProgram(
+                  "STR-SHORT",
+                  c ->
+                      new CblSubprogram() {
+                        @Override
+                        public String programId() {
+                          return "STR-SHORT";
+                        }
+
+                        @Override
+                        public Object invoke(CblArg[] args, boolean hasReturning) {
+                          return "AB";
+                        }
+                      })
+              .registerProgram(
+                  "STR-LONG",
+                  c ->
+                      new CblSubprogram() {
+                        @Override
+                        public String programId() {
+                          return "STR-LONG";
+                        }
+
+                        @Override
+                        public Object invoke(CblArg[] args, boolean hasReturning) {
+                          return "ABCDEFGH";
+                        }
+                      })
+              .build();
+      Object inst =
+          cl.loadClass("RetJust").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      cl.loadClass("RetJust").getMethod("run").invoke(inst);
+    }
+    assertEquals("[   AB][DEFGH]", baos.toString(StandardCharsets.UTF_8).trim());
+  }
+
+  @Test
+  void byValueNonObjectRejectsNullByObjectArg() throws Exception {
+    String calleeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VAL-ALPHA.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-STR PIC X(6).
+        PROCEDURE DIVISION USING BY VALUE LK-STR.
+            GOBACK.
+        """;
+    GeneratedJava unit = generateUnit("val_alpha.cbl", calleeSrc);
+    Path classesDir = compileWithXlintAllWerror(List.of(unit));
+    try (URLClassLoader cl =
+        new URLClassLoader(new URL[] {classesDir.toUri().toURL()}, getClass().getClassLoader())) {
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      CblSubprogram callee = newSubprogram(cl, "ValAlpha", ctx);
+      assertThrows(
+          CblLinkageException.class,
+          () -> callee.invoke(new CblArg[] {CblArg.byValue((Object) null)}, false));
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));

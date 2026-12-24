@@ -4679,4 +4679,56 @@ class CliTest {
     assertEquals(0, ebcdicRun.exitCode(), () -> ebcdicRun.stderr());
     assertEquals("EBCDIC", ebcdicRun.stdout().trim());
   }
+
+  @Test
+  void sequentialCompileBuildsMergeProgramsIndex() throws Exception {
+    Path workDir = tempDir.resolve("merge-idx");
+    Path outDir = workDir.resolve("classes");
+    Files.createDirectories(workDir);
+    Path progA = workDir.resolve("a.cbl");
+    Path progB = workDir.resolve("b.cbl");
+    Files.writeString(
+        progA,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PROGA.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """);
+    Files.writeString(
+        progB,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PROGB.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """);
+
+    CliResult r1 =
+        runCli("build", "--compile", "--free", "-o", outDir.toString(), progA.toString());
+    assertEquals(0, r1.exitCode(), () -> r1.stderr());
+    CliResult r2 =
+        runCli("build", "--compile", "--free", "-o", outDir.toString(), progB.toString());
+    assertEquals(0, r2.exitCode(), () -> r2.stderr());
+
+    Path index = outDir.resolve("META-INF/cblang/programs");
+    assertTrue(Files.isRegularFile(index));
+    String content = Files.readString(index, StandardCharsets.UTF_8);
+    assertEquals("PROGA=Proga\nPROGB=Progb\n", content);
+
+    // Rebuilding PROGA into a package updates PROGA while retaining PROGB.
+    CliResult r3 =
+        runCli(
+            "build",
+            "--compile",
+            "--free",
+            "--package",
+            "com.example",
+            "-o",
+            outDir.toString(),
+            progA.toString());
+    assertEquals(0, r3.exitCode(), () -> r3.stderr());
+    assertEquals(
+        "PROGA=com.example.Proga\nPROGB=Progb\n", Files.readString(index, StandardCharsets.UTF_8));
+  }
 }
