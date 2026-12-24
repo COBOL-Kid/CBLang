@@ -243,9 +243,21 @@ final class CodegenHelpers {
     return sb.toString();
   }
 
+  static String escapeJavaStringContent(String s) {
+    StringBuilder sb = new StringBuilder(s.length() + 8);
+    appendEscapedJavaChars(sb, s, 0, s.length());
+    return sb.toString();
+  }
+
   private static String quoteChunk(String s, int start, int end) {
     StringBuilder sb = new StringBuilder((end - start) + 2);
     sb.append('"');
+    appendEscapedJavaChars(sb, s, start, end);
+    sb.append('"');
+    return sb.toString();
+  }
+
+  private static void appendEscapedJavaChars(StringBuilder sb, String s, int start, int end) {
     for (int i = start; i < end; i++) {
       char ch = s.charAt(i);
       switch (ch) {
@@ -269,7 +281,5 @@ final class CodegenHelpers {
         }
       }
     }
-    sb.append('"');
-    return sb.toString();
   }
 }

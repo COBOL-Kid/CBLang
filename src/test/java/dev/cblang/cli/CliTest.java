@@ -4731,4 +4731,151 @@ class CliTest {
     assertEquals(
         "PROGA=com.example.Proga\nPROGB=Progb\n", Files.readString(index, StandardCharsets.UTF_8));
   }
+
+  @Test
+  void inPlaceCompileRebuildAllowsCblangNestedClassesAndRejectsUserNestedClasses()
+      throws Exception {
+    Path workDir = tempDir.resolve("nested-rebuild");
+    Path outDir = workDir.resolve("out");
+    Files.createDirectories(outDir);
+
+    // 1. Subprogram with RecordView (+ sub-view), nested program, and IS RECURSIVE _Frame.
+    Path subSrc = workDir.resolve("sub.cbl");
+    Files.writeString(
+        subSrc,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REBUILD-SUB IS RECURSIVE.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-TMP PIC 9(4) VALUE 1.
+        LINKAGE SECTION.
+        01 LK-REC.
+           05 LK-HDR.
+              10 LK-CODE PIC X(4).
+        PROCEDURE DIVISION USING LK-REC.
+            CALL "REBUILD-CHILD".
+            GOBACK.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REBUILD-CHILD.
+        PROCEDURE DIVISION.
+            GOBACK.
+        END PROGRAM REBUILD-CHILD.
+        END PROGRAM REBUILD-SUB.
+        """,
+        StandardCharsets.UTF_8);
+
+    CliResult first =
+        runCli(
+            "build",
+            "--free",
+            "--compile",
+            "-cp",
+            outDir.toString(),
+            "-o",
+            outDir.toString(),
+            subSrc.toString());
+    assertEquals(0, first.exitCode(), () -> first.stderr());
+    assertTrue(Files.isRegularFile(outDir.resolve("RebuildSub$LkRecView.class")));
+    assertTrue(Files.isRegularFile(outDir.resolve("RebuildSub$LkRecView$LkHdrView.class")));
+    assertTrue(Files.isRegularFile(outDir.resolve("RebuildSub$RebuildChild.class")));
+    assertTrue(Files.isRegularFile(outDir.resolve("RebuildSub$_Frame.class")));
+    assertEquals(
+        "RebuildSub",
+        ClassFileInspector.inspectNestHost(outDir.resolve("RebuildSub$LkRecView$LkHdrView.class")));
+
+    // Second in-place compile with -cp outDir -o outDir must succeed.
+    CliResult second =
+        runCli(
+            "build",
+            "--free",
+            "--compile",
+            "-cp",
+            outDir.toString(),
+            "-o",
+            outDir.toString(),
+            subSrc.toString());
+    assertEquals(0, second.exitCode(), () -> second.stderr());
+
+    // 2. Non-CBLang user class with a nested class on -cp must still be rejected.
+    Path userOut = workDir.resolve("user-out");
+    Files.createDirectories(userOut);
+    CompileResult userCompiled =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava(
+                    "",
+                    "UserHost",
+                    """
+                    public class UserHost {
+                      public static final class InnerView {}
+                    }
+                    """)),
+            userOut,
+            List.of());
+    assertTrue(userCompiled.success());
+    Path collisionSrc = workDir.resolve("user_host.cbl");
+    Files.writeString(
+        collisionSrc,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. USER-HOST.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 INNER.
+           05 VAL PIC X(4).
+        PROCEDURE DIVISION USING INNER.
+            GOBACK.
+        """,
+        StandardCharsets.UTF_8);
+    CliResult collision =
+        runCli(
+            "build",
+            "--free",
+            "--compile",
+            "-cp",
+            userOut.toString(),
+            "-o",
+            userOut.toString(),
+            collisionSrc.toString());
+    assertNotEquals(0, collision.exitCode());
+    assertTrue(collision.stderr().contains("conflicts with classpath dependency"));
+  }
+
+  @Test
+  void programsIndexPreservesEqualsInQuotedProgramIdAcrossMerges() throws Exception {
+    Path workDir = tempDir.resolve("eq-idx");
+    Path outDir = workDir.resolve("classes");
+    Files.createDirectories(workDir);
+    Path eqProg = workDir.resolve("eq.cbl");
+    Path otherProg = workDir.resolve("other.cbl");
+    Files.writeString(
+        eqProg,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. "A=B".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        otherProg,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OTHER-PROG.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    CliResult r1 =
+        runCli("build", "--compile", "--free", "-o", outDir.toString(), eqProg.toString());
+    assertEquals(0, r1.exitCode(), () -> r1.stderr());
+    CliResult r2 =
+        runCli("build", "--compile", "--free", "-o", outDir.toString(), otherProg.toString());
+    assertEquals(0, r2.exitCode(), () -> r2.stderr());
+
+    Path index = outDir.resolve("META-INF/cblang/programs");
+    assertEquals("A=B=AB\nOTHER-PROG=OtherProg\n", Files.readString(index, StandardCharsets.UTF_8));
+  }
 }

@@ -858,6 +858,11 @@ public final class CblRuntimeContext {
       return this;
     }
 
+    /**
+     * Registers a singleton subprogram instance for {@code programId}. The same instance is reused
+     * across {@code CALL} invocations, including {@code IS INITIAL} and post-{@code CANCEL} calls;
+     * use a {@link Supplier} or {@link Function} factory overload when fresh instances are needed.
+     */
     public Builder registerProgram(String programId, CblSubprogram instance) {
       Objects.requireNonNull(programId, "programId");
       Objects.requireNonNull(instance, "instance");

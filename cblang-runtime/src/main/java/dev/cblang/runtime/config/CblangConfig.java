@@ -1045,7 +1045,7 @@ public record CblangConfig(
     for (Map.Entry<String, Object> entry : table.entrySet()) {
       String key = entry.getKey();
       List<String> keyPath = appendPath(tablePath, key);
-      String previous = spellings.putIfAbsent(key, key);
+      String previous = spellings.putIfAbsent(key.trim(), key);
       if (previous != null) {
         throw new TomlParseException(
             lineOf(lines, keyPath),

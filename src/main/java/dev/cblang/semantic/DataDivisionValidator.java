@@ -1315,7 +1315,8 @@ final class DataDivisionValidator {
   }
 
   private static boolean isFileSectionItem(ResolvedDataItem item, Set<RecordBuffer> fdBuffers) {
-    return item.recordBuffer() != null && fdBuffers.contains(item.recordBuffer());
+    return item.section() == DataSection.FILE
+        || (item.recordBuffer() != null && fdBuffers.contains(item.recordBuffer()));
   }
 
   private static boolean isValidFileStatusItem(ResolvedDataItem item) {
@@ -1381,7 +1382,8 @@ final class DataDivisionValidator {
                     select.assignSpan(),
                     "ASSIGN TO data item '"
                         + item.cobolName()
-                        + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+                        + "' must be defined in WORKING-STORAGE, LOCAL-STORAGE, or LINKAGE"
+                        + " SECTION, not FILE SECTION");
                 sem.invalidFiles.add(key);
                 sem.invalidFdBuffers.add(fdLayout.buffer());
                 continue;
@@ -1453,7 +1455,8 @@ final class DataDivisionValidator {
                   statusRef.span(),
                   "FILE STATUS item '"
                       + item.cobolName()
-                      + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+                      + "' must be defined in WORKING-STORAGE, LOCAL-STORAGE, or LINKAGE SECTION,"
+                      + " not FILE SECTION");
             } else if (!item.dimensions().isEmpty()) {
               sem.diagnostics.error(
                   statusRef.span(),
@@ -1500,7 +1503,8 @@ final class DataDivisionValidator {
                   relRef.span(),
                   "RELATIVE KEY item '"
                       + item.cobolName()
-                      + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+                      + "' must be defined in WORKING-STORAGE, LOCAL-STORAGE, or LINKAGE SECTION,"
+                      + " not FILE SECTION");
             } else if (!item.dimensions().isEmpty()) {
               sem.diagnostics.error(
                   relRef.span(),
@@ -1684,12 +1688,17 @@ final class DataDivisionValidator {
             } else {
               ResolvedRef foundDep = sem.resolveRefInternal(depRef, false);
               if (foundDep instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
-                if (isFileSectionItem(item, layout.fdBuffers())) {
+                if (item == SymbolTable.RETURN_CODE_ITEM) {
+                  sem.diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item cannot be special register RETURN-CODE");
+                } else if (isFileSectionItem(item, layout.fdBuffers())) {
                   sem.diagnostics.error(
                       depRef.span(),
                       "RECORD VARYING DEPENDING ON item '"
                           + item.cobolName()
-                          + "' must be defined in WORKING-STORAGE SECTION, not FILE SECTION");
+                          + "' must be defined in WORKING-STORAGE, LOCAL-STORAGE, or LINKAGE"
+                          + " SECTION, not FILE SECTION");
                 } else if (!item.dimensions().isEmpty()) {
                   sem.diagnostics.error(
                       depRef.span(),
@@ -1818,7 +1827,8 @@ final class DataDivisionValidator {
     if (parentSymbols == null) {
       return false;
     }
-    SymbolTable.ResolutionResult res = parentSymbols.resolve(ref.name(), ref.qualifiers());
+    SymbolTable.ResolutionResult res =
+        parentSymbols.resolveGlobalOnly(ref.name(), ref.qualifiers());
     return res
             instanceof
             SymbolTable.ResolutionResult.Found(ResolvedRef.DataItemRef(ResolvedDataItem item))
@@ -1933,6 +1943,12 @@ final class DataDivisionValidator {
               + "' cannot be USAGE OBJECT REFERENCE or USAGE INDEX");
       return null;
     }
+    if (item.isGroup() && containsUsageIndexDescendant(item)) {
+      sem.diagnostics.error(
+          keyRef.span(),
+          clauseName + " group item '" + item.cobolName() + "' cannot contain a USAGE INDEX item");
+      return null;
+    }
     if (item.byteLength() <= 0 || item.byteOffset() + item.byteLength() > fdBuffer.byteLength()) {
       sem.diagnostics.error(
           keyRef.span(), clauseName + " item '" + item.cobolName() + "' exceeds FD record bounds");
@@ -1963,6 +1979,24 @@ final class DataDivisionValidator {
     for (ResolvedDataItem child : item.children()) {
       if ((child.ast().occurs() != null && child.ast().occurs().isVariable())
           || containsOdoDescendant(child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean containsOccursDescendant(ResolvedDataItem item) {
+    for (ResolvedDataItem child : item.children()) {
+      if (child.ast().occurs() != null || containsOccursDescendant(child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean containsUsageIndexDescendant(ResolvedDataItem item) {
+    for (ResolvedDataItem child : item.children()) {
+      if (child.isUsageIndex() || containsUsageIndexDescendant(child)) {
         return true;
       }
     }
@@ -2383,6 +2417,11 @@ final class DataDivisionValidator {
             "OCCURS DEPENDING ON object '" + depRef.name() + "' must be a data item");
         continue;
       }
+      if (depItem == SymbolTable.RETURN_CODE_ITEM) {
+        sem.diagnostics.error(
+            depRef.span(), "OCCURS DEPENDING ON object cannot be special register RETURN-CODE");
+        continue;
+      }
       if (!depItem.isNumeric()
           || depItem.isFloatingPoint()
           || depItem.fractionalDigits() != 0
@@ -2471,6 +2510,14 @@ final class DataDivisionValidator {
                     + "' cannot be subordinate to a nested OCCURS within table '"
                     + item.cobolName()
                     + "'");
+            continue;
+          }
+          if (found.isGroup() && containsOccursDescendant(found)) {
+            sem.diagnostics.error(
+                keySpec.span(),
+                "OCCURS KEY '"
+                    + found.cobolName()
+                    + "' cannot contain a subordinate OCCURS clause");
             continue;
           }
           if (found.isObjectRef()) {

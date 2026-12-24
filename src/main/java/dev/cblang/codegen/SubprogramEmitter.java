@@ -50,7 +50,9 @@ final class SubprogramEmitter {
       AnalyzedProgram child = children.get(i);
       String childClass = child.javaClassName();
       String base = childCacheBases.get(i);
-      String idUpper = child.ast().programId().trim().toUpperCase(Locale.ROOT);
+      String idUpper =
+          CodegenHelpers.escapeJavaStringContent(
+              child.ast().programId().trim().toUpperCase(Locale.ROOT));
       boolean childInitial = child.ast().attributes().initial();
       boolean childRecursive = child.ast().attributes().recursive();
       boolean childHasClose = !child.files().isEmpty() || !child.nestedPrograms().isEmpty();
@@ -207,7 +209,7 @@ final class SubprogramEmitter {
       }
 
       JavaCodeGenerator.Emitter childEmitter =
-          new JavaCodeGenerator.Emitter(child, em.packageName, em.imports);
+          new JavaCodeGenerator.Emitter(child, em.packageName, em.imports, em);
       GeneratedJava childJava = childEmitter.emit();
       nestedClassesBuf.append('\n');
       for (String line : childJava.sourceCode().split("\n", -1)) {
@@ -534,8 +536,7 @@ final class SubprogramEmitter {
     ResolvedDataItem item = param.item();
     String argVar = "_arg" + index;
     em.line(2, "CblArg " + argVar + " = _args[" + index + "];");
-    String pNameQuoted = CodegenHelpers.escapeJavaString(item.cobolName());
-    String pName = pNameQuoted.substring(1, pNameQuoted.length() - 1);
+    String pName = CodegenHelpers.escapeJavaStringContent(item.cobolName());
     if (item.isObjectRef()) {
       String type = em.resolvePlainType(item);
       boolean isObject = "java.lang.Object".equals(type);
@@ -546,13 +547,18 @@ final class SubprogramEmitter {
         em.line(2, "if (" + argVar + ".isOmitted()) {");
         em.line(3, field + " = null;");
         em.line(2, "} else if (" + argVar + " instanceof CblArg.ObjectRef _or" + index + ") {");
+        em.line(3, field + " = _or" + index + ".ref().narrow(" + type + ".class);");
+        em.line(2, "} else if (" + argVar + " instanceof CblArg.ByObject _bo" + index + ") {");
         if (!isObject) {
-          String valVar = "_ov" + index;
-          em.line(3, "Object " + valVar + " = _or" + index + ".ref().get();");
+          String valVar = "_bov" + index;
+          em.line(3, "Object " + valVar + " = _bo" + index + ".value();");
           emitCheckObjectRefType(valVar, type, "BY REFERENCE", pName);
+          em.line(3, field + " = new CblObjectRef<>(" + type + ".class, " + cast + valVar + ");");
+        } else {
+          em.line(
+              3,
+              field + " = new CblObjectRef<>(java.lang.Object.class, _bo" + index + ".value());");
         }
-        em.line(3, field + " = (CblObjectRef<" + type + ">) _or" + index + ".ref();");
-        em.usesRawTypes = true;
         em.line(2, "} else {");
         em.line(
             3,
@@ -647,7 +653,7 @@ final class SubprogramEmitter {
         em.line(3, bufName + "Off = _s" + index + ".offset();");
         em.line(3, bufName + "Len = _s" + index + ".length();");
       }
-      if (item.isNumeric()) {
+      if (item.isNumeric() || item.isUsageIndex()) {
         em.useImport(JavaCodeGenerator.IMPORT_ARRAYS);
         String copyVar = "_valBuf" + index;
         em.line(2, "} else if (" + argVar + " instanceof CblArg.ContentValue _cv" + index + ") {");
@@ -715,7 +721,7 @@ final class SubprogramEmitter {
               + ".length(), "
               + bufCap
               + "));");
-      if (item.isNumeric()) {
+      if (item.isNumeric() || item.isUsageIndex()) {
         em.line(2, "} else if (" + argVar + " instanceof CblArg.ContentValue _cv" + index + ") {");
         emitByValueNumberDispatch(item, copyVar, "_cv" + index + ".value()");
         em.line(2, "} else if (" + argVar + " instanceof CblArg.ByLong _bl" + index + ") {");
@@ -926,8 +932,7 @@ final class SubprogramEmitter {
     String bufName = targetPrefix + retItem.recordBuffer().javaFieldName();
     int minLen = retItem.byteLength();
     int bufCap = retItem.recordBuffer().byteLength();
-    String pNameQuoted = CodegenHelpers.escapeJavaString(retItem.cobolName());
-    String pName = pNameQuoted.substring(1, pNameQuoted.length() - 1);
+    String pName = CodegenHelpers.escapeJavaStringContent(retItem.cobolName());
     em.line(
         2,
         "if (_cblHasReturning && _args.length > "
@@ -1310,12 +1315,20 @@ final class SubprogramEmitter {
       String retVar,
       boolean retNeedsWriteBack,
       int indent) {
+    String nameEsc = CodegenHelpers.escapeJavaStringContent(retItem.cobolName());
     if (retItem.isObjectRef()) {
       String retType = retItem.objectClassTypeName();
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_SLICE);
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_LINKAGE_EXCEPTION);
+      em.line(indent, "if (" + retVar + " instanceof CblSlice) {");
+      em.line(
+          indent + 1,
+          "throw new CblLinkageException(\"Cannot assign non-object return value to CALL RETURNING"
+              + " OBJECT REFERENCE target '"
+              + nameEsc
+              + "'\");");
+      em.line(indent, "}");
       if (!"java.lang.Object".equals(retType)) {
-        String nameQuoted = CodegenHelpers.escapeJavaString(retItem.cobolName());
-        String nameEsc = nameQuoted.substring(1, nameQuoted.length() - 1);
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_LINKAGE_EXCEPTION);
         em.line(
             indent,
             "if (" + retVar + " != null && !" + retType + ".class.isInstance(" + retVar + ")) {");
@@ -1337,6 +1350,7 @@ final class SubprogramEmitter {
     if (retBufVar != null) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_SLICE);
       em.useImport(JavaCodeGenerator.IMPORT_ARRAYS);
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_LINKAGE_EXCEPTION);
       String rsVar = "_rs" + retVar;
       String rcVar = "_rc" + retVar;
       em.line(indent, "if (" + retVar + " instanceof CblSlice " + rsVar + ") {");
@@ -1412,6 +1426,14 @@ final class SubprogramEmitter {
         }
         em.line(indent + 1, em.emitWriteStmtAtOffset(retItem, retOffVar, valExpr));
       }
+      em.line(indent, "} else if (" + retVar + " != null) {");
+      em.line(
+          indent + 1,
+          "throw new CblLinkageException(\"Incompatible return value type \" + "
+              + retVar
+              + ".getClass().getName() + \" for CALL RETURNING target '"
+              + nameEsc
+              + "'\");");
       em.line(indent, "}");
     }
   }

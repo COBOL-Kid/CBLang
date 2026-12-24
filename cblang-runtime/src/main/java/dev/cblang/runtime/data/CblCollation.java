@@ -1,6 +1,7 @@
 package dev.cblang.runtime.data;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Immutable single-byte COBOL collating sequence mapping Latin-1 character codes ({@code 0..255})
@@ -107,70 +108,36 @@ public final class CblCollation {
   }
 
   public static CblCollation custom(CblEncoding encoding, List<Entry> entries) {
+    Objects.requireNonNull(entries, "entries must not be null");
     CblEncoding enc = encoding == null ? CblEncoding.ASCII : encoding;
-    int[] weights = new int[256];
-    boolean[] assigned = new boolean[256];
-    int nextRank = 0;
-    int minRank = Integer.MAX_VALUE;
-    int maxRank = Integer.MIN_VALUE;
-    char lowChar = 0;
-    char highChar = 0;
+    RankBuilder rb = new RankBuilder();
 
     for (Entry entry : entries) {
+      Objects.requireNonNull(entry, "Alphabet entry must not be null");
       if (entry instanceof SingleChar sc) {
-        int r = nextRank++;
         char c = validateSingleByte(enc, sc.ch());
-        if (assigned[c]) {
+        if (rb.assigned[c]) {
           throw new IllegalArgumentException(
               "Duplicate character U+" + Integer.toHexString(c) + " in alphabet");
         }
-        assigned[c] = true;
-        weights[c] = r;
-        if (r < minRank) {
-          minRank = r;
-          lowChar = c;
-        }
-        if (r > maxRank) {
-          maxRank = r;
-          highChar = c;
-        }
+        rb.put(c, rb.nextRank++);
       } else if (entry instanceof SingleOrdinal so) {
-        int r = nextRank++;
         char c = enc.decodeByte((byte) (so.ordinal() - 1));
-        if (assigned[c]) {
+        if (rb.assigned[c]) {
           throw new IllegalArgumentException("Duplicate ordinal " + so.ordinal() + " in alphabet");
         }
-        assigned[c] = true;
-        weights[c] = r;
-        if (r < minRank) {
-          minRank = r;
-          lowChar = c;
-        }
-        if (r > maxRank) {
-          maxRank = r;
-          highChar = c;
-        }
+        rb.put(c, rb.nextRank++);
       } else if (entry instanceof CharRange cr) {
         int startOrd = enc.nativeWeight(cr.from());
         int endOrd = enc.nativeWeight(cr.to());
         int step = startOrd <= endOrd ? 1 : -1;
         for (int ord = startOrd; ; ord += step) {
-          int r = nextRank++;
           char c = enc.decodeByte((byte) ord);
-          if (assigned[c]) {
+          if (rb.assigned[c]) {
             throw new IllegalArgumentException(
                 "Duplicate character U+" + Integer.toHexString(c) + " in alphabet THRU range");
           }
-          assigned[c] = true;
-          weights[c] = r;
-          if (r < minRank) {
-            minRank = r;
-            lowChar = c;
-          }
-          if (r > maxRank) {
-            maxRank = r;
-            highChar = c;
-          }
+          rb.put(c, rb.nextRank++);
           if (ord == endOrd) {
             break;
           }
@@ -180,28 +147,18 @@ public final class CblCollation {
         int endOrd = or.to() - 1;
         int step = startOrd <= endOrd ? 1 : -1;
         for (int ord = startOrd; ; ord += step) {
-          int r = nextRank++;
           char c = enc.decodeByte((byte) ord);
-          if (assigned[c]) {
+          if (rb.assigned[c]) {
             throw new IllegalArgumentException(
                 "Duplicate ordinal " + (ord + 1) + " in alphabet THRU range");
           }
-          assigned[c] = true;
-          weights[c] = r;
-          if (r < minRank) {
-            minRank = r;
-            lowChar = c;
-          }
-          if (r > maxRank) {
-            maxRank = r;
-            highChar = c;
-          }
+          rb.put(c, rb.nextRank++);
           if (ord == endOrd) {
             break;
           }
         }
       } else if (entry instanceof Also also) {
-        int r = nextRank++;
+        int r = rb.nextRank++;
         for (Entry member : also.members()) {
           char c =
               switch (member) {
@@ -209,20 +166,11 @@ public final class CblCollation {
                 case SingleOrdinal so -> enc.decodeByte((byte) (so.ordinal() - 1));
                 default -> throw new IllegalStateException("Unexpected ALSO member: " + member);
               };
-          if (assigned[c]) {
+          if (rb.assigned[c]) {
             throw new IllegalArgumentException(
                 "Duplicate character U+" + Integer.toHexString(c) + " in alphabet ALSO group");
           }
-          assigned[c] = true;
-          weights[c] = r;
-          if (r < minRank) {
-            minRank = r;
-            lowChar = c;
-          }
-          if (r > maxRank) {
-            maxRank = r;
-            highChar = c;
-          }
+          rb.put(c, r);
         }
       }
     }
@@ -231,29 +179,42 @@ public final class CblCollation {
     char[] b2c = enc.byteToCharTable();
     for (int ord = 0; ord < 256; ord++) {
       char c = b2c[ord];
-      if (!assigned[c]) {
-        int r = nextRank++;
-        assigned[c] = true;
-        weights[c] = r;
-        if (r < minRank) {
-          minRank = r;
-          lowChar = c;
-        }
-        if (r > maxRank) {
-          maxRank = r;
-          highChar = c;
-        }
+      if (!rb.assigned[c]) {
+        rb.put(c, rb.nextRank++);
       }
     }
 
     boolean isIdentity = true;
     for (int i = 0; i < 256; i++) {
-      if (weights[i] != i) {
+      if (rb.weights[i] != i) {
         isIdentity = false;
         break;
       }
     }
-    return new CblCollation(weights, lowChar, highChar, isIdentity);
+    return new CblCollation(rb.weights, rb.lowChar, rb.highChar, isIdentity);
+  }
+
+  private static final class RankBuilder {
+    final int[] weights = new int[256];
+    final boolean[] assigned = new boolean[256];
+    int nextRank = 0;
+    int minRank = Integer.MAX_VALUE;
+    int maxRank = Integer.MIN_VALUE;
+    char lowChar = 0;
+    char highChar = 0;
+
+    void put(char c, int rank) {
+      assigned[c] = true;
+      weights[c] = rank;
+      if (rank < minRank) {
+        minRank = rank;
+        lowChar = c;
+      }
+      if (rank > maxRank) {
+        maxRank = rank;
+        highChar = c;
+      }
+    }
   }
 
   public int weight(char ch) {

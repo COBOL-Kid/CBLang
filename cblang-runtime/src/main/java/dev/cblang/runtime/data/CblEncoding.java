@@ -128,24 +128,20 @@ public final class CblEncoding {
 
   public void encodeAlpha(String s, byte[] buf, int off, int len) {
     int n = Math.min(s.length(), len);
-    if (!ebcdic) {
-      for (int i = 0; i < n; i++) {
-        buf[off + i] = encodeChar(s.charAt(i));
+    for (int i = 0; i < n; i++) {
+      char c = s.charAt(i);
+      if (c > 0xFF) {
+        throw new IllegalArgumentException(
+            String.format(
+                Locale.ROOT,
+                "Character U+%04X is not representable in single-byte encoding '%s'",
+                (int) c,
+                name));
       }
-    } else {
-      byte[] table = charToByte;
-      for (int i = 0; i < n; i++) {
-        char c = s.charAt(i);
-        if (c > 0xFF) {
-          throw new IllegalArgumentException(
-              String.format(
-                  Locale.ROOT,
-                  "Character U+%04X is not representable in single-byte encoding '%s'",
-                  (int) c,
-                  name));
-        }
-        buf[off + i] = table[c];
-      }
+    }
+    byte[] table = charToByte;
+    for (int i = 0; i < n; i++) {
+      buf[off + i] = table[s.charAt(i)];
     }
     byte pad = spaceByte;
     for (int i = n; i < len; i++) {

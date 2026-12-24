@@ -399,7 +399,30 @@ public final class CblFile {
       return "47";
     }
     sequentialReadAuthorized = false;
+    CblFileSpec.KeySpec ks = resolveIndexedKey(keyName);
+    if (ks != null && keyPrefixLength == ks.byteLength()) {
+      return handle.startIndexed(buf, keyName, op);
+    }
     return handle.startIndexed(buf, keyName, keyPrefixLength, op);
+  }
+
+  private CblFileSpec.KeySpec resolveIndexedKey(String keyName) {
+    if (spec.primaryKey() == null) {
+      return null;
+    }
+    if (keyName == null || keyName.isBlank()) {
+      return spec.primaryKey();
+    }
+    String upper = keyName.trim().toUpperCase(Locale.ROOT);
+    if (upper.equals(spec.primaryKey().name().trim().toUpperCase(Locale.ROOT))) {
+      return spec.primaryKey();
+    }
+    for (CblFileSpec.KeySpec alt : spec.alternateKeys()) {
+      if (upper.equals(alt.name().trim().toUpperCase(Locale.ROOT))) {
+        return alt;
+      }
+    }
+    return null;
   }
 
   public int lastReadLength() {

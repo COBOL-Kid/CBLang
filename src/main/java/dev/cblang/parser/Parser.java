@@ -89,9 +89,9 @@ public final class Parser {
   int openExceptionAwaitingNot;
   int activeExceptionDepth;
   final Set<String> declaredFileNames = new HashSet<>();
+  final Set<String> globalFileNames = new HashSet<>();
   AbbrevContext abbrevContext;
   boolean inFileSection;
-  boolean inLinkageSection;
   String dataSectionLabel = "WORKING-STORAGE SECTION";
   boolean inStringOperandList;
   boolean unterminatedBlockAtProcedureEnd;
@@ -183,16 +183,20 @@ public final class Parser {
     SourceSpan prevProgramIdSpan = this.programIdSpan;
     ProgramAttributes prevProgramAttributes = this.programAttributes;
     Set<String> prevDeclaredFileNames = new HashSet<>(this.declaredFileNames);
+    Set<String> prevGlobalFileNames = new HashSet<>(this.globalFileNames);
     boolean prevInFileSection = this.inFileSection;
-    boolean prevInLinkageSection = this.inLinkageSection;
     String prevDataSectionLabel = this.dataSectionLabel;
     this.seenProgramId = false;
     this.programId = "";
     this.programIdSpan = null;
     this.programAttributes = ProgramAttributes.DEFAULT;
     this.declaredFileNames.clear();
+    if (isNested) {
+      this.declaredFileNames.addAll(prevGlobalFileNames);
+    } else {
+      this.globalFileNames.clear();
+    }
     this.inFileSection = false;
-    this.inLinkageSection = false;
     this.dataSectionLabel = "WORKING-STORAGE SECTION";
 
     try {
@@ -225,16 +229,8 @@ public final class Parser {
         if (isEndProgramStart()) {
           int endProgStartPos = pos;
           Token endTok = peek();
-          checkAreaA(endTok);
           advance(); // END
           advance(); // PROGRAM
-          if (seenEndProgram) {
-            diagnostics.error(endTok.span(), "Duplicate END PROGRAM header");
-          } else if (!seenIdentification || !seenProcedure) {
-            diagnostics.error(
-                endTok.span(),
-                "END PROGRAM must appear after IDENTIFICATION and PROCEDURE divisions");
-          }
           String endId = null;
           SourceSpan endIdSpan = peek().span();
           if (at(TokenType.IDENT) && !isDivisionOrEndProgramStart()) {
@@ -245,7 +241,25 @@ public final class Parser {
             Token idTok = advance();
             endId = idTok.lexeme();
             endIdSpan = idTok.span();
-          } else {
+          }
+          // If this nested program forgot its END PROGRAM and we hit an enclosing program's END
+          // PROGRAM, rewind so the enclosing program consumes it without duplicate diagnostics.
+          if (isNested
+              && endId != null
+              && (!seenProgramId || !endId.equalsIgnoreCase(programId))
+              && enclosingIds.contains(endId.toUpperCase(Locale.ROOT))) {
+            pos = endProgStartPos;
+            break;
+          }
+          checkAreaA(endTok);
+          if (seenEndProgram) {
+            diagnostics.error(endTok.span(), "Duplicate END PROGRAM header");
+          } else if (!seenIdentification || !seenProcedure) {
+            diagnostics.error(
+                endTok.span(),
+                "END PROGRAM must appear after IDENTIFICATION and PROCEDURE divisions");
+          }
+          if (endId == null) {
             diagnostics.error(
                 peek().span(),
                 "Expected program name after END PROGRAM, found " + describeFound(peek()));
@@ -253,15 +267,6 @@ public final class Parser {
             if (!at(TokenType.PERIOD) && !at(TokenType.EOF) && !isDivisionOrEndProgramStart()) {
               advance();
             }
-          }
-          // If this nested program forgot its END PROGRAM and we hit an enclosing program's END
-          // PROGRAM, rewind so the enclosing program consumes it.
-          if (isNested
-              && endId != null
-              && (!seenProgramId || !endId.equalsIgnoreCase(programId))
-              && enclosingIds.contains(endId.toUpperCase(Locale.ROOT))) {
-            pos = endProgStartPos;
-            break;
           }
           seenEndProgram = true;
           if (endId != null) {
@@ -472,8 +477,9 @@ public final class Parser {
       this.programAttributes = prevProgramAttributes;
       this.declaredFileNames.clear();
       this.declaredFileNames.addAll(prevDeclaredFileNames);
+      this.globalFileNames.clear();
+      this.globalFileNames.addAll(prevGlobalFileNames);
       this.inFileSection = prevInFileSection;
-      this.inLinkageSection = prevInLinkageSection;
       this.dataSectionLabel = prevDataSectionLabel;
     }
   }
@@ -680,8 +686,10 @@ public final class Parser {
         && (at(TokenType.IS)
             || isIdentAt(0, "INITIAL")
             || isIdentAt(0, "RECURSIVE")
-            || isIdentAt(0, "COMMON"))) {
-      match(TokenType.IS);
+            || isIdentAt(0, "COMMON")
+            || isIdentAt(0, "PROGRAM"))) {
+      Token isTok = at(TokenType.IS) ? advance() : null;
+      Token programTok = null;
       while (!at(TokenType.EOF) && !at(TokenType.PERIOD) && !isDivisionOrEndProgramStart()) {
         if (isIdentAt(0, "INITIAL")) {
           Token t = advance();
@@ -706,11 +714,16 @@ public final class Parser {
           }
           isCommon = true;
         } else if (isIdentAt(0, "PROGRAM")) {
-          advance();
+          programTok = advance();
           break;
         } else {
           break;
         }
+      }
+      if (!isInitial && !isRecursive && !isCommon) {
+        Token errTok = isTok != null ? isTok : (programTok != null ? programTok : peek());
+        diagnostics.error(
+            errTok.span(), "Expected INITIAL, RECURSIVE, or COMMON attribute in PROGRAM-ID");
       }
       if (isInitial && isRecursive) {
         diagnostics.error(
@@ -827,9 +840,7 @@ public final class Parser {
         seenLinkageSection = true;
         parseSectionHeaderTail("LINKAGE");
         String prevLabel = dataSectionLabel;
-        boolean prevInLinkage = inLinkageSection;
         dataSectionLabel = "LINKAGE SECTION";
-        inLinkageSection = true;
         try {
           while (!at(TokenType.EOF) && !isDivisionOrEndProgramStart() && !isDataSectionStart()) {
             int before = pos;
@@ -843,7 +854,6 @@ public final class Parser {
           }
         } finally {
           dataSectionLabel = prevLabel;
-          inLinkageSection = prevInLinkage;
         }
       } else if (isIdentAt(0, "FILE") && atOffset(1, TokenType.SECTION)) {
         Token fileTok = peek();
@@ -958,6 +968,7 @@ public final class Parser {
         }
         global = true;
         seenGlobal = true;
+        globalFileNames.add(fileNameTok.lexeme().toUpperCase(Locale.ROOT));
       } else if (isIdentAt(0, "LABEL")) {
         advance();
         if (isIdentAt(0, "RECORD") || isIdentAt(0, "RECORDS")) {

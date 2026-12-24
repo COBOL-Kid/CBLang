@@ -72,6 +72,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.BiFunction;
 import java.util.function.IntConsumer;
 
 public final class JavaCodeGenerator {
@@ -175,6 +176,8 @@ public final class JavaCodeGenerator {
 
     final boolean isRecursive;
 
+    final Emitter parentEmitter;
+
     final List<RecordBuffer> wsAndFdBuffers = new ArrayList<>();
 
     final List<RecordBuffer> localStorageBuffers = new ArrayList<>();
@@ -264,13 +267,18 @@ public final class JavaCodeGenerator {
     InitContext initContext = InitContext.NONE;
 
     Emitter(AnalyzedProgram program, String packageName) {
-      this(program, packageName, new TreeSet<>());
+      this(program, packageName, new TreeSet<>(), null);
     }
 
-    Emitter(AnalyzedProgram program, String packageName, Set<String> sharedImports) {
+    Emitter(
+        AnalyzedProgram program,
+        String packageName,
+        Set<String> sharedImports,
+        Emitter parentEmitter) {
       this.program = program;
       this.packageName = packageName;
       this.imports = sharedImports;
+      this.parentEmitter = parentEmitter;
       this.symbols = program.symbols();
       this.procedures = program.procedures();
       this.files = program.files();
@@ -317,6 +325,14 @@ public final class JavaCodeGenerator {
       }
     }
 
+    private boolean isAncestorRecursive(int hops) {
+      Emitter cur = this;
+      for (int i = 0; i < hops && cur != null; i++) {
+        cur = cur.parentEmitter;
+      }
+      return cur != null && cur.isRecursive;
+    }
+
     String collationExpr() {
       usesCollation = true;
       return "_cblCollation";
@@ -341,7 +357,11 @@ public final class JavaCodeGenerator {
     String rawBufRef(ResolvedDataItem item) {
       int hops = symbols.ownerHops(item);
       if (hops > 0) {
-        return ownerPrefix(hops) + item.recordBuffer().javaFieldName();
+        String prefix = ownerPrefix(hops);
+        if (isAncestorRecursive(hops) && (item.isLocalStorage() || item.isLinkage())) {
+          prefix = prefix + "_cblFrame.get().";
+        }
+        return prefix + item.recordBuffer().javaFieldName();
       }
       String name = item.recordBuffer().javaFieldName();
       if (isRecursive && (item.isLocalStorage() || item.isLinkage())) {
@@ -379,7 +399,11 @@ public final class JavaCodeGenerator {
     String plainFieldExpr(ResolvedDataItem item) {
       int hops = symbols.ownerHops(item);
       if (hops > 0) {
-        return ownerPrefix(hops) + item.javaFieldName();
+        String prefix = ownerPrefix(hops);
+        if (isAncestorRecursive(hops) && (item.isLocalStorage() || item.isLinkage())) {
+          prefix = prefix + "_cblFrame.get().";
+        }
+        return prefix + item.javaFieldName();
       }
       if (item.isLinkage() && item.isObjectRef()) {
         if (isLinkageRefObject(item)) {
@@ -401,7 +425,12 @@ public final class JavaCodeGenerator {
     String indexFieldExpr(ResolvedIndexName idx) {
       int hops = symbols.ownerHops(idx);
       if (hops > 0) {
-        return ownerPrefix(hops) + idx.javaFieldName();
+        String prefix = ownerPrefix(hops);
+        if (isAncestorRecursive(hops)
+            && (idx.tableItem().isLocalStorage() || idx.tableItem().isLinkage())) {
+          prefix = prefix + "_cblFrame.get().";
+        }
+        return prefix + idx.javaFieldName();
       }
       return (isRecursive && localStorageIndexNames.contains(idx))
           ? "_cblFrame.get()." + idx.javaFieldName()
@@ -1031,6 +1060,24 @@ public final class JavaCodeGenerator {
       if (!item.isBufferBacked()) {
         return "0";
       }
+      return emitOffsetExprWithIndex(
+          item,
+          (dim, idx) -> {
+            useImport(IMPORT_CBL_DATA);
+            return "CblData.idxCheck("
+                + emitSubscriptLongExpr(subscripts.get(idx))
+                + ", "
+                + emitOccursLimitExpr(dim)
+                + ")";
+          });
+    }
+
+    String emitOffsetExprForZeroBased(ResolvedDataItem item, List<String> zeroBasedExprs) {
+      return emitOffsetExprWithIndex(item, (dim, idx) -> zeroBasedExprs.get(idx));
+    }
+
+    private String emitOffsetExprWithIndex(
+        ResolvedDataItem item, BiFunction<OccursDimension, Integer, String> zeroBasedIndexFn) {
       OffsetExpr offsetExpr = item.offsetExpr();
       if (offsetExpr instanceof OffsetExpr.Constant) {
         String expr =
@@ -1040,13 +1087,7 @@ public final class JavaCodeGenerator {
         List<OccursDimension> dims = item.dimensions();
         for (int i = 0; i < dims.size(); i++) {
           OccursDimension dim = dims.get(i);
-          useImport(IMPORT_CBL_DATA);
-          String subLong = emitSubscriptLongExpr(subscripts.get(i));
-          String maxExpr = emitOccursLimitExpr(dim);
-          String idxExpr = "CblData.idxCheck(" + subLong + ", " + maxExpr + ")";
-          String strideExpr = emitElementStrideExpr(dim);
-          String term = strideExpr.equals("1") ? idxExpr : "(" + idxExpr + " * " + strideExpr + ")";
-          expr = addOffsetExpr(expr, term);
+          expr = addOffsetExpr(expr, emitDimensionOffsetTerm(dim, zeroBasedIndexFn.apply(dim, i)));
         }
         return expr;
       }
@@ -1058,52 +1099,17 @@ public final class JavaCodeGenerator {
         }
         if (step.dimension() != null) {
           OccursDimension dim = step.dimension();
-          useImport(IMPORT_CBL_DATA);
-          String subLong = emitSubscriptLongExpr(subscripts.get(dimIdx++));
-          String maxExpr = emitOccursLimitExpr(dim);
-          String idxExpr = "CblData.idxCheck(" + subLong + ", " + maxExpr + ")";
-          String strideExpr = emitElementStrideExpr(dim);
-          String term = strideExpr.equals("1") ? idxExpr : "(" + idxExpr + " * " + strideExpr + ")";
-          expr = addOffsetExpr(expr, term);
+          expr =
+              addOffsetExpr(
+                  expr, emitDimensionOffsetTerm(dim, zeroBasedIndexFn.apply(dim, dimIdx++)));
         }
       }
       return expr;
     }
 
-    String emitOffsetExprForZeroBased(ResolvedDataItem item, List<String> zeroBasedExprs) {
-      OffsetExpr offsetExpr = item.offsetExpr();
-      if (offsetExpr instanceof OffsetExpr.Constant) {
-        String expr =
-            item.isLinkage()
-                ? addOffset(rawBufRef(item) + "Off", item.byteOffset())
-                : String.valueOf(item.byteOffset());
-        List<OccursDimension> dims = item.dimensions();
-        for (int i = 0; i < dims.size(); i++) {
-          OccursDimension dim = dims.get(i);
-          String zeroBased = zeroBasedExprs.get(i);
-          String strideExpr = emitElementStrideExpr(dim);
-          String term =
-              strideExpr.equals("1") ? zeroBased : "(" + zeroBased + " * " + strideExpr + ")";
-          expr = addOffsetExpr(expr, term);
-        }
-        return expr;
-      }
-      String expr = item.isLinkage() ? rawBufRef(item) + "Off" : "0";
-      int dimIdx = 0;
-      for (OffsetExpr.Step step : ((OffsetExpr.Dynamic) offsetExpr).steps()) {
-        if (!(step.relativeOffset() instanceof LengthExpr.Constant c && c.bytes() == 0)) {
-          expr = addOffsetExpr(expr, emitLengthExpr(step.relativeOffset()));
-        }
-        if (step.dimension() != null) {
-          OccursDimension dim = step.dimension();
-          String zeroBased = zeroBasedExprs.get(dimIdx++);
-          String strideExpr = emitElementStrideExpr(dim);
-          String term =
-              strideExpr.equals("1") ? zeroBased : "(" + zeroBased + " * " + strideExpr + ")";
-          expr = addOffsetExpr(expr, term);
-        }
-      }
-      return expr;
+    private String emitDimensionOffsetTerm(OccursDimension dim, String zeroBased) {
+      String strideExpr = emitElementStrideExpr(dim);
+      return strideExpr.equals("1") ? zeroBased : "(" + zeroBased + " * " + strideExpr + ")";
     }
 
     String emitPathOffsetExpr(ResolvedDataItem ancestor, ResolvedDataItem target) {
@@ -1904,12 +1910,18 @@ public final class JavaCodeGenerator {
           for (ResolvedDataItem root : dynamicRoots) {
             collectOdoObjects(root, odoObjs);
           }
+          Set<ResolvedDataItem> preInitialized =
+              java.util.Collections.newSetFromMap(new IdentityHashMap<>());
           for (ResolvedDataItem dep : odoObjs) {
             if (dep.isBufferBacked()
                 && !dep.isLocalStorage()
                 && !dep.isLinkage()
                 && dynamicRoots.contains(rootOf(dep))) {
-              emitInitBufferNodeBody(dep, String.valueOf(dep.byteOffset()), 2, 0, false);
+              ResolvedDataItem initTarget = outermostValueAncestor(dep);
+              if (preInitialized.add(initTarget)) {
+                emitInitBufferNodeBody(
+                    initTarget, String.valueOf(initTarget.byteOffset()), 2, 0, false);
+              }
             }
           }
           for (ResolvedDataItem root : dynamicRoots) {
@@ -1964,11 +1976,17 @@ public final class JavaCodeGenerator {
           for (ResolvedDataItem root : dynamicRoots) {
             collectOdoObjects(root, odoObjs);
           }
+          Set<ResolvedDataItem> preInitialized =
+              java.util.Collections.newSetFromMap(new IdentityHashMap<>());
           for (ResolvedDataItem dep : odoObjs) {
             if (dep.isBufferBacked()
                 && dep.isLocalStorage()
                 && dynamicRoots.contains(rootOf(dep))) {
-              emitInitBufferNodeBody(dep, String.valueOf(dep.byteOffset()), 2, 0, false);
+              ResolvedDataItem initTarget = outermostValueAncestor(dep);
+              if (preInitialized.add(initTarget)) {
+                emitInitBufferNodeBody(
+                    initTarget, String.valueOf(initTarget.byteOffset()), 2, 0, false);
+              }
             }
           }
           for (ResolvedDataItem root : dynamicRoots) {
@@ -1983,6 +2001,16 @@ public final class JavaCodeGenerator {
         activeInitBuf = prev;
         initContext = prevCtx;
       }
+    }
+
+    private static ResolvedDataItem outermostValueAncestor(ResolvedDataItem dep) {
+      ResolvedDataItem target = dep;
+      for (ResolvedDataItem curr = dep.parent(); curr != null; curr = curr.parent()) {
+        if (curr.ast().initialValue() != null) {
+          target = curr;
+        }
+      }
+      return target;
     }
 
     private static ResolvedDataItem rootOf(ResolvedDataItem item) {

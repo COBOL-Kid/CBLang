@@ -6,11 +6,13 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URL;
+import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -67,6 +69,16 @@ public final class CblProgramRegistry {
   private final Set<CblSubprogram> activeInstances =
       Collections.newSetFromMap(new IdentityHashMap<>());
   private final Map<ClassLoader, Map<String, String>> indexCache = new WeakHashMap<>();
+  // WeakReference values avoid strong references back to ClassLoader keys in WeakHashMap.
+  private final Map<ClassLoader, List<WeakReference<Class<? extends CblSubprogramProvider>>>>
+      providerClassCache = new WeakHashMap<>();
+  private final ClassValue<CblSubprogramProvider> providerInstances =
+      new ClassValue<>() {
+        @Override
+        protected CblSubprogramProvider computeValue(Class<?> type) {
+          return instantiateProvider(type);
+        }
+      };
 
   public CblProgramRegistry(
       CblRuntimeContext context,
@@ -186,38 +198,22 @@ public final class CblProgramRegistry {
       }
     }
 
-    int prevDepth = incrementCallDepth();
+    incrementCallDepth();
     try {
       return target.invoke(safeArgs, hasReturning);
     } catch (CblExitProgram ignored) {
       return null;
     } finally {
       decrementCallDepth();
-      boolean shouldCloseInitial = false;
-      synchronized (monitor) {
-        int remaining = activeCounts.getOrDefault(key, 1) - 1;
-        if (remaining <= 0) {
-          activeCounts.remove(key);
-        } else {
-          activeCounts.put(key, remaining);
-        }
-        if (initialActivation) {
-          // If closeAll() already ran (e.g., STOP RUN), it removed target from activeInstances.
-          shouldCloseInitial = activeInstances.remove(target);
-        } else if (!cached.containsKey(key) && remaining <= 0) {
-          activeInstances.remove(target);
-        }
-      }
-      if (shouldCloseInitial) {
-        closeQuietly(target);
-      }
+      releaseActivation(key, target, initialActivation, false);
     }
   }
 
   /**
    * Invokes a pre-instantiated subprogram directly (from generated typed/raw Java {@code call(...)}
    * overloads), enforcing non-{@code RECURSIVE} guards, run-unit caching, {@code IS INITIAL}
-   * cleanup, and top-level {@code STOP RUN} handling.
+   * cleanup, and top-level {@code STOP RUN} handling. Returns {@code null} when a top-level call
+   * terminates via {@code STOP RUN} or an uncaught {@code EXIT PROGRAM}.
    */
   public Object callDirect(CblSubprogram instance, CblArg[] args, boolean hasReturning) {
     Objects.requireNonNull(instance, "instance must not be null");
@@ -225,23 +221,7 @@ public final class CblProgramRegistry {
     CblArg[] safeArgs = args == null ? new CblArg[0] : args;
     boolean initialActivation = instance.isInitial();
     synchronized (monitor) {
-      int active = activeCounts.getOrDefault(key, 0);
-      if (!instance.isRecursive() && active > 0) {
-        throw new CblCallException("Recursive call to non-RECURSIVE program '" + key + "'");
-      }
-      if (!initialActivation) {
-        CblSubprogram existing = cached.get(key);
-        if (existing != null && existing != instance) {
-          throw new CblCallException(
-              "Program '"
-                  + key
-                  + "' already has a different cached instance in this run unit; reuse the"
-                  + " existing instance or CANCEL it first");
-        }
-        cached.put(key, instance);
-      }
-      activeCounts.put(key, active + 1);
-      activeInstances.add(instance);
+      acquireDirectLocked(key, instance);
     }
     int prevDepth = incrementCallDepth();
     try {
@@ -256,23 +236,58 @@ public final class CblProgramRegistry {
       throw stop;
     } finally {
       decrementCallDepth();
-      boolean shouldCloseInitial = false;
-      synchronized (monitor) {
-        int remaining = activeCounts.getOrDefault(key, 1) - 1;
-        if (remaining <= 0) {
-          activeCounts.remove(key);
-        } else {
-          activeCounts.put(key, remaining);
-        }
-        if (initialActivation) {
-          shouldCloseInitial = activeInstances.remove(instance);
-        } else if (!cached.containsKey(key) && remaining <= 0) {
-          activeInstances.remove(instance);
-        }
+      releaseActivation(key, instance, initialActivation, false);
+    }
+  }
+
+  // Must be called while holding monitor. Returns true if this call inserted instance into cached.
+  private boolean acquireDirectLocked(String key, CblSubprogram instance) {
+    int active = activeCounts.getOrDefault(key, 0);
+    if (!instance.isRecursive() && active > 0) {
+      throw new CblCallException("Recursive call to non-RECURSIVE program '" + key + "'");
+    }
+    boolean registeredInCache = false;
+    if (!instance.isInitial()) {
+      CblSubprogram existing = cached.get(key);
+      if (existing != null && existing != instance) {
+        throw new CblCallException(
+            "Program '"
+                + key
+                + "' already has a different cached instance in this run unit; reuse the"
+                + " existing instance or CANCEL it first");
       }
-      if (shouldCloseInitial) {
-        closeQuietly(instance);
+      if (existing == null) {
+        cached.put(key, instance);
+        registeredInCache = true;
       }
+    }
+    activeCounts.put(key, active + 1);
+    activeInstances.add(instance);
+    return registeredInCache;
+  }
+
+  private void releaseActivation(
+      String key, CblSubprogram target, boolean closeIfInitial, boolean evictIfRegistered) {
+    boolean shouldCloseInitial = false;
+    synchronized (monitor) {
+      int remaining = activeCounts.getOrDefault(key, 1) - 1;
+      if (remaining <= 0) {
+        activeCounts.remove(key);
+      } else {
+        activeCounts.put(key, remaining);
+      }
+      if (closeIfInitial) {
+        // If closeAll() already ran (e.g., STOP RUN), it removed target from activeInstances.
+        shouldCloseInitial = activeInstances.remove(target);
+      } else if (evictIfRegistered && remaining <= 0 && cached.get(key) == target) {
+        cached.remove(key);
+        activeInstances.remove(target);
+      } else if (!cached.containsKey(key) && remaining <= 0) {
+        activeInstances.remove(target);
+      }
+    }
+    if (shouldCloseInitial) {
+      closeQuietly(target);
     }
   }
 
@@ -300,18 +315,9 @@ public final class CblProgramRegistry {
       return false;
     }
     String key = canonicalize(main.programId());
-    boolean registeredInCache = false;
+    boolean registeredInCache;
     synchronized (monitor) {
-      int active = activeCounts.getOrDefault(key, 0);
-      if (!main.isRecursive() && active > 0) {
-        throw new CblCallException("Recursive call to non-RECURSIVE program '" + key + "'");
-      }
-      if (!main.isInitial() && !cached.containsKey(key)) {
-        cached.put(key, main);
-        registeredInCache = true;
-      }
-      activeCounts.put(key, active + 1);
-      activeInstances.add(main);
+      registeredInCache = acquireDirectLocked(key, main);
     }
     incrementCallDepth();
     return registeredInCache;
@@ -324,20 +330,7 @@ public final class CblProgramRegistry {
     }
     decrementCallDepth();
     String key = canonicalize(main.programId());
-    synchronized (monitor) {
-      int remaining = activeCounts.getOrDefault(key, 1) - 1;
-      if (remaining <= 0) {
-        activeCounts.remove(key);
-      } else {
-        activeCounts.put(key, remaining);
-      }
-      if (registeredInCache && cached.get(key) == main) {
-        cached.remove(key);
-        activeInstances.remove(main);
-      } else if (!cached.containsKey(key) && remaining <= 0) {
-        activeInstances.remove(main);
-      }
-    }
+    releaseActivation(key, main, false, registeredInCache);
   }
 
   /** Returns whether {@code instance} is currently executing inside a reflective {@code CALL}. */
@@ -384,19 +377,18 @@ public final class CblProgramRegistry {
     }
   }
 
-  /** Closes open files across every cached and active subprogram in this run unit. */
+  /**
+   * Closes open files across every cached and active subprogram in this run unit and evicts closed
+   * cached instances so subsequent invocations on the same context start cleanly.
+   */
   public void closeAll() {
     List<CblSubprogram> toClose;
     synchronized (monitor) {
       Set<CblSubprogram> unique = Collections.newSetFromMap(new IdentityHashMap<>());
       unique.addAll(cached.values());
       unique.addAll(activeInstances);
-      for (CblSubprogram sub : unique) {
-        if (sub.isInitial()) {
-          // Mark closed so call()'s finally block does not close IS INITIAL instances twice.
-          activeInstances.remove(sub);
-        }
-      }
+      cached.clear();
+      activeInstances.clear();
       toClose = new ArrayList<>(unique);
     }
     for (CblSubprogram sub : toClose) {
@@ -455,35 +447,28 @@ public final class CblProgramRegistry {
     Set<String> seenProviderTypes = new HashSet<>();
     for (ClassLoader loader : loaders) {
       try {
-        ServiceLoader<CblSubprogramProvider> sl =
-            ServiceLoader.load(CblSubprogramProvider.class, loader);
-        try (Stream<ServiceLoader.Provider<CblSubprogramProvider>> stream = sl.stream()) {
-          Iterator<ServiceLoader.Provider<CblSubprogramProvider>> it = stream.iterator();
-          while (it.hasNext()) {
-            ServiceLoader.Provider<CblSubprogramProvider> p = it.next();
-            if (!seenProviderTypes.add(p.type().getName())) {
-              continue;
-            }
-            CblSubprogramProvider provider;
-            Optional<CblSubprogram> resolved;
-            try {
-              provider = p.get();
-              resolved = provider.resolve(canonicalKey, context);
-            } catch (CblCallException e) {
-              throw e;
-            } catch (RuntimeException e) {
-              throw new CblCallException(
-                  "CblSubprogramProvider '"
-                      + p.type().getName()
-                      + "' failed while resolving '"
-                      + canonicalKey
-                      + "': "
-                      + e.getMessage(),
-                  e);
-            }
-            if (resolved != null && resolved.isPresent()) {
-              return resolved.get();
-            }
+        for (Class<? extends CblSubprogramProvider> type : loadProviderClasses(loader)) {
+          if (!seenProviderTypes.add(type.getName())) {
+            continue;
+          }
+          Optional<CblSubprogram> resolved;
+          try {
+            CblSubprogramProvider provider = providerInstances.get(type);
+            resolved = provider.resolve(canonicalKey, context);
+          } catch (CblCallException e) {
+            throw e;
+          } catch (RuntimeException | LinkageError e) {
+            throw new CblCallException(
+                "CblSubprogramProvider '"
+                    + type.getName()
+                    + "' failed while resolving '"
+                    + canonicalKey
+                    + "': "
+                    + e.getMessage(),
+                e);
+          }
+          if (resolved != null && resolved.isPresent()) {
+            return resolved.get();
           }
         }
       } catch (ServiceConfigurationError e) {
@@ -510,6 +495,85 @@ public final class CblProgramRegistry {
     throw new CblCallException("Program '" + canonicalKey + "' not found");
   }
 
+  private List<Class<? extends CblSubprogramProvider>> loadProviderClasses(ClassLoader loader) {
+    synchronized (monitor) {
+      List<WeakReference<Class<? extends CblSubprogramProvider>>> cachedRefs =
+          providerClassCache.get(loader);
+      if (cachedRefs != null) {
+        List<Class<? extends CblSubprogramProvider>> resolved = new ArrayList<>(cachedRefs.size());
+        boolean complete = true;
+        for (WeakReference<Class<? extends CblSubprogramProvider>> ref : cachedRefs) {
+          Class<? extends CblSubprogramProvider> cls = ref.get();
+          if (cls == null) {
+            complete = false;
+            break;
+          }
+          resolved.add(cls);
+        }
+        if (complete) {
+          return resolved;
+        }
+      }
+    }
+
+    List<Class<? extends CblSubprogramProvider>> discovered = new ArrayList<>();
+    Set<String> seenInLoader = new HashSet<>();
+    ServiceLoader<CblSubprogramProvider> sl =
+        ServiceLoader.load(CblSubprogramProvider.class, loader);
+    try (Stream<ServiceLoader.Provider<CblSubprogramProvider>> stream = sl.stream()) {
+      Iterator<ServiceLoader.Provider<CblSubprogramProvider>> it = stream.iterator();
+      while (it.hasNext()) {
+        Class<? extends CblSubprogramProvider> type = it.next().type();
+        if (seenInLoader.add(type.getName())) {
+          discovered.add(type);
+        }
+      }
+    }
+    List<WeakReference<Class<? extends CblSubprogramProvider>>> refs =
+        new ArrayList<>(discovered.size());
+    for (Class<? extends CblSubprogramProvider> type : discovered) {
+      refs.add(new WeakReference<>(type));
+    }
+    synchronized (monitor) {
+      providerClassCache.put(loader, List.copyOf(refs));
+    }
+    return discovered;
+  }
+
+  private static CblSubprogramProvider instantiateProvider(Class<?> type) {
+    try {
+      try {
+        Method factory = type.getMethod("provider");
+        if (Modifier.isStatic(factory.getModifiers())
+            && CblSubprogramProvider.class.isAssignableFrom(factory.getReturnType())) {
+          CblSubprogramProvider instance = (CblSubprogramProvider) factory.invoke(null);
+          if (instance == null) {
+            throw new ServiceConfigurationError(
+                "CblSubprogramProvider " + type.getName() + ".provider() returned null");
+          }
+          return instance;
+        }
+      } catch (NoSuchMethodException ignored) {
+        // Fall back to public no-arg constructor below.
+      }
+      Constructor<?> ctor = type.getConstructor();
+      return (CblSubprogramProvider) ctor.newInstance();
+    } catch (InvocationTargetException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof CblCallException ce) {
+        throw ce;
+      }
+      if (cause instanceof Error err && !(cause instanceof LinkageError)) {
+        throw err;
+      }
+      throw new CblCallException(
+          "Failed to instantiate CblSubprogramProvider '" + type.getName() + "'", cause);
+    } catch (ReflectiveOperationException | LinkageError e) {
+      throw new CblCallException(
+          "Failed to instantiate CblSubprogramProvider '" + type.getName() + "'", e);
+    }
+  }
+
   private List<ClassLoader> candidateClassLoaders(Class<?> callerClass) {
     Set<ClassLoader> loaders = new LinkedHashSet<>();
     if (callerClass != null && callerClass.getClassLoader() != null) {
@@ -534,51 +598,61 @@ public final class CblProgramRegistry {
       }
     }
     Map<String, String> map = new HashMap<>();
+    boolean ioFailed = false;
     Enumeration<URL> urls;
     try {
       urls = loader.getResources(PROGRAMS_INDEX_RESOURCE);
     } catch (IOException ignored) {
+      ioFailed = true;
       urls = Collections.emptyEnumeration();
     }
     while (urls.hasMoreElements()) {
       URL url = urls.nextElement();
-      try (InputStream in = url.openStream();
-          BufferedReader reader =
-              new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-        boolean firstLine = true;
-        String line;
-        while ((line = reader.readLine()) != null) {
-          if (firstLine) {
-            firstLine = false;
-            int bomEnd = 0;
-            while (bomEnd < line.length() && line.charAt(bomEnd) == '\uFEFF') {
-              bomEnd++;
+      try {
+        URLConnection conn = url.openConnection();
+        conn.setUseCaches(false);
+        try (InputStream in = conn.getInputStream();
+            BufferedReader reader =
+                new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+          boolean firstLine = true;
+          String line;
+          while ((line = reader.readLine()) != null) {
+            if (firstLine) {
+              firstLine = false;
+              int bomEnd = 0;
+              while (bomEnd < line.length() && line.charAt(bomEnd) == '\uFEFF') {
+                bomEnd++;
+              }
+              if (bomEnd > 0) {
+                line = line.substring(bomEnd);
+              }
             }
-            if (bomEnd > 0) {
-              line = line.substring(bomEnd);
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+              continue;
             }
-          }
-          String trimmed = line.trim();
-          if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-            continue;
-          }
-          int eq = trimmed.indexOf('=');
-          if (eq <= 0 || eq == trimmed.length() - 1) {
-            continue;
-          }
-          String key = trimmed.substring(0, eq).trim().toUpperCase(Locale.ROOT);
-          String fqcn = trimmed.substring(eq + 1).trim();
-          if (!key.isEmpty() && !fqcn.isEmpty()) {
-            map.putIfAbsent(key, fqcn);
+            // Use lastIndexOf('=') so quoted PROGRAM-IDs containing '=' split cleanly before FQCN.
+            int eq = trimmed.lastIndexOf('=');
+            if (eq <= 0 || eq == trimmed.length() - 1) {
+              continue;
+            }
+            String key = trimmed.substring(0, eq).trim().toUpperCase(Locale.ROOT);
+            String fqcn = trimmed.substring(eq + 1).trim();
+            if (!key.isEmpty() && !fqcn.isEmpty()) {
+              map.putIfAbsent(key, fqcn);
+            }
           }
         }
       } catch (IOException ignored) {
-        // Skip unreadable resource URL and continue reading remaining URLs.
+        ioFailed = true;
+        // Skip unreadable resource URL and avoid permanently caching a partial index.
       }
     }
     Map<String, String> immutable = Collections.unmodifiableMap(map);
-    synchronized (monitor) {
-      indexCache.put(loader, immutable);
+    if (!ioFailed) {
+      synchronized (monitor) {
+        indexCache.put(loader, immutable);
+      }
     }
     return immutable;
   }
@@ -603,6 +677,8 @@ public final class CblProgramRegistry {
         return Class.forName(fqcn, initialize, loader);
       } catch (ClassNotFoundException ignored) {
         // Try next loader.
+      } catch (LinkageError e) {
+        throw new CblCallException("Failed to load program class '" + fqcn + "'", e);
       }
     }
     return null;
@@ -633,7 +709,7 @@ public final class CblProgramRegistry {
         instance = ctxCtor.newInstance(context);
       } catch (InvocationTargetException e) {
         throw unwrapConstructorException(canonicalKey, cls, e);
-      } catch (ReflectiveOperationException e) {
+      } catch (ReflectiveOperationException | LinkageError e) {
         throw new CblCallException(
             "Failed to construct program '" + canonicalKey + "' (" + cls.getName() + ")", e);
       }
@@ -652,7 +728,7 @@ public final class CblProgramRegistry {
         instance = noArg.newInstance();
       } catch (InvocationTargetException e) {
         throw unwrapConstructorException(canonicalKey, cls, e);
-      } catch (ReflectiveOperationException e) {
+      } catch (ReflectiveOperationException | LinkageError e) {
         throw new CblCallException(
             "Failed to construct program '" + canonicalKey + "' (" + cls.getName() + ")", e);
       }
@@ -664,14 +740,14 @@ public final class CblProgramRegistry {
     return new ReflectiveSubprogramAdapter(canonicalKey, instance, activeReflective);
   }
 
-  private static RuntimeException unwrapConstructorException(
+  private static CblCallException unwrapConstructorException(
       String canonicalKey, Class<?> cls, InvocationTargetException e) {
     Throwable cause = e.getCause();
     if (cause instanceof CblCallException ce) {
       return ce;
     }
-    if (cause instanceof RuntimeException re) {
-      return re;
+    if (cause instanceof Error err && !(cause instanceof LinkageError)) {
+      throw err;
     }
     return new CblCallException(
         "Failed to construct program '" + canonicalKey + "' (" + cls.getName() + ")", cause);

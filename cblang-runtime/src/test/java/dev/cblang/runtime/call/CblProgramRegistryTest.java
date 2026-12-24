@@ -12,8 +12,11 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -378,7 +381,7 @@ class CblProgramRegistryTest {
     assertEquals("CobolProgram", CblProgramRegistry.toPascalCaseClassName("---"));
     assertEquals("NormalSub", CblProgramRegistry.toPascalCaseClassName("NORMAL-SUB"));
 
-    // No-arg constructor InvocationTargetException propagates instead of misleading message.
+    // Constructor exceptions wrap in CblCallException consistently with Tiers 2 and 5.
     dev.cblang.runtime.config.CblangConfig ctorCfg =
         dev.cblang.runtime.config.CblangConfig.parse(
             """
@@ -389,11 +392,15 @@ class CblProgramRegistryTest {
                 .formatted(
                     NoArgRuntimeThrowProg.class.getName(), NoArgCheckedThrowProg.class.getName()));
     CblRuntimeContext ctorCtx = CblRuntimeContext.builder().config(ctorCfg).build();
-    IllegalStateException rtEx =
+    CblCallException rtEx =
         assertThrows(
-            IllegalStateException.class,
+            CblCallException.class,
             () -> ctorCtx.programRegistry().call("NOARG-RUNTIME", new CblArg[0], false));
-    assertEquals("real no-arg boom", rtEx.getMessage());
+    assertTrue(
+        rtEx.getMessage().contains("Failed to construct program 'NOARG-RUNTIME'"),
+        rtEx.getMessage());
+    assertInstanceOf(IllegalStateException.class, rtEx.getCause());
+    assertEquals("real no-arg boom", rtEx.getCause().getMessage());
     CblCallException chkEx =
         assertThrows(
             CblCallException.class,
@@ -422,7 +429,7 @@ class CblProgramRegistryTest {
       }
     }
 
-    // ServiceLoader deduplicates provider class across parent and child classloaders.
+    // ServiceLoader deduplicates across parent/child loaders and caches provider per context.
     CountingProvider.instantiated.set(0);
     CountingProvider.resolveCalls.set(0);
     Path svcParent = tempDir.resolve("svc-parent");
@@ -450,6 +457,11 @@ class CblProgramRegistryTest {
             () -> ctx.programRegistry().call("MISSING-DEDUP", new CblArg[0], false));
         assertEquals(1, CountingProvider.instantiated.get());
         assertEquals(1, CountingProvider.resolveCalls.get());
+        assertThrows(
+            CblCallException.class,
+            () -> ctx.programRegistry().call("MISSING-DEDUP-2", new CblArg[0], false));
+        assertEquals(1, CountingProvider.instantiated.get());
+        assertEquals(2, CountingProvider.resolveCalls.get());
       } finally {
         Thread.currentThread().setContextClassLoader(prev);
       }
@@ -990,6 +1002,226 @@ class CblProgramRegistryTest {
     CblObjectRef raw = guarded;
     assertThrows(CblLinkageException.class, () -> raw.set(Integer.valueOf(42)));
     assertNull(guarded.get());
+
+    // narrow() returns same instance when elementType already satisfies targetType.
+    assertSame(guarded, guarded.narrow(CharSequence.class));
+    assertThrows(NullPointerException.class, () -> guarded.narrow(null));
+
+    // narrow() wraps wider holder with live aliasing and enforces targetType on reads and writes.
+    CblObjectRef<Object> wide = new CblObjectRef<>(Object.class, "orig");
+    CblObjectRef<String> narrowed = wide.narrow(String.class);
+    assertEquals(String.class, narrowed.elementType());
+    assertEquals("orig", narrowed.get());
+    narrowed.set("updated");
+    assertEquals("updated", wide.get());
+    CblObjectRef rawNarrowed = narrowed;
+    assertThrows(CblLinkageException.class, () -> rawNarrowed.set(Integer.valueOf(7)));
+    assertEquals("updated", wide.get());
+    // Mutating wider alias to incompatible type raises CblLinkageException on narrowed.get().
+    wide.set(Integer.valueOf(99));
+    assertThrows(CblLinkageException.class, narrowed::get);
+    // Rejects incompatible current value at narrow() entry.
+    assertThrows(CblLinkageException.class, () -> wide.narrow(String.class));
+  }
+
+  @Test
+  void enterMainExitMainCloseAllIndexHardeningStaticRunLinkageErrorAndArgCopy(@TempDir Path tempDir)
+      throws Exception {
+    // 1. enterMain rejects duplicate non-INITIAL instance and does not leak activeInstances.
+    CblRuntimeContext dupCtx = CblRuntimeContext.builder().build();
+    CblSubprogram s1 =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "DUP-MAIN";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return "s1";
+          }
+        };
+    CblSubprogram s2 =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "DUP-MAIN";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return "s2";
+          }
+        };
+    assertEquals("s1", dupCtx.programRegistry().callDirect(s1, new CblArg[0], true));
+    assertThrows(CblCallException.class, () -> dupCtx.programRegistry().enterMain(s2));
+    Field activeInstancesField = CblProgramRegistry.class.getDeclaredField("activeInstances");
+    activeInstancesField.setAccessible(true);
+    Set<?> activeSet = (Set<?>) activeInstancesField.get(dupCtx.programRegistry());
+    assertEquals(1, activeSet.size());
+    assertTrue(activeSet.contains(s1));
+
+    // 2. exitMain on IS RECURSIVE keeps cached instance while another activation is active.
+    CblRuntimeContext recCtx = CblRuntimeContext.builder().build();
+    CountDownLatch enteredSecond = new CountDownLatch(1);
+    CountDownLatch releaseSecond = new CountDownLatch(1);
+    CblSubprogram rec =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "REC-MAIN";
+          }
+
+          @Override
+          public boolean isRecursive() {
+            return true;
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            if (args.length == 1
+                && args[0] instanceof CblArg.ByObject bo
+                && "WAIT".equals(bo.value())) {
+              enteredSecond.countDown();
+              try {
+                assertTrue(releaseSecond.await(5, TimeUnit.SECONDS));
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+              }
+            }
+            return "ok";
+          }
+        };
+    boolean reg = recCtx.programRegistry().enterMain(rec);
+    assertTrue(reg);
+    try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      Future<Object> second =
+          pool.submit(() ->
+              recCtx
+                  .programRegistry()
+                  .call("REC-MAIN", new CblArg[] {CblArg.byValue("WAIT")}, true));
+      assertTrue(enteredSecond.await(5, TimeUnit.SECONDS));
+      recCtx.programRegistry().exitMain(rec, reg);
+      assertTrue(recCtx.programRegistry().isCached("REC-MAIN"));
+      // Third recursive call succeeds while second is still active.
+      assertEquals("ok", recCtx.programRegistry().call("REC-MAIN", new CblArg[0], true));
+      releaseSecond.countDown();
+      assertEquals("ok", second.get(5, TimeUnit.SECONDS));
+    }
+
+    // 3. closeAll() evicts closed non-INITIAL instances so next call starts fresh without
+    // double-close.
+    AtomicInteger created = new AtomicInteger();
+    AtomicInteger closed = new AtomicInteger();
+    CblRuntimeContext reuseCtx =
+        CblRuntimeContext.builder()
+            .registerProgram(
+                "REUSE-SUB",
+                c -> {
+                  int id = created.incrementAndGet();
+                  return new CblSubprogram() {
+                    @Override
+                    public String programId() {
+                      return "REUSE-SUB";
+                    }
+
+                    @Override
+                    public Object invoke(CblArg[] args, boolean hasReturning) {
+                      return id;
+                    }
+
+                    @Override
+                    public void closeFiles() {
+                      closed.incrementAndGet();
+                    }
+                  };
+                })
+            .build();
+    assertEquals(1, reuseCtx.programRegistry().call("REUSE-SUB", new CblArg[0], true));
+    assertTrue(reuseCtx.programRegistry().isCached("REUSE-SUB"));
+    reuseCtx.programRegistry().closeAll();
+    assertFalse(reuseCtx.programRegistry().isCached("REUSE-SUB"));
+    assertEquals(1, closed.get());
+    reuseCtx.programRegistry().closeAll();
+    assertEquals(1, closed.get());
+    assertEquals(2, reuseCtx.programRegistry().call("REUSE-SUB", new CblArg[0], true));
+
+    // 4. loadProgramIndex splits on lastIndexOf('=') and does not cache transient IOException.
+    Path eqDir = tempDir.resolve("eq-idx");
+    Files.createDirectories(eqDir.resolve("META-INF/cblang"));
+    Path indexFile = eqDir.resolve("META-INF/cblang/programs");
+    Files.writeString(
+        indexFile, "A=B=" + MinimalProg.class.getName() + "\n", StandardCharsets.UTF_8);
+    AtomicInteger ioAttempts = new AtomicInteger();
+    ClassLoader flakyLoader =
+        new ClassLoader(getClass().getClassLoader()) {
+          @Override
+          public Enumeration<URL> getResources(String name) throws IOException {
+            if (CblProgramRegistry.PROGRAMS_INDEX_RESOURCE.equals(name)) {
+              if (ioAttempts.incrementAndGet() == 1) {
+                throw new IOException("transient index read failure");
+              }
+              return Collections.enumeration(List.of(indexFile.toUri().toURL()));
+            }
+            return super.getResources(name);
+          }
+        };
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    Thread.currentThread().setContextClassLoader(flakyLoader);
+    try {
+      CblRuntimeContext idxCtx = CblRuntimeContext.builder().build();
+      assertThrows(
+          CblCallException.class, () -> idxCtx.programRegistry().call("A=B", new CblArg[0], true));
+      // Second call succeeds because the failed IOException attempt was not cached.
+      assertEquals(7L, idxCtx.programRegistry().call("A=B", new CblArg[0], true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    // 5. Static run() is rejected in both Tier 6 and Tier 3 (#5.9).
+    CblRuntimeContext staticCtx =
+        CblRuntimeContext.builder()
+            .config(
+                dev.cblang.runtime.config.CblangConfig.parse(
+                    "[runtime.programs]\nSTATIC-RUN = \""
+                        + StaticRunOnlyProg.class.getName()
+                        + "\"\n"))
+            .build();
+    assertThrows(
+        CblCallException.class,
+        () -> staticCtx.programRegistry().call("STATIC-RUN", new CblArg[0], false));
+    assertThrows(
+        CblCallException.class,
+        () ->
+            staticCtx
+                .programRegistry()
+                .call("STATIC-RUN-ONLY-PROG", new CblArg[0], false, CblProgramRegistryTest.class));
+
+    // 6. LinkageError / ExceptionInInitializerError during class load wraps in CblCallException.
+    CblRuntimeContext clinitCtx =
+        CblRuntimeContext.builder()
+            .config(
+                dev.cblang.runtime.config.CblangConfig.parse(
+                    "[runtime.programs]\nBAD-CLINIT = \""
+                        + FailingClinitProg.class.getName()
+                        + "\"\n"))
+            .build();
+    CblCallException clinitEx =
+        assertThrows(
+            CblCallException.class,
+            () -> clinitCtx.programRegistry().call("BAD-CLINIT", new CblArg[0], false));
+    assertInstanceOf(LinkageError.class, clinitEx.getCause());
+
+    // 7. CblArg.Content compact constructor defensively copies slice bytes (#5.11).
+    byte[] rawBytes = "AB".getBytes(StandardCharsets.US_ASCII);
+    CblArg.Content directContent = new CblArg.Content(CblSlice.of(rawBytes));
+    rawBytes[0] = 'Z';
+    assertEquals('A', directContent.slice().buf()[0]);
+
+    // 8. CblProgramNames shadows itself (#5.14).
+    assertEquals(
+        "CblProgramNamesProgram", CblProgramNames.toPascalCaseClassName("CBL-PROGRAM-NAMES"));
   }
 }
 
@@ -1001,4 +1233,20 @@ class UnrelatedTier6Probe {
   static {
     UnrelatedTier6ProbeState.initialized = true;
   }
+}
+
+class StaticRunOnlyProg {
+  public StaticRunOnlyProg() {}
+
+  public static void run() {}
+}
+
+class FailingClinitProg {
+  static {
+    if (true) {
+      throw new RuntimeException("clinit-boom");
+    }
+  }
+
+  public void run() {}
 }

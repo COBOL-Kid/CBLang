@@ -4953,4 +4953,115 @@ class ParserTest {
     assertEquals(1, c4.onException().size());
     assertTrue(c4.notOnException().isEmpty());
   }
+
+  @Test
+  void nestedProgramRecognizesBareStartAndDeleteOnInheritedGlobalFd() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PARENT-P.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT CUST-FILE ASSIGN TO "cust.idx"
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS CUST-ID.
+        DATA DIVISION.
+        FILE SECTION.
+        FD CUST-FILE IS GLOBAL.
+        01 CUST-REC.
+           05 CUST-ID PIC X(4).
+           05 CUST-NAME PIC X(10).
+        PROCEDURE DIVISION.
+            CALL "CHILD-P".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHILD-P.
+        PROCEDURE DIVISION.
+            DISPLAY "GO"
+            START CUST-FILE.
+            MOVE "0001" TO CUST-ID
+            DELETE CUST-FILE.
+            EXIT PROGRAM.
+        END PROGRAM CHILD-P.
+        END PROGRAM PARENT-P.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("global_fd_ops.cbl", src, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    Program child = unit.singleProgram().nestedPrograms().getFirst();
+    assertEquals(5, child.statements().size());
+    assertInstanceOf(DisplayStmt.class, child.statements().get(0));
+    StartStmt startStmt = assertInstanceOf(StartStmt.class, child.statements().get(1));
+    assertEquals("CUST-FILE", startStmt.fileName());
+    assertInstanceOf(MoveStmt.class, child.statements().get(2));
+    DeleteStmt delStmt = assertInstanceOf(DeleteStmt.class, child.statements().get(3));
+    assertEquals("CUST-FILE", delStmt.fileName());
+  }
+
+  @Test
+  void programIdRejectsStrayIsOrProgramWithoutAttributes() {
+    String[] cases = {
+      """
+      IDENTIFICATION DIVISION.
+      PROGRAM-ID. A-BAD IS.
+      PROCEDURE DIVISION.
+          STOP RUN.
+      """,
+      """
+      IDENTIFICATION DIVISION.
+      PROGRAM-ID. B-BAD IS PROGRAM.
+      PROCEDURE DIVISION.
+          STOP RUN.
+      """,
+      """
+      IDENTIFICATION DIVISION.
+      PROGRAM-ID. C-BAD PROGRAM.
+      PROCEDURE DIVISION.
+          STOP RUN.
+      """
+    };
+    for (String src : cases) {
+      DiagnosticBag bag = new DiagnosticBag();
+      parseFree("bad_prog_id.cbl", src, bag);
+      assertTrue(
+          hasErrorContaining(bag, "Expected INITIAL, RECURSIVE, or COMMON attribute in PROGRAM-ID"),
+          () -> src + " -> " + bag.errors());
+    }
+  }
+
+  @Test
+  void nestedEndProgramRewindAvoidsDuplicateAreaAAndPrematureOrderErrors() {
+    String src =
+        String.join(
+            "\n",
+            "       IDENTIFICATION DIVISION.",
+            "       PROGRAM-ID. OUTER.",
+            "       PROCEDURE DIVISION.",
+            "           STOP RUN.",
+            "       IDENTIFICATION DIVISION.",
+            "       PROGRAM-ID. INNER.",
+            "           END PROGRAM OUTER.");
+    DiagnosticBag bag = new DiagnosticBag();
+    Parser.parseCompilationUnit(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("rewind_end.cbl", src, SourceFormat.FIXED, bag), bag),
+        bag);
+    assertTrue(
+        hasErrorContaining(bag, "Missing required END PROGRAM for nested program 'INNER'"),
+        () -> bag.errors().toString());
+    assertTrue(
+        bag.errors().stream().noneMatch(d -> d.message().contains("END PROGRAM must appear after")),
+        () -> "Unexpected premature END PROGRAM order error: " + bag.errors());
+    long endProgramAreaAWarnings =
+        bag.warnings().stream().filter(d -> d.message().contains("Area A")).count();
+    assertEquals(1, endProgramAreaAWarnings, () -> bag.warnings().toString());
+  }
 }

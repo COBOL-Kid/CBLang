@@ -774,5 +774,18 @@ class CblangConfigTest {
                     sub-a = "com.acme.SubA2"
                     """));
     assertEquals(3, dupEx.line());
+
+    // Whitespace-padded duplicate key in [runtime.programs] also fails
+    TomlParseException wsDupEx =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [runtime.programs]
+                    " SUB-A " = "com.acme.SubA"
+                    SUB-A = "com.acme.SubA2"
+                    """));
+    assertEquals(3, wsDupEx.line());
   }
 }

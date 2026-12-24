@@ -40,16 +40,16 @@ public sealed interface CblArg
 
   static CblArg byContent(CblSlice slice) {
     Objects.requireNonNull(slice, "slice must not be null");
-    return new Content(slice.copy());
+    return new Content(slice);
   }
 
   static CblArg byContent(byte[] buf, int offset, int length) {
-    return new Content(CblSlice.copyOf(buf, offset, length));
+    return new Content(new CblSlice(buf, offset, length));
   }
 
   static CblArg byContent(byte[] buf) {
     Objects.requireNonNull(buf, "buf must not be null");
-    return new Content(CblSlice.copyOf(buf, 0, buf.length));
+    return new Content(CblSlice.of(buf));
   }
 
   static CblArg byContentValue(Number value) {
@@ -111,6 +111,7 @@ public sealed interface CblArg
   record Content(CblSlice slice) implements CblArg {
     public Content {
       Objects.requireNonNull(slice, "slice must not be null");
+      slice = slice.copy();
     }
   }
 

@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.CompilationUnit;
 import dev.cblang.ast.DataCategory;
 import dev.cblang.ast.DataItem;
 import dev.cblang.ast.DisplayStmt;
@@ -39,6 +40,12 @@ import dev.cblang.frontend.SourceFormat;
 import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
+import dev.cblang.runtime.call.CblArg;
+import dev.cblang.runtime.call.CblLinkageException;
+import dev.cblang.runtime.call.CblSlice;
+import dev.cblang.runtime.call.CblSubprogram;
+import dev.cblang.runtime.config.CblRuntimeContext;
+import dev.cblang.runtime.io.CblConsole;
 import dev.cblang.semantic.AnalyzedProgram;
 import dev.cblang.semantic.JavaTypeKind;
 import dev.cblang.semantic.ResolvedDataItem;
@@ -5786,5 +5793,488 @@ class JavaCodeGeneratorTest {
                 "UNSTRING:223372036854775810")
             + "\n";
     assertEquals(expected, compileAndRun(gen).replace("\r\n", "\n"));
+  }
+
+  private Path compileUnitIsolated(
+      String fileName, String cobol, List<Path> extraClasspath, List<GeneratedJava> outGenerated)
+      throws Exception {
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pp = SourcePreprocessor.preprocess(fileName, cobol, SourceFormat.FREE, bag);
+    List<Token> tokens = Lexer.tokenize(pp, bag);
+    CompilationUnit unit = Parser.parseCompilationUnit(tokens, bag);
+    assertFalse(bag.hasErrors(), () -> fileName + " parse errors: " + bag.errors());
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzePrograms(
+            unit.programs(), bag, extraClasspath, "", ignored -> {}, 0);
+    assertFalse(bag.hasErrors(), () -> fileName + " semantic errors: " + bag.errors());
+    List<GeneratedJava> generated = new ArrayList<>(analyzed.size());
+    for (AnalyzedProgram ap : analyzed) {
+      GeneratedJava g = JavaCodeGenerator.generate(ap);
+      assertNoUnusedImports(g);
+      generated.add(g);
+    }
+    if (outGenerated != null) {
+      outGenerated.addAll(generated);
+    }
+    Path dir = Files.createTempDirectory(tempDir, "unit-");
+    List<Path> javaFiles = new ArrayList<>(generated.size());
+    StringBuilder index = new StringBuilder();
+    for (int i = 0; i < generated.size(); i++) {
+      GeneratedJava g = generated.get(i);
+      Path jf = dir.resolve(g.className() + ".java");
+      Files.writeString(jf, g.sourceCode(), StandardCharsets.UTF_8);
+      javaFiles.add(jf);
+      String id = analyzed.get(i).ast().programId().trim().toUpperCase(Locale.ROOT);
+      index.append(id).append('=').append(g.fqcn()).append('\n');
+    }
+    Path idxFile = dir.resolve("META-INF/cblang/programs");
+    Files.createDirectories(idxFile.getParent());
+    Files.writeString(idxFile, index.toString(), StandardCharsets.UTF_8);
+
+    List<String> cpParts = new ArrayList<>();
+    cpParts.add(dir.toString());
+    cpParts.add(RuntimeClasspath.runtimeEntry().toString());
+    for (Path p : extraClasspath) {
+      cpParts.add(p.toString());
+    }
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertTrue(compiler != null, "System JavaCompiler must be available");
+    DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+    boolean success;
+    try (StandardJavaFileManager fileManager =
+        compiler.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8)) {
+      Iterable<? extends JavaFileObject> cu = fileManager.getJavaFileObjectsFromPaths(javaFiles);
+      List<String> options =
+          List.of(
+              "-d",
+              dir.toString(),
+              "-classpath",
+              String.join(File.pathSeparator, cpParts),
+              "-encoding",
+              "UTF-8",
+              "-Xlint:all",
+              "-Werror");
+      success =
+          Boolean.TRUE.equals(
+              compiler.getTask(null, fileManager, diagnostics, options, null, cu).call());
+    }
+    if (!success) {
+      StringBuilder msg = new StringBuilder("javac failed for ").append(fileName).append(":\n");
+      for (javax.tools.Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
+        msg.append("  ")
+            .append(d.getKind())
+            .append(" ")
+            .append(d.getMessage(Locale.ROOT))
+            .append('\n');
+      }
+      fail(msg.toString());
+    }
+    return dir;
+  }
+
+  private String runCompiledUnit(Path dir, String mainClass, List<Path> extraClasspath)
+      throws Exception {
+    List<URL> urls = new ArrayList<>();
+    urls.add(dir.toUri().toURL());
+    urls.add(RuntimeClasspath.runtimeEntry().toUri().toURL());
+    for (Path p : extraClasspath) {
+      urls.add(p.toUri().toURL());
+    }
+    try (URLClassLoader loader =
+        new URLClassLoader(urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader())) {
+      Class<?> cls = Class.forName(mainClass, true, loader);
+      Method main = cls.getMethod("main", String[].class);
+      ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      synchronized (System.out) {
+        PrintStream prev = System.out;
+        try (PrintStream capture = new PrintStream(baos, true, StandardCharsets.UTF_8)) {
+          System.setOut(capture);
+          main.invoke(null, (Object) new String[0]);
+        } finally {
+          System.setOut(prev);
+        }
+      }
+      return baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+    }
+  }
+
+  @Test
+  void callByContentObjectRefAndUsageIndexBindCleanly() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALL-FIX-MAIN.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-S USAGE OBJECT REFERENCE J-STR.
+        01 WS-I USAGE INDEX.
+        01 WS-TBL.
+           05 WS-E PIC X(2) OCCURS 5 INDEXED BY IDX-1.
+        PROCEDURE DIVISION.
+            INVOKE J-STR "valueOf" USING BY VALUE 42 RETURNING WS-S.
+            CALL "OBJ-SUB" USING BY CONTENT WS-S.
+            DISPLAY "AFTER=" WS-S.
+            CALL "OBJ-SUB" USING BY CONTENT NULL.
+            SET WS-I TO 7.
+            CALL "IDX-VAL-SUB" USING BY VALUE WS-I.
+            SET IDX-1 TO 3.
+            CALL "IDX-REF-SUB" USING BY CONTENT IDX-1.
+            STOP RUN.
+        END PROGRAM CALL-FIX-MAIN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OBJ-SUB.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-S USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION USING LK-S.
+            IF LK-S IS OMITTED
+                DISPLAY "OMITTED"
+            ELSE
+                DISPLAY "GOT=" LK-S
+                SET LK-S TO NULL
+            END-IF.
+            GOBACK.
+        END PROGRAM OBJ-SUB.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. IDX-VAL-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-I USAGE INDEX.
+        PROCEDURE DIVISION USING BY VALUE LK-I.
+            DISPLAY "VAL=" LK-I.
+            GOBACK.
+        END PROGRAM IDX-VAL-SUB.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. IDX-REF-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-I USAGE INDEX.
+        PROCEDURE DIVISION USING LK-I.
+            DISPLAY "REF=" LK-I.
+            GOBACK.
+        END PROGRAM IDX-REF-SUB.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("call_fix.cbl", cobol, List.of(), units);
+    String out = runCompiledUnit(dir, units.getFirst().className(), List.of());
+    assertEquals("GOT=42\nAFTER=42\nGOT=null\nVAL=7\nREF=3\n", out);
+  }
+
+  @Test
+  void nestedProgramAccessesRecursiveParentLocalStorageFileStatusAndEscapesQuotedId()
+      throws Exception {
+    Path dataFile = tempDir.resolve("rec_global.dat");
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-PARENT IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F ASSIGN TO "%s"
+                ORGANIZATION IS LINE SEQUENTIAL
+                FILE STATUS IS LS-ST.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F IS GLOBAL.
+        01 F-REC PIC X(8).
+        LOCAL-STORAGE SECTION.
+        01 LS-ST PIC X(2).
+        PROCEDURE DIVISION.
+            CALL 'IN"NER'.
+            DISPLAY "ST=" LS-ST.
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. 'IN"NER'.
+        PROCEDURE DIVISION.
+            OPEN OUTPUT F.
+            MOVE "HELLO" TO F-REC.
+            WRITE F-REC.
+            CLOSE F.
+            GOBACK.
+        END PROGRAM 'IN"NER'.
+        END PROGRAM REC-PARENT.
+        """
+            .formatted(dataFile.toString().replace("\\", "\\\\"));
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("rec_global.cbl", cobol, List.of(), units);
+    String out = runCompiledUnit(dir, units.getFirst().className(), List.of());
+    assertEquals("ST=00\n", out);
+    assertEquals("HELLO", Files.readString(dataFile, StandardCharsets.UTF_8).trim());
+  }
+
+  @Test
+  void invokeByReferenceAliasesTwoLinkageBuffersViaRefSliceTracker() throws Exception {
+    Path helperDir = Files.createTempDirectory(tempDir, "mutator-");
+    CompileResult helperRes =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava(
+                    "",
+                    "AliasedMutator",
+                    """
+                    public class AliasedMutator {
+                      public static void mutateBoth(byte[] a, byte[] b) {
+                        a[0] = (byte) 'X';
+                        b[1] = (byte) 'Y';
+                      }
+                    }
+                    """)),
+            helperDir,
+            List.of());
+    assertTrue(helperRes.success());
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALIAS-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-BUF PIC X(4) VALUE "ABCD".
+        PROCEDURE DIVISION.
+            CALL "ALIAS-SUB" USING WS-BUF WS-BUF.
+            DISPLAY WS-BUF.
+            STOP RUN.
+        END PROGRAM ALIAS-MAIN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALIAS-SUB.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-MUT IS "AliasedMutator".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        01 LK-B PIC X(4).
+        PROCEDURE DIVISION USING LK-A LK-B.
+            INVOKE J-MUT "mutateBoth" USING BY REFERENCE LK-A BY REFERENCE LK-B.
+            GOBACK.
+        END PROGRAM ALIAS-SUB.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("alias_invoke.cbl", cobol, List.of(helperDir), units);
+    String out = runCompiledUnit(dir, units.getFirst().className(), List.of(helperDir));
+    assertEquals("XYCD\n", out);
+  }
+
+  @Test
+  void objectRefNarrowingCastAndIncompatibleCallReturningThrowLinkageException() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. STRICT-CALL.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-OBJ IS "java.lang.Object"
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-O USAGE OBJECT REFERENCE J-OBJ.
+        01 WS-X PIC X(4) VALUE "INIT".
+        PROCEDURE DIVISION.
+            SET WS-O TO NULL.
+            CALL "NARROW-SUB" USING WS-O WS-O
+                ON EXCEPTION DISPLAY "NARROW-EX"
+            END-CALL.
+            CALL "RET-SLICE" RETURNING WS-O
+                ON EXCEPTION DISPLAY "SLICE-TO-OBJ-EX"
+            END-CALL.
+            CALL "RET-OBJ" RETURNING WS-X
+                ON EXCEPTION DISPLAY "OBJ-TO-ALPHA-EX"
+            END-CALL.
+            STOP RUN.
+        END PROGRAM STRICT-CALL.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NARROW-SUB.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-OBJ IS "java.lang.Object"
+            CLASS J-STR IS "java.lang.String"
+            CLASS J-INT IS "java.lang.Integer".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-I USAGE OBJECT REFERENCE J-INT.
+        01 WS-LEN PIC S9(9) COMP-5.
+        LINKAGE SECTION.
+        01 LK-O USAGE OBJECT REFERENCE J-OBJ.
+        01 LK-S USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION USING LK-O LK-S.
+            INVOKE J-INT "valueOf" USING BY VALUE 42 RETURNING WS-I.
+            SET LK-O TO WS-I.
+            INVOKE LK-S "length" RETURNING WS-LEN.
+            GOBACK.
+        END PROGRAM NARROW-SUB.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("strict_call.cbl", cobol, List.of(), units);
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {dir.toUri().toURL()}, JavaCodeGeneratorTest.class.getClassLoader())) {
+      CblSubprogram retSlice =
+          new CblSubprogram() {
+            @Override
+            public String programId() {
+              return "RET-SLICE";
+            }
+
+            @Override
+            public Object invoke(CblArg[] args, boolean hasReturning) {
+              return CblSlice.of(new byte[] {'A', 'B', 'C', 'D'});
+            }
+          };
+      CblSubprogram retObj =
+          new CblSubprogram() {
+            @Override
+            public String programId() {
+              return "RET-OBJ";
+            }
+
+            @Override
+            public Object invoke(CblArg[] args, boolean hasReturning) {
+              return Integer.valueOf(99);
+            }
+          };
+      ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      CblRuntimeContext ctx =
+          CblRuntimeContext.builder()
+              .console(
+                  new CblConsole(null, new PrintStream(baos, true, StandardCharsets.UTF_8), null))
+              .registerProgram("RET-SLICE", retSlice)
+              .registerProgram("RET-OBJ", retObj)
+              .build();
+      Class<?> mainCls = Class.forName(units.getFirst().className(), true, loader);
+      Object inst = mainCls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      mainCls.getMethod("run").invoke(inst);
+      assertEquals(
+          "NARROW-EX\nSLICE-TO-OBJ-EX\nOBJ-TO-ALPHA-EX\n",
+          baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
+    }
+
+    // Verify direct invoke rejects incompatible non-null return without ON EXCEPTION.
+    String directCaller =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DIRECT-RET-ERR.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC X(4).
+        PROCEDURE DIVISION.
+            CALL "RET-OBJ" RETURNING WS-X.
+            STOP RUN.
+        """;
+    List<GeneratedJava> directUnits = new ArrayList<>();
+    Path directDir =
+        compileUnitIsolated("direct_ret_err.cbl", directCaller, List.of(), directUnits);
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {directDir.toUri().toURL()}, JavaCodeGeneratorTest.class.getClassLoader())) {
+      CblSubprogram retObj =
+          new CblSubprogram() {
+            @Override
+            public String programId() {
+              return "RET-OBJ";
+            }
+
+            @Override
+            public Object invoke(CblArg[] args, boolean hasReturning) {
+              return Integer.valueOf(99);
+            }
+          };
+      CblRuntimeContext ctx =
+          CblRuntimeContext.builder().registerProgram("RET-OBJ", retObj).build();
+      Class<?> cls = Class.forName(directUnits.getFirst().className(), true, loader);
+      Object inst = cls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      InvocationTargetException ite =
+          assertThrows(InvocationTargetException.class, () -> cls.getMethod("run").invoke(inst));
+      assertInstanceOf(CblLinkageException.class, ite.getCause());
+    }
+  }
+
+  @Test
+  void crossDynamicRootOdoInitializesAncestorGroupValueFirst() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CROSS-ODO-INIT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 REC1.
+           05 TBL1 OCCURS 0 TO 5 DEPENDING ON CNT2 PIC X(2) VALUE "AB".
+           05 TAIL1 PIC X(4) VALUE "TAIL".
+        01 REC2.
+           05 HDR VALUE "02".
+              10 CNT2 PIC 99.
+           05 TBL2 OCCURS 0 TO 5 DEPENDING ON CNT2 PIC X(2).
+        PROCEDURE DIVISION.
+            DISPLAY CNT2 "|" TBL1(1) "|" TBL1(2) "|[" TAIL1 "]".
+            STOP RUN.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("cross_odo_init.cbl", cobol, List.of(), units);
+    assertEquals(
+        "02|AB|AB|[TAIL]\n", runCompiledUnit(dir, units.getFirst().className(), List.of()));
+  }
+
+  @Test
+  void recordViewFlattensFillerGroupsEmitsGroupConditionsAndOmitsDeadCheckIndex() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VIEW-FIX-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-EXT-CNT PIC 9.
+        01 LK-REC.
+           88 REC-READY VALUE "02AABBOKAY".
+           05 CNT PIC 9(2).
+           05 ITEMS PIC X(2) OCCURS 0 TO 5 DEPENDING ON CNT.
+           05 FILLER.
+              10 STATUS-GRP.
+                 88 STATUS-OK VALUE "OKAY".
+                 15 ST-A PIC X(2).
+                 15 ST-B PIC X(2).
+        01 LK-EXT-REC.
+           05 EXT-ROW OCCURS 2 TIMES.
+              10 EXT-CELL PIC X(2) OCCURS 0 TO 3 DEPENDING ON LK-EXT-CNT.
+        PROCEDURE DIVISION USING LK-EXT-CNT LK-REC LK-EXT-REC.
+            GOBACK.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("view_fix_sub.cbl", cobol, List.of(), units);
+    String src = units.getFirst().sourceCode();
+    // LkExtRecView only has an external-ODO indexed child, so it must not emit dead checkIndex.
+    int extIdx = src.indexOf("public static final class LkExtRecView");
+    assertTrue(extIdx >= 0);
+    String extViewSection =
+        src.substring(extIdx, src.indexOf("public static final class ExtRowView", extIdx));
+    assertFalse(extViewSection.contains("private static int checkIndex("));
+
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {dir.toUri().toURL()}, JavaCodeGeneratorTest.class.getClassLoader())) {
+      Class<?> viewCls = Class.forName("ViewFixSub$LkRecView", true, loader);
+      Object view = viewCls.getConstructor().newInstance();
+      viewCls.getMethod("setCnt", long.class).invoke(view, 2L);
+      viewCls.getMethod("setItems", int.class, String.class).invoke(view, 1, "AA");
+      viewCls.getMethod("setItems", int.class, String.class).invoke(view, 2, "BB");
+      Object statusGrp = viewCls.getMethod("getStatusGrp").invoke(view);
+      Class<?> statusCls = statusGrp.getClass();
+      assertFalse((boolean) statusCls.getMethod("isStatusOk").invoke(statusGrp));
+      statusCls.getMethod("setStatusOk").invoke(statusGrp);
+      assertTrue((boolean) statusCls.getMethod("isStatusOk").invoke(statusGrp));
+      assertEquals("OK", statusCls.getMethod("getStA").invoke(statusGrp));
+      assertEquals("AY", statusCls.getMethod("getStB").invoke(statusGrp));
+      assertTrue((boolean) viewCls.getMethod("isRecReady").invoke(view));
+    }
   }
 }

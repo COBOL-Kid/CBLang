@@ -75,7 +75,8 @@ final class IndexedKeyPrefixStartSpecTest {
                 ALTERNATE RECORD KEY IS CF-ED WITH DUPLICATES
                 ALTERNATE RECORD KEY IS CF-AE WITH DUPLICATES
                 ALTERNATE RECORD KEY IS CF-F1 WITH DUPLICATES
-                ALTERNATE RECORD KEY IS CF-F2 WITH DUPLICATES.
+                ALTERNATE RECORD KEY IS CF-F2 WITH DUPLICATES
+                ALTERNATE RECORD KEY IS CF-TXT WITH DUPLICATES.
         DATA DIVISION.
         FILE SECTION.
         FD COMP-FILE.
@@ -89,6 +90,7 @@ final class IndexedKeyPrefixStartSpecTest {
            05 CF-AE  PIC XX/XX.
            05 CF-F1  COMP-1.
            05 CF-F2  COMP-2.
+           05 CF-TXT PIC X(2).
            05 CF-TAG PIC X(2).
         WORKING-STORAGE SECTION.
         01 WS-ST PIC X(2).
@@ -104,6 +106,7 @@ final class IndexedKeyPrefixStartSpecTest {
             MOVE "AB/C" TO CF-AE.
             MOVE 1.5 TO CF-F1.
             MOVE 2.5 TO CF-F2.
+            MOVE "AB" TO CF-TXT.
             MOVE "N1" TO CF-TAG.
             WRITE COMP-REC.
 
@@ -116,6 +119,7 @@ final class IndexedKeyPrefixStartSpecTest {
             MOVE "ZZ/Z" TO CF-AE.
             MOVE 3.5 TO CF-F1.
             MOVE 4.5 TO CF-F2.
+            MOVE "ZZ" TO CF-TXT.
             MOVE "P1" TO CF-TAG.
             WRITE COMP-REC.
 
@@ -128,16 +132,30 @@ final class IndexedKeyPrefixStartSpecTest {
             MOVE "AA/A" TO CF-AE.
             MOVE 0.5 TO CF-F1.
             MOVE 1.5 TO CF-F2.
+            MOVE "AA" TO CF-TXT.
             MOVE "P2" TO CF-TAG.
             WRITE COMP-REC.
             CLOSE COMP-FILE.
 
+            IF "ZZ" < "AA"
+                DISPLAY "PROG-REV:Y"
+            END-IF.
             OPEN INPUT COMP-FILE.
             MOVE 0 TO WS-DONE.
             PERFORM UNTIL WS-DONE = 1
               READ COMP-FILE NEXT
                 AT END MOVE 1 TO WS-DONE
                 NOT AT END DISPLAY "PK:" CF-TAG
+              END-READ
+            END-PERFORM.
+
+            MOVE "  " TO CF-TXT.
+            START COMP-FILE KEY >= CF-TXT END-START.
+            MOVE 0 TO WS-DONE.
+            PERFORM UNTIL WS-DONE = 1
+              READ COMP-FILE NEXT
+                AT END MOVE 1 TO WS-DONE
+                NOT AT END DISPLAY "TXT:" CF-TXT "-" CF-TAG
               END-READ
             END-PERFORM.
 
@@ -173,12 +191,17 @@ final class IndexedKeyPrefixStartSpecTest {
       Path subDir =
           Files.createDirectories(tempDir.resolve("ext-" + enc.name().toLowerCase(Locale.ROOT)));
       String out = compileAndRunStrict(src, subDir, enc, "EXT-KEYS");
-      // Raw unsigned order of PIC S9(4) COMP: 1 (0x0001) < 300 (0x012C) < -1 (0xFFFF)
+      // Raw unsigned order of PIC S9(4) COMP: 1 (0x0001) < 300 (0x012C) < -1 (0xFFFF), and
+      // alphanumeric CF-TXT orders AA < AB < ZZ despite PROGRAM COLLATING SEQUENCE IS REV-ALPHA.
       String expected =
           """
+          PROG-REV:Y
           PK:P1
           PK:P2
           PK:N1
+          TXT:AA-P2
+          TXT:AB-N1
+          TXT:ZZ-P1
           C3:P1
           C5:P2
           SG:N1
@@ -441,6 +464,44 @@ final class IndexedKeyPrefixStartSpecTest {
             GOBACK.
         END PROGRAM P4-CHILD.
         END PROGRAM P4-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4-VIEW-SUB.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT LEDGER ASSIGN TO LEDGERF
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS VL-PK
+                ALTERNATE RECORD KEY IS VL-GRP-CODE WITH DUPLICATES.
+        DATA DIVISION.
+        FILE SECTION.
+        FD LEDGER.
+        01 VL-REC.
+           05 VL-PK.
+              10 VL-DEPT PIC X(2).
+              10 VL-ID   PIC 9(2) COMP.
+           05 VL-GRP-CODE PIC S9(5) COMP-3.
+           05 VL-NAME PIC X(6).
+        LINKAGE SECTION.
+        01 PV-REQ.
+           05 PV-CNT PIC 9.
+           05 PV-TAG PIC X(2) OCCURS 1 TO 3 DEPENDING ON PV-CNT.
+           05 PV-DEPT PIC X(2).
+        01 PV-RESP.
+           05 PV-FOUND PIC X(6).
+           05 PV-ECHO  PIC X(2).
+        PROCEDURE DIVISION USING PV-REQ RETURNING PV-RESP.
+            OPEN INPUT LEDGER.
+            MOVE PV-DEPT TO VL-DEPT.
+            START LEDGER KEY = VL-DEPT END-START.
+            READ LEDGER NEXT END-READ.
+            MOVE VL-NAME TO PV-FOUND.
+            MOVE PV-TAG(PV-CNT) TO PV-ECHO.
+            CLOSE LEDGER.
+            GOBACK.
+        END PROGRAM P4-VIEW-SUB.
         """;
 
     for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_1047)) {
@@ -449,6 +510,29 @@ final class IndexedKeyPrefixStartSpecTest {
       String out = compileAndRunStrict(src, subDir, enc, "P4-MAIN");
       String expected = "FIRST:HR|ALICE \nALT:IT|CAROL \nAFTER:DONE|ONE|TWO|Z9\n";
       assertEquals(expected, out, "encoding=" + enc.name());
+
+      // Exercise the generated typed RecordView + call(PvReqView) directly against the ledger file.
+      Path classesDir = subDir.resolve("classes");
+      try (URLClassLoader cl =
+          new URLClassLoader(new URL[] {classesDir.toUri().toURL()}, getClass().getClassLoader())) {
+        Class<?> subCls = cl.loadClass("P4ViewSub");
+        Class<?> reqViewCls = cl.loadClass("P4ViewSub$PvReqView");
+        Class<?> respViewCls = cl.loadClass("P4ViewSub$PvRespView");
+        CblRuntimeContext ctx =
+            CblRuntimeContext.builder()
+                .encoding(enc)
+                .bindFile("LEDGERF", subDir.resolve("LEDGERF.cbli").toAbsolutePath().toString())
+                .build();
+        Object subInst = subCls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        Object req = reqViewCls.getConstructor(CblEncoding.class).newInstance(enc);
+        reqViewCls.getMethod("setPvCnt", long.class).invoke(req, 2L);
+        reqViewCls.getMethod("setPvTag", int.class, String.class).invoke(req, 1, "T1");
+        reqViewCls.getMethod("setPvTag", int.class, String.class).invoke(req, 2, "T2");
+        reqViewCls.getMethod("setPvDept", String.class).invoke(req, "IT");
+        Object resp = subCls.getMethod("call", reqViewCls).invoke(subInst, req);
+        assertEquals("CAROL ", respViewCls.getMethod("getPvFound").invoke(resp), enc.name());
+        assertEquals("T2", respViewCls.getMethod("getPvEcho").invoke(resp), enc.name());
+      }
     }
   }
 

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.Collections;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -79,10 +80,14 @@ class CblCollationTest {
   }
 
   @Test
-  void customSequenceRejectsDuplicatesAndOutOfBoundsOrdinals() {
+  void customSequenceRejectsDuplicatesNullsAndOutOfBoundsOrdinals() {
     assertThrows(IllegalArgumentException.class, () -> new CblCollation.SingleOrdinal(0));
     assertThrows(IllegalArgumentException.class, () -> new CblCollation.SingleOrdinal(257));
     assertThrows(IllegalArgumentException.class, () -> new CblCollation.OrdinalRange(1, 257));
+    assertThrows(NullPointerException.class, () -> CblCollation.custom(CblEncoding.ASCII, null));
+    assertThrows(
+        NullPointerException.class,
+        () -> CblCollation.custom(CblEncoding.ASCII, Collections.singletonList(null)));
     assertThrows(
         IllegalArgumentException.class,
         () ->

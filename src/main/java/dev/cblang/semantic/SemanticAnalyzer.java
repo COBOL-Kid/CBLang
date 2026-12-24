@@ -312,6 +312,7 @@ public final class SemanticAnalyzer {
                 Map.of(),
                 null,
                 Set.of(),
+                Set.of(),
                 unitNestedKeys,
                 resolverSupplier,
                 diagnostics,
@@ -497,14 +498,43 @@ public final class SemanticAnalyzer {
                 + "'");
       }
     }
-    if (call.returningTarget() != null && callee.resolvedReturningItem() == null) {
-      diagnostics.error(
-          call.returningTarget().span(),
-          "CALL '"
-              + targetName
-              + "' specifies RETURNING, but program '"
-              + callee.ast().programId()
-              + "' does not declare PROCEDURE DIVISION RETURNING");
+    if (call.returningTarget() != null) {
+      if (callee.resolvedReturningItem() == null) {
+        diagnostics.error(
+            call.returningTarget().span(),
+            "CALL '"
+                + targetName
+                + "' specifies RETURNING, but program '"
+                + callee.ast().programId()
+                + "' does not declare PROCEDURE DIVISION RETURNING");
+      } else {
+        ResolvedRef retResolved = caller.resolve(call.returningTarget());
+        if (retResolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem retItem)) {
+          boolean calleeIsObj = callee.resolvedReturningItem().isObjectRef();
+          boolean callerIsObj = retItem.isObjectRef();
+          if (calleeIsObj && !callerIsObj) {
+            diagnostics.error(
+                call.returningTarget().span(),
+                "CALL '"
+                    + targetName
+                    + "' RETURNING target '"
+                    + retItem.cobolName()
+                    + "' must be an OBJECT REFERENCE to receive RETURNING item '"
+                    + callee.resolvedReturningItem().cobolName()
+                    + "'");
+          } else if (!calleeIsObj && callerIsObj) {
+            diagnostics.error(
+                call.returningTarget().span(),
+                "CALL '"
+                    + targetName
+                    + "' RETURNING target '"
+                    + retItem.cobolName()
+                    + "' cannot be an OBJECT REFERENCE for non-object RETURNING item '"
+                    + callee.resolvedReturningItem().cobolName()
+                    + "'");
+          }
+        }
+      }
     }
   }
 
@@ -558,6 +588,7 @@ public final class SemanticAnalyzer {
               Map.of(),
               null,
               Set.of(),
+              Set.of(),
               unitNestedKeys,
               resolverSupplier,
               diagnostics,
@@ -590,6 +621,7 @@ public final class SemanticAnalyzer {
       Map<String, AnalyzedProgram.ResolvedNestedCall> inheritedVisibleCommon,
       AnalyzedProgram.ResolvedNestedCall selfSlot,
       Set<String> enclosingAncestorKeys,
+      Set<String> enclosingTypeNames,
       Set<String> unitNestedKeys,
       Supplier<ClasspathResolver> resolverSupplier,
       DiagnosticBag diagnostics,
@@ -603,8 +635,11 @@ public final class SemanticAnalyzer {
         effectivePackage.isEmpty() ? javaClassName : effectivePackage + "." + javaClassName;
 
     // Pre-allocate nested child class names and cache field bases for lexical CALL resolution.
-    Set<String> usedNestedTypeNames = new HashSet<>();
+    Set<String> usedNestedTypeNames = new HashSet<>(enclosingTypeNames);
     usedNestedTypeNames.add(javaClassName);
+    for (AnalyzedProgram.ResolvedNestedCall inherited : inheritedVisibleCommon.values()) {
+      usedNestedTypeNames.add(inherited.targetJavaType());
+    }
     List<String> childClassNames = new ArrayList<>(program.nestedPrograms().size());
     List<String> childCacheBases = new ArrayList<>(program.nestedPrograms().size());
     Map<String, AnalyzedProgram.ResolvedNestedCall> directChildEntries = new LinkedHashMap<>();
@@ -929,7 +964,15 @@ public final class SemanticAnalyzer {
         continue;
       }
       ResolvedRef ref = analyzer.resolveRef(param.target());
+      if (ref == null) {
+        continue;
+      }
       if (!(ref instanceof ResolvedRef.DataItemRef(ResolvedDataItem item))) {
+        diagnostics.error(
+            param.span(),
+            "PROCEDURE DIVISION USING parameter '"
+                + param.target().name()
+                + "' must be a data item, not a condition or index name");
         continue;
       }
       if (!validateLinkageRootParam(item, param.span(), "USING", diagnostics)) {
@@ -968,6 +1011,12 @@ public final class SemanticAnalyzer {
               resolvedReturning = item;
             }
           }
+        } else if (ref != null) {
+          diagnostics.error(
+              retRef.span(),
+              "PROCEDURE DIVISION RETURNING item '"
+                  + retRef.name()
+                  + "' must be a data item, not a condition or index name");
         }
       }
     }
@@ -988,6 +1037,8 @@ public final class SemanticAnalyzer {
 
     // Stage 5: Recursively analyze nested programs with parent-chained SymbolTable / FileTable.
     List<AnalyzedProgram> analyzedNested = new ArrayList<>(program.nestedPrograms().size());
+    Set<String> childEnclosingTypeNames = new HashSet<>(enclosingTypeNames);
+    childEnclosingTypeNames.add(javaClassName);
     for (int i = 0; i < program.nestedPrograms().size(); i++) {
       Program child = program.nestedPrograms().get(i);
       String childKey = NamingUtil.canonicalCobolKey(child.programId().trim());
@@ -1055,6 +1106,7 @@ public final class SemanticAnalyzer {
               childInherited,
               childSelfSlot,
               childAncestors,
+              childEnclosingTypeNames,
               unitNestedKeys,
               resolverSupplier,
               diagnostics,

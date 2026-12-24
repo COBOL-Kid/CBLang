@@ -44,6 +44,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -1315,7 +1316,7 @@ public final class Main {
       }
       Path conflictingClass =
           findConflictingClasspathDirectoryClass(
-              rawJarOption, outputJar, null, buildInputs.classpathDirectories());
+              rawJarOption, outputJar, null, Set.of(), buildInputs.classpathDirectories());
       if (conflictingClass != null) {
         err.println(
             "error: --jar output '"
@@ -1345,6 +1346,7 @@ public final class Main {
               runtimeCopy.target(),
               toIdentityPath(runtimeCopy.target()),
               null,
+              Set.of(),
               buildInputs.classpathDirectories());
       if (conflictingClass != null) {
         err.println(
@@ -1378,6 +1380,18 @@ public final class Main {
     } catch (IOException e) {
       err.println("error: invalid output directory '" + outputDir + "': " + describeIoError(e));
       return false;
+    }
+
+    Set<String> emittedInternalNames = Set.of();
+    if (compiledClasses) {
+      emittedInternalNames = new HashSet<>(outputFiles.size());
+      for (Path outputFile : outputFiles) {
+        String internalName =
+            ClassFileInspector.internalNameFromRelativeClassPath(outputDir.relativize(outputFile));
+        if (internalName != null) {
+          emittedInternalNames.add(internalName);
+        }
+      }
     }
 
     List<Path> resolvedOutputs = new ArrayList<>(outputFiles.size());
@@ -1437,7 +1451,11 @@ public final class Main {
               : null;
       Path conflictingClass =
           findConflictingClasspathDirectoryClass(
-              outputFile, resolvedOutput, emittedInternalName, buildInputs.classpathDirectories());
+              outputFile,
+              resolvedOutput,
+              emittedInternalName,
+              emittedInternalNames,
+              buildInputs.classpathDirectories());
       if (conflictingClass != null) {
         err.println(
             "error: generated output '"
@@ -1496,6 +1514,7 @@ public final class Main {
       Path outputFile,
       Path resolvedOutput,
       String emittedInternalName,
+      Set<String> emittedInternalNames,
       Set<Path> classpathDirectories) {
     if (classpathDirectories.isEmpty() || !Files.isRegularFile(resolvedOutput)) {
       return null;
@@ -1536,13 +1555,18 @@ public final class Main {
         continue;
       }
       Path matchedIdentity = toIdentityPath(matchedClassPath);
-      // Allow in-place --compile rebuilds of a prior CBLang-generated class at the same path
-      // (e.g. under -cp .), while rejecting aliases and unrelated existing .class binaries.
+      // Allow in-place --compile rebuilds of a prior CBLang-generated class (or one of its nested
+      // classes verified via NestHost) at the same path, while rejecting aliases and unrelated
+      // existing .class binaries.
+      boolean isCblangOwnedClass =
+          classInfo != null
+              && (classInfo.cblangGenerated()
+                  || isCblangGeneratedNestedClass(
+                      resolvedOutput, emittedInternalName, emittedInternalNames, cpDir));
       boolean allowedRebuild =
           emittedInternalName != null
               && !isDirectSymlink
-              && classInfo != null
-              && classInfo.cblangGenerated()
+              && isCblangOwnedClass
               && emittedInternalName.equals(classInfo.internalName())
               && resolvedOutput.equals(matchedIdentity);
       if (!allowedRebuild) {
@@ -1550,6 +1574,29 @@ public final class Main {
       }
     }
     return null;
+  }
+
+  private static boolean isCblangGeneratedNestedClass(
+      Path resolvedOutput,
+      String emittedInternalName,
+      Set<String> emittedInternalNames,
+      Path cpDir) {
+    if (emittedInternalName == null || emittedInternalName.indexOf('$') <= 0) {
+      return false;
+    }
+    String nestHost = ClassFileInspector.inspectNestHost(resolvedOutput);
+    if (nestHost == null
+        || !emittedInternalName.startsWith(nestHost + "$")
+        || !emittedInternalNames.contains(nestHost)) {
+      return false;
+    }
+    Path hostPath = ClassFileInspector.resolveInternalClassPath(cpDir, nestHost);
+    if (hostPath == null || !Files.isRegularFile(hostPath) || Files.isSymbolicLink(hostPath)) {
+      return false;
+    }
+    return ClassFileInspector.inspect(hostPath) instanceof ClassFileInspector.Parsed hostInfo
+        && hostInfo.cblangGenerated()
+        && nestHost.equals(hostInfo.internalName());
   }
 
   private static boolean hasClassExtension(Path path) {
@@ -2082,7 +2129,7 @@ public final class Main {
         if (trimmed.isEmpty() || trimmed.startsWith("#")) {
           continue;
         }
-        int eq = trimmed.indexOf('=');
+        int eq = trimmed.lastIndexOf('=');
         if (eq <= 0 || eq == trimmed.length() - 1) {
           continue;
         }
@@ -2096,6 +2143,9 @@ public final class Main {
     Map<String, String> currentBuildEntries = new LinkedHashMap<>();
     for (TranspiledUnit unit : transpiledUnits) {
       String id = unit.analyzed().ast().programId().trim().toUpperCase(Locale.ROOT);
+      if (id.indexOf('\n') >= 0 || id.indexOf('\r') >= 0) {
+        throw new IOException("PROGRAM-ID must not contain line breaks: " + id);
+      }
       String fqcn = unit.generated().fqcn();
       String prev = currentBuildEntries.putIfAbsent(id, fqcn);
       if (prev != null && !prev.equals(fqcn)) {

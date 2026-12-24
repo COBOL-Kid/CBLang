@@ -23,6 +23,7 @@ import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.semantic.JavaTypeKind;
 import dev.cblang.semantic.NamingUtil;
+import dev.cblang.semantic.RecordBuffer;
 import dev.cblang.semantic.ResolvedAssign;
 import dev.cblang.semantic.ResolvedDataItem;
 import dev.cblang.semantic.ResolvedFile;
@@ -30,7 +31,7 @@ import dev.cblang.semantic.ResolvedInvoke;
 import dev.cblang.semantic.ResolvedRef;
 import java.math.BigDecimal;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -124,21 +125,28 @@ final class FileIoInteropEmitter {
 
     int bufferRefCount = 0;
     boolean hasSharedRecordBuffer = false;
-    Set<String> seenRecordBuffers = null;
+    boolean anyLinkageBufferRef = false;
+    Set<RecordBuffer> seenRecordBuffers = null;
     for (ResolvedInvoke.ResolvedInvokeArg rArg : resolved.args()) {
       if (rArg.copyBackBytes()) {
         IdentifierRef idRef = (IdentifierRef) rArg.astArg().operand();
         ResolvedDataItem item = em.resolve(idRef);
         if (item.isBufferBacked()) {
           bufferRefCount++;
-          if (seenRecordBuffers == null) {
-            seenRecordBuffers = new HashSet<>();
+          if (item.isLinkage()) {
+            anyLinkageBufferRef = true;
           }
-          if (!seenRecordBuffers.add(item.recordBuffer().javaFieldName())) {
+          if (seenRecordBuffers == null) {
+            seenRecordBuffers = Collections.newSetFromMap(new IdentityHashMap<>());
+          }
+          if (!seenRecordBuffers.add(item.recordBuffer())) {
             hasSharedRecordBuffer = true;
           }
         }
       }
+    }
+    if (bufferRefCount >= 2 && anyLinkageBufferRef) {
+      hasSharedRecordBuffer = true;
     }
 
     String trackerVar = null;

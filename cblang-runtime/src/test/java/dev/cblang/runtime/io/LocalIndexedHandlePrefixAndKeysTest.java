@@ -6,8 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
 import dev.cblang.runtime.data.CblEncoding;
+import java.io.IOException;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -155,7 +161,8 @@ final class LocalIndexedHandlePrefixAndKeysTest {
   }
 
   @Test
-  void rawUnsignedBinaryKeyOrderAndSequentialReadGateAndOptionalEmptyAndDefaultMethod() {
+  void rawUnsignedBinaryKeyOrderAndSequentialReadGateAndOptionalEmptyAndDefaultMethod()
+      throws IOException {
     Path filePath = tempDir.resolve("signed-bin.cbli");
     CblFileSpec spec =
         new CblFileSpec(
@@ -208,39 +215,85 @@ final class LocalIndexedHandlePrefixAndKeysTest {
     assertEquals("00", out.delete());
     assertEquals("00", out.close());
 
-    // Default CblFileHandle.startIndexed overload delegates to 3-arg overload
-    CblFileHandle delegating =
-        new CblFileHandle() {
-          @Override
-          public String read(byte[] b) {
-            return "00";
-          }
+    // Default 4-arg CblFileHandle.startIndexed returns "30" instead of silently ignoring prefix.
+    CblFileHandle legacyOnly3Arg = new LegacyOnly3ArgHandle();
+    assertEquals("30", legacyOnly3Arg.startIndexed(new byte[4], "ALT", 2, CblStartOp.GREATER));
 
-          @Override
-          public String write(byte[] b, int len, int ba, int aa) {
-            return "00";
-          }
+    // CblFile dispatches full-length prefix START to 3-arg startIndexed and strict prefix to 4-arg.
+    Path spiDir = tempDir.resolve("legacy-start-spi");
+    Files.createDirectories(spiDir.resolve("META-INF/services"));
+    Files.writeString(
+        spiDir.resolve("META-INF/services/" + CblFileBackend.class.getName()),
+        LegacyStartBackend.class.getName() + "\n",
+        StandardCharsets.UTF_8);
+    LegacyOnly3ArgHandle.fullKeyCalls.set(0);
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {spiDir.toUri().toURL()}, getClass().getClassLoader())) {
+      ClassLoader prev = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(loader);
+      try {
+        CblRuntimeContext legacyCtx =
+            CblRuntimeContext.builder().fileBackend(LegacyStartBackend.NAME).build();
+        CblFile legacyFile = new CblFile(legacyCtx, spec, new byte[4]);
+        assertEquals("00", legacyFile.open(CblOpenMode.INPUT, "ignored.cbli", false));
+        // Full key length (2 == PK byteLength) delegates to 3-arg startIndexed.
+        assertEquals("00", legacyFile.startIndexed(null, 2, CblStartOp.GREATER));
+        assertEquals(1, LegacyOnly3ArgHandle.fullKeyCalls.get());
+        // Strict prefix (1 < PK byteLength) hits 4-arg default ("30"), not 3-arg full-key.
+        assertEquals("30", legacyFile.startIndexed(null, 1, CblStartOp.GREATER));
+        assertEquals(1, LegacyOnly3ArgHandle.fullKeyCalls.get());
+        assertEquals("00", legacyFile.close());
+      } finally {
+        Thread.currentThread().setContextClassLoader(prev);
+      }
+    }
+  }
 
-          @Override
-          public String rewrite(byte[] b) {
-            return "00";
-          }
+  public static final class LegacyStartBackend implements CblFileBackend {
+    static final String NAME = "legacy-start-test";
 
-          @Override
-          public String close() {
-            return "00";
-          }
+    @Override
+    public String name() {
+      return NAME;
+    }
 
-          @Override
-          public void closeQuietly() {}
+    @Override
+    public OpenResult open(
+        CblFileSpec spec, CblOpenMode openMode, String resolvedTarget, CblRuntimeContext context) {
+      return OpenResult.ok("00", new LegacyOnly3ArgHandle());
+    }
+  }
 
-          @Override
-          public String startIndexed(byte[] b, String keyName, CblStartOp op) {
-            return "DELEGATED:" + keyName + ":" + op;
-          }
-        };
-    assertEquals(
-        "DELEGATED:ALT:GREATER",
-        delegating.startIndexed(new byte[4], "ALT", 2, CblStartOp.GREATER));
+  private static final class LegacyOnly3ArgHandle implements CblFileHandle {
+    static final AtomicInteger fullKeyCalls = new AtomicInteger();
+
+    @Override
+    public String read(byte[] b) {
+      return "00";
+    }
+
+    @Override
+    public String write(byte[] b, int len, int ba, int aa) {
+      return "00";
+    }
+
+    @Override
+    public String rewrite(byte[] b) {
+      return "00";
+    }
+
+    @Override
+    public String close() {
+      return "00";
+    }
+
+    @Override
+    public void closeQuietly() {}
+
+    @Override
+    public String startIndexed(byte[] b, String keyName, CblStartOp op) {
+      fullKeyCalls.incrementAndGet();
+      return "00";
+    }
   }
 }

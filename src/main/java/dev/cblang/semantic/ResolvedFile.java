@@ -148,8 +148,10 @@ public record ResolvedFile(
         || item.byteLength() <= 0
         || !item.dimensions().isEmpty()
         || item.isVariablyLocated()
+        || item.hasVariableElementLength()
         || item.isObjectRef()
-        || item.isUsageIndex()) {
+        || item.isUsageIndex()
+        || (item.isGroup() && containsUsageIndexDescendant(item))) {
       return null;
     }
     // Prefer the closest enclosing declared key when multiple keys share the starting offset.
@@ -179,5 +181,14 @@ public record ResolvedFile(
       }
     }
     return null;
+  }
+
+  private static boolean containsUsageIndexDescendant(ResolvedDataItem item) {
+    for (ResolvedDataItem child : item.children()) {
+      if (child.isUsageIndex() || containsUsageIndexDescendant(child)) {
+        return true;
+      }
+    }
+    return false;
   }
 }

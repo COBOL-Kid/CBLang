@@ -58,13 +58,17 @@ class CobolEncodingCollationSpecTest {
             END-IF.
             DISPLAY "MAX=" FUNCTION MAX(WS-LOW WS-UPP WS-DIG).
             DISPLAY "MIN=" FUNCTION MIN(WS-LOW WS-UPP WS-DIG).
+            DISPLAY "TXT=" WS-TXT.
+            IF IS-HIGH-LET
+                DISPLAY "L88=Y"
+            END-IF.
             DISPLAY "NUM=" WS-NUM.
             DISPLAY "SEP=" WS-SEP.
             EVALUATE WS-UPP
-                WHEN "0" THRU "9"
-                    DISPLAY "EVAL=DIGIT"
-                WHEN "a" THRU "z"
-                    DISPLAY "EVAL=LOWER"
+                WHEN "0" THRU "a"
+                    DISPLAY "EVAL=ASCII-RANGE"
+                WHEN "a" THRU "0"
+                    DISPLAY "EVAL=EBCDIC-RANGE"
                 WHEN OTHER
                     DISPLAY "EVAL=OTHER"
             END-EVALUATE.
@@ -88,9 +92,11 @@ class CobolEncodingCollationSpecTest {
             "CASE=UPPER-FIRST",
             "MAX=a",
             "MIN=0",
+            "TXT=A1  ",
+            "L88=Y",
             "NUM=-0123",
             "SEP=-05",
-            "EVAL=OTHER"),
+            "EVAL=ASCII-RANGE"),
         runWithEncoding(outDir, gen.className(), CblEncoding.ASCII));
 
     for (CblEncoding enc : new CblEncoding[] {CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
@@ -100,11 +106,120 @@ class CobolEncodingCollationSpecTest {
               "CASE=LOWER-FIRST",
               "MAX=0",
               "MIN=a",
+              "TXT=A1  ",
+              "L88=Y",
               "NUM=-0123",
               "SEP=-05",
-              "EVAL=OTHER"),
+              "EVAL=EBCDIC-RANGE"),
           runWithEncoding(outDir, gen.className(), enc),
           enc.name());
+    }
+  }
+
+  @Test
+  void searchAllHonorsNativeEbcdicAndCustomAlphabetCollation() throws Exception {
+    String nativeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEARCH-NATIVE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 ASC-TAB.
+           05 ASC-ROW OCCURS 3 TIMES ASCENDING KEY IS ASC-K INDEXED BY IX-A.
+              10 ASC-K PIC X(2).
+              10 ASC-V PIC X(2).
+        01 EBC-TAB.
+           05 EBC-ROW OCCURS 3 TIMES ASCENDING KEY IS EBC-K INDEXED BY IX-E.
+              10 EBC-K PIC X(2).
+              10 EBC-V PIC X(2).
+        PROCEDURE DIVISION.
+            MOVE "1AV1A1V2a1V3" TO ASC-TAB.
+            MOVE "a1V3A1V21AV1" TO EBC-TAB.
+            SEARCH ALL ASC-ROW
+                AT END DISPLAY "ASC-1A=MISS"
+                WHEN ASC-K(IX-A) = "1A"
+                    DISPLAY "ASC-1A=" ASC-V(IX-A)
+            END-SEARCH.
+            SEARCH ALL EBC-ROW
+                AT END DISPLAY "EBC-1A=MISS"
+                WHEN EBC-K(IX-E) = "1A"
+                    DISPLAY "EBC-1A=" EBC-V(IX-E)
+            END-SEARCH.
+            SEARCH ALL EBC-ROW
+                AT END DISPLAY "EBC-a1=MISS"
+                WHEN EBC-K(IX-E) = "a1"
+                    DISPLAY "EBC-a1=" EBC-V(IX-E)
+            END-SEARCH.
+            STOP RUN.
+        """;
+    var natGen =
+        CobolTestHarness.transpile(
+            nativeSrc,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            new DiagnosticBag());
+    Path natDir = Files.createTempDirectory(tempDir, "search-native-");
+    var natCompiled = JavaSourceCompiler.compile(natGen, natDir);
+    assertTrue(natCompiled.success(), () -> natCompiled.diagnostics().toString());
+
+    assertEquals(
+        List.of("ASC-1A=V1", "EBC-1A=MISS", "EBC-a1=MISS"),
+        runWithEncoding(natDir, natGen.className(), CblEncoding.ASCII));
+    for (CblEncoding enc : new CblEncoding[] {CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(
+          List.of("ASC-1A=MISS", "EBC-1A=V1", "EBC-a1=V3"),
+          runWithEncoding(natDir, natGen.className(), enc),
+          enc.name());
+    }
+
+    String customSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEARCH-REV.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS REV-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET REV-SEQ IS "Z" THRU "A".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 REV-TAB.
+           05 REV-ROW OCCURS 4 TIMES ASCENDING KEY IS RK INDEXED BY RIX.
+              10 RK PIC X(2).
+              10 RV PIC X(2).
+        PROCEDURE DIVISION.
+            MOVE "ZZR1MMR2DDR3AAR4" TO REV-TAB.
+            SEARCH ALL REV-ROW
+                AT END DISPLAY "AA=MISS"
+                WHEN RK(RIX) = "AA"
+                    DISPLAY "AA=" RV(RIX)
+            END-SEARCH.
+            SEARCH ALL REV-ROW
+                AT END DISPLAY "ZZ=MISS"
+                WHEN RK(RIX) = "ZZ"
+                    DISPLAY "ZZ=" RV(RIX)
+            END-SEARCH.
+            SEARCH ALL REV-ROW
+                AT END DISPLAY "BB=MISS"
+                WHEN RK(RIX) = "BB"
+                    DISPLAY "BB=" RV(RIX)
+            END-SEARCH.
+            STOP RUN.
+        """;
+    var revGen =
+        CobolTestHarness.transpile(
+            customSrc,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            new DiagnosticBag());
+    Path revDir = Files.createTempDirectory(tempDir, "search-rev-");
+    var revCompiled = JavaSourceCompiler.compile(revGen, revDir);
+    assertTrue(revCompiled.success(), () -> revCompiled.diagnostics().toString());
+
+    List<String> expectedRev = List.of("AA=R4", "ZZ=R1", "BB=MISS");
+    for (CblEncoding enc :
+        new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(expectedRev, runWithEncoding(revDir, revGen.className(), enc), enc.name());
     }
   }
 

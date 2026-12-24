@@ -100,8 +100,11 @@ class CblEncodingTest {
 
     assertThrows(IllegalArgumentException.class, () -> CblEncoding.ASCII.encodeChar('\u20AC'));
     assertThrows(IllegalArgumentException.class, () -> CblEncoding.IBM_1047.encodeChar('\u0100'));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> CblEncoding.IBM_1047.encodeAlpha("A\u20AC", new byte[4], 0, 4));
+    for (CblEncoding enc : new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_1047}) {
+      byte[] untouched = new byte[] {1, 2, 3, 4};
+      assertThrows(
+          IllegalArgumentException.class, () -> enc.encodeAlpha("A\u20AC", untouched, 0, 4));
+      assertArrayEquals(new byte[] {1, 2, 3, 4}, untouched);
+    }
   }
 }

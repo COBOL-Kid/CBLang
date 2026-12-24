@@ -2030,7 +2030,7 @@ final class ProcedureStatementAnalyzer {
       ResolvedRef r = sem.resolvedRefs.get(ref);
       if (r instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
           && item.isString()
-          && !hasVariableGroupWidth(item)) {
+          && !item.hasVariableElementLength()) {
         return item.length();
       }
     }
@@ -2183,24 +2183,6 @@ final class ProcedureStatementAnalyzer {
     }
   }
 
-  private static boolean hasVariableGroupWidth(ResolvedDataItem item) {
-    // Any ODO table inside the group (leading, middle, trailing, or nested inside a table
-    // element) changes the group's byte width at runtime.
-    for (ResolvedDataItem child : item.children()) {
-      if (child.isRedefines()) {
-        continue;
-      }
-      OccursDimension dimension = child.ownDimension();
-      if (dimension != null && dimension.isVariable() && child.byteLength() > 0) {
-        return true;
-      }
-      if (child.isGroup() && hasVariableGroupWidth(child)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   private void analyzeSearch(SearchStmt stmt) {
     if (stmt.table().hasRefMod()) {
       sem.diagnostics.error(
@@ -2242,12 +2224,7 @@ final class ProcedureStatementAnalyzer {
               "SEARCH target '" + item.cobolName() + "' must have an INDEXED BY clause");
         } else {
           String firstIdxName = item.ast().occurs().indexedBy().getFirst();
-          SymbolTable.ResolutionResult idxRes = sem.symbols.resolve(firstIdxName, List.of());
-          if (idxRes
-              instanceof
-              SymbolTable.ResolutionResult.Found(ResolvedRef.IndexNameRef(ResolvedIndexName idx))) {
-            primaryIndex = idx;
-          }
+          primaryIndex = sem.symbols.findIndexForTable(item, firstIdxName);
         }
       }
     } else if (resolvedTable != null) {

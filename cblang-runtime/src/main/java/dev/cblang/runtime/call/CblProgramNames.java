@@ -141,6 +141,7 @@ public final class CblProgramNames {
           "CblCollation",
           "CblSubprogram",
           "CblSubprogramProvider",
+          "CblProgramNames",
           "CblProgramRegistry",
           "CblArg",
           "CblSlice",

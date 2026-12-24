@@ -5756,4 +5756,460 @@ class SemanticAnalyzerTest {
         hasErrorContaining(bag, "must be an unscaled integer numeric data item"),
         () -> bag.errors().toString());
   }
+
+  @Test
+  void procedureDivisionUsingAndReturningRejectConditionAndIndexNames() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-USING-RET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-FLAG PIC X.
+           88 LK-YES VALUE "Y".
+        01 LK-TAB.
+           05 LK-ARR PIC X(2) OCCURS 2 TIMES INDEXED BY LK-IDX.
+        PROCEDURE DIVISION USING LK-YES LK-IDX RETURNING LK-YES.
+            EXIT PROGRAM.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    AnalyzedProgram analyzed =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess("bad_using_ret.cbl", src, SourceFormat.FREE, bag),
+                    bag),
+                bag),
+            bag);
+    assertEquals(3, bag.errors().size(), () -> bag.errors().toString());
+    assertTrue(
+        bag.errors().stream()
+            .allMatch(d -> d.message().contains("must be a data item, not a condition or index")),
+        () -> bag.errors().toString());
+    assertTrue(analyzed.resolvedUsingParams().isEmpty());
+    assertEquals(null, analyzed.resolvedReturningItem());
+  }
+
+  @Test
+  void searchOnGlobalTableResolvesTableIndexDespiteChildShadowing() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEARCH-PARENT.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 G-REC IS GLOBAL.
+           05 G-TBL OCCURS 3 TIMES INDEXED BY G-IDX.
+              10 G-VAL PIC X(4).
+        PROCEDURE DIVISION.
+            CALL "CHILD-VAR-SHADOW".
+            CALL "CHILD-IDX-SHADOW".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHILD-VAR-SHADOW.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 G-IDX PIC 9(4) VALUE 1.
+        01 WS-I PIC 9(4) VALUE 1.
+        PROCEDURE DIVISION.
+            SEARCH G-TBL VARYING WS-I
+                AT END DISPLAY "NONE"
+                WHEN G-VAL(WS-I) = "AA" DISPLAY "HIT"
+            END-SEARCH.
+            EXIT PROGRAM.
+        END PROGRAM CHILD-VAR-SHADOW.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHILD-IDX-SHADOW.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 L-REC.
+           05 L-TBL OCCURS 2 TIMES INDEXED BY G-IDX.
+              10 L-VAL PIC X(4).
+        PROCEDURE DIVISION.
+            SEARCH G-TBL
+                AT END DISPLAY "NONE"
+                WHEN G-VAL(1) = "AA" DISPLAY "HIT"
+            END-SEARCH.
+            EXIT PROGRAM.
+        END PROGRAM CHILD-IDX-SHADOW.
+        END PROGRAM SEARCH-PARENT.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("search_shadow.cbl", src, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    AnalyzedProgram parent = analyzed.getFirst();
+    ResolvedDataItem gTbl = parent.symbols().lookup("G-TBL").orElseThrow();
+
+    AnalyzedProgram childVar = parent.nestedPrograms().get(0);
+    dev.cblang.ast.SearchStmt s1 =
+        assertInstanceOf(dev.cblang.ast.SearchStmt.class, childVar.ast().statements().getFirst());
+    AnalyzedProgram.ResolvedSearch rs1 = childVar.resolvedSearch(s1);
+    assertNotNull(rs1);
+    assertSame(gTbl, rs1.primaryIndex().tableItem());
+    assertEquals(1, childVar.symbols().ownerHops(rs1.primaryIndex()));
+
+    AnalyzedProgram childIdx = parent.nestedPrograms().get(1);
+    dev.cblang.ast.SearchStmt s2 =
+        assertInstanceOf(dev.cblang.ast.SearchStmt.class, childIdx.ast().statements().getFirst());
+    AnalyzedProgram.ResolvedSearch rs2 = childIdx.resolvedSearch(s2);
+    assertNotNull(rs2);
+    assertSame(gTbl, rs2.primaryIndex().tableItem());
+    assertEquals(1, childIdx.symbols().ownerHops(rs2.primaryIndex()));
+  }
+
+  @Test
+  void nestedProgramClassNamesAvoidAllEnclosingAncestorCollisions() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. "FOO-BAR".
+        PROCEDURE DIVISION.
+            CALL "MID".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MID.
+        PROCEDURE DIVISION.
+            CALL "FOO_BAR".
+            EXIT PROGRAM.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. "FOO_BAR".
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM "FOO_BAR".
+        END PROGRAM MID.
+        END PROGRAM "FOO-BAR".
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("nested_clash.cbl", src, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    AnalyzedProgram top = analyzed.getFirst();
+    AnalyzedProgram mid = top.nestedPrograms().getFirst();
+    AnalyzedProgram grand = mid.nestedPrograms().getFirst();
+    assertEquals("FooBar", top.javaClassName());
+    assertNotEquals(top.javaClassName(), grand.javaClassName());
+    assertEquals("FooBar2", grand.javaClassName());
+  }
+
+  @Test
+  void globalAncestorGroupPromotionSkipsNonGlobalIntermediateShadow() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GP-PROG.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 G-REC IS GLOBAL.
+           05 G-A PIC X(4) VALUE "ABCD".
+        PROCEDURE DIVISION.
+            CALL "PAR-PROG".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PAR-PROG.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 G-REC PIC X(4) VALUE "1234".
+        PROCEDURE DIVISION.
+            CALL "CHD-PROG".
+            EXIT PROGRAM.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHD-PROG.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-NUM PIC 9(4).
+        PROCEDURE DIVISION.
+            MOVE G-REC TO WS-NUM.
+            EXIT PROGRAM.
+        END PROGRAM CHD-PROG.
+        END PROGRAM PAR-PROG.
+        END PROGRAM GP-PROG.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("global_promo.cbl", src, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    AnalyzedProgram child =
+        analyzed.getFirst().nestedPrograms().getFirst().nestedPrograms().getFirst();
+    ResolvedDataItem wsNum = child.symbols().lookup("WS-NUM").orElseThrow();
+    assertEquals(StorageKind.BUFFER, wsNum.storageKind());
+  }
+
+  @Test
+  void staticCallSignatureRejectsReturningObjectRefMismatch() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALLER-RET.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-NUM PIC 9(4).
+        01 WS-OBJ USAGE OBJECT REFERENCE JSTR.
+        PROCEDURE DIVISION.
+            CALL "SUB-NUM" RETURNING WS-OBJ.
+            CALL "SUB-OBJ" RETURNING WS-NUM.
+            STOP RUN.
+        END PROGRAM CALLER-RET.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-NUM.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-NUM PIC 9(4).
+        PROCEDURE DIVISION RETURNING LK-NUM.
+            GOBACK.
+        END PROGRAM SUB-NUM.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-OBJ.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OBJ USAGE OBJECT REFERENCE JSTR.
+        PROCEDURE DIVISION RETURNING LK-OBJ.
+            GOBACK.
+        END PROGRAM SUB-OBJ.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("ret_obj_mismatch.cbl", src, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertTrue(
+        hasErrorContaining(bag, "cannot be an OBJECT REFERENCE for non-object RETURNING item"),
+        () -> bag.errors().toString());
+    assertTrue(
+        hasErrorContaining(bag, "must be an OBJECT REFERENCE to receive RETURNING item"),
+        () -> bag.errors().toString());
+  }
+
+  @Test
+  void fileClausesRejectInheritedGlobalFdItemsAndReturnCode() {
+    String inheritedFdSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FD-PARENT.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT G-FILE ASSIGN TO "g.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD G-FILE IS GLOBAL.
+        01 G-REC.
+           05 G-STAT PIC XX.
+           05 G-KEY PIC 9(4).
+           05 G-LEN PIC 9(4).
+           05 G-PATH PIC X(10).
+        PROCEDURE DIVISION.
+            CALL "FD-CHILD".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FD-CHILD.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT C-ASSIGN ASSIGN TO G-PATH.
+            SELECT C-SEQ ASSIGN TO "c.dat"
+                FILE STATUS IS G-STAT.
+            SELECT C-REL ASSIGN TO "r.dat"
+                ORGANIZATION IS RELATIVE
+                ACCESS MODE IS DYNAMIC
+                RELATIVE KEY IS G-KEY.
+        DATA DIVISION.
+        FILE SECTION.
+        FD C-ASSIGN.
+        01 C-AREC PIC X(10).
+        FD C-SEQ
+            RECORD IS VARYING FROM 1 TO 10 DEPENDING ON G-LEN.
+        01 C-REC PIC X(10).
+        FD C-REL.
+        01 C-RREC PIC X(10).
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM FD-CHILD.
+        END PROGRAM FD-PARENT.
+        """;
+    DiagnosticBag bag1 = new DiagnosticBag();
+    CompilationUnit u1 =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "global_fd_clause.cbl", inheritedFdSrc, SourceFormat.FREE, bag1),
+                bag1),
+            bag1);
+    SemanticAnalyzer.analyzeCompilationUnit(u1, bag1, List.of(), "", null, 0);
+    assertTrue(
+        hasErrorContaining(bag1, "ASSIGN TO data item 'G-PATH' must be defined in WORKING-STORAGE"),
+        () -> bag1.errors().toString());
+    assertTrue(
+        hasErrorContaining(bag1, "FILE STATUS item 'G-STAT' must be defined in WORKING-STORAGE"),
+        () -> bag1.errors().toString());
+    assertTrue(
+        hasErrorContaining(bag1, "RELATIVE KEY item 'G-KEY' must be defined in WORKING-STORAGE"),
+        () -> bag1.errors().toString());
+    assertTrue(
+        hasErrorContaining(
+            bag1, "RECORD VARYING DEPENDING ON item 'G-LEN' must be defined in WORKING-STORAGE"),
+        () -> bag1.errors().toString());
+
+    String retCodeSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RC-DEP.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT S-FILE ASSIGN TO "s.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD S-FILE
+            RECORD IS VARYING FROM 1 TO 10 DEPENDING ON RETURN-CODE.
+        01 S-REC PIC X(10).
+        WORKING-STORAGE SECTION.
+        01 WS-GRP.
+           05 WS-TBL PIC X(2) OCCURS 0 TO 5 DEPENDING ON RETURN-CODE.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag bag2 = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("rc_dep.cbl", retCodeSrc, SourceFormat.FREE, bag2),
+                bag2),
+            bag2),
+        bag2);
+    assertTrue(
+        hasErrorContaining(
+            bag2, "RECORD VARYING DEPENDING ON item cannot be special register RETURN-CODE"),
+        () -> bag2.errors().toString());
+    assertTrue(
+        hasErrorContaining(
+            bag2, "OCCURS DEPENDING ON object cannot be special register RETURN-CODE"),
+        () -> bag2.errors().toString());
+  }
+
+  @Test
+  void indexedKeysPrefixStartAndOccursKeysRejectOdoAndUsageIndexGroups() {
+    String indexedSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. IDX-KEY-CHECK.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-IDX ASSIGN TO "f.idx"
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS FULL-KEY
+                ALTERNATE RECORD KEY IS BAD-ALT-GRP.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-IDX.
+        01 REC-A.
+           05 FULL-KEY PIC X(10).
+           05 BAD-ALT-GRP.
+              10 ALT-IDX USAGE INDEX.
+              10 ALT-TXT PIC X(4).
+        01 REC-B.
+           05 ODO-PFX.
+              10 PFX-CNT PIC 9.
+              10 PFX-ARR OCCURS 0 TO 3 DEPENDING ON PFX-CNT PIC X(2).
+           05 PFX-PAD PIC X(11).
+        01 REC-C.
+           05 IDX-PFX.
+              10 IDX-SUB USAGE INDEX.
+           05 IDX-PAD PIC X(14).
+        PROCEDURE DIVISION.
+            START F-IDX KEY >= ODO-PFX.
+            START F-IDX KEY >= IDX-PFX.
+            STOP RUN.
+        """;
+    DiagnosticBag bag1 = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "idx_key_check.cbl", indexedSrc, SourceFormat.FREE, bag1),
+                bag1),
+            bag1),
+        bag1);
+    assertTrue(
+        hasErrorContaining(
+            bag1, "ALTERNATE RECORD KEY group item 'BAD-ALT-GRP' cannot contain a USAGE INDEX"),
+        () -> bag1.errors().toString());
+    assertTrue(
+        hasErrorContaining(
+            bag1, "START KEY item 'ODO-PFX' is not a RECORD KEY, ALTERNATE RECORD KEY, or leading"),
+        () -> bag1.errors().toString());
+    assertTrue(
+        hasErrorContaining(
+            bag1, "START KEY item 'IDX-PFX' is not a RECORD KEY, ALTERNATE RECORD KEY, or leading"),
+        () -> bag1.errors().toString());
+
+    String occursKeySrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OCCURS-KEY-ODO.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT PIC 9 VALUE 2.
+        01 WS-REC.
+           05 WS-TBL OCCURS 3 TIMES
+              ASCENDING KEY IS K-GRP
+              INDEXED BY K-I.
+              10 K-GRP.
+                 15 K-SUB OCCURS 0 TO 5 DEPENDING ON WS-CNT PIC X(2).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag bag2 = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "occurs_key_odo.cbl", occursKeySrc, SourceFormat.FREE, bag2),
+                bag2),
+            bag2),
+        bag2);
+    assertTrue(
+        hasErrorContaining(bag2, "OCCURS KEY 'K-GRP' cannot contain a subordinate OCCURS clause"),
+        () -> bag2.errors().toString());
+  }
 }

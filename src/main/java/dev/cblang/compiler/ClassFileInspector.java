@@ -67,6 +67,7 @@ public final class ClassFileInspector {
   private record ClassHeader(
       String[] utf8,
       int[] utf8Offsets,
+      int[] classNameIndices,
       FileChannel channel,
       int[] retainedUtf8Bytes,
       int accessFlags,
@@ -78,6 +79,11 @@ public final class ClassFileInspector {
     boolean matches(int index, String expected) throws IOException {
       return expected.equals(
           resolveUtf8(index, expected.length(), utf8, utf8Offsets, channel, retainedUtf8Bytes));
+    }
+
+    String resolveClassName(int index) throws IOException {
+      return resolveClassConstant(
+          index, classNameIndices, utf8, utf8Offsets, channel, retainedUtf8Bytes);
     }
   }
 
@@ -182,6 +188,49 @@ public final class ClassFileInspector {
       return new Parsed(classHeader.internalName(), cblangGenerated);
     } catch (IOException e) {
       return Uninspectable.INSTANCE;
+    }
+  }
+
+  /**
+   * Reads the JVMS §4.7.28 {@code NestHost} internal class name from a class file, or returns
+   * {@code null} when the file has no {@code NestHost} attribute or cannot be inspected.
+   */
+  public static String inspectNestHost(Path path) {
+    try (FileChannel channel = FileChannel.open(path)) {
+      BoundedInputStream bounded =
+          new BoundedInputStream(
+              new BufferedInputStream(Channels.newInputStream(channel)), MAX_INSPECTED_CLASS_BYTES);
+      byte[] header = bounded.readNBytes(4);
+      if (!hasClassFileMagic(header) || channel.size() > MAX_INSPECTED_CLASS_BYTES) {
+        return null;
+      }
+      DataInputStream in = new DataInputStream(bounded);
+      ClassHeader classHeader = readClassHeader(in, channel, bounded);
+      if (classHeader == null) {
+        return null;
+      }
+      int fieldsCount = in.readUnsignedShort();
+      for (int i = 0; i < fieldsCount; i++) {
+        in.skipNBytes(6);
+        skipAttributes(in);
+      }
+      int methodsCount = in.readUnsignedShort();
+      for (int i = 0; i < methodsCount; i++) {
+        in.skipNBytes(6);
+        skipAttributes(in);
+      }
+      int attrCount = in.readUnsignedShort();
+      for (int i = 0; i < attrCount; i++) {
+        int attrNameIndex = in.readUnsignedShort();
+        long attrLen = Integer.toUnsignedLong(in.readInt());
+        if (attrLen == 2L && classHeader.matches(attrNameIndex, "NestHost")) {
+          return classHeader.resolveClassName(in.readUnsignedShort());
+        }
+        in.skipNBytes(attrLen);
+      }
+      return null;
+    } catch (IOException e) {
+      return null;
     }
   }
 
@@ -411,6 +460,7 @@ public final class ClassFileInspector {
     return new ClassHeader(
         utf8,
         utf8Offsets,
+        classNameIndices,
         channel,
         retained,
         accessFlags,

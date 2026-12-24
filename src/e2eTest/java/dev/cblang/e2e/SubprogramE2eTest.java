@@ -1,8 +1,10 @@
 package dev.cblang.e2e;
 
+import static dev.cblang.e2e.CblangCliHarness.DEFAULT_TIMEOUT;
 import static dev.cblang.e2e.CblangCliHarness.exec;
 import static dev.cblang.e2e.CblangCliHarness.resolveJdkTool;
 import static dev.cblang.e2e.CblangCliHarness.runRawCli;
+import static dev.cblang.e2e.CblangCliHarness.runRawCliWithEnv;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,8 +15,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -479,5 +483,280 @@ class SubprogramE2eTest {
       assertEquals(0, javaRes.exitCode(), () -> "java stderr: " + javaRes.stderr());
       assertEquals("58.50|OK |58.50\n", javaRes.stdout(), () -> "Encoding " + enc);
     }
+  }
+
+  @Test
+  void encodingPrecedenceAcrossTomlEnvAndCliFlagWithIbm037() throws Exception {
+    Path workDir = Files.createDirectory(tempDir.resolve("enc-prec"));
+    Path cblFile = workDir.resolve("enc_probe.cbl");
+    Files.writeString(
+        cblFile,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ENC-PROBE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A     PIC X VALUE "A".
+        01 WS-ZERO  PIC X VALUE "0".
+        01 WS-CARET PIC X VALUE "^".
+        01 WS-MINUS PIC X VALUE "-".
+        PROCEDURE DIVISION.
+            IF WS-A < WS-ZERO
+                IF WS-CARET < WS-MINUS
+                    DISPLAY "IBM-1047"
+                ELSE
+                    DISPLAY "IBM-037"
+                END-IF
+            ELSE
+                DISPLAY "ASCII"
+            END-IF.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        workDir.resolve("cblang.toml"),
+        """
+        [project]
+        entrypoint = "enc_probe.cbl"
+
+        [runtime]
+        encoding = "ibm-037"
+
+        [profile.open.runtime]
+        encoding = "ibm-1047"
+        """,
+        StandardCharsets.UTF_8);
+
+    Path jarPath = workDir.resolve("enc-probe.jar");
+    ProcessResult build =
+        runRawCli(workDir, "build", "--free", "--jar", jarPath.toString(), "--copy-runtime");
+    assertEquals(0, build.exitCode(), () -> "build stderr: " + build.stderr());
+
+    Path javaBin = resolveJdkTool("java");
+    // 1. Embedded/local cblang.toml base [runtime].encoding = ibm-037.
+    ProcessResult baseRes =
+        exec(
+            List.of(javaBin.toString(), "-jar", jarPath.toString()),
+            workDir,
+            Map.of(),
+            true,
+            DEFAULT_TIMEOUT);
+    assertEquals(0, baseRes.exitCode(), () -> baseRes.stderr());
+    assertEquals("IBM-037\n", baseRes.normalizedStdout());
+
+    // 2. Profile [profile.open.runtime].encoding = ibm-1047 overrides base config.
+    ProcessResult profRes =
+        exec(
+            List.of(javaBin.toString(), "-Dcblang.profile=open", "-jar", jarPath.toString()),
+            workDir,
+            Map.of(),
+            true,
+            DEFAULT_TIMEOUT);
+    assertEquals(0, profRes.exitCode(), () -> profRes.stderr());
+    assertEquals("IBM-1047\n", profRes.normalizedStdout());
+
+    // 3. CBLANG_ENCODING overrides active profile encoding.
+    ProcessResult envRes =
+        exec(
+            List.of(javaBin.toString(), "-Dcblang.profile=open", "-jar", jarPath.toString()),
+            workDir,
+            Map.of("CBLANG_ENCODING", "cp037"),
+            true,
+            DEFAULT_TIMEOUT);
+    assertEquals(0, envRes.exitCode(), () -> envRes.stderr());
+    assertEquals("IBM-037\n", envRes.normalizedStdout());
+
+    // 4. cblang run --encoding ibm-037 overrides both CBLANG_ENCODING and profile config.
+    ProcessResult cliRes =
+        runRawCliWithEnv(
+            workDir,
+            Map.of("CBLANG_ENCODING", "ibm-1047"),
+            "run",
+            "--free",
+            "--profile",
+            "open",
+            "--encoding",
+            "ibm-037");
+    assertEquals(0, cliRes.exitCode(), () -> cliRes.stderr());
+    assertEquals("IBM-037\n", cliRes.normalizedStdout());
+  }
+
+  @Test
+  void lifecycleCancelInitialRecursiveAndServiceLoaderProviderEndToEnd() throws Exception {
+    Path workDir = Files.createDirectory(tempDir.resolve("life-spi"));
+    ProcessResult cpRes = runRawCli(workDir, "classpath");
+    assertEquals(0, cpRes.exitCode(), () -> cpRes.stderr());
+    String runtimeJar = cpRes.normalizedStdout().trim();
+
+    Path spiSrc = workDir.resolve("com/acme/spi/SpiEchoProvider.java");
+    Files.createDirectories(spiSrc.getParent());
+    Files.writeString(
+        spiSrc,
+        """
+        package com.acme.spi;
+
+        import dev.cblang.runtime.call.CblArg;
+        import dev.cblang.runtime.call.CblSlice;
+        import dev.cblang.runtime.call.CblSubprogram;
+        import dev.cblang.runtime.call.CblSubprogramProvider;
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import dev.cblang.runtime.data.CblCodec;
+        import java.util.Optional;
+
+        public final class SpiEchoProvider implements CblSubprogramProvider {
+          @Override
+          public Optional<CblSubprogram> resolve(String programId, CblRuntimeContext ctx) {
+            if (!"SPI-ECHO".equals(programId)) {
+              return Optional.empty();
+            }
+            return Optional.of(
+                new CblSubprogram() {
+                  @Override
+                  public String programId() {
+                    return "SPI-ECHO";
+                  }
+
+                  @Override
+                  public Object invoke(CblArg[] args, boolean hasReturning) {
+                    CblSlice s = ((CblArg.Reference) args[0]).slice();
+                    String in =
+                        CblCodec.getAlpha(s.buf(), s.offset(), s.length(), ctx.encoding()).trim();
+                    CblCodec.putAlpha(
+                        s.buf(), s.offset(), s.length(), "ECHO:" + in, ctx.encoding());
+                    return null;
+                  }
+                });
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+
+    Path spiClasses = Files.createDirectory(workDir.resolve("spi-classes"));
+    ProcessResult javacRes =
+        exec(
+            List.of(
+                resolveJdkTool("javac").toString(),
+                "--release",
+                "21",
+                "-cp",
+                runtimeJar,
+                "-d",
+                spiClasses.toString(),
+                spiSrc.toString()),
+            workDir);
+    assertEquals(0, javacRes.exitCode(), () -> "javac stderr: " + javacRes.stderr());
+
+    Path providerJar = workDir.resolve("spi-provider.jar");
+    try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(providerJar))) {
+      try (var stream = Files.walk(spiClasses)) {
+        for (Path p : stream.filter(Files::isRegularFile).toList()) {
+          String entryName = spiClasses.relativize(p).toString().replace('\\', '/');
+          jos.putNextEntry(new JarEntry(entryName));
+          jos.write(Files.readAllBytes(p));
+          jos.closeEntry();
+        }
+      }
+      jos.putNextEntry(
+          new JarEntry("META-INF/services/dev.cblang.runtime.call.CblSubprogramProvider"));
+      jos.write("com.acme.spi.SpiEchoProvider\n".getBytes(StandardCharsets.UTF_8));
+      jos.closeEntry();
+    }
+
+    Path cblFile = workDir.resolve("life_spi.cbl");
+    Files.writeString(
+        cblFile,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LIFE-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A   PIC 9(4) VALUE 0.
+        01 WS-B   PIC 9(4) VALUE 0.
+        01 WS-C   PIC 9(4) VALUE 0.
+        01 WS-I1  PIC 9(4) VALUE 0.
+        01 WS-I2  PIC 9(4) VALUE 0.
+        01 WS-F   PIC 9(6) VALUE 0.
+        01 WS-SPI PIC X(10) VALUE "OK".
+        PROCEDURE DIVISION.
+            CALL "LIFE-DEF" USING BY REFERENCE WS-A.
+            CALL "LIFE-DEF" USING BY REFERENCE WS-B.
+            CANCEL "LIFE-DEF".
+            CALL "LIFE-DEF" USING BY REFERENCE WS-C.
+            DISPLAY "DEF=" WS-A "|" WS-B "|" WS-C.
+
+            CALL "LIFE-INIT" USING BY REFERENCE WS-I1.
+            CALL "LIFE-INIT" USING BY REFERENCE WS-I2.
+            DISPLAY "INIT=" WS-I1 "|" WS-I2.
+
+            CALL "LIFE-FACT" USING BY VALUE 5 BY REFERENCE WS-F.
+            DISPLAY "FACT=" WS-F.
+
+            CALL "SPI-ECHO" USING BY REFERENCE WS-SPI.
+            DISPLAY "SPI=" WS-SPI.
+            STOP RUN.
+        END PROGRAM LIFE-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LIFE-DEF.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT PIC 9(4) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT PIC 9(4).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-CNT.
+            MOVE WS-CNT TO LK-OUT.
+            GOBACK.
+        END PROGRAM LIFE-DEF.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LIFE-INIT IS INITIAL.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT PIC 9(4) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT PIC 9(4).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-CNT.
+            MOVE WS-CNT TO LK-OUT.
+            GOBACK.
+        END PROGRAM LIFE-INIT.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LIFE-FACT IS RECURSIVE.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-SUB PIC 9(6) VALUE 0.
+        01 LS-M1  PIC 9(4) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-N   PIC 9(4).
+        01 LK-RES PIC 9(6).
+        PROCEDURE DIVISION USING BY VALUE LK-N BY REFERENCE LK-RES.
+            IF LK-N <= 1
+                MOVE 1 TO LK-RES
+                GOBACK
+            END-IF.
+            COMPUTE LS-M1 = LK-N - 1.
+            CALL "LIFE-FACT" USING BY VALUE LS-M1 BY REFERENCE LS-SUB.
+            COMPUTE LK-RES = LK-N * LS-SUB.
+            GOBACK.
+        END PROGRAM LIFE-FACT.
+        """,
+        StandardCharsets.UTF_8);
+
+    ProcessResult runRes =
+        runRawCli(
+            workDir,
+            "run",
+            "--free",
+            "--encoding",
+            "ibm-037",
+            "-cp",
+            providerJar.toString(),
+            cblFile.toString());
+    assertEquals(0, runRes.exitCode(), () -> "run stderr: " + runRes.stderr());
+    assertEquals(
+        "DEF=0001|0002|0001\nINIT=0001|0001\nFACT=000120\nSPI=ECHO:OK   \n",
+        runRes.normalizedStdout());
   }
 }

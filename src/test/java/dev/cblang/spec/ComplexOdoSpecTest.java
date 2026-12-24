@@ -229,7 +229,9 @@ final class ComplexOdoSpecTest {
             MOVE CORRESPONDING CS-SRC TO CS-DST.
             ADD CORRESPONDING CS-SRC TO CS-DST.
             DISPLAY "CORR=" CS-K OF CS-DST "|" CS-V OF CS-DST.
+            MOVE "WXYZ" TO TS-TRL.
             STRING TS-TRL DELIMITED BY SIZE INTO WS-STR-OUT WITH POINTER WS-PTR.
+            DISPLAY "STR=" WS-STR-OUT "|" WS-PTR.
             UNSTRING WS-UN-SRC DELIMITED BY "," INTO WS-N EG-T.
             DISPLAY "UNSTR-SNAP=" WS-N "|" EG-T.
             MOVE 2 TO WS-N.
@@ -262,6 +264,7 @@ final class ComplexOdoSpecTest {
         INIT-EXT=X |X |X \s
         INIT-INT=2|Z |Z |777
         CORR=KK|110
+        STR=WXYZ        |05
         UNSTR-SNAP=1|X Z
         UNSTR-ORIG=2|ZZ\s
         INSP=2|A1A2
@@ -272,6 +275,111 @@ final class ComplexOdoSpecTest {
       assertEquals(
           expected,
           runClass(outDir, units.getFirst().className(), enc, Map.of("VFILE", seqFile.toString())));
+    }
+  }
+
+  @Test
+  void complexOdoRedefinesStringIntoInspectGroupAndImplicitFileIo() throws Exception {
+    Path lsFile = tempDir.resolve("complex_odo_implicit.txt");
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COMPLEX-EXTRA.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT LS-F ASSIGN TO LSFILE
+                ORGANIZATION IS LINE SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD LS-F.
+        01 LS-REC.
+           05 LR-N   PIC 9.
+           05 LR-ARR PIC X(2) OCCURS 1 TO 3 DEPENDING ON LR-N.
+           05 LR-TRL PIC X(2).
+        WORKING-STORAGE SECTION.
+        01 WS-RED-REC.
+           05 RR-CNT  PIC 9 VALUE 2.
+           05 RR-ARR  PIC X(2) OCCURS 1 TO 4 DEPENDING ON RR-CNT.
+           05 RR-TAIL PIC X(4) VALUE "1234".
+           05 RR-NUM REDEFINES RR-TAIL PIC 9(4).
+        01 WS-EN      PIC 9 VALUE 2.
+        01 WS-EXT-DST.
+           05 ED-A    PIC X(2) OCCURS 1 TO 4 DEPENDING ON WS-EN.
+           05 ED-T    PIC X(2).
+        01 WS-P       PIC 9(2) VALUE 1.
+        01 WS-OVF     PIC X VALUE "N".
+        01 WS-CNT     PIC 9 VALUE 0.
+        01 WS-RD-INTO.
+           05 WRI-N   PIC 9 VALUE 3.
+           05 WRI-ARR PIC X(2) OCCURS 1 TO 3 DEPENDING ON WRI-N.
+           05 WRI-TRL PIC X(2).
+        PROCEDURE DIVISION.
+            ADD 6 TO RR-NUM.
+            DISPLAY "RED2=" RR-TAIL "|" RR-NUM.
+            MOVE 1 TO RR-CNT.
+            MOVE "0050" TO RR-TAIL.
+            ADD 7 TO RR-NUM.
+            DISPLAY "RED1=" RR-TAIL "|" RR-NUM.
+            MOVE 2 TO RR-CNT.
+            DISPLAY "RED2B=" RR-TAIL.
+
+            MOVE ALL "." TO WS-EXT-DST.
+            STRING "123456789" DELIMITED BY SIZE
+                INTO WS-EXT-DST WITH POINTER WS-P
+                ON OVERFLOW MOVE "Y" TO WS-OVF
+            END-STRING.
+            DISPLAY "STR-INTO=" ED-A(1) ED-A(2) "|" ED-T "|" WS-P "|" WS-OVF.
+
+            MOVE 3 TO WS-EN.
+            MOVE "AA" TO ED-T.
+            MOVE 2 TO WS-EN.
+            MOVE "AA" TO ED-A(1).
+            MOVE "BB" TO ED-A(2).
+            MOVE "AC" TO ED-T.
+            INSPECT WS-EXT-DST TALLYING WS-CNT FOR ALL "A".
+            DISPLAY "INSP-GRP=" WS-CNT.
+
+            OPEN OUTPUT LS-F.
+            MOVE 3 TO LR-N.
+            MOVE "XX" TO LR-ARR(3).
+            MOVE "ZZ" TO LR-TRL.
+            MOVE 1 TO LR-N.
+            MOVE "P1" TO LR-ARR(1).
+            MOVE "OK" TO LR-TRL.
+            WRITE LS-REC.
+            CLOSE LS-F.
+
+            OPEN INPUT LS-F.
+            MOVE ALL "?" TO WS-RD-INTO.
+            READ LS-F INTO WS-RD-INTO.
+            CLOSE LS-F.
+            DISPLAY "RD-INTO=" WRI-N "|" WRI-ARR(1) "|" WRI-TRL.
+            STOP RUN.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    // At RR-CNT=2, RR-TAIL occupies bytes 5..8 ("1240"); at RR-CNT=1, bytes 3..6 ("0057")
+    // overlap bytes 5..6 so returning to RR-CNT=2 reads "5740".
+    String expected =
+        """
+        RED2=1240|1240
+        RED1=0057|0057
+        RED2B=5740
+        STR-INTO=1234|56|07|Y
+        INSP-GRP=3
+        RD-INTO=1|P1|OK
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      Files.deleteIfExists(lsFile);
+      assertEquals(
+          expected,
+          runClass(outDir, units.getFirst().className(), enc, Map.of("LSFILE", lsFile.toString())),
+          enc.name());
+      assertEquals(
+          "1P1OK\n",
+          Files.readString(lsFile, StandardCharsets.ISO_8859_1).replace("\r\n", "\n"),
+          enc.name());
     }
   }
 

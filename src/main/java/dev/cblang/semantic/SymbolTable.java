@@ -288,6 +288,35 @@ public final class SymbolTable {
     return new ResolutionResult.NotFound();
   }
 
+  ResolutionResult resolveGlobalOnly(String name, List<String> qualifiers) {
+    if (name == null) {
+      return new ResolutionResult.NotFound();
+    }
+    String key = NamingUtil.canonicalCobolKey(name);
+    List<String> canonQuals = canonicalQualifiers(qualifiers);
+    for (SymbolTable cur = this; cur != null; cur = cur.parent) {
+      ResolutionResult anc = cur.resolveInScope(key, canonQuals, true);
+      if (!(anc instanceof ResolutionResult.NotFound)) {
+        return anc;
+      }
+    }
+    return new ResolutionResult.NotFound();
+  }
+
+  ResolvedIndexName findIndexForTable(ResolvedDataItem tableItem, String indexName) {
+    if (tableItem == null || indexName == null) {
+      return null;
+    }
+    String key = NamingUtil.canonicalCobolKey(indexName);
+    for (SymbolTable cur = this; cur != null; cur = cur.parent) {
+      ResolvedIndexName idx = cur.indexNamesByName.get(key);
+      if (idx != null && idx.tableItem() == tableItem) {
+        return idx;
+      }
+    }
+    return null;
+  }
+
   private ResolutionResult resolveInScope(String key, List<String> canonQuals, boolean globalOnly) {
     List<ResolvedRef> matches = new ArrayList<>();
     List<ResolvedRef> exactMatches = new ArrayList<>();

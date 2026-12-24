@@ -16,7 +16,7 @@ Module and package layout:
 - `src/main/java/dev/cblang/codegen/` — Java 21 source emitter (`JavaCodeGenerator`, `ControlFlowExprEmitter`, `MoveArithmeticEmitter`, `FileIoInteropEmitter`, `StringTableEmitter`, `SubprogramEmitter`, `RecordViewEmitter`, `CodegenHelpers`, `GeneratedJava`) with opt-in `--package` and on-demand `dev.cblang.runtime.*` imports
 - `src/main/java/dev/cblang/compiler/` — in-process `javax.tools.JavaCompiler` wrapper (`JavaSourceCompiler`, `CompileResult`), child JVM runner (`ProgramRunner`, `RunResult`), `ClassFileInspector`, `JarPackager`, `TempDirectories`, and `RuntimeClasspath`
 - `src/test/` — JUnit Jupiter 6.1.3 unit tests per package, shared `support/CobolTestHarness`, COBOL specification conformance suite under `dev.cblang.spec` (`@Tag("spec")`), and codegen hardening tests (`./gradlew test` / `./gradlew cobolSpecTest` / `./gradlew check`)
-- `src/e2eTest/` — isolated opaque-box domain CLI E2E test suite (`CliWorkflowE2eTest`, `CopybookE2eTest`, `JavaInteropE2eTest`, `FileIoE2eTest`, `SubprogramE2eTest`, `RealWorldScenariosE2eTest`; `./gradlew e2eTest`, runs `installDist` automatically)
+- `src/e2eTest/` — isolated opaque-box domain CLI E2E test suite (`CblangCliHarness`, `CliWorkflowE2eTest`, `CopybookE2eTest`, `JavaInteropE2eTest`, `FileIoE2eTest`, `SubprogramE2eTest`, `RealWorldScenariosE2eTest`; `./gradlew e2eTest`, runs `installDist` automatically)
 
 ## Commands & Tooling
 
