@@ -396,7 +396,22 @@ public final class JavaCodeGenerator {
       return pm == UsingParam.ParamMode.REFERENCE;
     }
 
+    boolean isBoxedWsObjectRef(ResolvedDataItem item) {
+      if (!item.isObjectRef() || item.isLinkage() || item.isLocalStorage()) {
+        return false;
+      }
+      int hops = symbols.ownerHops(item);
+      return item.isGlobal() || isAncestorRecursive(hops);
+    }
+
+    String boxedWsObjRefExpr(ResolvedDataItem item) {
+      return ownerPrefix(symbols.ownerHops(item)) + item.javaFieldName();
+    }
+
     String plainFieldExpr(ResolvedDataItem item) {
+      if (isBoxedWsObjectRef(item)) {
+        return boxedWsObjRefExpr(item) + ".get()";
+      }
       int hops = symbols.ownerHops(item);
       if (hops > 0) {
         String prefix = ownerPrefix(hops);
@@ -561,6 +576,9 @@ public final class JavaCodeGenerator {
       String className = program.javaClassName();
       Set<String> reservedTypeNames = new HashSet<>();
       reservedTypeNames.add(className);
+      if (packageName.isEmpty()) {
+        collectUnnamedInteropSimpleNames(program, reservedTypeNames);
+      }
       List<String> childCacheBases = new ArrayList<>(program.nestedPrograms().size());
       Set<String> usedCacheBases = new HashSet<>();
       for (AnalyzedProgram child : program.nestedPrograms()) {
@@ -586,6 +604,11 @@ public final class JavaCodeGenerator {
       if (hasNested) {
         subprogramEmitter.emitNestedChildrenAndHelpers(
             nestedClassesBuf, nestedHelpersBuf, childCacheBases);
+      }
+
+      StringBuilder frameClassBuf = new StringBuilder();
+      if (isRecursive) {
+        subprogramEmitter.emitRecursiveFrameClass(frameClassBuf);
       }
 
       StringBuilder classOut = new StringBuilder();
@@ -616,8 +639,8 @@ public final class JavaCodeGenerator {
       if (!fieldsBuf.isEmpty()) {
         classOut.append(fieldsBuf).append('\n');
       }
-      if (isRecursive) {
-        subprogramEmitter.emitRecursiveFrameClass(classOut);
+      if (!frameClassBuf.isEmpty()) {
+        classOut.append(frameClassBuf);
       }
       if (program.isNested()) {
         classOut
@@ -730,6 +753,20 @@ public final class JavaCodeGenerator {
       }
       out.append(classOut);
       return new GeneratedJava(packageName, className, out.toString());
+    }
+
+    private static void collectUnnamedInteropSimpleNames(
+        AnalyzedProgram prog, Set<String> reservedTypeNames) {
+      for (AnalyzedProgram.ReferencedInteropType rt : prog.referencedInteropTypes()) {
+        if (!rt.binaryName().contains(".")) {
+          String top = rt.binaryName();
+          int dollar = top.indexOf('$');
+          reservedTypeNames.add(dollar >= 0 ? top.substring(0, dollar) : top);
+        }
+      }
+      for (AnalyzedProgram child : prog.nestedPrograms()) {
+        collectUnnamedInteropSimpleNames(child, reservedTypeNames);
+      }
     }
 
     private void emitRunTryWrapper(
@@ -1576,6 +1613,9 @@ public final class JavaCodeGenerator {
         return "_cblExceptionObject = " + valExpr + ";";
       }
       if (!item.isBufferBacked()) {
+        if (isBoxedWsObjectRef(item)) {
+          return boxedWsObjRefExpr(item) + ".set(" + valExpr + ");";
+        }
         if (isLinkageRefObject(item)) {
           usesRequireLinkageObj = true;
           return "_cblRequireLinkageObj("
@@ -1818,6 +1858,19 @@ public final class JavaCodeGenerator {
           continue;
         }
         if (isRecursive && item.isLocalStorage()) {
+          continue;
+        }
+        if (isBoxedWsObjectRef(item)) {
+          useImport(IMPORT_CBL_OBJECT_REF);
+          String type = resolvePlainType(item);
+          fieldsBuf
+              .append("    private final CblObjectRef<")
+              .append(type)
+              .append("> ")
+              .append(item.javaFieldName())
+              .append(" = new CblObjectRef<>(")
+              .append(type)
+              .append(".class, null);\n");
           continue;
         }
         String type = resolvePlainType(item);

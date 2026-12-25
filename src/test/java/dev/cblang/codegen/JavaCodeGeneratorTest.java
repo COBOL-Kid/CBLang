@@ -6277,4 +6277,391 @@ class JavaCodeGeneratorTest {
       assertTrue((boolean) viewCls.getMethod("isRecReady").invoke(view));
     }
   }
+
+  @Test
+  void callReturningMinimalSubprogramInvokeArityAndWiderLinkageRedefines() throws Exception {
+    String separateSubs =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIN-SUB.
+        PROCEDURE DIVISION.
+            MOVE 42 TO RETURN-CODE.
+            GOBACK.
+        END PROGRAM MIN-SUB.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-NORET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-IN PIC S9(9) COMP-5.
+        PROCEDURE DIVISION USING BY VALUE LK-IN.
+            COMPUTE RETURN-CODE = LK-IN + 72.
+            GOBACK.
+        END PROGRAM SUB-NORET.
+        """;
+    List<GeneratedJava> subUnits = new ArrayList<>();
+    Path subDir = compileUnitIsolated("separate_subs.cbl", separateSubs, List.of(), subUnits);
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALL-RET-ARITY.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RC      PIC S9(9) COMP-5 VALUE 0.
+        01 WS-A       PIC X(4) VALUE "AAAA".
+        01 WS-B       PIC X(4) VALUE "BBBB".
+        01 WS-DYN     PIC X(16).
+        PROCEDURE DIVISION.
+            CALL "MIN-SUB" RETURNING WS-RC.
+            DISPLAY "MIN=" WS-RC.
+            CALL "SUB-NORET" USING BY VALUE 5 RETURNING WS-RC.
+            DISPLAY "NORET=" WS-RC.
+            MOVE "SUB-WITH-RET" TO WS-DYN.
+            CALL WS-DYN USING WS-A WS-B
+                ON EXCEPTION DISPLAY "EXTRA-NO-RET-EX"
+                NOT ON EXCEPTION DISPLAY "EXTRA-NO-RET-OK"
+            END-CALL.
+            MOVE "SUB-OBJ-RET" TO WS-DYN.
+            CALL WS-DYN USING WS-A WS-B
+                ON EXCEPTION DISPLAY "OBJ-EXTRA-EX"
+                NOT ON EXCEPTION DISPLAY "OBJ-EXTRA-OK"
+            END-CALL.
+            MOVE "SUB-WIDE-REDEF" TO WS-DYN.
+            CALL WS-DYN USING WS-A
+                ON EXCEPTION DISPLAY "WIDE-REDEF-EX"
+                NOT ON EXCEPTION DISPLAY "WIDE-REDEF-OK"
+            END-CALL.
+            MOVE 0 TO RETURN-CODE.
+            STOP RUN.
+        END PROGRAM CALL-RET-ARITY.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-WITH-RET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        01 LK-R PIC X(4).
+        PROCEDURE DIVISION USING LK-A RETURNING LK-R.
+            MOVE LK-A TO LK-R.
+            GOBACK.
+        END PROGRAM SUB-WITH-RET.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-OBJ-RET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        01 LK-O USAGE OBJECT REFERENCE.
+        PROCEDURE DIVISION USING LK-A RETURNING LK-O.
+            SET LK-O TO NULL.
+            GOBACK.
+        END PROGRAM SUB-OBJ-RET.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-WIDE-REDEF.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-SHORT PIC X(4).
+        01 LK-WIDE REDEFINES LK-SHORT PIC X(10).
+        PROCEDURE DIVISION USING LK-SHORT.
+            DISPLAY LK-WIDE.
+            GOBACK.
+        END PROGRAM SUB-WIDE-REDEF.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("call_ret_arity.cbl", cobol, List.of(subDir), units);
+    assertEquals(
+        String.join(
+                "\n",
+                "MIN=000000042",
+                "NORET=000000077",
+                "EXTRA-NO-RET-EX",
+                "OBJ-EXTRA-EX",
+                "WIDE-REDEF-EX")
+            + "\n",
+        runCompiledUnit(dir, units.getFirst().className(), List.of(subDir)));
+  }
+
+  @Test
+  void recursiveGenericLocalStorageAndReturningCompileUnderXlintAllWerror() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-RAW-MAIN IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JList IS "java.util.List".
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-LIST USAGE OBJECT REFERENCE JList.
+        LINKAGE SECTION.
+        01 LK-RET USAGE OBJECT REFERENCE JList.
+        PROCEDURE DIVISION RETURNING LK-RET.
+            SET LS-LIST TO NULL.
+            SET LK-RET TO LS-LIST.
+            CALL "REC-RAW-CHILD".
+            GOBACK.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-RAW-CHILD IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JList IS "java.util.List".
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-NESTED-LIST USAGE OBJECT REFERENCE JList.
+        PROCEDURE DIVISION.
+            SET LS-NESTED-LIST TO NULL.
+            GOBACK.
+        END PROGRAM REC-RAW-CHILD.
+        END PROGRAM REC-RAW-MAIN.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("rec_raw.cbl", cobol, List.of(), units);
+    assertTrue(units.getFirst().sourceCode().contains("@SuppressWarnings({\"rawtypes\""));
+    assertEquals("", runCompiledUnit(dir, units.getFirst().className(), List.of()));
+  }
+
+  @Test
+  void recordViewAvoidsUnnamedPackageInteropShadowingAndCaseInsensitiveCollisions()
+      throws Exception {
+    Path helperDir = Files.createTempDirectory(tempDir, "unnamed-helper-");
+    Path helperFile = helperDir.resolve("HelperView.java");
+    Files.writeString(
+        helperFile,
+        """
+        public class HelperView {
+          public static String tag() {
+            return "EXT-HELPER";
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertEquals(
+        0, compiler.run(null, null, null, "-d", helperDir.toString(), helperFile.toString()));
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. UNNAMED-VIEW-HOST.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS HelperView IS "HelperView".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-H USAGE OBJECT REFERENCE HelperView.
+        01 WS-OUT PIC X(10).
+        LINKAGE SECTION.
+        01 HELPER.
+           05 H-VAL PIC X(4).
+        01 PAY-REQ.
+           05 PR-A PIC X(2).
+        01 PAYREQ.
+           05 PR-B PIC X(2).
+        PROCEDURE DIVISION USING HELPER PAY-REQ PAYREQ.
+            INVOKE HelperView "tag" RETURNING WS-OUT.
+            DISPLAY WS-OUT.
+            GOBACK.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("unnamed_view.cbl", cobol, List.of(helperDir), units);
+    String src = units.getFirst().sourceCode();
+    assertTrue(src.contains("public static final class HelperView2"));
+    assertTrue(src.contains("public static final class PayReqView"));
+    assertTrue(src.contains("public static final class PayreqView2"));
+    assertEquals(
+        "EXT-HELPER\n", runCompiledUnit(dir, units.getFirst().className(), List.of(helperDir)));
+  }
+
+  @Test
+  void globalAndRecursiveWsObjectRefPreserveLiveAliasingAcrossByReferenceCalls() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. GLOBAL-OBJ-ALIAS.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JStr IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 G-OBJ IS GLOBAL USAGE OBJECT REFERENCE JStr.
+        01 WS-TXT PIC X(16).
+        PROCEDURE DIVISION.
+            INVOKE JStr "valueOf" USING BY VALUE "init" RETURNING G-OBJ.
+            CALL "NEST-ALIAS" USING BY REFERENCE G-OBJ.
+            INVOKE G-OBJ "toString" RETURNING WS-TXT.
+            DISPLAY "AFTER-GLOBAL=" WS-TXT.
+            CALL "REC-OBJ-ALIAS" USING BY VALUE 1 BY REFERENCE OMITTED.
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NEST-ALIAS.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JStr IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TMP PIC X(16).
+        LINKAGE SECTION.
+        01 LK-OBJ USAGE OBJECT REFERENCE JStr.
+        PROCEDURE DIVISION USING BY REFERENCE LK-OBJ.
+            INVOKE JStr "valueOf" USING BY VALUE "from-global" RETURNING G-OBJ.
+            INVOKE LK-OBJ "toString" RETURNING WS-TMP.
+            DISPLAY "IN-NEST=" WS-TMP.
+            GOBACK.
+        END PROGRAM NEST-ALIAS.
+        END PROGRAM GLOBAL-OBJ-ALIAS.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-OBJ-ALIAS IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JStr IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-OBJ USAGE OBJECT REFERENCE JStr.
+        01 WS-OUT PIC X(16).
+        LINKAGE SECTION.
+        01 LK-DEPTH PIC 9.
+        01 LK-OBJ USAGE OBJECT REFERENCE JStr.
+        PROCEDURE DIVISION USING BY VALUE LK-DEPTH BY REFERENCE LK-OBJ.
+            IF LK-DEPTH = 1
+                INVOKE JStr "valueOf" USING BY VALUE "outer" RETURNING WS-OBJ
+                CALL "REC-OBJ-ALIAS" USING BY VALUE 2 BY REFERENCE WS-OBJ
+                INVOKE WS-OBJ "toString" RETURNING WS-OUT
+                DISPLAY "AFTER-REC=" WS-OUT
+            ELSE
+                INVOKE JStr "valueOf" USING BY VALUE "inner" RETURNING WS-OBJ
+                INVOKE LK-OBJ "toString" RETURNING WS-OUT
+                DISPLAY "IN-REC=" WS-OUT
+            END-IF.
+            GOBACK.
+        END PROGRAM REC-OBJ-ALIAS.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("obj_alias.cbl", cobol, List.of(), units);
+    assertEquals(
+        String.join(
+                "\n",
+                "IN-NEST=from-global     ",
+                "AFTER-GLOBAL=from-global     ",
+                "IN-REC=inner           ",
+                "AFTER-REC=inner           ")
+            + "\n",
+        runCompiledUnit(dir, units.getFirst().className(), List.of()));
+  }
+
+  @Test
+  void callByValueFigurativesAndNestedOdoRecordViewConditionHelpers() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FIG-AND-VIEW.
+        DATA DIVISION.
+        PROCEDURE DIVISION.
+            CALL "FIG-SUB" USING BY VALUE HIGH-VALUES
+                                 BY VALUE ALL "AB"
+                                 BY VALUE ZEROS
+                                 BY VALUE ZEROS.
+            CALL "FIG-NUM-ONLY" USING BY VALUE SPACES
+                ON EXCEPTION DISPLAY "SPACES-NUM-EX"
+                NOT ON EXCEPTION DISPLAY "SPACES-NUM-OK"
+            END-CALL.
+            STOP RUN.
+        END PROGRAM FIG-AND-VIEW.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FIG-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-HI   PIC X(4).
+        01 LK-ALL  PIC X(5).
+        01 LK-ZSTR PIC X(4).
+        01 LK-ZNUM PIC 9(4).
+        PROCEDURE DIVISION USING BY VALUE LK-HI
+                                 BY VALUE LK-ALL
+                                 BY VALUE LK-ZSTR
+                                 BY VALUE LK-ZNUM.
+            IF LK-HI = HIGH-VALUES
+                DISPLAY "HI=OK"
+            ELSE
+                DISPLAY "HI=BAD"
+            END-IF.
+            DISPLAY "ALL=[" LK-ALL "] ZSTR=[" LK-ZSTR "] ZNUM=" LK-ZNUM.
+            GOBACK.
+        END PROGRAM FIG-SUB.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FIG-NUM-ONLY.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC 9(4).
+        PROCEDURE DIVISION USING BY VALUE LK-N.
+            GOBACK.
+        END PROGRAM FIG-NUM-ONLY.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NESTED-ODO-VIEW.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS REV-A.
+        SPECIAL-NAMES.
+            ALPHABET REV-A IS "Z" THRU "A".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-EXT-CNT PIC 9.
+        01 LK-REQ.
+           05 LK-HDR PIC X(2).
+           05 LK-SUB.
+              88 SUB-BLANK VALUE SPACES.
+              10 LK-N PIC 9.
+              10 LK-T OCCURS 0 TO 3 DEPENDING ON LK-N PIC X(2).
+           05 LK-WIDE PIC X(200).
+              88 WIDE-BLANK VALUE SPACES.
+              88 WIDE-RANGE VALUE "Z" THRU "A".
+        01 LK-EXT-REC.
+           05 LK-EXT-TBL PIC X(2) OCCURS 0 TO 2 DEPENDING ON LK-EXT-CNT.
+           05 LK-EXT-TAIL PIC X(2).
+              88 TAIL-OK VALUE "OK".
+        PROCEDURE DIVISION USING LK-EXT-CNT LK-REQ LK-EXT-REC.
+            GOBACK.
+        END PROGRAM NESTED-ODO-VIEW.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("fig_and_view.cbl", cobol, List.of(), units);
+    assertEquals(
+        String.join("\n", "HI=OK", "ALL=[ABABA] ZSTR=[0000] ZNUM=0000", "SPACES-NUM-EX") + "\n",
+        runCompiledUnit(dir, units.getFirst().className(), List.of()));
+
+    String viewSrc = units.get(3).sourceCode();
+    assertTrue(viewSrc.contains("\" \".repeat(200)"));
+    assertTrue(viewSrc.contains("private CblCollation _collation()"));
+
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {dir.toUri().toURL()}, JavaCodeGeneratorTest.class.getClassLoader())) {
+      Class<?> reqCls = Class.forName("NestedOdoView$LkReqView", true, loader);
+      Object req = reqCls.getConstructor().newInstance();
+      Object sub = reqCls.getMethod("getLkSub").invoke(req);
+      Class<?> subCls = sub.getClass();
+      subCls.getMethod("setLkN", long.class).invoke(sub, 3L);
+      subCls.getMethod("setLkT", int.class, String.class).invoke(sub, 1, "XX");
+      subCls.getMethod("setLkT", int.class, String.class).invoke(sub, 2, "YY");
+      subCls.getMethod("setLkT", int.class, String.class).invoke(sub, 3, "ZZ");
+      subCls.getMethod("setLkN", long.class).invoke(sub, 0L);
+      // Even with LK-N = 0, setSubBlank() must clear the full 7-byte nested ODO sub-group.
+      subCls.getMethod("setSubBlank").invoke(sub);
+      byte[] raw = (byte[]) reqCls.getMethod("bytes").invoke(req);
+      assertEquals("       ", new String(raw, 2, 7, StandardCharsets.ISO_8859_1));
+
+      Class<?> extCls = Class.forName("NestedOdoView$LkExtRecView", true, loader);
+      Object ext = extCls.getConstructor().newInstance();
+      InvocationTargetException isEx =
+          assertThrows(
+              InvocationTargetException.class, () -> extCls.getMethod("isTailOk").invoke(ext));
+      assertInstanceOf(UnsupportedOperationException.class, isEx.getCause());
+      InvocationTargetException setEx =
+          assertThrows(
+              InvocationTargetException.class, () -> extCls.getMethod("setTailOk").invoke(ext));
+      assertInstanceOf(UnsupportedOperationException.class, setEx.getCause());
+    }
+  }
 }

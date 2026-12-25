@@ -18,6 +18,7 @@ public sealed interface CblArg
         CblArg.ByDouble,
         CblArg.ByFloat,
         CblArg.ByObject,
+        CblArg.Figurative,
         CblArg.Omitted {
 
   Omitted OMITTED = Omitted.INSTANCE;
@@ -102,6 +103,10 @@ public sealed interface CblArg
     return new ByObject(value);
   }
 
+  static CblArg byFigurative(String pattern, boolean numericZero) {
+    return new Figurative(pattern, numericZero);
+  }
+
   record Reference(CblSlice slice) implements CblArg {
     public Reference {
       Objects.requireNonNull(slice, "slice must not be null");
@@ -135,6 +140,15 @@ public sealed interface CblArg
   record ByFloat(float value) implements CblArg {}
 
   record ByObject(Object value) implements CblArg {}
+
+  record Figurative(String pattern, boolean numericZero) implements CblArg {
+    public Figurative {
+      Objects.requireNonNull(pattern, "pattern must not be null");
+      if (pattern.isEmpty()) {
+        throw new IllegalArgumentException("pattern must not be empty");
+      }
+    }
+  }
 
   final class Omitted implements CblArg {
     public static final Omitted INSTANCE = new Omitted();

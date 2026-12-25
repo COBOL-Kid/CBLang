@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.cblang.ast.AcceptSource;
 import dev.cblang.ast.AcceptStmt;
 import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.Alphabet;
 import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.BinaryOp;
@@ -47,6 +48,7 @@ import dev.cblang.ast.MoveStmt;
 import dev.cblang.ast.MultiplyStmt;
 import dev.cblang.ast.NotCondition;
 import dev.cblang.ast.NumericLiteral;
+import dev.cblang.ast.OmittedCondition;
 import dev.cblang.ast.OpenStmt;
 import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.Paragraph;
@@ -73,6 +75,7 @@ import dev.cblang.diagnostic.Severity;
 import dev.cblang.diagnostic.SourcePosition;
 import dev.cblang.diagnostic.SourceSpan;
 import dev.cblang.frontend.CopybookExpander;
+import dev.cblang.frontend.CopybookResolver;
 import dev.cblang.frontend.FixedFormatPreprocessor;
 import dev.cblang.frontend.Lexer;
 import dev.cblang.frontend.PreprocessedSource;
@@ -81,10 +84,15 @@ import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.frontend.TokenType;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class ParserTest {
 
@@ -5063,5 +5071,162 @@ class ParserTest {
     long endProgramAreaAWarnings =
         bag.warnings().stream().filter(d -> d.message().contains("Area A")).count();
     assertEquals(1, endProgramAreaAWarnings, () -> bag.warnings().toString());
+  }
+
+  @Test
+  void alphabetAcrossCopybookBoundaryAndCompilationUnitSpanDoNotCrash(@TempDir Path tempDir)
+      throws Exception {
+    Files.writeString(
+        tempDir.resolve("MYALPHA.cpy"),
+        "IS \"Z\" THRU \"A\" \"0\" ALSO \"9\"",
+        StandardCharsets.UTF_8);
+    Files.writeString(tempDir.resolve("EBCA.cpy"), "IS EBCDIC", StandardCharsets.UTF_8);
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. COPY-ALPHA.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER.
+            HOST PROGRAM COLLATING SEQUENCE IS CUST-A.
+        SPECIAL-NAMES.
+            ALPHABET CUST-A COPY MYALPHA.
+            ALPHABET EBC-A COPY EBCA.
+            .
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    CopybookResolver resolver =
+        new CopybookResolver(List.of(tempDir), Map.of(), List.of(), name -> null, List.of());
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource expanded =
+        CopybookExpander.expand(
+            "copy_alpha.cbl", src, SourceFormat.FREE, tempDir, resolver, bag);
+    Program prog = Parser.parse(Lexer.tokenize(expanded, bag), bag);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    assertEquals(2, prog.specialNames().alphabets().size());
+    assertEquals(Alphabet.Kind.CUSTOM, prog.specialNames().alphabets().get(0).kind());
+    assertEquals(Alphabet.Kind.EBCDIC, prog.specialNames().alphabets().get(1).kind());
+
+    // CompilationUnit.computeSpan must not throw when two batched programs originate from separate
+    // inclusions of the same copybook with different includedFrom origins or earlier line numbers.
+    SourceSpan firstSpan =
+        new SourceSpan("TPL.cpy", 5, 1, 8, 20, new SourcePosition("main.cbl", 1, 1));
+    SourceSpan secondSpan =
+        new SourceSpan("TPL.cpy", 1, 1, 4, 20, new SourcePosition("main.cbl", 2, 1));
+    Program p1 =
+        new Program(
+            "P1",
+            firstSpan,
+            List.of(),
+            List.of(),
+            List.of(),
+            List.of(),
+            List.of(),
+            List.of(),
+            firstSpan);
+    Program p2 =
+        new Program(
+            "P2",
+            secondSpan,
+            List.of(),
+            List.of(),
+            List.of(),
+            List.of(),
+            List.of(),
+            List.of(),
+            secondSpan);
+    CompilationUnit cu = new CompilationUnit(List.of(p1, p2));
+    assertEquals(firstSpan, cu.span());
+  }
+
+  @Test
+  void bareOmittedConditionFdDataRecordGlobalRedefinesOrderAndUnexpectedClauseMessages() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PASS3-PARSE.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat".
+            SELECT F2 ASSIGN TO "f2.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1 DATA RECORD IS R1 GLOBAL.
+        01 R1 PIC X(4).
+        FD F2 DATA RECORDS ARE R2 IS GLOBAL.
+        01 R2 PIC X(4).
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        01 LK-B PIC X(4).
+        PROCEDURE DIVISION USING LK-A LK-B.
+            IF LK-A OMITTED
+               DISPLAY "A"
+            END-IF.
+            IF (LK-A OMITTED)
+               DISPLAY "P"
+            END-IF.
+            IF NOT LK-A OMITTED
+               DISPLAY "N"
+            END-IF.
+            IF LK-A = "X" OR LK-B OMITTED
+               DISPLAY "C"
+            END-IF.
+            EVALUATE TRUE
+               WHEN LK-A OMITTED
+                  DISPLAY "E"
+            END-EVALUATE.
+            GOBACK.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog = parseFree("pass3_parse.cbl", src, bag);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    assertTrue(prog.fileDescriptions().get(0).global());
+    assertTrue(prog.fileDescriptions().get(1).global());
+    IfStmt if1 = assertInstanceOf(IfStmt.class, prog.statements().get(0));
+    OmittedCondition om1 = assertInstanceOf(OmittedCondition.class, if1.condition());
+    assertEquals("LK-A", om1.subject().name());
+    assertFalse(om1.negated());
+    IfStmt if2 = assertInstanceOf(IfStmt.class, prog.statements().get(1));
+    assertInstanceOf(OmittedCondition.class, if2.condition());
+    IfStmt if3 = assertInstanceOf(IfStmt.class, prog.statements().get(2));
+    NotCondition notCond = assertInstanceOf(NotCondition.class, if3.condition());
+    assertInstanceOf(OmittedCondition.class, notCond.inner());
+    IfStmt if4 = assertInstanceOf(IfStmt.class, prog.statements().get(3));
+    LogicalCondition orCond = assertInstanceOf(LogicalCondition.class, if4.condition());
+    assertInstanceOf(OmittedCondition.class, orCond.right());
+    EvaluateStmt ev = assertInstanceOf(EvaluateStmt.class, prog.statements().get(4));
+    EvaluateStmt.ConditionWhenItem cwi =
+        assertInstanceOf(
+            EvaluateStmt.ConditionWhenItem.class, ev.whenBranches().get(0).objects().get(0));
+    assertInstanceOf(OmittedCondition.class, cwi.condition());
+
+    String errSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PASS3-ERRS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X(4).
+        01 WS-B IS GLOBAL REDEFINES WS-A PIC X(4).
+        PROCEDURE DIVISION.
+            ON EXCEPTION DISPLAY "X".
+            ON OVERFLOW DISPLAY "Y".
+            STOP RUN.
+        """;
+    DiagnosticBag errBag = new DiagnosticBag();
+    parseFree("pass3_errs.cbl", errSrc, errBag);
+    assertTrue(
+        hasErrorContaining(errBag, "REDEFINES clause must immediately follow the data item name"),
+        () -> errBag.errors().toString());
+    assertTrue(
+        hasErrorContaining(
+            errBag, "Unexpected 'ON EXCEPTION' without matching INVOKE/CALL statement"),
+        () -> errBag.errors().toString());
+    assertTrue(
+        hasErrorContaining(
+            errBag, "Unexpected 'ON OVERFLOW' without matching STRING/UNSTRING/CALL statement"),
+        () -> errBag.errors().toString());
   }
 }

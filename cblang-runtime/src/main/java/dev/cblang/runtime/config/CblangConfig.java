@@ -666,15 +666,17 @@ public record CblangConfig(
       Map<String, String> base, Map<String, String> overlay) {
     Map<String, String> merged = new LinkedHashMap<>(base);
     for (Map.Entry<String, String> entry : overlay.entrySet()) {
-      String key = entry.getKey();
+      String rawKey = entry.getKey();
+      String key = rawKey == null ? null : rawKey.trim();
       // Evict prior case-variants so exact-first lookups in CopybookResolver and CblRuntimeContext
       // always see the profile override rather than a shadowed base key.
       merged
           .keySet()
-          .removeIf(existing ->
-              key == null
-                  ? existing == null
-                  : (existing != null && existing.equalsIgnoreCase(key)));
+          .removeIf(
+              existing ->
+                  key == null
+                      ? existing == null
+                      : (existing != null && existing.trim().equalsIgnoreCase(key)));
       merged.put(key, entry.getValue());
     }
     return merged;
@@ -1043,14 +1045,15 @@ public record CblangConfig(
     Map<String, String> out = new LinkedHashMap<>();
     Map<String, String> spellings = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     for (Map.Entry<String, Object> entry : table.entrySet()) {
-      String key = entry.getKey();
-      List<String> keyPath = appendPath(tablePath, key);
-      String previous = spellings.putIfAbsent(key.trim(), key);
+      String rawKey = entry.getKey();
+      String key = rawKey.trim();
+      List<String> keyPath = appendPath(tablePath, rawKey);
+      String previous = spellings.putIfAbsent(key, rawKey);
       if (previous != null) {
         throw new TomlParseException(
             lineOf(lines, keyPath),
             "Duplicate case-insensitive key '"
-                + key
+                + rawKey
                 + "' in '"
                 + section
                 + "' conflicts with '"
@@ -1059,7 +1062,7 @@ public record CblangConfig(
       }
       if (!(entry.getValue() instanceof String s)) {
         throw new TomlParseException(
-            lineOf(lines, keyPath), "Expected string value for '" + section + "." + key + "'");
+            lineOf(lines, keyPath), "Expected string value for '" + section + "." + rawKey + "'");
       }
       out.put(key, s);
     }

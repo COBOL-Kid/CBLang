@@ -25,6 +25,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * Emits nested {@code public static final} typed record view classes for {@code LINKAGE SECTION}
@@ -39,7 +40,8 @@ final class RecordViewEmitter {
 
   Map<ResolvedDataItem, String> allocateRootViewNames(Set<String> reservedTypeNames) {
     Map<ResolvedDataItem, String> names = new IdentityHashMap<>();
-    Set<String> used = new HashSet<>(reservedTypeNames);
+    Set<String> used = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    used.addAll(reservedTypeNames);
     for (ResolvedDataItem root : em.program.linkageRootGroups()) {
       String viewName = NamingUtil.resolveUniqueViewClassName(root.cobolName(), used);
       used.add(viewName);
@@ -62,7 +64,7 @@ final class RecordViewEmitter {
     try {
       for (ResolvedDataItem root : roots) {
         String viewName = rootViewNames.get(root);
-        Set<String> enclosingTypes = new HashSet<>();
+        Set<String> enclosingTypes = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         enclosingTypes.add(em.program.javaClassName());
         enclosingTypes.add(viewName);
         boolean trackRootOffset = hasInternalOdo(root, root);
@@ -181,8 +183,10 @@ final class RecordViewEmitter {
     out.append(i1).append("}\n");
 
     Set<String> usedMembers = new HashSet<>(Set.of("wrap", "bytes", "slice", "checkIndex"));
-    Set<String> usedNestedTypes = new HashSet<>(enclosingTypeNames);
+    Set<String> usedNestedTypes = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    usedNestedTypes.addAll(enclosingTypeNames);
     boolean[] needsCheckIndex = {false};
+    boolean[] needsCollation = {false};
 
     List<ResolvedDataItem> subGroupsToEmit = new ArrayList<>();
     List<String> subGroupNames = new ArrayList<>();
@@ -263,6 +267,34 @@ final class RecordViewEmitter {
               .append(") {\n");
           out.append(i2).append(throwStmt).append('\n');
           out.append(i1).append("}\n");
+          for (ResolvedConditionName cond : child.conditionNames()) {
+            String isName =
+                NamingUtil.resolveUniqueViewMethodName("is", cond.cobolName(), usedMembers);
+            usedMembers.add(isName);
+            out.append('\n');
+            out.append(i1)
+                .append("public boolean ")
+                .append(isName)
+                .append('(')
+                .append(paramList)
+                .append(") {\n");
+            out.append(i2).append(throwStmt).append('\n');
+            out.append(i1).append("}\n");
+            if (cond.values().getFirst().high() == null) {
+              String setName =
+                  NamingUtil.resolveUniqueViewMethodName("set", cond.cobolName(), usedMembers);
+              usedMembers.add(setName);
+              out.append('\n');
+              out.append(i1)
+                  .append("public void ")
+                  .append(setName)
+                  .append('(')
+                  .append(paramList)
+                  .append(") {\n");
+              out.append(i2).append(throwStmt).append('\n');
+              out.append(i1).append("}\n");
+            }
+          }
         }
         continue;
       }
@@ -337,19 +369,32 @@ final class RecordViewEmitter {
 
         for (ResolvedConditionName cond : child.conditionNames()) {
           emitConditionHelpers(
-              out, i1, i2, child, cond, javaType, getter, setter, paramList, argList, usedMembers);
+              out,
+              i1,
+              i2,
+              child,
+              cond,
+              javaType,
+              getter,
+              setter,
+              paramList,
+              argList,
+              usedMembers,
+              needsCollation);
         }
       }
     }
 
     for (ResolvedConditionName cond : group.conditionNames()) {
-      emitGroupConditionHelpers(out, i1, i2, rootGroup, group, viewName, isRoot, cond, usedMembers);
+      emitGroupConditionHelpers(
+          out, i1, i2, rootGroup, group, viewName, cond, usedMembers, needsCollation);
     }
 
     for (int i = 0; i < subGroupsToEmit.size(); i++) {
       ResolvedDataItem subGroup = subGroupsToEmit.get(i);
       String subViewName = subGroupNames.get(i);
-      Set<String> childEnclosing = new HashSet<>(enclosingTypeNames);
+      Set<String> childEnclosing = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+      childEnclosing.addAll(enclosingTypeNames);
       childEnclosing.add(subViewName);
       // Sub-view receives a slice shifted by the sub-group's own base offset, including any
       // parent-relative OCCURS dimensions already applied when constructing the sub-view.
@@ -363,6 +408,23 @@ final class RecordViewEmitter {
           i1,
           subGroup.dimensions().size(),
           childEnclosing);
+    }
+
+    if (needsCollation[0]) {
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_COLLATION);
+      out.append('\n');
+      out.append(i1).append("private CblCollation _collation;\n\n");
+      out.append(i1).append("private CblCollation _collation() {\n");
+      out.append(i2).append("CblCollation c = this._collation;\n");
+      out.append(i2).append("if (c == null) {\n");
+      out.append(i3)
+          .append("c = ")
+          .append(em.emitCollationInitExpr("this._encoding"))
+          .append(";\n");
+      out.append(i3).append("this._collation = c;\n");
+      out.append(i2).append("}\n");
+      out.append(i2).append("return c;\n");
+      out.append(i1).append("}\n");
     }
 
     if (needsCheckIndex[0]) {
@@ -570,7 +632,8 @@ final class RecordViewEmitter {
       String setter,
       String paramList,
       String argList,
-      Set<String> usedMembers) {
+      Set<String> usedMembers,
+      boolean[] needsCollationFlag) {
     Alphabet alpha = em.program.resolvedCollatingAlphabet();
     boolean hasNonNative = alpha != null && alpha.kind() != Alphabet.Kind.NATIVE;
     boolean hasCustom = alpha != null && alpha.kind() == Alphabet.Kind.CUSTOM;
@@ -610,11 +673,9 @@ final class RecordViewEmitter {
         .append(");\n");
     String colExpr = null;
     if (needsCollation) {
+      needsCollationFlag[0] = true;
       em.useImport(JavaCodeGenerator.IMPORT_CBL_COLLATION);
-      out.append(i2)
-          .append("CblCollation _col = ")
-          .append(em.emitCollationInitExpr("this._encoding"))
-          .append(";\n");
+      out.append(i2).append("CblCollation _col = this._collation();\n");
       colExpr = "_col";
     }
     List<String> checks = new ArrayList<>(cond.values().size());
@@ -629,8 +690,9 @@ final class RecordViewEmitter {
     if (first.high() == null) {
       String setColExpr = null;
       if ("String".equals(javaType) && hasNonNative && isHighOrLow(first.low())) {
+        needsCollationFlag[0] = true;
         em.useImport(JavaCodeGenerator.IMPORT_CBL_COLLATION);
-        setColExpr = em.emitCollationInitExpr("this._encoding");
+        setColExpr = "this._collation()";
       }
       String litExpr = literalToJavaExpr(item, javaType, first.low(), setColExpr, hasNonNative);
       if (litExpr != null) {
@@ -670,9 +732,9 @@ final class RecordViewEmitter {
       ResolvedDataItem rootGroup,
       ResolvedDataItem group,
       String viewName,
-      boolean isRoot,
       ResolvedConditionName cond,
-      Set<String> usedMembers) {
+      Set<String> usedMembers,
+      boolean[] needsCollationFlag) {
     boolean dynamicGroup = group.hasVariableElementLength();
     OccursDimension extOdo =
         dynamicGroup ? findExternalOdo(group.elementLengthExpr(), rootGroup) : null;
@@ -717,7 +779,7 @@ final class RecordViewEmitter {
             ? emitViewLengthExpr(group.elementLengthExpr(), rootGroup)
             : String.valueOf(group.byteLength());
     String writeLenExpr =
-        (isRoot && JavaCodeGenerator.Emitter.containsOwnOdoObject(group, group))
+        JavaCodeGenerator.Emitter.containsOwnOdoObject(group, group)
             ? String.valueOf(group.byteLength())
             : readLenExpr;
 
@@ -746,11 +808,9 @@ final class RecordViewEmitter {
         .append(", this._encoding);\n");
     String colExpr = null;
     if (needsCollation) {
+      needsCollationFlag[0] = true;
       em.useImport(JavaCodeGenerator.IMPORT_CBL_COLLATION);
-      out.append(i2)
-          .append("CblCollation _col = ")
-          .append(em.emitCollationInitExpr("this._encoding"))
-          .append(";\n");
+      out.append(i2).append("CblCollation _col = this._collation();\n");
       colExpr = "_col";
     }
     List<String> checks = new ArrayList<>(cond.values().size());
@@ -769,8 +829,9 @@ final class RecordViewEmitter {
     if (first.high() == null) {
       String setColExpr = null;
       if (hasNonNative && isHighOrLow(first.low())) {
+        needsCollationFlag[0] = true;
         em.useImport(JavaCodeGenerator.IMPORT_CBL_COLLATION);
-        setColExpr = em.emitCollationInitExpr("this._encoding");
+        setColExpr = "this._collation()";
       }
       String litExpr = literalToJavaExpr(group, "String", first.low(), setColExpr, hasNonNative);
       if (litExpr != null) {
@@ -950,15 +1011,10 @@ final class RecordViewEmitter {
     if (lit instanceof StringLiteral sLit) {
       String val = sLit.value();
       int width = alphaConditionWidth(item);
-      if (val.length() < width) {
-        String pad = " ".repeat(width - val.length());
-        return CodegenHelpers.escapeJavaString(item.isJustifiedRight() ? pad + val : val + pad);
-      }
-      if (val.length() > width) {
-        return CodegenHelpers.escapeJavaString(
-            item.isJustifiedRight()
-                ? val.substring(val.length() - width)
-                : val.substring(0, width));
+      if (val.length() != width) {
+        return item.isJustifiedRight()
+            ? CodegenHelpers.fitStringLiteralRightExpr(val, width)
+            : CodegenHelpers.fitStringLiteralExpr(val, width);
       }
       return rawExpr;
     }
@@ -980,9 +1036,9 @@ final class RecordViewEmitter {
           case NumericLiteral n -> CodegenHelpers.escapeJavaString(n.value().toPlainString());
           case FigurativeLiteral fig ->
               switch (fig.kind()) {
-                case SPACE -> CodegenHelpers.escapeJavaString(" ".repeat(width));
-                case ZERO -> CodegenHelpers.escapeJavaString("0".repeat(width));
-                case QUOTE -> CodegenHelpers.escapeJavaString("\"".repeat(width));
+                case SPACE -> CodegenHelpers.repeatedCharExpr(' ', width);
+                case ZERO -> CodegenHelpers.repeatedCharExpr('0', width);
+                case QUOTE -> CodegenHelpers.repeatedCharExpr('"', width);
                 case HIGH_VALUE -> {
                   if (hasNonNative && colExpr != null) {
                     yield width == 1
@@ -1004,13 +1060,9 @@ final class RecordViewEmitter {
                 case ALL -> {
                   String pat = fig.allLiteral();
                   if (pat == null || pat.isEmpty()) {
-                    yield CodegenHelpers.escapeJavaString(" ".repeat(width));
+                    yield CodegenHelpers.repeatedCharExpr(' ', width);
                   }
-                  StringBuilder sb = new StringBuilder(width);
-                  while (sb.length() < width) {
-                    sb.append(pat);
-                  }
-                  yield CodegenHelpers.escapeJavaString(sb.substring(0, width));
+                  yield CodegenHelpers.repeatedStringExpr(pat, width);
                 }
                 case NULL -> null;
               };

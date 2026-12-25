@@ -787,5 +787,38 @@ class CblangConfigTest {
                     SUB-A = "com.acme.SubA2"
                     """));
     assertEquals(3, wsDupEx.line());
+
+    // Whitespace-padded profile override deduplicates and round-trips through toToml().
+    CblangConfig wsOverlay =
+        CblangConfig.parse(
+            """
+            [runtime.programs]
+            SUB = "com.acme.BaseSub"
+
+            [profile.prod.runtime.programs]
+            " SUB " = "com.acme.ProdSub"
+            """);
+    CblangConfig mergedWs = wsOverlay.withProfile("prod");
+    assertEquals(1, mergedWs.runtime().programs().size());
+    assertEquals("com.acme.ProdSub", mergedWs.runtime().programs().get("SUB"));
+    CblangConfig reparsedWs = CblangConfig.parse(mergedWs.toToml());
+    assertEquals("com.acme.ProdSub", reparsedWs.runtime().programs().get("SUB"));
+
+    // Invalid encoding inside [profile.<name>.runtime] reports the exact line number.
+    TomlParseException profEncEx =
+        assertThrows(
+            TomlParseException.class,
+            () ->
+                CblangConfig.parse(
+                    """
+                    [runtime]
+                    encoding = "ascii"
+
+                    [profile.zos.runtime]
+                    file-backend = "local"
+                    encoding = "ebcdic-invalid"
+                    """));
+    assertEquals(6, profEncEx.line());
+    assertTrue(profEncEx.getMessage().contains("Unsupported encoding"));
   }
 }

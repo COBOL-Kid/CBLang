@@ -1223,6 +1223,163 @@ class CblProgramRegistryTest {
     assertEquals(
         "CblProgramNamesProgram", CblProgramNames.toPascalCaseClassName("CBL-PROGRAM-NAMES"));
   }
+
+  @Test
+  void reflectiveAdapterAcceptsTrailingReturningReferenceSlotOnly() {
+    dev.cblang.runtime.config.CblangConfig cfg =
+        dev.cblang.runtime.config.CblangConfig.parse(
+            "[runtime.programs]\nMINIMAL-PROG = \"" + MinimalProg.class.getName() + "\"\n");
+    CblRuntimeContext ctx = CblRuntimeContext.builder().config(cfg).build();
+    CblArg retSlot = CblArg.byReference(new byte[4]);
+
+    // COBOL CALL 'MINIMAL-PROG' RETURNING WS-RC passes trailing CblArg.Reference + hasReturning.
+    assertEquals(7L, ctx.programRegistry().call("MINIMAL-PROG", new CblArg[] {retSlot}, true));
+
+    // Without hasReturning, a Reference arg is a USING arg and must still fail.
+    assertThrows(
+        CblLinkageException.class,
+        () -> ctx.programRegistry().call("MINIMAL-PROG", new CblArg[] {retSlot}, false));
+    // Non-Reference arg with hasReturning or >1 args must still fail.
+    assertThrows(
+        CblLinkageException.class,
+        () -> ctx.programRegistry().call("MINIMAL-PROG", new CblArg[] {CblArg.byValue(1L)}, true));
+    assertThrows(
+        CblLinkageException.class,
+        () -> ctx.programRegistry().call("MINIMAL-PROG", new CblArg[] {retSlot, retSlot}, true));
+  }
+
+  @Test
+  void programIndexUnescapesHashAndBackslashPrefixedKeys(@TempDir Path tempDir) throws IOException {
+    Path indexDir = tempDir.resolve("META-INF/cblang");
+    Files.createDirectories(indexDir);
+    Files.writeString(
+        indexDir.resolve("programs"),
+        "# real comment = ignored\n"
+            + "\\#PAYROLL="
+            + MinimalProg.class.getName()
+            + "\n"
+            + "\\\\SLASH="
+            + MinimalProg.class.getName()
+            + "\n"
+            + "\\\\#ESC="
+            + MinimalProg.class.getName()
+            + "\n",
+        StandardCharsets.UTF_8);
+
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {tempDir.toUri().toURL()}, getClass().getClassLoader())) {
+      ClassLoader prev = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(loader);
+      try {
+        CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+        assertEquals(7L, ctx.programRegistry().call("#PAYROLL", new CblArg[0], true));
+        assertEquals(7L, ctx.programRegistry().call("\\SLASH", new CblArg[0], true));
+        assertEquals(7L, ctx.programRegistry().call("\\#ESC", new CblArg[0], true));
+        assertThrows(
+            CblCallException.class,
+            () -> ctx.programRegistry().call("# real comment", new CblArg[0], false));
+      } finally {
+        Thread.currentThread().setContextClassLoader(prev);
+      }
+    }
+  }
+
+  @Test
+  void tier2WrapsLinkageErrorAndTier5IsLazyAcrossBrokenProviders(@TempDir Path tempDir)
+      throws IOException {
+    // Tier 2 programmatic factory LinkageError wraps in CblCallException.
+    CblRuntimeContext tier2Ctx =
+        CblRuntimeContext.builder()
+            .registerProgram(
+                "LINK-ERR",
+                c -> {
+                  throw new NoClassDefFoundError("missing/Dep");
+                })
+            .build();
+    CblCallException tier2Ex =
+        assertThrows(
+            CblCallException.class,
+            () -> tier2Ctx.programRegistry().call("LINK-ERR", new CblArg[0], false));
+    assertInstanceOf(NoClassDefFoundError.class, tier2Ex.getCause());
+
+    // Tier 5: [TestProvider, broken missing provider, SecondGoodProvider]
+    Path svcDir = tempDir.resolve("svc-lazy");
+    Files.createDirectories(svcDir.resolve("META-INF/services"));
+    Files.writeString(
+        svcDir.resolve("META-INF/services/" + CblSubprogramProvider.class.getName()),
+        TestProvider.class.getName()
+            + "\nno.such.MissingProvider\n"
+            + SecondGoodProvider.class.getName()
+            + "\n",
+        StandardCharsets.UTF_8);
+
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {svcDir.toUri().toURL()}, getClass().getClassLoader())) {
+      ClassLoader prev = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(loader);
+      try {
+        CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+        // 1. Earlier valid provider resolves without tripping on the broken entry.
+        assertEquals("FROM-PROVIDER", ctx.programRegistry().call("SVC-SUB", new CblArg[0], true));
+        // 2. Later valid provider after the broken entry still resolves.
+        assertEquals("FROM-SECOND", ctx.programRegistry().call("SECOND-SUB", new CblArg[0], true));
+        // 3. Tier 6 fallback still works despite the broken Tier 5 entry.
+        assertEquals(
+            "TIER6-OK",
+            ctx.programRegistry()
+                .call("TIER6-FALLBACK-PROBE", new CblArg[0], true, CblProgramRegistryTest.class));
+        // 4. Unresolved program reports the broken provider error as CblCallException.
+        CblCallException missingEx =
+            assertThrows(
+                CblCallException.class,
+                () -> ctx.programRegistry().call("NOWHERE-PROG", new CblArg[0], false));
+        assertInstanceOf(java.util.ServiceConfigurationError.class, missingEx.getCause());
+      } finally {
+        Thread.currentThread().setContextClassLoader(prev);
+      }
+    }
+  }
+
+  @Test
+  void cblArgFigurativeAndChainedNarrowObjectRefToString() {
+    CblArg.Figurative fig = (CblArg.Figurative) CblArg.byFigurative("AB", false);
+    assertEquals("AB", fig.pattern());
+    assertFalse(fig.numericZero());
+    CblArg.Figurative zero = (CblArg.Figurative) CblArg.byFigurative("0", true);
+    assertEquals("0", zero.pattern());
+    assertTrue(zero.numericZero());
+    assertThrows(NullPointerException.class, () -> CblArg.byFigurative(null, false));
+    assertThrows(IllegalArgumentException.class, () -> CblArg.byFigurative("", false));
+
+    // Chained narrow view toString() must not throw CblLinkageException after root mutation.
+    CblObjectRef<Object> root = new CblObjectRef<>(Object.class, "hi");
+    CblObjectRef<CharSequence> mid = root.narrow(CharSequence.class);
+    CblObjectRef<String> leaf = mid.narrow(String.class);
+    root.set(42);
+    assertEquals("CblObjectRef[42]", leaf.toString());
+    assertThrows(CblLinkageException.class, leaf::get);
+  }
+
+  public static class SecondGoodProvider implements CblSubprogramProvider {
+    @Override
+    public Optional<CblSubprogram> resolve(String canonicalProgramId, CblRuntimeContext context) {
+      if ("SECOND-SUB".equals(canonicalProgramId)) {
+        return Optional.of(
+            new CblSubprogram() {
+              @Override
+              public String programId() {
+                return "SECOND-SUB";
+              }
+
+              @Override
+              public Object invoke(CblArg[] args, boolean hasReturning) {
+                return "FROM-SECOND";
+              }
+            });
+      }
+      return Optional.empty();
+    }
+  }
 }
 
 final class UnrelatedTier6ProbeState {
@@ -1249,4 +1406,18 @@ class FailingClinitProg {
   }
 
   public void run() {}
+}
+
+class Tier6FallbackProbe implements CblSubprogram {
+  public Tier6FallbackProbe() {}
+
+  @Override
+  public String programId() {
+    return "TIER6-FALLBACK-PROBE";
+  }
+
+  @Override
+  public Object invoke(CblArg[] args, boolean hasReturning) {
+    return "TIER6-OK";
+  }
 }

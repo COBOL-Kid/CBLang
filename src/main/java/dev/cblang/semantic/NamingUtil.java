@@ -47,13 +47,13 @@ public final class NamingUtil {
     Objects.requireNonNull(programId, "programId");
     Objects.requireNonNull(usedTypeNames, "usedTypeNames");
     String base = toPascalCaseClassName(programId);
-    if (!usedTypeNames.contains(base)) {
+    if (!containsIgnoreCase(usedTypeNames, base)) {
       return base;
     }
     int suffix = 2;
     while (true) {
       String candidate = base + suffix;
-      if (!usedTypeNames.contains(candidate)) {
+      if (!containsIgnoreCase(usedTypeNames, candidate)) {
         return candidate;
       }
       suffix++;
@@ -65,17 +65,30 @@ public final class NamingUtil {
     Objects.requireNonNull(usedTypeNames, "usedTypeNames");
     String pascal = toPascalCaseIdentifier(cobolName, "Record", true);
     String base = pascal + "View";
-    if (!usedTypeNames.contains(base) && !CblProgramNames.isShadowedTypeName(base)) {
+    if (!containsIgnoreCase(usedTypeNames, base) && !CblProgramNames.isShadowedTypeName(base)) {
       return base;
     }
     int suffix = 2;
     while (true) {
       String candidate = base + suffix;
-      if (!usedTypeNames.contains(candidate) && !CblProgramNames.isShadowedTypeName(candidate)) {
+      if (!containsIgnoreCase(usedTypeNames, candidate)
+          && !CblProgramNames.isShadowedTypeName(candidate)) {
         return candidate;
       }
       suffix++;
     }
+  }
+
+  private static boolean containsIgnoreCase(Set<String> names, String candidate) {
+    if (names.contains(candidate)) {
+      return true;
+    }
+    for (String existing : names) {
+      if (existing != null && existing.equalsIgnoreCase(candidate)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public static String resolveUniqueViewMethodName(

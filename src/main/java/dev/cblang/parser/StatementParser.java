@@ -97,14 +97,15 @@ final class StatementParser {
       Token startTok = p.peek();
       p.consumeOverflowHeader();
       p.diagnostics.error(
-          startTok.span(), "Unexpected 'ON OVERFLOW' without matching STRING/UNSTRING statement");
+          startTok.span(),
+          "Unexpected 'ON OVERFLOW' without matching STRING/UNSTRING/CALL statement");
       return null;
     }
     if (p.isExceptionStart()) {
       Token startTok = p.peek();
       p.consumeExceptionHeader();
       p.diagnostics.error(
-          startTok.span(), "Unexpected 'ON EXCEPTION' without matching INVOKE statement");
+          startTok.span(), "Unexpected 'ON EXCEPTION' without matching INVOKE/CALL statement");
       return null;
     }
     if ((p.isIdentAt(0, "AT") && p.isIdentAt(1, "END")) || p.isNotAtEndStart()) {

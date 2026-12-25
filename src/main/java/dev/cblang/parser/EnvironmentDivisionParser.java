@@ -349,7 +349,7 @@ final class EnvironmentDivisionParser {
           nameTok.span(),
           Alphabet.Kind.STANDARD_1,
           List.of(),
-          SourceSpan.of(kwTok.span().start(), endTok.span().end()));
+          Parser.span(kwTok.span(), endTok.span()));
     }
     if (p.isIdentAt(0, "STANDARD-2")) {
       Token endTok = p.advance();
@@ -358,7 +358,7 @@ final class EnvironmentDivisionParser {
           nameTok.span(),
           Alphabet.Kind.STANDARD_2,
           List.of(),
-          SourceSpan.of(kwTok.span().start(), endTok.span().end()));
+          Parser.span(kwTok.span(), endTok.span()));
     }
     if (p.isIdentAt(0, "NATIVE")) {
       Token endTok = p.advance();
@@ -367,7 +367,7 @@ final class EnvironmentDivisionParser {
           nameTok.span(),
           Alphabet.Kind.NATIVE,
           List.of(),
-          SourceSpan.of(kwTok.span().start(), endTok.span().end()));
+          Parser.span(kwTok.span(), endTok.span()));
     }
     if (p.isIdentAt(0, "EBCDIC")) {
       Token endTok = p.advance();
@@ -376,7 +376,7 @@ final class EnvironmentDivisionParser {
           nameTok.span(),
           Alphabet.Kind.EBCDIC,
           List.of(),
-          SourceSpan.of(kwTok.span().start(), endTok.span().end()));
+          Parser.span(kwTok.span(), endTok.span()));
     }
 
     List<AlphabetEntry> entries = new ArrayList<>();
@@ -421,8 +421,7 @@ final class EnvironmentDivisionParser {
               "ALSO cannot be combined with THRU in ALPHABET '" + nameTok.lexeme() + "'");
         }
         entries.add(
-            new AlphabetEntry.RangeItem(
-                first, end, SourceSpan.of(first.span().start(), end.span().end())));
+            new AlphabetEntry.RangeItem(first, end, Parser.span(first.span(), end.span())));
       } else if (p.at(TokenType.ALSO)) {
         List<AlphabetEntry.LiteralItem> items = new ArrayList<>();
         items.add(first);
@@ -442,9 +441,7 @@ final class EnvironmentDivisionParser {
           lastSpan = next.span();
         }
         if (items.size() >= 2) {
-          entries.add(
-              new AlphabetEntry.AlsoItem(
-                  items, SourceSpan.of(first.span().start(), lastSpan.end())));
+          entries.add(new AlphabetEntry.AlsoItem(items, Parser.span(first.span(), lastSpan)));
         } else {
           entries.add(first);
         }
@@ -465,7 +462,7 @@ final class EnvironmentDivisionParser {
         nameTok.span(),
         Alphabet.Kind.CUSTOM,
         entries,
-        SourceSpan.of(kwTok.span().start(), lastSpan.end()));
+        Parser.span(kwTok.span(), lastSpan));
   }
 
   private AlphabetEntry.LiteralItem parseAlphabetLiteral() {

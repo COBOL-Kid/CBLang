@@ -92,8 +92,12 @@ public final class CblObjectRef<T> {
     target.set((D) value);
   }
 
+  private Object rawValue() {
+    return delegate != null ? delegate.rawValue() : value;
+  }
+
   @Override
   public String toString() {
-    return "CblObjectRef[" + (delegate != null ? delegate.get() : value) + "]";
+    return "CblObjectRef[" + rawValue() + "]";
   }
 }

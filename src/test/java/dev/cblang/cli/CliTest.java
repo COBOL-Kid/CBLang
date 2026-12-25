@@ -4878,4 +4878,130 @@ class CliTest {
     Path index = outDir.resolve("META-INF/cblang/programs");
     assertEquals("A=B=AB\nOTHER-PROG=OtherProg\n", Files.readString(index, StandardCharsets.UTF_8));
   }
+
+  @Test
+  void programsIndexEscapesHashAndBackslashProgramIdsAcrossMerges() throws Exception {
+    Path workDir = tempDir.resolve("hash-idx");
+    Path outDir = workDir.resolve("classes");
+    Files.createDirectories(workDir);
+    Path hashProg = workDir.resolve("hash.cbl");
+    Path slashProg = workDir.resolve("slash.cbl");
+    Path otherProg = workDir.resolve("other.cbl");
+    Files.writeString(
+        hashProg,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. "#PAYROLL".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        slashProg,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. "\\BACK".
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        otherProg,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OTHER-P.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    CliResult r1 =
+        runCli("build", "--compile", "--free", "-o", outDir.toString(), hashProg.toString());
+    assertEquals(0, r1.exitCode(), () -> r1.stderr());
+    CliResult r2 =
+        runCli("build", "--compile", "--free", "-o", outDir.toString(), slashProg.toString());
+    assertEquals(0, r2.exitCode(), () -> r2.stderr());
+    CliResult r3 =
+        runCli("build", "--compile", "--free", "-o", outDir.toString(), otherProg.toString());
+    assertEquals(0, r3.exitCode(), () -> r3.stderr());
+
+    Path index = outDir.resolve("META-INF/cblang/programs");
+    assertEquals(
+        "\\#PAYROLL=Payroll\nOTHER-P=OtherP\n\\\\BACK=Back\n",
+        Files.readString(index, StandardCharsets.UTF_8));
+  }
+
+  @Test
+  void multiUnitBuildDetectsNestedProgramInteropShadowing() throws Exception {
+    Path workDir = tempDir.resolve("nested-shadow-cli");
+    Path helperCp = Files.createDirectories(workDir.resolve("helper-cp"));
+    CompileResult compiled =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava(
+                    "",
+                    "Helper",
+                    """
+                    public class Helper {
+                      public static int val() { return 5; }
+                    }
+                    """)),
+            helperCp,
+            List.of());
+    assertTrue(compiled.success());
+
+    Path outerSrc = workDir.resolve("outer.cbl");
+    Path helperSrc = workDir.resolve("helper.cbl");
+    Files.writeString(
+        outerSrc,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-CLI.
+        PROCEDURE DIVISION.
+            CALL "INNER-CLI".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INNER-CLI.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS H-CLS IS "Helper".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 9.
+        PROCEDURE DIVISION.
+            INVOKE H-CLS "val" RETURNING WS-N.
+            EXIT PROGRAM.
+        END PROGRAM INNER-CLI.
+        END PROGRAM OUTER-CLI.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        helperSrc,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. HELPER.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    CliResult res =
+        runCli(
+            "build",
+            "--free",
+            "--no-config",
+            "-cp",
+            helperCp.toString(),
+            "-o",
+            workDir.resolve("out").toString(),
+            outerSrc.toString(),
+            helperSrc.toString());
+    assertNotEquals(0, res.exitCode());
+    assertTrue(
+        res.stderr().contains("referenced Java class 'Helper'")
+            && res.stderr().contains("collides with generated program class 'Helper'"),
+        () -> res.stderr());
+  }
 }

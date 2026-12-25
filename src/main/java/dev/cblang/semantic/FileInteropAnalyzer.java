@@ -57,6 +57,13 @@ final class FileInteropAnalyzer {
       if (sem.loadedClasses.containsKey(key)) {
         isClassAliasTarget = true;
         ownerClass = sem.loadedClasses.get(key);
+        String shadowReason = sem.describeProgramIdShadowing(ownerClass);
+        if (shadowReason != null) {
+          sem.diagnostics.error(
+              targetRef.span(),
+              "REPOSITORY class '" + ownerClass.getName() + "' " + shadowReason);
+          targetValid = false;
+        }
       } else if (sem.invalidRepositoryAliases.contains(key)) {
         isClassAliasTarget = true;
         targetValid = false;

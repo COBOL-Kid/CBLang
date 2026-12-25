@@ -88,6 +88,8 @@ public final class SemanticAnalyzer {
 
   final String programFqcn;
 
+  final Set<String> inScopeTypeNames;
+
   final String effectivePackage;
 
   FileTable files = FileTable.empty();
@@ -167,6 +169,7 @@ public final class SemanticAnalyzer {
       DiagnosticBag diagnostics,
       String programSimpleClassName,
       String programFqcn,
+      Set<String> inScopeTypeNames,
       String effectivePackage) {
     this.symbols = symbols;
     this.invalidSymbols = invalidSymbols;
@@ -178,6 +181,7 @@ public final class SemanticAnalyzer {
     this.diagnostics = diagnostics;
     this.programSimpleClassName = programSimpleClassName;
     this.programFqcn = programFqcn;
+    this.inScopeTypeNames = Set.copyOf(inScopeTypeNames);
     this.effectivePackage = effectivePackage == null ? "" : effectivePackage;
   }
 
@@ -313,6 +317,7 @@ public final class SemanticAnalyzer {
                 null,
                 Set.of(),
                 Set.of(),
+                InheritedConfig.EMPTY,
                 unitNestedKeys,
                 resolverSupplier,
                 diagnostics,
@@ -589,6 +594,7 @@ public final class SemanticAnalyzer {
               null,
               Set.of(),
               Set.of(),
+              InheritedConfig.EMPTY,
               unitNestedKeys,
               resolverSupplier,
               diagnostics,
@@ -611,6 +617,17 @@ public final class SemanticAnalyzer {
     }
   }
 
+  private record InheritedConfig(
+      Map<String, Alphabet> alphabets,
+      Alphabet collatingAlphabet,
+      Map<String, ResolvedClass> resolvedClasses,
+      Map<String, Class<?>> loadedClasses,
+      Set<String> enclosingMemberTypeNames,
+      String topLevelFqcn) {
+    static final InheritedConfig EMPTY =
+        new InheritedConfig(Map.of(), null, Map.of(), Map.of(), Set.of(), null);
+  }
+
   private static AnalyzedProgram analyzeProgramTree(
       Program program,
       String javaClassName,
@@ -622,6 +639,7 @@ public final class SemanticAnalyzer {
       AnalyzedProgram.ResolvedNestedCall selfSlot,
       Set<String> enclosingAncestorKeys,
       Set<String> enclosingTypeNames,
+      InheritedConfig inheritedConfig,
       Set<String> unitNestedKeys,
       Supplier<ClasspathResolver> resolverSupplier,
       DiagnosticBag diagnostics,
@@ -631,8 +649,10 @@ public final class SemanticAnalyzer {
     if (program.programId().isBlank()) {
       diagnostics.error(program.programIdSpan(), "PROGRAM-ID must not be blank");
     }
-    String programFqcn =
-        effectivePackage.isEmpty() ? javaClassName : effectivePackage + "." + javaClassName;
+    String topLevelFqcn =
+        inheritedConfig.topLevelFqcn() != null
+            ? inheritedConfig.topLevelFqcn()
+            : (effectivePackage.isEmpty() ? javaClassName : effectivePackage + "." + javaClassName);
 
     // Pre-allocate nested child class names and cache field bases for lexical CALL resolution.
     Set<String> usedNestedTypeNames = new HashSet<>(enclosingTypeNames);
@@ -668,6 +688,11 @@ public final class SemanticAnalyzer {
       }
     }
 
+    Set<String> inScopeTypeNames = new HashSet<>(enclosingTypeNames);
+    inScopeTypeNames.add(javaClassName);
+    inScopeTypeNames.addAll(inheritedConfig.enclosingMemberTypeNames());
+    inScopeTypeNames.addAll(childClassNames);
+
     Map<String, AnalyzedProgram.ResolvedNestedCall> visibleTargets =
         new LinkedHashMap<>(inheritedVisibleCommon);
     visibleTargets.putAll(directChildEntries);
@@ -680,17 +705,26 @@ public final class SemanticAnalyzer {
     Set<String> invalidFiles = new HashSet<>();
     Set<String> usedJavaFieldNames = new HashSet<>();
 
-    Alphabet resolvedCollatingAlphabet = resolveSpecialNames(program.specialNames(), diagnostics);
+    Map<String, Alphabet> effectiveAlphabets = new LinkedHashMap<>(inheritedConfig.alphabets());
+    Alphabet resolvedCollatingAlphabet =
+        resolveSpecialNames(
+            program.specialNames(),
+            effectiveAlphabets,
+            inheritedConfig.collatingAlphabet(),
+            diagnostics);
 
-    // Stage 0: Resolve REPOSITORY class entries via isolated ClasspathResolver.
-    Map<String, ResolvedClass> resolvedClasses = new LinkedHashMap<>();
-    Map<String, Class<?>> loadedClasses = new HashMap<>();
+    // Stage 0: Resolve REPOSITORY class entries via isolated ClasspathResolver, inheriting
+    // enclosing CONFIGURATION SECTION entries while allowing local overrides.
+    Map<String, ResolvedClass> resolvedClasses =
+        new LinkedHashMap<>(inheritedConfig.resolvedClasses());
+    Map<String, Class<?>> loadedClasses = new HashMap<>(inheritedConfig.loadedClasses());
+    Set<String> localRepositoryAliases = new HashSet<>();
     Set<String> invalidRepositoryAliases = new HashSet<>();
     if (!program.repositoryEntries().isEmpty()) {
       ClasspathResolver resolver = resolverSupplier.get();
       for (RepositoryEntry entry : program.repositoryEntries()) {
         String aliasKey = NamingUtil.canonicalCobolKey(entry.alias());
-        if (resolvedClasses.containsKey(aliasKey) || invalidRepositoryAliases.contains(aliasKey)) {
+        if (!localRepositoryAliases.add(aliasKey)) {
           diagnostics.error(
               entry.aliasSpan(), "Duplicate REPOSITORY class alias '" + entry.alias() + "'");
           continue;
@@ -705,6 +739,8 @@ public final class SemanticAnalyzer {
                   + entry.alias()
                   + "' could not be found on the classpath");
           invalidRepositoryAliases.add(aliasKey);
+          resolvedClasses.remove(aliasKey);
+          loadedClasses.remove(aliasKey);
           continue;
         }
         Class<?> cls = resolved.get();
@@ -718,6 +754,8 @@ public final class SemanticAnalyzer {
                     + entry.alias()
                     + "' is not publicly accessible");
             invalidRepositoryAliases.add(aliasKey);
+            resolvedClasses.remove(aliasKey);
+            loadedClasses.remove(aliasKey);
             continue;
           }
           if (!effectivePackage.isEmpty() && cls.getPackageName().isEmpty()) {
@@ -729,16 +767,20 @@ public final class SemanticAnalyzer {
                     + effectivePackage
                     + "'");
             invalidRepositoryAliases.add(aliasKey);
+            resolvedClasses.remove(aliasKey);
+            loadedClasses.remove(aliasKey);
             continue;
           }
           String shadowReason =
               describeProgramIdShadowing(
-                  cls, javaClassName, programFqcn, effectivePackage, resolver);
+                  cls, inScopeTypeNames, topLevelFqcn, effectivePackage, resolver);
           if (shadowReason != null) {
             diagnostics.error(
                 entry.classNameSpan(),
                 "REPOSITORY class '" + entry.className() + "' " + shadowReason);
             invalidRepositoryAliases.add(aliasKey);
+            resolvedClasses.remove(aliasKey);
+            loadedClasses.remove(aliasKey);
             continue;
           }
           resolvedClasses.put(
@@ -762,6 +804,8 @@ public final class SemanticAnalyzer {
                   + e.getMessage()
                   + ")");
           invalidRepositoryAliases.add(aliasKey);
+          resolvedClasses.remove(aliasKey);
+          loadedClasses.remove(aliasKey);
         }
       }
     }
@@ -898,9 +942,25 @@ public final class SemanticAnalyzer {
     for (ResolvedDataItem item : layout.allItems()) {
       if (item.isObjectRef()) {
         String alias = item.ast().objectClassAlias();
-        Class<?> cls =
-            alias == null ? Object.class : loadedClasses.get(NamingUtil.canonicalCobolKey(alias));
-        item.setResolvedObjectClass(cls);
+        if (alias == null) {
+          item.setResolvedObjectClass(Object.class);
+        } else {
+          String aliasKey = NamingUtil.canonicalCobolKey(alias);
+          Class<?> cls = loadedClasses.get(aliasKey);
+          if (cls != null && !localRepositoryAliases.contains(aliasKey)) {
+            String shadowReason =
+                describeProgramIdShadowing(
+                    cls, inScopeTypeNames, topLevelFqcn, effectivePackage, resolverSupplier.get());
+            if (shadowReason != null) {
+              diagnostics.error(
+                  item.ast().objectClassAliasSpan() != null
+                      ? item.ast().objectClassAliasSpan()
+                      : item.ast().span(),
+                  "REPOSITORY class '" + cls.getName() + "' " + shadowReason);
+            }
+          }
+          item.setResolvedObjectClass(cls);
+        }
       }
     }
 
@@ -936,7 +996,8 @@ public final class SemanticAnalyzer {
             resolverSupplier,
             diagnostics,
             javaClassName,
-            programFqcn,
+            topLevelFqcn,
+            inScopeTypeNames,
             effectivePackage);
     analyzer.currentProgramId = program.programId();
     analyzer.visibleNestedTargets = visibleTargets;
@@ -1039,6 +1100,16 @@ public final class SemanticAnalyzer {
     List<AnalyzedProgram> analyzedNested = new ArrayList<>(program.nestedPrograms().size());
     Set<String> childEnclosingTypeNames = new HashSet<>(enclosingTypeNames);
     childEnclosingTypeNames.add(javaClassName);
+    Set<String> childMemberTypeNames = new HashSet<>(inheritedConfig.enclosingMemberTypeNames());
+    childMemberTypeNames.addAll(childClassNames);
+    InheritedConfig childInheritedConfig =
+        new InheritedConfig(
+            effectiveAlphabets,
+            resolvedCollatingAlphabet,
+            resolvedClasses,
+            loadedClasses,
+            childMemberTypeNames,
+            topLevelFqcn);
     for (int i = 0; i < program.nestedPrograms().size(); i++) {
       Program child = program.nestedPrograms().get(i);
       String childKey = NamingUtil.canonicalCobolKey(child.programId().trim());
@@ -1107,6 +1178,7 @@ public final class SemanticAnalyzer {
               childSelfSlot,
               childAncestors,
               childEnclosingTypeNames,
+              childInheritedConfig,
               unitNestedKeys,
               resolverSupplier,
               diagnostics,
@@ -1187,15 +1259,18 @@ public final class SemanticAnalyzer {
   }
 
   private static Alphabet resolveSpecialNames(
-      SpecialNames specialNames, DiagnosticBag diagnostics) {
+      SpecialNames specialNames,
+      Map<String, Alphabet> effectiveAlphabets,
+      Alphabet inheritedCollatingAlphabet,
+      DiagnosticBag diagnostics) {
     if (specialNames == null || specialNames.isEmpty()) {
-      return null;
+      return inheritedCollatingAlphabet;
     }
-    Map<String, Alphabet> alphabetsByKey = new LinkedHashMap<>();
+    Set<String> localAlphabetKeys = new HashSet<>();
     Set<String> invalidCustomAlphabets = new HashSet<>();
     for (Alphabet alpha : specialNames.alphabets()) {
       String key = NamingUtil.canonicalCobolKey(alpha.name());
-      if (alphabetsByKey.containsKey(key)) {
+      if (!localAlphabetKeys.add(key)) {
         diagnostics.error(
             alpha.nameSpan(), "Duplicate ALPHABET name '" + alpha.name() + "' in SPECIAL-NAMES");
         continue;
@@ -1205,16 +1280,21 @@ public final class SemanticAnalyzer {
         validateCustomAlphabet(alpha, diagnostics);
         if (diagnostics.errors().size() > errorsBefore) {
           invalidCustomAlphabets.add(key);
+          effectiveAlphabets.remove(key);
+          continue;
         }
       }
-      alphabetsByKey.put(key, alpha);
+      effectiveAlphabets.put(key, alpha);
     }
     if (specialNames.collatingSequence() == null) {
-      return null;
+      return inheritedCollatingAlphabet;
     }
     String seqName = specialNames.collatingSequence();
     String seqKey = NamingUtil.canonicalCobolKey(seqName);
-    Alphabet resolved = alphabetsByKey.get(seqKey);
+    if (invalidCustomAlphabets.contains(seqKey)) {
+      return null;
+    }
+    Alphabet resolved = effectiveAlphabets.get(seqKey);
     if (resolved == null) {
       diagnostics.error(
           specialNames.collatingSequenceSpan(),
@@ -1223,7 +1303,7 @@ public final class SemanticAnalyzer {
               + "' does not match any ALPHABET declared in SPECIAL-NAMES");
       return null;
     }
-    return invalidCustomAlphabets.contains(seqKey) ? null : resolved;
+    return resolved;
   }
 
   private static void validateCustomAlphabet(Alphabet alpha, DiagnosticBag diagnostics) {
@@ -1724,17 +1804,17 @@ public final class SemanticAnalyzer {
 
   String describeProgramIdShadowing(Class<?> cls) {
     return describeProgramIdShadowing(
-        cls, programSimpleClassName, programFqcn, effectivePackage, resolverSupplier.get());
+        cls, inScopeTypeNames, programFqcn, effectivePackage, resolverSupplier.get());
   }
 
   public static String describeProgramIdShadowing(
       Class<?> cls, String programSimpleClassName, String programFqcn) {
-    return describeProgramIdShadowing(cls, programSimpleClassName, programFqcn, "", null);
+    return describeProgramIdShadowing(cls, Set.of(programSimpleClassName), programFqcn, "", null);
   }
 
   static String describeProgramIdShadowing(
       Class<?> cls,
-      String programSimpleClassName,
+      Set<String> inScopeTypeNames,
       String programFqcn,
       String effectivePackage,
       ClasspathResolver resolver) {
@@ -1761,7 +1841,7 @@ public final class SemanticAnalyzer {
     }
     String clsPkg = base.getPackageName();
     return describePackageOrTopNameShadowing(
-        clsPkg, topLevel.getSimpleName(), programSimpleClassName, effectivePackage, resolver);
+        clsPkg, topLevel.getSimpleName(), inScopeTypeNames, effectivePackage, resolver);
   }
 
   public static String describeProgramIdShadowing(
@@ -1801,23 +1881,24 @@ public final class SemanticAnalyzer {
     String topClassBinary = pkgDot >= 0 ? binary.substring(pkgDot + 1) : binary;
     int dollar = topClassBinary.indexOf('$');
     String topSimple = dollar >= 0 ? topClassBinary.substring(0, dollar) : topClassBinary;
-    return describePackageOrTopNameShadowing(clsPkg, topSimple, programSimpleClassName, "", null);
+    return describePackageOrTopNameShadowing(
+        clsPkg, topSimple, Set.of(programSimpleClassName), "", null);
   }
 
   private static String describePackageOrTopNameShadowing(
       String clsPkg,
       String topSimpleName,
-      String programSimpleClassName,
+      Set<String> inScopeTypeNames,
       String effectivePackage,
       ClasspathResolver resolver) {
     int pkgDot = clsPkg.indexOf('.');
     String pkgRoot = pkgDot >= 0 ? clsPkg.substring(0, pkgDot) : clsPkg;
     if (!pkgRoot.isEmpty()) {
-      if (pkgRoot.equals(programSimpleClassName)) {
+      if (inScopeTypeNames.contains(pkgRoot)) {
         return "package prefix '"
             + pkgRoot
             + "' is shadowed by generated program class '"
-            + programSimpleClassName
+            + pkgRoot
             + "'";
       }
       if (isGeneratedFieldOrLocalName(pkgRoot)) {
@@ -1838,15 +1919,25 @@ public final class SemanticAnalyzer {
             + pkgRoot
             + "'";
       }
-    } else if (!topSimpleName.isEmpty()
-        && (NamingUtil.isShadowedTypeName(topSimpleName)
-            || isGeneratedFieldOrLocalName(topSimpleName))) {
-      return "unnamed-package type '"
-          + topSimpleName
-          + "' is shadowed by "
-          + (NamingUtil.isShadowedTypeName(topSimpleName) ? "imported type '" : "generated field '")
-          + topSimpleName
-          + "'";
+    } else if (!topSimpleName.isEmpty()) {
+      if (inScopeTypeNames.contains(topSimpleName)) {
+        return "unnamed-package type '"
+            + topSimpleName
+            + "' is shadowed by generated program class '"
+            + topSimpleName
+            + "'";
+      }
+      if (NamingUtil.isShadowedTypeName(topSimpleName)
+          || isGeneratedFieldOrLocalName(topSimpleName)) {
+        return "unnamed-package type '"
+            + topSimpleName
+            + "' is shadowed by "
+            + (NamingUtil.isShadowedTypeName(topSimpleName)
+                ? "imported type '"
+                : "generated field '")
+            + topSimpleName
+            + "'";
+      }
     }
     return null;
   }

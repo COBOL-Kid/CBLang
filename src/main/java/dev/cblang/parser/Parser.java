@@ -1145,6 +1145,7 @@ public final class Parser {
             && !isIdentAt(0, "RECORDING")
             && !isIdentAt(0, "BLOCK")
             && !isIdentAt(0, "RECORD")
+            && !isIdentAt(0, "GLOBAL")
             && !isIdentAt(0, "FD")) {
           advance();
         }
@@ -1337,7 +1338,8 @@ public final class Parser {
             || seenSign
             || seenOccurs
             || seenJustified
-            || seenBlankWhenZero) {
+            || seenBlankWhenZero
+            || seenGlobal) {
           diagnostics.error(
               redefKw.span(), "REDEFINES clause must immediately follow the data item name");
         }

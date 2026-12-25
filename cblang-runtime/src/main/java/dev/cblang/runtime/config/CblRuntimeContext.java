@@ -900,8 +900,14 @@ public final class CblRuntimeContext {
     }
 
     private static void putCaseInsensitive(Map<String, String> map, String key, String value) {
-      map.keySet().removeIf(existing -> existing != null && existing.equalsIgnoreCase(key));
-      map.put(key, value);
+      String norm = key == null ? null : key.trim();
+      map.keySet()
+          .removeIf(
+              existing ->
+                  norm == null
+                      ? existing == null
+                      : (existing != null && existing.trim().equalsIgnoreCase(norm)));
+      map.put(norm, value);
     }
 
     public Builder commandLineArgs(List<String> args) {

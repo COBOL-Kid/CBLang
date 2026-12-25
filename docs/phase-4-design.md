@@ -63,7 +63,7 @@ Multi-Unit JavaSourceCompiler & Runner   (javac --release 21 + cblang-runtime.ja
   - Each **nested** `Program` emits as a `private static final class` (or package-visible static nested class for debugging clarity) inside its enclosing program's Java class, holding a reference to its enclosing parent instance to access `IS GLOBAL` items and `FD`s directly without polluting the external `CALL` registry.
 - **Automatic Program Index (`META-INF/cblang/programs`):**
   - `cblang build --compile`, `cblang build --jar`, and `cblang run` (both single-unit and multi-unit) automatically emit `META-INF/cblang/programs` mapping canonical uppercase `PROGRAM-ID` → FQCN for all compiled top-level programs (omitting nested programs, which are scoped lexically to their enclosing compilation unit; sequential `build --compile` runs into the same `-o` directory merge into an existing index).
-  - Format: UTF-8 line-oriented `PROGRAM-ID=fully.qualified.ClassName` entries sorted deterministically, ignoring blank lines and `#` comments.
+  - Format: UTF-8 line-oriented `PROGRAM-ID=fully.qualified.ClassName` entries sorted deterministically, ignoring blank lines and unescaped `#` comments (quoted `PROGRAM-ID` keys starting with `#` or `\` are escaped with a leading `\`).
 
 ## 3. Subprograms, Modular Linkage & Nested Program Scoping
 
@@ -150,7 +150,7 @@ Phase 4 adds a focused runtime package `dev.cblang.runtime.call` inside pure-JDK
 - **`CblSubprogram`:** Common runtime interface implemented by every compiled subprogram (`String programId()`, `Object invoke(CblArg[] args, boolean hasReturning)`, plus `default` lifecycle/cleanup methods `isInitial()`, `isRecursive()`, and `closeFiles()`).
 - **`CblSubprogramProvider`:** `ServiceLoader` SPI interface allowing external JAR packages (including future Phase 5+ z/OS adapters) to expose COBOL-callable subprograms programmatically.
 - **`CblProgramRegistry`:** Per-`CblRuntimeContext` cache and resolver managing instance lifecycle (`DEFAULT`, `INITIAL`, `RECURSIVE`), active-stack recursion tracking, `CANCEL` eviction, and run-unit close-all on `STOP RUN`.
-- **Value/Signal Types:** `CblArg` (sealed union carrying `Reference(CblSlice)`, `Content(CblSlice)`, `ContentValue(Number)`, `ObjectRef(CblObjectRef<?>)`, primitive `ByLong`/`ByDouble`/`ByBigDecimal`, `ByObject(Object)`, or `OMITTED`), `CblSlice(byte[] buf, int offset, int length)`, `CblObjectRef<T>`, `CblExitProgram extends CblControlFlowSignal`, `CblCallException`, and `CblLinkageException`.
+- **Value/Signal Types:** `CblArg` (sealed union carrying `Reference(CblSlice)`, `Content(CblSlice)`, `ContentValue(Number)`, `ObjectRef(CblObjectRef<?>)`, primitive `ByLong`/`ByDouble`/`ByFloat`, `ByObject(Object)` (also carrying `BigDecimal`), `Figurative(String, boolean)`, or `OMITTED`), `CblSlice(byte[] buf, int offset, int length)`, `CblObjectRef<T>`, `CblExitProgram extends CblControlFlowSignal`, `CblCallException`, and `CblLinkageException`.
 
 **6-Tier `CALL` Resolution Order:**
 1. **Lexical nested scope** (direct children and visible `COMMON` siblings/ancestors, checked at compile time for static literals)

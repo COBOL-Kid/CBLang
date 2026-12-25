@@ -210,7 +210,7 @@ public final class CblCollation {
         minRank = rank;
         lowChar = c;
       }
-      if (rank > maxRank) {
+      if (rank >= maxRank) {
         maxRank = rank;
         highChar = c;
       }

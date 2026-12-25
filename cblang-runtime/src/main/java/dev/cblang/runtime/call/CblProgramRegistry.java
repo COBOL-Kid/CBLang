@@ -6,7 +6,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -32,7 +31,6 @@ import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.Function;
-import java.util.stream.Stream;
 
 /**
  * Per-run-unit resolver, cache, and lifecycle manager for dynamic COBOL {@code CALL} and {@code
@@ -69,16 +67,10 @@ public final class CblProgramRegistry {
   private final Set<CblSubprogram> activeInstances =
       Collections.newSetFromMap(new IdentityHashMap<>());
   private final Map<ClassLoader, Map<String, String>> indexCache = new WeakHashMap<>();
-  // WeakReference values avoid strong references back to ClassLoader keys in WeakHashMap.
-  private final Map<ClassLoader, List<WeakReference<Class<? extends CblSubprogramProvider>>>>
-      providerClassCache = new WeakHashMap<>();
-  private final ClassValue<CblSubprogramProvider> providerInstances =
-      new ClassValue<>() {
-        @Override
-        protected CblSubprogramProvider computeValue(Class<?> type) {
-          return instantiateProvider(type);
-        }
-      };
+  // Per-registry provider caches avoid touching JVM-global ClassValueMap and prevent strong cycles
+  // back to CblRuntimeContext when a provider retains the context passed to resolve(...).
+  private final Map<ClassLoader, ProviderLoaderCursor> providerCursors = new IdentityHashMap<>();
+  private final Map<Class<?>, CblSubprogramProvider> providerInstances = new HashMap<>();
 
   public CblProgramRegistry(
       CblRuntimeContext context,
@@ -166,7 +158,7 @@ public final class CblProgramRegistry {
             recursiveError = true;
           } else {
             target = existing;
-            if (resolved != existing) {
+            if (resolved != existing && !activeInstances.contains(resolved)) {
               unused = resolved;
             }
           }
@@ -419,7 +411,7 @@ public final class CblProgramRegistry {
         return sub;
       } catch (CblCallException e) {
         throw e;
-      } catch (RuntimeException e) {
+      } catch (RuntimeException | LinkageError e) {
         throw new CblCallException(
             "Failed to instantiate registered program '" + canonicalKey + "': " + e.getMessage(),
             e);
@@ -443,37 +435,53 @@ public final class CblProgramRegistry {
       }
     }
 
-    // Tier 5: ServiceLoader<CblSubprogramProvider>
+    // Tier 5: Lazy ServiceLoader<CblSubprogramProvider>
     Set<String> seenProviderTypes = new HashSet<>();
+    CblCallException firstProviderLoadError = null;
     for (ClassLoader loader : loaders) {
-      try {
-        for (Class<? extends CblSubprogramProvider> type : loadProviderClasses(loader)) {
-          if (!seenProviderTypes.add(type.getName())) {
-            continue;
-          }
-          Optional<CblSubprogram> resolved;
-          try {
-            CblSubprogramProvider provider = providerInstances.get(type);
-            resolved = provider.resolve(canonicalKey, context);
-          } catch (CblCallException e) {
-            throw e;
-          } catch (RuntimeException | LinkageError e) {
-            throw new CblCallException(
-                "CblSubprogramProvider '"
-                    + type.getName()
-                    + "' failed while resolving '"
-                    + canonicalKey
-                    + "': "
-                    + e.getMessage(),
-                e);
-          }
-          if (resolved != null && resolved.isPresent()) {
-            return resolved.get();
-          }
+      ProviderLoaderCursor cursor = getOrCreateProviderCursor(loader);
+      for (int idx = 0; ; idx++) {
+        ProviderEntry entry = cursor.getOrAdvance(idx);
+        if (entry == null) {
+          break;
         }
-      } catch (ServiceConfigurationError e) {
-        throw new CblCallException(
-            "Failed to load CblSubprogramProvider while resolving '" + canonicalKey + "'", e);
+        if (entry.error() != null) {
+          if (firstProviderLoadError == null) {
+            firstProviderLoadError = entry.error();
+          }
+          continue;
+        }
+        Class<? extends CblSubprogramProvider> type = entry.type();
+        if (!seenProviderTypes.add(type.getName())) {
+          continue;
+        }
+        CblSubprogramProvider provider;
+        try {
+          provider = getOrCreateProviderInstance(type);
+        } catch (CblCallException e) {
+          if (firstProviderLoadError == null) {
+            firstProviderLoadError = e;
+          }
+          continue;
+        }
+        Optional<CblSubprogram> resolved;
+        try {
+          resolved = provider.resolve(canonicalKey, context);
+        } catch (CblCallException e) {
+          throw e;
+        } catch (RuntimeException | LinkageError e) {
+          throw new CblCallException(
+              "CblSubprogramProvider '"
+                  + type.getName()
+                  + "' failed while resolving '"
+                  + canonicalKey
+                  + "': "
+                  + e.getMessage(),
+              e);
+        }
+        if (resolved != null && resolved.isPresent()) {
+          return resolved.get();
+        }
       }
     }
 
@@ -492,52 +500,65 @@ public final class CblProgramRegistry {
       return instantiateFromClass(canonicalKey, fallbackClass);
     }
 
+    if (firstProviderLoadError != null) {
+      throw firstProviderLoadError;
+    }
     throw new CblCallException("Program '" + canonicalKey + "' not found");
   }
 
-  private List<Class<? extends CblSubprogramProvider>> loadProviderClasses(ClassLoader loader) {
-    synchronized (monitor) {
-      List<WeakReference<Class<? extends CblSubprogramProvider>>> cachedRefs =
-          providerClassCache.get(loader);
-      if (cachedRefs != null) {
-        List<Class<? extends CblSubprogramProvider>> resolved = new ArrayList<>(cachedRefs.size());
-        boolean complete = true;
-        for (WeakReference<Class<? extends CblSubprogramProvider>> ref : cachedRefs) {
-          Class<? extends CblSubprogramProvider> cls = ref.get();
-          if (cls == null) {
-            complete = false;
-            break;
-          }
-          resolved.add(cls);
-        }
-        if (complete) {
-          return resolved;
-        }
-      }
+  private record ProviderEntry(
+      Class<? extends CblSubprogramProvider> type, CblCallException error) {}
+
+  private static final class ProviderLoaderCursor {
+    private final List<ProviderEntry> entries = new ArrayList<>();
+    private final Set<String> seenNames = new HashSet<>();
+    private Iterator<ServiceLoader.Provider<CblSubprogramProvider>> iterator;
+    private boolean exhausted;
+
+    ProviderLoaderCursor(ClassLoader loader) {
+      this.iterator = ServiceLoader.load(CblSubprogramProvider.class, loader).stream().iterator();
     }
 
-    List<Class<? extends CblSubprogramProvider>> discovered = new ArrayList<>();
-    Set<String> seenInLoader = new HashSet<>();
-    ServiceLoader<CblSubprogramProvider> sl =
-        ServiceLoader.load(CblSubprogramProvider.class, loader);
-    try (Stream<ServiceLoader.Provider<CblSubprogramProvider>> stream = sl.stream()) {
-      Iterator<ServiceLoader.Provider<CblSubprogramProvider>> it = stream.iterator();
-      while (it.hasNext()) {
-        Class<? extends CblSubprogramProvider> type = it.next().type();
-        if (seenInLoader.add(type.getName())) {
-          discovered.add(type);
+    synchronized ProviderEntry getOrAdvance(int index) {
+      while (entries.size() <= index && !exhausted) {
+        try {
+          if (!iterator.hasNext()) {
+            exhausted = true;
+            iterator = null;
+            break;
+          }
+          Class<? extends CblSubprogramProvider> type = iterator.next().type();
+          if (seenNames.add(type.getName())) {
+            entries.add(new ProviderEntry(type, null));
+          }
+        } catch (ServiceConfigurationError | LinkageError e) {
+          entries.add(
+              new ProviderEntry(
+                  null, new CblCallException("Failed to load CblSubprogramProvider", e)));
         }
       }
+      return index < entries.size() ? entries.get(index) : null;
     }
-    List<WeakReference<Class<? extends CblSubprogramProvider>>> refs =
-        new ArrayList<>(discovered.size());
-    for (Class<? extends CblSubprogramProvider> type : discovered) {
-      refs.add(new WeakReference<>(type));
-    }
+  }
+
+  private ProviderLoaderCursor getOrCreateProviderCursor(ClassLoader loader) {
     synchronized (monitor) {
-      providerClassCache.put(loader, List.copyOf(refs));
+      return providerCursors.computeIfAbsent(loader, ProviderLoaderCursor::new);
     }
-    return discovered;
+  }
+
+  private CblSubprogramProvider getOrCreateProviderInstance(Class<?> type) {
+    synchronized (monitor) {
+      CblSubprogramProvider existing = providerInstances.get(type);
+      if (existing != null) {
+        return existing;
+      }
+    }
+    CblSubprogramProvider created = instantiateProvider(type);
+    synchronized (monitor) {
+      CblSubprogramProvider existing = providerInstances.putIfAbsent(type, created);
+      return existing != null ? existing : created;
+    }
   }
 
   private static CblSubprogramProvider instantiateProvider(Class<?> type) {
@@ -548,7 +569,7 @@ public final class CblProgramRegistry {
             && CblSubprogramProvider.class.isAssignableFrom(factory.getReturnType())) {
           CblSubprogramProvider instance = (CblSubprogramProvider) factory.invoke(null);
           if (instance == null) {
-            throw new ServiceConfigurationError(
+            throw new CblCallException(
                 "CblSubprogramProvider " + type.getName() + ".provider() returned null");
           }
           return instance;
@@ -563,12 +584,14 @@ public final class CblProgramRegistry {
       if (cause instanceof CblCallException ce) {
         throw ce;
       }
-      if (cause instanceof Error err && !(cause instanceof LinkageError)) {
+      if (cause instanceof Error err
+          && !(cause instanceof LinkageError)
+          && !(cause instanceof ServiceConfigurationError)) {
         throw err;
       }
       throw new CblCallException(
           "Failed to instantiate CblSubprogramProvider '" + type.getName() + "'", cause);
-    } catch (ReflectiveOperationException | LinkageError e) {
+    } catch (ReflectiveOperationException | LinkageError | ServiceConfigurationError e) {
       throw new CblCallException(
           "Failed to instantiate CblSubprogramProvider '" + type.getName() + "'", e);
     }
@@ -637,6 +660,9 @@ public final class CblProgramRegistry {
               continue;
             }
             String key = trimmed.substring(0, eq).trim().toUpperCase(Locale.ROOT);
+            if (key.startsWith("\\#") || key.startsWith("\\\\")) {
+              key = key.substring(1);
+            }
             String fqcn = trimmed.substring(eq + 1).trim();
             if (!key.isEmpty() && !fqcn.isEmpty()) {
               map.putIfAbsent(key, fqcn);
@@ -831,7 +857,12 @@ public final class CblProgramRegistry {
 
     @Override
     public Object invoke(CblArg[] args, boolean hasReturning) {
-      if (args != null && args.length > 0) {
+      boolean hasValidTrailingReturnSlot =
+          hasReturning
+              && args != null
+              && args.length == 1
+              && args[0] instanceof CblArg.Reference;
+      if (args != null && args.length > 0 && !hasValidTrailingReturnSlot) {
         throw new CblLinkageException(
             "Program '" + programId + "' does not declare PROCEDURE DIVISION USING parameters");
       }

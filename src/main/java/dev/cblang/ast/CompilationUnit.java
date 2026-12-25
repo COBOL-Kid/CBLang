@@ -33,7 +33,10 @@ public record CompilationUnit(List<Program> programs, SourceSpan span) {
     }
     SourceSpan first = programs.getFirst().span();
     SourceSpan last = programs.getLast().span();
-    if (!first.sourceName().equals(last.sourceName())) {
+    if (!first.sourceName().equals(last.sourceName())
+        || !Objects.equals(first.includedFrom(), last.includedFrom())
+        || last.endLine() < first.startLine()
+        || (last.endLine() == first.startLine() && last.endColumn() < first.startColumn())) {
       return first;
     }
     return new SourceSpan(

@@ -1398,4 +1398,28 @@ class CblRuntimeContextTest {
         IllegalArgumentException.class,
         () -> CblRuntimeContext.resolveFromEnvironment(List.of(), badProps, Map.of(), null, null));
   }
+
+  @Test
+  void builderConfigChainingDeduplicatesTrimmedProgramKeys() {
+    CblangConfig base =
+        new CblangConfig(
+            CblangConfig.ProjectConfig.EMPTY,
+            CblangConfig.CompilerConfig.EMPTY,
+            CblangConfig.CopybooksConfig.EMPTY,
+            CblangConfig.LibrariesConfig.EMPTY,
+            new CblangConfig.RuntimeConfig(null, null, Map.of(), Map.of("SUB", "com.acme.Base")),
+            Map.of());
+    CblangConfig override =
+        new CblangConfig(
+            CblangConfig.ProjectConfig.EMPTY,
+            CblangConfig.CompilerConfig.EMPTY,
+            CblangConfig.CopybooksConfig.EMPTY,
+            CblangConfig.LibrariesConfig.EMPTY,
+            new CblangConfig.RuntimeConfig(
+                null, null, Map.of(), Map.of(" sub ", "com.acme.Override")),
+            Map.of());
+    CblRuntimeContext ctx = CblRuntimeContext.builder().config(base).config(override).build();
+    assertEquals(1, ctx.configuredPrograms().size());
+    assertEquals("com.acme.Override", ctx.configuredPrograms().get("sub"));
+  }
 }

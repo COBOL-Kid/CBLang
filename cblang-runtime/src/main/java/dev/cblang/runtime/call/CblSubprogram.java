@@ -8,6 +8,11 @@ public interface CblSubprogram {
   /**
    * Invokes the subprogram with the given arguments and returning flag.
    *
+   * <p>{@code args} contains the {@code USING} arguments at indices {@code 0..usingCount-1}, plus
+   * optionally one trailing {@link CblArg.Reference} slot at {@code args[usingCount]} when {@code
+   * hasReturning == true} for a COBOL caller's non-object-reference {@code RETURNING} receiver
+   * buffer.
+   *
    * <p>Implementations that return a value ({@code hasReturning == true}) must catch {@link
    * CblExitProgram} internally and return the value; an uncaught {@link CblExitProgram} unwinding
    * into {@link CblProgramRegistry} yields {@code null}.

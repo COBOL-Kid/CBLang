@@ -101,4 +101,25 @@ class CblCollationTest {
                 CblEncoding.ASCII,
                 List.of(new CblCollation.Also(List.of(new CblCollation.SingleChar('A'))))));
   }
+
+  @Test
+  void alsoAtMinAndMaxRankFollowsCobolLowAndHighValueRules() {
+    // When all 256 characters are explicitly listed:
+    // LOW-VALUE = first character of min-rank ALSO group; HIGH-VALUE = last of max-rank ALSO group.
+    CblCollation col =
+        CblCollation.custom(
+            CblEncoding.ASCII,
+            List.of(
+                new CblCollation.Also(
+                    List.of(new CblCollation.SingleOrdinal(1), new CblCollation.SingleOrdinal(2))),
+                new CblCollation.OrdinalRange(3, 254),
+                new CblCollation.Also(
+                    List.of(
+                        new CblCollation.SingleOrdinal(255),
+                        new CblCollation.SingleOrdinal(256)))));
+    assertEquals('\u0000', col.lowValue());
+    assertEquals('\u00FF', col.highValue());
+    assertEquals(0, col.compare("\u0000", "\u0001"));
+    assertEquals(0, col.compare("\u00FE", "\u00FF"));
+  }
 }

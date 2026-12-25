@@ -400,7 +400,9 @@ public final class Main {
     }
     if (transpiledUnits.size() > 1) {
       for (TranspiledUnit unit : transpiledUnits) {
-        for (AnalyzedProgram.ReferencedInteropType rt : unit.analyzed().referencedInteropTypes()) {
+        List<AnalyzedProgram.ReferencedInteropType> allInteropTypes = new ArrayList<>();
+        collectReferencedInteropTypes(unit.analyzed(), allInteropTypes);
+        for (AnalyzedProgram.ReferencedInteropType rt : allInteropTypes) {
           for (TranspiledUnit other : transpiledUnits) {
             if (other == unit) {
               continue;
@@ -2100,6 +2102,14 @@ public final class Main {
     }
   }
 
+  private static void collectReferencedInteropTypes(
+      AnalyzedProgram prog, List<AnalyzedProgram.ReferencedInteropType> out) {
+    out.addAll(prog.referencedInteropTypes());
+    for (AnalyzedProgram nested : prog.nestedPrograms()) {
+      collectReferencedInteropTypes(nested, out);
+    }
+  }
+
   private static void writeProgramsIndex(Path classesDir, List<TranspiledUnit> transpiledUnits)
       throws IOException {
     writeProgramsIndex(classesDir, transpiledUnits, null);
@@ -2134,6 +2144,9 @@ public final class Main {
           continue;
         }
         String key = trimmed.substring(0, eq).trim().toUpperCase(Locale.ROOT);
+        if (key.startsWith("\\#") || key.startsWith("\\\\")) {
+          key = key.substring(1);
+        }
         String fqcn = trimmed.substring(eq + 1).trim();
         if (!key.isEmpty() && !fqcn.isEmpty()) {
           entries.putIfAbsent(key, fqcn);
@@ -2170,7 +2183,11 @@ public final class Main {
     }
     StringBuilder sb = new StringBuilder();
     for (Map.Entry<String, String> entry : entries.entrySet()) {
-      sb.append(entry.getKey()).append('=').append(entry.getValue()).append('\n');
+      String key = entry.getKey();
+      if (key.startsWith("#") || key.startsWith("\\")) {
+        sb.append('\\');
+      }
+      sb.append(key).append('=').append(entry.getValue()).append('\n');
     }
     Files.writeString(indexPath, sb.toString(), StandardCharsets.UTF_8);
   }

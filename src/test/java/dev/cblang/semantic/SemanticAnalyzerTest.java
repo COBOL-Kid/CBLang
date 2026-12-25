@@ -6212,4 +6212,232 @@ class SemanticAnalyzerTest {
         hasErrorContaining(bag2, "OCCURS KEY 'K-GRP' cannot contain a subordinate OCCURS clause"),
         () -> bag2.errors().toString());
   }
+
+  @Test
+  void nestedProgramsInheritConfigurationSectionAndAllowLocalOverrides() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CFG-OUTER.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER.
+            HOST PROGRAM COLLATING SEQUENCE IS REV-ALPHA.
+        SPECIAL-NAMES.
+            ALPHABET REV-ALPHA IS "Z" THRU "A".
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-O USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION.
+            CALL "CFG-CHILD".
+            CALL "CFG-OVERRIDE".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CFG-CHILD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 C-CH PIC X VALUE "M".
+           88 IN-REV VALUE "Z" THRU "A".
+        01 C-STR USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION.
+            INVOKE J-STR "valueOf" USING 42 RETURNING C-STR.
+            EXIT PROGRAM.
+        END PROGRAM CFG-CHILD.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CFG-OVERRIDE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER.
+            HOST PROGRAM COLLATING SEQUENCE IS STD-ALPHA.
+        SPECIAL-NAMES.
+            ALPHABET STD-ALPHA IS STANDARD-1.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.StringBuilder".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 O-CH PIC X VALUE "M".
+           88 IN-STD VALUE "A" THRU "Z".
+        01 O-SB USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION.
+            INVOKE J-STR "NEW" RETURNING O-SB.
+            EXIT PROGRAM.
+        END PROGRAM CFG-OVERRIDE.
+        END PROGRAM CFG-OUTER.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("cfg_inherit.cbl", src, SourceFormat.FREE, bag), bag),
+            bag);
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    AnalyzedProgram outer = analyzed.getFirst();
+    AnalyzedProgram child = outer.nestedPrograms().get(0);
+    AnalyzedProgram overrideChild = outer.nestedPrograms().get(1);
+    assertNotNull(child.resolvedCollatingAlphabet());
+    assertEquals("REV-ALPHA", child.resolvedCollatingAlphabet().name());
+    assertTrue(child.resolvedClasses().containsKey("J-STR"));
+    assertEquals("java.lang.String", child.resolvedClasses().get("J-STR").binaryName());
+    assertNotNull(overrideChild.resolvedCollatingAlphabet());
+    assertEquals("STD-ALPHA", overrideChild.resolvedCollatingAlphabet().name());
+    assertEquals(
+        "java.lang.StringBuilder", overrideChild.resolvedClasses().get("J-STR").binaryName());
+  }
+
+  @Test
+  void nestedInteropShadowingAndCaseInsensitiveTypeDeduplication(@TempDir Path tempDir)
+      throws Exception {
+    Path helperDir = Files.createDirectories(tempDir.resolve("helper-cp"));
+    dev.cblang.compiler.CompileResult compiled =
+        JavaSourceCompiler.compile(
+            List.of(
+                new dev.cblang.codegen.GeneratedJava(
+                    "",
+                    "Helper",
+                    """
+                    public class Helper {
+                      public static int val() { return 7; }
+                    }
+                    """)),
+            helperDir,
+            List.of());
+    assertTrue(compiled.success(), () -> compiled.diagnostics().toString());
+
+    // Unnamed-package Helper is shadowed by sibling/enclosing nested class Helper.
+    String shadowSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-SH.
+        PROCEDURE DIVISION.
+            CALL "USER-CHILD".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. HELPER.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM HELPER.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. USER-CHILD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS H-CLS IS "Helper".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 9.
+        PROCEDURE DIVISION.
+            INVOKE H-CLS "val" RETURNING WS-N.
+            EXIT PROGRAM.
+        END PROGRAM USER-CHILD.
+        END PROGRAM OUTER-SH.
+        """;
+    DiagnosticBag shadowBag = new DiagnosticBag();
+    CompilationUnit shadowUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "nested_shadow.cbl", shadowSrc, SourceFormat.FREE, shadowBag),
+                shadowBag),
+            shadowBag);
+    SemanticAnalyzer.analyzeCompilationUnit(
+        shadowUnit, shadowBag, List.of(helperDir), "", null, 0);
+    assertTrue(
+        hasErrorContaining(
+            shadowBag, "unnamed-package type 'Helper' is shadowed by generated program class"),
+        () -> shadowBag.errors().toString());
+
+    // Case-insensitive .class deduplication for nested programs and RecordView classes.
+    String caseSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CASE-OUTER.
+        PROCEDURE DIVISION.
+            CALL "FOO-BAR".
+            CALL "FOOBAR".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FOO-BAR.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM FOO-BAR.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FOOBAR.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM FOOBAR.
+        END PROGRAM CASE-OUTER.
+        """;
+    DiagnosticBag caseBag = new DiagnosticBag();
+    CompilationUnit caseUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "case_nested.cbl", caseSrc, SourceFormat.FREE, caseBag),
+                caseBag),
+            caseBag);
+    List<AnalyzedProgram> analyzedCase =
+        SemanticAnalyzer.analyzeCompilationUnit(caseUnit, caseBag, List.of(), "", null, 0);
+    assertFalse(caseBag.hasErrors(), () -> caseBag.errors().toString());
+    List<AnalyzedProgram> kids = analyzedCase.getFirst().nestedPrograms();
+    assertEquals("FooBar", kids.get(0).javaClassName());
+    assertEquals("Foobar2", kids.get(1).javaClassName());
+    assertEquals(
+        "PayreqView2",
+        NamingUtil.resolveUniqueViewClassName("PAYREQ", java.util.Set.of("PayReqView")));
+  }
+
+  @Test
+  void level88GlobalUsageIndexOccursKeyAndSingleOmittedSubscriptDiagnostic() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PASS3-SEM.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-FLAG PIC X VALUE "Y".
+           88 IS-YES IS GLOBAL VALUE "Y".
+        01 WS-REC.
+           05 WS-TBL OCCURS 3 TIMES
+              ASCENDING KEY IS K-GRP
+              INDEXED BY K-I.
+              10 K-GRP.
+                 15 K-IDX USAGE INDEX.
+                 15 K-TXT PIC X(2).
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        PROCEDURE DIVISION USING LK-A.
+            IF LK-A(1) IS OMITTED
+               DISPLAY "X"
+            END-IF.
+            GOBACK.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("pass3_sem.cbl", src, SourceFormat.FREE, bag), bag),
+            bag),
+        bag);
+    assertTrue(
+        hasErrorContaining(bag, "Level 88 condition name 'IS-YES' must not have a GLOBAL clause"),
+        () -> bag.errors().toString());
+    assertTrue(
+        hasErrorContaining(bag, "OCCURS KEY group item 'K-GRP' cannot contain a USAGE INDEX item"),
+        () -> bag.errors().toString());
+    long omittedErrs = bag.errors().stream().filter(d -> d.message().contains("LK-A")).count();
+    assertEquals(1, omittedErrs, () -> "Expected single diagnostic for LK-A(1): " + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "Subscripts are not allowed in IS OMITTED condition for 'LK-A'"),
+        () -> bag.errors().toString());
+  }
 }

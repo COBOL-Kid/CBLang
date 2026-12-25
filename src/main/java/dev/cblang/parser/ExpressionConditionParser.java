@@ -1277,7 +1277,8 @@ final class ExpressionConditionParser {
         || u.equals("ALPHABETIC-LOWER")
         || u.equals("ALPHABETIC-UPPER")
         || u.equals("POSITIVE")
-        || u.equals("NEGATIVE");
+        || u.equals("NEGATIVE")
+        || u.equals("OMITTED");
   }
 
   boolean isConditionTailStart() {

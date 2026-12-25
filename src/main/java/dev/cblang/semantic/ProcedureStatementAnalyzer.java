@@ -2985,7 +2985,6 @@ final class ProcedureStatementAnalyzer {
       }
       case ClassCondition classCond -> validateClassCondition(classCond);
       case OmittedCondition omittedCond -> {
-        ResolvedRef resolved = sem.resolveRef(omittedCond.subject());
         if (omittedCond.subject().hasRefMod()) {
           sem.diagnostics.error(
               omittedCond.span(),
@@ -2998,33 +2997,36 @@ final class ProcedureStatementAnalyzer {
               "Subscripts are not allowed in IS OMITTED condition for '"
                   + omittedCond.subject().name()
                   + "'");
-        } else if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
-          if (!item.isLinkage() || (item.ast().level() != 1 && item.ast().level() != 77)) {
+        } else {
+          ResolvedRef resolved = sem.resolveRefInternal(omittedCond.subject(), false);
+          if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+            if (!item.isLinkage() || (item.ast().level() != 1 && item.ast().level() != 77)) {
+              sem.diagnostics.error(
+                  omittedCond.span(),
+                  "IS OMITTED requires a level 01 or 77 LINKAGE SECTION parameter, not '"
+                      + item.cobolName()
+                      + "'");
+            } else {
+              dev.cblang.ast.UsingParam.ParamMode paramMode = sem.usingParamModes.get(item);
+              if (paramMode == null) {
+                sem.diagnostics.error(
+                    omittedCond.span(),
+                    "IS OMITTED parameter '"
+                        + item.cobolName()
+                        + "' is not declared in PROCEDURE DIVISION USING");
+              } else if (paramMode == dev.cblang.ast.UsingParam.ParamMode.VALUE) {
+                sem.diagnostics.error(
+                    omittedCond.span(),
+                    "IS OMITTED is not allowed for BY VALUE parameter '" + item.cobolName() + "'");
+              }
+            }
+          } else if (resolved != null) {
             sem.diagnostics.error(
                 omittedCond.span(),
                 "IS OMITTED requires a level 01 or 77 LINKAGE SECTION parameter, not '"
-                    + item.cobolName()
+                    + omittedCond.subject().name()
                     + "'");
-          } else {
-            dev.cblang.ast.UsingParam.ParamMode paramMode = sem.usingParamModes.get(item);
-            if (paramMode == null) {
-              sem.diagnostics.error(
-                  omittedCond.span(),
-                  "IS OMITTED parameter '"
-                      + item.cobolName()
-                      + "' is not declared in PROCEDURE DIVISION USING");
-            } else if (paramMode == dev.cblang.ast.UsingParam.ParamMode.VALUE) {
-              sem.diagnostics.error(
-                  omittedCond.span(),
-                  "IS OMITTED is not allowed for BY VALUE parameter '" + item.cobolName() + "'");
-            }
           }
-        } else if (resolved != null) {
-          sem.diagnostics.error(
-              omittedCond.span(),
-              "IS OMITTED requires a level 01 or 77 LINKAGE SECTION parameter, not '"
-                  + omittedCond.subject().name()
-                  + "'");
         }
       }
       case SignCondition signCond -> {

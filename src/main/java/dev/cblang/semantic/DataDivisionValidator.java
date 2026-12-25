@@ -757,6 +757,12 @@ final class DataDivisionValidator {
               "Level 88 condition name '" + item.name() + "' must not have an OCCURS clause");
           condOk = false;
         }
+        if (item.global()) {
+          diagnostics.error(
+              item.span(),
+              "Level 88 condition name '" + item.name() + "' must not have a GLOBAL clause");
+          condOk = false;
+        }
         if (item.conditionValues().isEmpty()) {
           diagnostics.error(
               item.span(),
@@ -2532,6 +2538,14 @@ final class DataDivisionValidator {
             sem.diagnostics.error(
                 keySpec.span(),
                 "USAGE INDEX item '" + found.cobolName() + "' cannot be used as an OCCURS KEY");
+            continue;
+          }
+          if (found.isGroup() && containsUsageIndexDescendant(found)) {
+            sem.diagnostics.error(
+                keySpec.span(),
+                "OCCURS KEY group item '"
+                    + found.cobolName()
+                    + "' cannot contain a USAGE INDEX item");
             continue;
           }
           if (!seenKeys.add(found)) {
