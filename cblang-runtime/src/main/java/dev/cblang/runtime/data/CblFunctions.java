@@ -53,11 +53,37 @@ public final class CblFunctions {
   }
 
   public static String upperCase(String s) {
-    return s == null ? "" : s.toUpperCase(Locale.ROOT);
+    if (s == null || s.isEmpty()) {
+      return "";
+    }
+    char[] out = null;
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c >= 'a' && c <= 'z') {
+        if (out == null) {
+          out = s.toCharArray();
+        }
+        out[i] = (char) (c - ('a' - 'A'));
+      }
+    }
+    return out == null ? s : new String(out);
   }
 
   public static String lowerCase(String s) {
-    return s == null ? "" : s.toLowerCase(Locale.ROOT);
+    if (s == null || s.isEmpty()) {
+      return "";
+    }
+    char[] out = null;
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c >= 'A' && c <= 'Z') {
+        if (out == null) {
+          out = s.toCharArray();
+        }
+        out[i] = (char) (c + ('a' - 'A'));
+      }
+    }
+    return out == null ? s : new String(out);
   }
 
   public static BigDecimal numval(String s) {

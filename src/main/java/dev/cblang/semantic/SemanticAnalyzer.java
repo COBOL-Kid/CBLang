@@ -292,7 +292,6 @@ public final class SemanticAnalyzer {
       List<AnalyzedProgram> analyzedTopLevel = new ArrayList<>(topLevelPrograms.size());
       Map<Program, List<CallStmt>> callsByProgram = new IdentityHashMap<>();
       Map<String, AnalyzedProgram> topByIdKey = new LinkedHashMap<>();
-      Map<String, AnalyzedProgram> nestedByKeyPerRoot = null;
       List<Map<String, AnalyzedProgram>> nestedMaps = new ArrayList<>(topLevelPrograms.size());
 
       for (int i = 0; i < topLevelPrograms.size(); i++) {
@@ -304,7 +303,7 @@ public final class SemanticAnalyzer {
         }
         collectNestedProgramIds(prog.nestedPrograms(), seenUnitIds, unitNestedKeys, diagnostics);
 
-        nestedByKeyPerRoot = new LinkedHashMap<>();
+        Map<String, AnalyzedProgram> nestedByKeyPerRoot = new LinkedHashMap<>();
         AnalyzedProgram analyzed =
             analyzeProgramTree(
                 prog,
@@ -394,9 +393,8 @@ public final class SemanticAnalyzer {
       AnalyzedProgram.ResolvedNestedCall nestedCall = prog.resolvedNestedCall(call);
       if (nestedCall != null) {
         targetProg = nestedByKey.get(targetKey);
-      } else if (nestedByKey.containsKey(targetKey) || enclosingKeys.contains(targetKey)) {
-        // Non-visible nested program or enclosing ancestor was already diagnosed in
-        // ProcedureStatementAnalyzer; do not fall through to an unrelated top-level program.
+      } else if (enclosingKeys.contains(targetKey)) {
+        // Enclosing ancestor CALL was already diagnosed as an error in ProcedureStatementAnalyzer.
         continue;
       } else {
         targetProg = topByIdKey.get(targetKey);
@@ -477,6 +475,31 @@ public final class SemanticAnalyzer {
                 + " passed BY REFERENCE to BY VALUE parameter '"
                 + param.item().cobolName()
                 + "'");
+        continue;
+      }
+      if (arg.mode() == CallArgMode.CONTENT
+          && param.mode() == UsingParam.ParamMode.VALUE
+          && arg.value() instanceof IdentifierRef argRef
+          && !argRef.hasRefMod()
+          && caller.resolve(argRef) instanceof ResolvedRef.DataItemRef(ResolvedDataItem argItem)
+          && argItem.isNumeric()
+          && !argItem.isGroup()
+          && param.item().isNumeric()
+          && !param.item().isGroup()
+          && (argItem.effectiveUsage() != param.item().effectiveUsage()
+              || argItem.storageByteLength() != param.item().storageByteLength()
+              || argItem.signed() != param.item().signed()
+              || argItem.fractionalDigits() != param.item().fractionalDigits()
+              || argItem.scalingPositions() != param.item().scalingPositions())) {
+        diagnostics.error(
+            arg.span(),
+            "CALL '"
+                + targetName
+                + "' argument "
+                + (i + 1)
+                + " passed BY CONTENT has incompatible numeric USAGE/PIC for BY VALUE parameter '"
+                + param.item().cobolName()
+                + "'; use BY VALUE or matching storage layout");
         continue;
       }
       boolean paramIsObj = param.item().isObjectRef();
@@ -1374,7 +1397,18 @@ public final class SemanticAnalyzer {
           }
         }
       } else if (entry instanceof AlphabetEntry.AlsoItem also) {
+        Boolean expectNumeric = null;
         for (AlphabetEntry.LiteralItem item : also.items()) {
+          if (expectNumeric == null) {
+            expectNumeric = item.numericOrdinal();
+          } else if (expectNumeric != item.numericOrdinal()) {
+            diagnostics.error(
+                item.span(),
+                "ALSO entries in ALPHABET '"
+                    + alpha.name()
+                    + "' cannot mix numeric ordinals and alphanumeric literals");
+            continue;
+          }
           validateAlphabetLiteral(alpha.name(), item, true, seenChars, seenOrdinals, diagnostics);
         }
       }

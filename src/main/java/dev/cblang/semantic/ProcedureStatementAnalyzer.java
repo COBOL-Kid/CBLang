@@ -3340,21 +3340,18 @@ final class ProcedureStatementAnalyzer {
                 + "'");
       } else if (sem.allNestedKeysInUnit.contains(targetKey)
           && !targetKey.equals(NamingUtil.canonicalCobolKey(sem.currentProgramId.trim()))) {
-        sem.diagnostics.error(
+        sem.diagnostics.warning(
             strLit.span(),
             "Nested program '"
                 + targetName
                 + "' is not visible from '"
                 + sem.currentProgramId
-                + "' (must be a direct child or an enclosing IS COMMON sibling)");
+                + "' (must be a direct child or an enclosing IS COMMON sibling); resolving as"
+                + " external CALL");
       }
     }
     for (CallArg arg : stmt.usingArgs()) {
       if (arg.omitted()) {
-        if (arg.mode() == CallArgMode.CONTENT) {
-          sem.diagnostics.error(
-              arg.span(), "OMITTED cannot be passed BY CONTENT in CALL statement");
-        }
         continue;
       }
       if (arg.mode() == CallArgMode.REFERENCE) {

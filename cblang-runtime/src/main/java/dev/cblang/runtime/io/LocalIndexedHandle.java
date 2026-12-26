@@ -1104,12 +1104,16 @@ final class LocalIndexedHandle implements CblFileHandle {
     return copyRecordToBuf(currentRecordId, buf, dup);
   }
 
+  void initExtendSequenceBound() {
+    lastWrittenPrimaryKey = primaryIndex.isEmpty() ? null : primaryIndex.lastKey();
+  }
+
   @Override
   public String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv) {
     // WRITE ends prior-read eligibility but does not consume a pending START.
     lastReadRecordId = -1;
     if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL) {
-      if (mode != CblOpenMode.OUTPUT) {
+      if (mode != CblOpenMode.OUTPUT && mode != CblOpenMode.EXTEND) {
         return "48";
       }
     } else {
@@ -1134,7 +1138,9 @@ final class LocalIndexedHandle implements CblFileHandle {
     ByteKey pk = extractKey(rec, primarySpec);
     if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL
         && lastWrittenPrimaryKey != null
-        && pk.compareTo(lastWrittenPrimaryKey) < 0) {
+        && (mode == CblOpenMode.EXTEND
+            ? pk.compareTo(lastWrittenPrimaryKey) <= 0
+            : pk.compareTo(lastWrittenPrimaryKey) < 0)) {
       return "21";
     }
     if (primaryIndex.containsKey(pk)) {

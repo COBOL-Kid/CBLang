@@ -86,6 +86,10 @@ final class RecordViewEmitter {
       int parentDimCount,
       Set<String> enclosingTypeNames) {
     int maxBytes = group.byteLength();
+    int allocBytes =
+        isRoot && group.recordBuffer() != null
+            ? Math.max(maxBytes, group.recordBuffer().byteLength())
+            : maxBytes;
     out.append('\n');
     out.append(indent).append("public static final class ").append(viewName).append(" {\n");
     String i1 = indent + "    ";
@@ -106,7 +110,7 @@ final class RecordViewEmitter {
 
       out.append(i1).append("public ").append(viewName).append("(CblEncoding encoding) {\n");
       out.append(i2).append("this._encoding = encoding != null ? encoding : CblEncoding.ASCII;\n");
-      out.append(i2).append("this._buf = new byte[").append(maxBytes).append("];\n");
+      out.append(i2).append("this._buf = new byte[").append(allocBytes).append("];\n");
       out.append(i2).append("this._offset = 0;\n");
       if (trackRootOffset) {
         out.append(i2).append("this._rootOffset = 0;\n");
@@ -146,13 +150,13 @@ final class RecordViewEmitter {
       out.append(i2).append("}\n");
       out.append(i2)
           .append("if (offset < 0 || ")
-          .append(maxBytes)
+          .append(allocBytes)
           .append(" > buf.length - offset) {\n");
       out.append(i3)
           .append("throw new java.lang.IndexOutOfBoundsException(\"Buffer slice too small for ")
           .append(viewName)
           .append(": need ")
-          .append(maxBytes)
+          .append(allocBytes)
           .append(" bytes at offset \" + offset + \", buffer length \" + buf.length);\n");
       out.append(i2).append("}\n");
       out.append(i2)
@@ -174,7 +178,7 @@ final class RecordViewEmitter {
                 && group.hasVariableElementLength()
                 && findExternalOdo(group.elementLengthExpr(), rootGroup) == null)
             ? emitViewLengthExpr(group.elementLengthExpr(), rootGroup)
-            : String.valueOf(maxBytes);
+            : String.valueOf(allocBytes);
     out.append(i1).append("public CblSlice slice() {\n");
     out.append(i2)
         .append("return new CblSlice(this._buf, this._offset, ")
@@ -190,6 +194,7 @@ final class RecordViewEmitter {
 
     List<ResolvedDataItem> subGroupsToEmit = new ArrayList<>();
     List<String> subGroupNames = new ArrayList<>();
+    List<String> stubSubGroupNames = new ArrayList<>();
 
     List<ResolvedDataItem> visibleChildren = new ArrayList<>();
     collectVisibleChildren(group, visibleChildren);
@@ -221,8 +226,7 @@ final class RecordViewEmitter {
           String subViewName =
               NamingUtil.resolveUniqueViewClassName(child.cobolName(), usedNestedTypes);
           usedNestedTypes.add(subViewName);
-          subGroupsToEmit.add(child);
-          subGroupNames.add(subViewName);
+          stubSubGroupNames.add(subViewName);
           String getter =
               NamingUtil.resolveUniqueViewMethodName("get", child.cobolName(), usedMembers);
           usedMembers.add(getter);
@@ -408,6 +412,19 @@ final class RecordViewEmitter {
           i1,
           subGroup.dimensions().size(),
           childEnclosing);
+    }
+    for (String stubName : stubSubGroupNames) {
+      out.append('\n');
+      out.append(i1)
+          .append("public static final class ")
+          .append(stubName)
+          .append(" {\n")
+          .append(i2)
+          .append("private ")
+          .append(stubName)
+          .append("() {}\n")
+          .append(i1)
+          .append("}\n");
     }
 
     if (needsCollation[0]) {
@@ -716,7 +733,7 @@ final class RecordViewEmitter {
   private static void collectVisibleChildren(ResolvedDataItem group, List<ResolvedDataItem> out) {
     for (ResolvedDataItem child : group.children()) {
       if (child.isFiller()) {
-        if (child.isGroup() && child.ast().occurs() == null) {
+        if (child.isGroup()) {
           collectVisibleChildren(child, out);
         }
         continue;
@@ -779,8 +796,8 @@ final class RecordViewEmitter {
             ? emitViewLengthExpr(group.elementLengthExpr(), rootGroup)
             : String.valueOf(group.byteLength());
     String writeLenExpr =
-        JavaCodeGenerator.Emitter.containsOwnOdoObject(group, group)
-            ? String.valueOf(group.byteLength())
+        dynamicGroup && !JavaCodeGenerator.Emitter.hasFollowingNonsubordinateSibling(group)
+            ? emitViewLengthExpr(group.elementLengthExpr(), rootGroup, group)
             : readLenExpr;
 
     Alphabet alpha = em.program.resolvedCollatingAlphabet();
@@ -789,9 +806,7 @@ final class RecordViewEmitter {
     boolean needsCollation = dynamicGroup || hasCustom;
     if (!needsCollation) {
       for (ConditionValue cv : cond.values()) {
-        if (cv.high() != null
-            || (hasNonNative
-                && (isHighOrLow(cv.low()) || (cv.high() != null && isHighOrLow(cv.high()))))) {
+        if (cv.high() != null || (hasNonNative && isHighOrLow(cv.low()))) {
           needsCollation = true;
           break;
         }
@@ -1070,7 +1085,10 @@ final class RecordViewEmitter {
       }
       case "long" ->
           switch (lit) {
-            case NumericLiteral n -> n.value().toBigInteger().longValue() + "L";
+            case NumericLiteral n -> {
+              long lv = n.value().toBigIntegerExact().longValueExact();
+              yield lv == Long.MIN_VALUE ? "Long.MIN_VALUE" : lv + "L";
+            }
             case FigurativeLiteral fig when fig.kind() == FigurativeKind.ZERO -> "0L";
             default -> null;
           };
@@ -1239,23 +1257,34 @@ final class RecordViewEmitter {
   }
 
   private String emitViewLengthExpr(LengthExpr expr, ResolvedDataItem rootGroup) {
+    return emitViewLengthExpr(expr, rootGroup, null);
+  }
+
+  private String emitViewLengthExpr(
+      LengthExpr expr, ResolvedDataItem rootGroup, ResolvedDataItem maxTarget) {
     return switch (expr) {
       case LengthExpr.Constant(int bytes) -> String.valueOf(bytes);
       case LengthExpr.Add(LengthExpr left, LengthExpr right) ->
           "("
-              + emitViewLengthExpr(left, rootGroup)
+              + emitViewLengthExpr(left, rootGroup, maxTarget)
               + " + "
-              + emitViewLengthExpr(right, rootGroup)
+              + emitViewLengthExpr(right, rootGroup, maxTarget)
               + ")";
       case LengthExpr.Max(LengthExpr left, LengthExpr right) ->
           "Math.max("
-              + emitViewLengthExpr(left, rootGroup)
+              + emitViewLengthExpr(left, rootGroup, maxTarget)
               + ", "
-              + emitViewLengthExpr(right, rootGroup)
+              + emitViewLengthExpr(right, rootGroup, maxTarget)
               + ")";
       case LengthExpr.Occurs(OccursDimension dim, LengthExpr elemLen) -> {
-        String countExpr = emitViewOccursLimitExpr(dim, rootGroup);
-        String elemExpr = emitViewLengthExpr(elemLen, rootGroup);
+        String countExpr =
+            maxTarget != null
+                    && dim.isVariable()
+                    && dim.dependingOnItem() != null
+                    && JavaCodeGenerator.Emitter.isAncestorOrSelf(maxTarget, dim.dependingOnItem())
+                ? String.valueOf(dim.maxTimes())
+                : emitViewOccursLimitExpr(dim, rootGroup);
+        String elemExpr = emitViewLengthExpr(elemLen, rootGroup, maxTarget);
         if (elemExpr.equals("1")) {
           yield countExpr;
         }
@@ -1365,8 +1394,8 @@ final class RecordViewEmitter {
     List<String> typedParamTypes = new ArrayList<>(usingParams.size());
     List<String> rawParamTypes = new ArrayList<>(usingParams.size());
     for (AnalyzedProgram.ResolvedUsingParam p : usingParams) {
-      typedParamTypes.add(typedJavaType(p.item(), rootViewNames));
-      rawParamTypes.add(rawJavaType(p));
+      typedParamTypes.add(erasedJavaType(typedJavaType(p.item(), rootViewNames)));
+      rawParamTypes.add(erasedJavaType(rawJavaType(p)));
     }
     boolean sameSignature = typedParamTypes.equals(rawParamTypes);
 
@@ -1374,6 +1403,15 @@ final class RecordViewEmitter {
     if (!sameSignature) {
       emitCallOverload(out, usingParams, retItem, rootViewNames, false, isInitial);
     }
+  }
+
+  private static String erasedJavaType(String type) {
+    int lt = type.indexOf('<');
+    String base = lt >= 0 ? type.substring(0, lt) : type;
+    if ("dev.cblang.runtime.call.CblObjectRef".equals(base)) {
+      return "CblObjectRef";
+    }
+    return base;
   }
 
   private void emitCallOverload(
@@ -1532,6 +1570,8 @@ final class RecordViewEmitter {
     }
     String bufVar = "_ab" + index;
     int len = item.byteLength();
+    int bufCap =
+        item.recordBuffer() != null ? Math.max(len, item.recordBuffer().byteLength()) : len;
     em.useImport(JavaCodeGenerator.IMPORT_ARRAYS);
     if (item.isString()) {
       String argVar = "_arg" + index;
@@ -1543,7 +1583,7 @@ final class RecordViewEmitter {
       }
       prepLines.add("CblArg " + argVar + " = CblArg.OMITTED;");
       prepLines.add("if (" + pVar + " != null) {");
-      prepLines.add("    byte[] " + bufVar + " = new byte[" + len + "];");
+      prepLines.add("    byte[] " + bufVar + " = new byte[" + bufCap + "];");
       prepLines.add("    Arrays.fill(" + bufVar + ", this._cblCtx.encoding().spaceByte());");
       prepLines.add(
           "    CblCodec.putAlpha("
@@ -1553,7 +1593,7 @@ final class RecordViewEmitter {
               + ", "
               + valExpr
               + ", this._cblCtx.encoding());");
-      prepLines.add("    " + argVar + " = CblArg.byReference(" + bufVar + ", 0, " + len + ");");
+      prepLines.add("    " + argVar + " = CblArg.byReference(" + bufVar + ", 0, " + bufCap + ");");
       prepLines.add("}");
       return argVar;
     }
@@ -1567,20 +1607,21 @@ final class RecordViewEmitter {
         String argVar = "_arg" + index;
         prepLines.add("CblArg " + argVar + " = CblArg.OMITTED;");
         prepLines.add("if (" + pVar + " != null) {");
-        prepLines.add("    byte[] " + bufVar + " = new byte[" + len + "];");
+        prepLines.add("    byte[] " + bufVar + " = new byte[" + bufCap + "];");
         prepLines.add("    Arrays.fill(" + bufVar + ", this._cblCtx.encoding().spaceByte());");
         prepLines.add("    " + writeStmt);
-        prepLines.add("    " + argVar + " = CblArg.byReference(" + bufVar + ", 0, " + len + ");");
+        prepLines.add(
+            "    " + argVar + " = CblArg.byReference(" + bufVar + ", 0, " + bufCap + ");");
         prepLines.add("}");
         return argVar;
       }
-      prepLines.add("byte[] " + bufVar + " = new byte[" + len + "];");
+      prepLines.add("byte[] " + bufVar + " = new byte[" + bufCap + "];");
       prepLines.add("Arrays.fill(" + bufVar + ", this._cblCtx.encoding().spaceByte());");
       prepLines.add(writeStmt);
     } finally {
       em.encodingOverride = prevEnc;
     }
-    return "CblArg.byReference(" + bufVar + ", 0, " + len + ")";
+    return "CblArg.byReference(" + bufVar + ", 0, " + bufCap + ")";
   }
 
   private String rawByValueArgExpr(ResolvedDataItem item, String pVar) {

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
+import dev.cblang.runtime.data.CblCodec;
 import dev.cblang.runtime.data.CblEncoding;
 import java.io.IOException;
 import java.net.URL;
@@ -246,6 +247,68 @@ final class LocalIndexedHandlePrefixAndKeysTest {
       } finally {
         Thread.currentThread().setContextClassLoader(prev);
       }
+    }
+  }
+
+  @Test
+  void openExtendAppendsAscendingPrimaryKeysAndRejectsOutOfOrderWithStatus21() throws Exception {
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            8,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of());
+    CblFileSpec optSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            true,
+            8,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of());
+
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_1047)) {
+      Path file = tempDir.resolve("idx-extend-" + enc.name() + ".cbli");
+      CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(enc).build();
+      byte[] rec = new byte[8];
+
+      // Non-optional missing file returns status 35.
+      CblFile missing = new CblFile(ctx, spec, rec);
+      assertEquals("35", missing.open(CblOpenMode.EXTEND, file.toString(), false));
+
+      // Optional missing file returns status 05, creates file, and appends cleanly.
+      CblFile opt = new CblFile(ctx, optSpec, rec);
+      assertEquals("05", opt.open(CblOpenMode.EXTEND, file.toString(), false));
+      CblCodec.putAlpha(rec, 0, 8, "0010REC1", enc);
+      assertEquals("00", opt.write(8, 0, 0));
+      assertEquals("00", opt.close());
+
+      // Reopen EXTEND on existing file: <= last key yields "21", strictly greater key succeeds.
+      CblFile ext = new CblFile(ctx, spec, rec);
+      assertEquals("00", ext.open(CblOpenMode.EXTEND, file.toString(), false));
+      CblCodec.putAlpha(rec, 0, 8, "0010DUP!", enc);
+      assertEquals("21", ext.write(8, 0, 0));
+      CblCodec.putAlpha(rec, 0, 8, "0005LOW!", enc);
+      assertEquals("21", ext.write(8, 0, 0));
+      CblCodec.putAlpha(rec, 0, 8, "0020REC2", enc);
+      assertEquals("00", ext.write(8, 0, 0));
+      assertEquals("00", ext.close());
+
+      // Verify both records are readable sequentially in key order.
+      CblFile reader = new CblFile(ctx, spec, rec);
+      assertEquals("00", reader.open(CblOpenMode.INPUT, file.toString(), false));
+      assertEquals("00", reader.read());
+      assertEquals("0010REC1", CblCodec.getAlpha(rec, 0, 8, enc));
+      assertEquals("00", reader.read());
+      assertEquals("0020REC2", CblCodec.getAlpha(rec, 0, 8, enc));
+      assertEquals("10", reader.read());
+      assertEquals("00", reader.close());
     }
   }
 

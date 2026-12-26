@@ -262,8 +262,28 @@ class CblProgramRegistryTest {
     ctx.programRegistry().closeAll();
     assertEquals(1, MinimalProg.closedCount);
 
-    assertThrows(
-        CblStopRun.class, () -> ctx.programRegistry().call("STOP-PROG", new CblArg[0], false));
+    // Top-level call() catches CblStopRun cleanly (closing run unit and returning null),
+    // while nested call() inside enterMain propagates CblStopRun to the enclosing main program.
+    assertNull(ctx.programRegistry().call("STOP-PROG", new CblArg[0], false));
+    CblSubprogram outer =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "OUTER-MAIN";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return null;
+          }
+        };
+    boolean reg = ctx.programRegistry().enterMain(outer);
+    try {
+      assertThrows(
+          CblStopRun.class, () -> ctx.programRegistry().call("STOP-PROG", new CblArg[0], false));
+    } finally {
+      ctx.programRegistry().exitMain(outer, reg);
+    }
   }
 
   @Test
@@ -497,8 +517,7 @@ class CblProgramRegistryTest {
                       }
                     })
             .build();
-    assertThrows(
-        CblStopRun.class, () -> initCtx.programRegistry().call("INIT-STOP", new CblArg[0], false));
+    assertNull(initCtx.programRegistry().call("INIT-STOP", new CblArg[0], false));
     assertEquals(1, initCloses.get());
 
     // enterMain/exitMain guards recursion for top-level DEFAULT main and releases on exit.
@@ -533,6 +552,7 @@ class CblProgramRegistryTest {
       AtomicInteger closed = new AtomicInteger();
       CountDownLatch bothCreated = new CountDownLatch(2);
       CountDownLatch winnerEntered = new CountDownLatch(1);
+      CountDownLatch duplicateClosed = new CountDownLatch(1);
       CountDownLatch releaseWinner = new CountDownLatch(1);
       CblRuntimeContext ctx =
           CblRuntimeContext.builder()
@@ -583,6 +603,9 @@ class CblProgramRegistryTest {
                       @Override
                       public void closeFiles() {
                         closed.incrementAndGet();
+                        if (id == 2) {
+                          duplicateClosed.countDown();
+                        }
                       }
                     };
                   })
@@ -593,7 +616,7 @@ class CblProgramRegistryTest {
         Future<Object> f2 =
             pool.submit(() -> ctx.programRegistry().call("RACE-PROG", new CblArg[0], false));
         assertTrue(winnerEntered.await(5, TimeUnit.SECONDS));
-        Thread.sleep(50);
+        assertTrue(duplicateClosed.await(5, TimeUnit.SECONDS));
         releaseWinner.countDown();
         int recErrors = 0;
         for (Future<Object> f : List.of(f1, f2)) {
@@ -1341,6 +1364,78 @@ class CblProgramRegistryTest {
   }
 
   @Test
+  void tier5TerminatesOnGetResourcesIoExceptionAndSkipsUnreadableServiceUrl(@TempDir Path tempDir)
+      throws IOException {
+    String serviceResource = "META-INF/services/" + CblSubprogramProvider.class.getName();
+
+    // 1. ClassLoader.getResources throwing IOException must terminate in one attempt (no OOM loop).
+    AtomicInteger getResourcesCalls = new AtomicInteger();
+    ClassLoader failingLocatorLoader =
+        new ClassLoader(getClass().getClassLoader()) {
+          @Override
+          public Enumeration<URL> getResources(String name) throws IOException {
+            if (serviceResource.equals(name)) {
+              getResourcesCalls.incrementAndGet();
+              throw new IOException("corrupt classpath resource locator");
+            }
+            return super.getResources(name);
+          }
+        };
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    Thread.currentThread().setContextClassLoader(failingLocatorLoader);
+    try {
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      CblCallException ex =
+          assertThrows(
+              CblCallException.class,
+              () -> ctx.programRegistry().call("NOWHERE-PROG", new CblArg[0], false));
+      assertInstanceOf(java.util.ServiceConfigurationError.class, ex.getCause());
+      assertInstanceOf(IOException.class, ex.getCause().getCause());
+      assertEquals(1, getResourcesCalls.get());
+
+      // Repeated lookup reuses the exhausted cursor without re-entering the broken locator.
+      assertThrows(
+          CblCallException.class,
+          () -> ctx.programRegistry().call("STILL-NOWHERE", new CblArg[0], false));
+      assertEquals(1, getResourcesCalls.get());
+
+      // Tier 6 fallback still resolves despite the Tier 5 locator error.
+      assertEquals(
+          "TIER6-OK",
+          ctx.programRegistry()
+              .call("TIER6-FALLBACK-PROBE", new CblArg[0], true, CblProgramRegistryTest.class));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    // 2. An unreadable first service URL (parse IOException) still advances to a later valid URL.
+    Path goodDir = tempDir.resolve("good-svc");
+    Files.createDirectories(goodDir.resolve("META-INF/services"));
+    Path goodServiceFile = goodDir.resolve(serviceResource);
+    Files.writeString(
+        goodServiceFile, SecondGoodProvider.class.getName() + "\n", StandardCharsets.UTF_8);
+    URL missingServiceUrl = tempDir.resolve("does-not-exist-service-file").toUri().toURL();
+    URL goodServiceUrl = goodServiceFile.toUri().toURL();
+    ClassLoader partialIoLoader =
+        new ClassLoader(getClass().getClassLoader()) {
+          @Override
+          public Enumeration<URL> getResources(String name) throws IOException {
+            if (serviceResource.equals(name)) {
+              return Collections.enumeration(List.of(missingServiceUrl, goodServiceUrl));
+            }
+            return super.getResources(name);
+          }
+        };
+    Thread.currentThread().setContextClassLoader(partialIoLoader);
+    try {
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      assertEquals("FROM-SECOND", ctx.programRegistry().call("SECOND-SUB", new CblArg[0], true));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+  }
+
+  @Test
   void cblArgFigurativeAndChainedNarrowObjectRefToString() {
     CblArg.Figurative fig = (CblArg.Figurative) CblArg.byFigurative("AB", false);
     assertEquals("AB", fig.pattern());
@@ -1358,6 +1453,133 @@ class CblProgramRegistryTest {
     root.set(42);
     assertEquals("CblObjectRef[42]", leaf.toString());
     assertThrows(CblLinkageException.class, leaf::get);
+  }
+
+  @Test
+  void aliasedInstanceBlocksReentrantCallAndCancelAndIsolatesReturnCodePerIbm64() {
+    AtomicInteger observedEntryRc = new AtomicInteger(-1);
+    java.util.concurrent.atomic.AtomicBoolean checkCancelAlias =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    java.util.concurrent.atomic.AtomicReference<CblRuntimeContext> ctxRef =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    CblSubprogram shared =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "ALIAS-A";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            CblRuntimeContext c = ctxRef.get();
+            observedEntryRc.set(c.returnCode());
+            // Alias re-entry must be rejected while this instance is active.
+            assertThrows(
+                CblCallException.class,
+                () -> c.programRegistry().call("ALIAS-B", new CblArg[0], false));
+            if (checkCancelAlias.get()) {
+              assertThrows(CblCallException.class, () -> c.programRegistry().cancel("ALIAS-B"));
+            }
+            c.setReturnCode(42);
+            return "RET";
+          }
+        };
+    CblSubprogram failing =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "FAIL-RC";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            ctxRef.get().setReturnCode(55);
+            throw new IllegalStateException("boom");
+          }
+        };
+    CblRuntimeContext ctx =
+        CblRuntimeContext.builder()
+            .registerProgram("ALIAS-A", shared)
+            .registerProgram("ALIAS-B", shared)
+            .registerProgram("FAIL-RC", failing)
+            .build();
+    ctxRef.set(ctx);
+    CblProgramRegistry reg = ctx.programRegistry();
+
+    // Prime ALIAS-B in the cache; CALL ... RETURNING preserves caller RETURN-CODE (99).
+    ctx.setReturnCode(99);
+    assertEquals("RET", reg.call("ALIAS-B", new CblArg[0], true));
+    assertEquals(0, observedEntryRc.get());
+    assertEquals(99, ctx.returnCode());
+
+    // Now both ALIAS-A and ALIAS-B alias the same instance: calling ALIAS-A blocks both re-entry
+    // and CANCEL via ALIAS-B, resets callee RETURN-CODE to 0, and propagates 42 to caller.
+    checkCancelAlias.set(true);
+    ctx.setReturnCode(7);
+    reg.call("ALIAS-A", new CblArg[0], false);
+    assertEquals(0, observedEntryRc.get());
+    assertEquals(42, ctx.returnCode());
+
+    // Non-CblStopRun exception restores caller RETURN-CODE.
+    ctx.setReturnCode(13);
+    assertThrows(IllegalStateException.class, () -> reg.call("FAIL-RC", new CblArg[0], false));
+    assertEquals(13, ctx.returnCode());
+  }
+
+  @Test
+  void brokenProviderInstantiationIsCachedAndSuppressedOnTier6Failure(@TempDir Path tempDir)
+      throws Exception {
+    BrokenOnceProvider.ctorCalls.set(0);
+    Path svcDir = tempDir.resolve("broken-provider-spi");
+    Files.createDirectories(svcDir.resolve("META-INF/services"));
+    Files.writeString(
+        svcDir.resolve("META-INF/services/" + CblSubprogramProvider.class.getName()),
+        BrokenOnceProvider.class.getName() + "\n",
+        StandardCharsets.UTF_8);
+
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {svcDir.toUri().toURL()}, getClass().getClassLoader())) {
+      ClassLoader prev = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(loader);
+      try {
+        CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+        // Calling a non-callable Tier 6 class attaches the Tier 5 provider failure as suppressed.
+        CblCallException ex1 =
+            assertThrows(
+                CblCallException.class,
+                () ->
+                    ctx.programRegistry()
+                        .call(
+                            "UNRELATED-TIER6-PROBE",
+                            new CblArg[0],
+                            false,
+                            CblProgramRegistryTest.class));
+        assertTrue(ex1.getSuppressed().length >= 1);
+        assertEquals(1, BrokenOnceProvider.ctorCalls.get());
+
+        // Second lookup reuses cached provider failure without re-invoking broken constructor.
+        assertThrows(
+            CblCallException.class,
+            () -> ctx.programRegistry().call("NO-SUCH-PROGRAM-XYZ", new CblArg[0], false));
+        assertEquals(1, BrokenOnceProvider.ctorCalls.get());
+      } finally {
+        Thread.currentThread().setContextClassLoader(prev);
+      }
+    }
+  }
+
+  public static class BrokenOnceProvider implements CblSubprogramProvider {
+    static final AtomicInteger ctorCalls = new AtomicInteger();
+
+    public BrokenOnceProvider() {
+      ctorCalls.incrementAndGet();
+      throw new IllegalStateException("provider-ctor-failed");
+    }
+
+    @Override
+    public Optional<CblSubprogram> resolve(String canonicalProgramId, CblRuntimeContext context) {
+      return Optional.empty();
+    }
   }
 
   public static class SecondGoodProvider implements CblSubprogramProvider {

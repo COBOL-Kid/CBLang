@@ -1407,7 +1407,8 @@ class CblRuntimeContextTest {
             CblangConfig.CompilerConfig.EMPTY,
             CblangConfig.CopybooksConfig.EMPTY,
             CblangConfig.LibrariesConfig.EMPTY,
-            new CblangConfig.RuntimeConfig(null, null, Map.of(), Map.of("SUB", "com.acme.Base")),
+            new CblangConfig.RuntimeConfig(
+                "local", "ibm-1047", Map.of(), Map.of("SUB", "com.acme.Base")),
             Map.of());
     CblangConfig override =
         new CblangConfig(
@@ -1421,5 +1422,7 @@ class CblRuntimeContextTest {
     CblRuntimeContext ctx = CblRuntimeContext.builder().config(base).config(override).build();
     assertEquals(1, ctx.configuredPrograms().size());
     assertEquals("com.acme.Override", ctx.configuredPrograms().get("sub"));
+    assertEquals("local", ctx.fileBackend());
+    assertEquals(dev.cblang.runtime.data.CblEncoding.IBM_1047, ctx.encoding());
   }
 }

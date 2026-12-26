@@ -261,11 +261,11 @@ final class ComplexOdoSpecTest {
     Path outDir = compileWithXlintAllWerror(units);
     String expected =
         """
-        INIT-EXT=X |X |X \s
-        INIT-INT=2|Z |Z |777
+        INIT-EXT=AA|BB|TTT
+        INIT-INT=2|11|22|777
         CORR=KK|110
         STR=WXYZ        |05
-        UNSTR-SNAP=1|X Z
+        UNSTR-SNAP=1|BBZ
         UNSTR-ORIG=2|ZZ\s
         INSP=2|A1A2
         FILE=007|HP1P2EN
@@ -652,7 +652,7 @@ final class ComplexOdoSpecTest {
   }
 
   @Test
-  void initializePlainAndReplacingNumericUseActiveEffectiveOffsetsAndStrides() throws Exception {
+  void initializeSkipsOdoTablesVariableLengthTablesAndVariablyLocatedItems() throws Exception {
     String src =
         """
         IDENTIFICATION DIVISION.
@@ -671,39 +671,50 @@ final class ComplexOdoSpecTest {
            05 N3   PIC 9 VALUE 2.
            05 OUTER3 OCCURS 3.
               10 IN3  PIC 99 OCCURS 0 TO 4 DEPENDING ON N3.
-              10 TAG3 PIC X(2).
+              10 TAG3 PIC X(2) VALUE "AA".
         01 REC4.
            05 N4   PIC 9 VALUE 2.
            05 OUTER4 OCCURS 2.
               10 IN4  PIC 99 OCCURS 0 TO 4 DEPENDING ON N4.
               10 TAG4 PIC 99 VALUE 99.
         PROCEDURE DIVISION.
+            MOVE "X1  " TO T1(1).
             INITIALIZE REC1.
-            IF NUM1 IS NUMERIC
-                DISPLAY "R1=OK|" N1 "|" NUM1
-            ELSE
-                DISPLAY "R1=BAD"
-            END-IF.
+            DISPLAY "R1N=" N1.
+            MOVE 2 TO N1.
+            DISPLAY "R1=" T1(1) "|" NUM1.
+            MOVE "Y1  " TO T2(1).
             INITIALIZE REC2 REPLACING NUMERIC DATA BY 5.
-            IF NUM2 IS NUMERIC
-                DISPLAY "R2=OK|" N2 "|" NUM2
-            ELSE
-                DISPLAY "R2=BAD"
-            END-IF.
+            DISPLAY "R2N=" N2.
+            MOVE 2 TO N2.
+            DISPLAY "R2=" T2(1) "|" NUM2.
+            MOVE "T1" TO TAG3(1).
+            MOVE "T2" TO TAG3(2).
+            MOVE "T3" TO TAG3(3).
             INITIALIZE REC3.
-            DISPLAY "R3=" N3 "|[" TAG3(1) "]|[" TAG3(2) "]|[" TAG3(3) "]".
+            DISPLAY "R3N=" N3.
+            MOVE 2 TO N3.
+            DISPLAY "R3=[" TAG3(1) "]|[" TAG3(2) "]|[" TAG3(3) "]".
+            MOVE 77 TO TAG4(1).
+            MOVE 88 TO TAG4(2).
             INITIALIZE REC4 REPLACING NUMERIC DATA BY 5.
-            DISPLAY "R4=" N4 "|" TAG4(1) "|" TAG4(2).
+            DISPLAY "R4N=" N4.
+            MOVE 2 TO N4.
+            DISPLAY "R4=" TAG4(1) "|" TAG4(2).
             STOP RUN.
         """;
     List<GeneratedJava> units = generateUnits(src);
     Path outDir = compileWithXlintAllWerror(units);
     String expected =
         """
-        R1=OK|0|0000
-        R2=OK|5|0005
-        R3=0|[  ]|[  ]|[  ]
-        R4=5|05|05
+        R1N=0
+        R1=X1  |1234
+        R2N=5
+        R2=Y1  |1234
+        R3N=0
+        R3=[T1]|[T2]|[T3]
+        R4N=5
+        R4=77|88
         """;
     for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
       assertEquals(expected, runClass(outDir, units.getFirst().className(), enc, Map.of()));
@@ -711,7 +722,7 @@ final class ComplexOdoSpecTest {
   }
 
   @Test
-  void initializeReplacingAlphanumericSnapshotsElementaryFillerOdo() throws Exception {
+  void initializeReplacingAlphanumericSkipsVariablyLocatedItemsAfterFillerOdo() throws Exception {
     String src =
         """
         IDENTIFICATION DIVISION.
@@ -719,11 +730,13 @@ final class ComplexOdoSpecTest {
         DATA DIVISION.
         WORKING-STORAGE SECTION.
         01 REC1.
+           05 HDR1   PIC X(2) VALUE "HI".
            05 N1     PIC 9(2) VALUE 2.
            05 FILLER OCCURS 0 TO 5 DEPENDING ON N1 PIC X(3).
            05 TAIL1  PIC X(4) VALUE "TAIL".
            05 AFTER1 PIC X(3) VALUE "END".
         01 FE-REC.
+           05 FE-HDR PIC X(2) VALUE "LO".
            05 FEN    PIC 9(2) VALUE 3.
            05 SUB-G.
               10 FILLER OCCURS 0 TO 5 DEPENDING ON FEN PIC X(2).
@@ -734,20 +747,20 @@ final class ComplexOdoSpecTest {
             MOVE "WXYZ" TO TAIL1.
             MOVE "987" TO AFTER1.
             INITIALIZE REC1 REPLACING ALPHANUMERIC DATA BY "Q".
-            DISPLAY "R1=" N1 "|[" TAIL1 "]|[" AFTER1 "]".
+            DISPLAY "R1=[" HDR1 "]|" N1 "|[" TAIL1 "]|[" AFTER1 "]".
             MOVE 3 TO FEN.
             MOVE "1234" TO S-TAIL.
             MOVE "XYZ" TO FE-END.
             INITIALIZE FE-REC REPLACING ALPHANUMERIC DATA BY "Q".
-            DISPLAY "FE=" FEN "|[" S-TAIL "]|[" FE-END "]".
+            DISPLAY "FE=[" FE-HDR "]|" FEN "|[" S-TAIL "]|[" FE-END "]".
             STOP RUN.
         """;
     List<GeneratedJava> units = generateUnits(src);
     Path outDir = compileWithXlintAllWerror(units);
     String expected =
         """
-        R1=04|[Q   ]|[Q  ]
-        FE=03|[Q   ]|[Q  ]
+        R1=[Q ]|04|[WXYZ]|[987]
+        FE=[Q ]|03|[1234]|[XYZ]
         """;
     for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
       assertEquals(expected, runClass(outDir, units.getFirst().className(), enc, Map.of()));
@@ -1028,6 +1041,8 @@ final class ComplexOdoSpecTest {
         """;
     List<GeneratedJava> units = generateUnits(src);
     Path outDir = compileWithXlintAllWerror(units);
+    // IBM Enterprise COBOL 6.4: INITIALIZE initializes fixed non-ODO items (including ODO objects)
+    // and skips ODO tables, tables with variable-length elements, and variably located items.
     String expected =
         """
         SUB=5678|Y
@@ -1039,8 +1054,8 @@ final class ComplexOdoSpecTest {
         C3=001|[KEEP]
         SHRN=1
         SHRT=[KEEP]
-        GRW=3|03|03|[Z1|Z2|KEEP]
-        DBL=1|1|01|[ZZ|KEEP]
+        GRW=3|00|00|[Z1|Z2|KEEP]
+        DBL=1|1|00|[ZZ|KEEP]
         """;
     for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
       assertEquals(expected, runClass(outDir, units.getFirst().className(), enc, Map.of()));
@@ -1407,6 +1422,69 @@ final class ComplexOdoSpecTest {
         }
         assertEquals("AB", baos.toString(StandardCharsets.UTF_8).strip(), clsName);
       }
+    }
+  }
+
+  @Test
+  void pass4ComplexOdoSiblingPreservationMixedOdoAndRedefinesPreInit() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4-ODO-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REC.
+           05 WS-SUB.
+              10 WS-N PIC 9 VALUE 1.
+              10 WS-T PIC X(2) OCCURS 1 TO 3 DEPENDING ON WS-N.
+           05 WS-SIB PIC X(4) VALUE "KEEP".
+        01 WS-EXT-N PIC 9 VALUE 1.
+        01 WS-MIX.
+           05 MX-IN-N PIC 9 VALUE 1.
+           05 MX-IN-T PIC X(2) OCCURS 1 TO 3 DEPENDING ON MX-IN-N.
+           05 MX-EX-T PIC X(2) OCCURS 1 TO 3 DEPENDING ON WS-EXT-N.
+        01 WS-RAW-CNT PIC X VALUE "2".
+        01 WS-NUM-CNT REDEFINES WS-RAW-CNT PIC 9.
+        01 WS-RD-REC.
+           05 RD-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON WS-NUM-CNT.
+           05 RD-TAIL PIC X(4) VALUE "TAIL".
+        PROCEDURE DIVISION.
+            MOVE "1AA" TO WS-SUB.
+            DISPLAY "MOVE-SIB=" WS-SIB "|SUB=" WS-SUB.
+            CALL "P4-ODO-CALLEE" USING BY REFERENCE WS-SUB.
+            DISPLAY "CALL-SIB=" WS-SIB "|SUB=" WS-SUB.
+            MOVE "1AABBCCDD" TO WS-MIX.
+            MOVE 3 TO MX-IN-N.
+            MOVE 3 TO WS-EXT-N.
+            DISPLAY "MIX=[" WS-MIX "]".
+            DISPLAY "RD-TAIL=[" RD-TAIL "]".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4-ODO-CALLEE.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-IN PIC X(3).
+        PROCEDURE DIVISION USING LK-IN.
+            MOVE "1ZZ" TO LK-IN.
+            GOBACK.
+        END PROGRAM P4-ODO-CALLEE.
+        END PROGRAM P4-ODO-MAIN.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    // MOVE and CALL BY REFERENCE on WS-SUB (followed by WS-SIB) use actual length (3), preserving
+    // WS-SIB="KEEP". WS-MIX receives max for internal MX-IN-T (1+6=7) + active for external
+    // MX-EX-T (1*2=2) = 9 bytes ("1AABBCCDD"), leaving bytes 9..12 (MX-EX-T(2..3)) as spaces.
+    String expected =
+        """
+        MOVE-SIB=KEEP|SUB=1AA
+        CALL-SIB=KEEP|SUB=1ZZ
+        MIX=[3AABBCCDD    ]
+        RD-TAIL=[TAIL]
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, units.getFirst().className(), enc, Map.of()));
     }
   }
 

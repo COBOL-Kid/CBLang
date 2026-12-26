@@ -506,7 +506,7 @@ final class StringTableEmitter {
     boolean dynamicGroup = em.isDynamicOdoGroup(targetItem);
     String widthExpr = null;
     if (dynamicGroup || (targetRef.hasRefMod() && targetItem.isBufferBacked())) {
-      widthExpr = em.emitGroupEffectiveByteLengthExpr(targetItem, mutating);
+      widthExpr = em.emitGroupEffectiveByteLengthExpr(targetItem, false);
       if (mutating && dynamicGroup) {
         // A tally may change the ODO counter before write-back.
         String widthVar = em.nextTemp();

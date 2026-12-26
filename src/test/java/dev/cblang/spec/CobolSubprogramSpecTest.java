@@ -25,9 +25,11 @@ import dev.cblang.runtime.io.CblConsole;
 import dev.cblang.semantic.AnalyzedProgram;
 import dev.cblang.semantic.SemanticAnalyzer;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.io.StringWriter;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.math.BigInteger;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -2920,7 +2922,7 @@ class CobolSubprogramSpecTest {
           String.join(
                   "\n",
                   "RC1=000000050",
-                  "RC2=000000099",
+                  "RC2=000000077",
                   "RC3=000000088",
                   "NULLS=OK",
                   "SR=[AB    ]",
@@ -3072,6 +3074,160 @@ class CobolSubprogramSpecTest {
       assertThrows(
           CblLinkageException.class,
           () -> callee.invoke(new CblArg[] {CblArg.byValue((Object) null)}, false));
+      // Arbitrary non-CharSequence object must also be rejected for non-numeric BY VALUE.
+      assertThrows(
+          CblLinkageException.class,
+          () -> callee.invoke(new CblArg[] {CblArg.byValue(Integer.valueOf(123))}, false));
+      // Dynamic BY REFERENCE passed into BY VALUE must be rejected with CblLinkageException.
+      assertThrows(
+          CblLinkageException.class,
+          () -> callee.invoke(new CblArg[] {CblArg.byReference(CblSlice.of(new byte[6]))}, false));
+    }
+  }
+
+  @Test
+  void pass4SubprogramLinkageCleanupFigurativesReturnCodeAndOnExceptionRegressions()
+      throws Exception {
+    String callerSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4-CALLER.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RET PIC X(4) VALUE "KEEP".
+        01 WS-MISSING PIC X(12) VALUE "NO-SUCH-SUB ".
+        PROCEDURE DIVISION.
+            MOVE 7 TO RETURN-CODE.
+            CALL "P4-FIG" USING BY CONTENT SPACES
+                                BY CONTENT ZERO
+                                BY CONTENT HIGH-VALUES
+                                BY CONTENT ALL "AB".
+            DISPLAY "RC-AFTER-NORM=" RETURN-CODE.
+            MOVE 19 TO RETURN-CODE.
+            CALL "P4-RET" RETURNING WS-RET.
+            DISPLAY "RET=" WS-RET "|RC-AFTER-RET=" RETURN-CODE.
+            MOVE "SAFE" TO WS-RET.
+            CALL WS-MISSING RETURNING WS-RET
+                ON EXCEPTION DISPLAY "EX-RET=" WS-RET
+            END-CALL.
+            STOP RUN.
+        """;
+    String figSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4-FIG.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-SP PIC X(3).
+        01 LK-ZR PIC 9(3).
+        01 LK-HI PIC X(2).
+        01 LK-AL PIC X(5).
+        PROCEDURE DIVISION USING LK-SP LK-ZR LK-HI LK-AL.
+            DISPLAY "ENTRY-RC=" RETURN-CODE.
+            IF LK-SP = SPACES AND LK-HI = HIGH-VALUES
+                DISPLAY "FIG=" LK-ZR "|" LK-AL
+            END-IF.
+            MOVE 33 TO RETURN-CODE.
+            GOBACK.
+        """;
+    String retSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4-RET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OUT PIC X(4).
+        PROCEDURE DIVISION RETURNING LK-OUT.
+            DISPLAY "RET-ENTRY-RC=" RETURN-CODE.
+            MOVE "DONE" TO LK-OUT.
+            MOVE 88 TO RETURN-CODE.
+            GOBACK.
+        """;
+    String cleanSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4-CLEAN.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        01 LK-BIN PIC S9(4) COMP.
+        PROCEDURE DIVISION USING LK-A LK-BIN.
+            IF LK-A IS OMITTED
+                DISPLAY "OMITTED=Y"
+            ELSE
+                DISPLAY "OMITTED=N|" LK-A
+            END-IF.
+            IF LK-BIN IS NUMERIC
+                DISPLAY "BIN=NUM"
+            END-IF.
+            GOBACK.
+        """;
+    List<GeneratedJava> units =
+        List.of(
+            generateUnit("p4_caller.cbl", callerSrc),
+            generateUnit("p4_fig.cbl", figSrc),
+            generateUnit("p4_ret.cbl", retSrc),
+            generateUnit("p4_clean.cbl", cleanSrc));
+    Path classesDir = compileWithXlintAllWerror(units);
+    try (URLClassLoader cl =
+        new URLClassLoader(new URL[] {classesDir.toUri().toURL()}, getClass().getClassLoader())) {
+      ClassLoader prev = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(cl);
+      try {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8)) {
+          CblRuntimeContext ctx =
+              CblRuntimeContext.builder()
+                  .console(new CblConsole(InputStream.nullInputStream(), ps, ps))
+                  .build();
+          Object caller =
+              cl.loadClass("P4Caller").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+          cl.loadClass("P4Caller").getMethod("run").invoke(caller);
+        }
+        String expected =
+            String.join(
+                    "\n",
+                    "ENTRY-RC=000000000",
+                    "FIG=000|ABABA",
+                    "RC-AFTER-NORM=000000033",
+                    "RET-ENTRY-RC=000000000",
+                    "RET=DONE|RC-AFTER-RET=000000019",
+                    "EX-RET=SAFE")
+                + "\n";
+        assertEquals(expected, baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
+
+        // Verify call() clears LINKAGE state before subsequent run() AND omitted COMP IS NUMERIC
+        // throws CblLinkageException.
+        ByteArrayOutputStream baos2 = new ByteArrayOutputStream();
+        try (PrintStream ps2 = new PrintStream(baos2, true, StandardCharsets.UTF_8)) {
+          CblRuntimeContext ctx2 =
+              CblRuntimeContext.builder()
+                  .console(new CblConsole(InputStream.nullInputStream(), ps2, ps2))
+                  .build();
+          CblSubprogram cleanSub = newSubprogram(cl, "P4Clean", ctx2);
+          byte[] aBuf = "TEST".getBytes(StandardCharsets.ISO_8859_1);
+          byte[] bBuf = new byte[] {0, 5};
+          ctx2.programRegistry()
+              .callDirect(
+                  cleanSub,
+                  new CblArg[] {
+                    CblArg.byReference(CblSlice.of(aBuf)), CblArg.byReference(CblSlice.of(bBuf))
+                  },
+                  false);
+          // Subsequent direct run() has no LINKAGE bound: LK-A is OMITTED, LK-BIN IS NUMERIC
+          // throws.
+          InvocationTargetException ite =
+              assertThrows(
+                  InvocationTargetException.class,
+                  () -> cleanSub.getClass().getMethod("run").invoke(cleanSub));
+          assertInstanceOf(CblLinkageException.class, ite.getCause());
+        }
+        assertEquals(
+            "OMITTED=N|TEST\nBIN=NUM\nOMITTED=Y\n",
+            baos2.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
+      } finally {
+        Thread.currentThread().setContextClassLoader(prev);
+      }
     }
   }
 

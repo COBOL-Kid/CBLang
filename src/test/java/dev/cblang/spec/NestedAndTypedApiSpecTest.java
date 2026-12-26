@@ -1158,6 +1158,50 @@ final class NestedAndTypedApiSpecTest {
     }
   }
 
+  @Test
+  void pass4RecordViewWiderRedefinesAndFillerOccursFields() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P4-VIEW-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-SHORT.
+           05 LK-CODE PIC X(2).
+           05 FILLER OCCURS 2 TIMES.
+              10 LK-ITEM PIC X(2).
+        01 LK-WIDE REDEFINES LK-SHORT PIC X(12).
+        PROCEDURE DIVISION USING LK-SHORT.
+            MOVE "OK1122WWWWWW" TO LK-WIDE.
+            GOBACK.
+        END PROGRAM P4-VIEW-SUB.
+        """;
+    List<GeneratedJava> units = generateBatch("p4_view.cbl", src, "");
+    Path outDir = compileWithXlintAllWerror(units);
+    try (URLClassLoader cl =
+        new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+      Class<?> viewCls = cl.loadClass("P4ViewSub$LkShortView");
+      Object view = viewCls.getConstructor().newInstance();
+      // Buffer allocated for LkShortView must cover wider 12-byte REDEFINES LK-WIDE.
+      byte[] raw = (byte[]) viewCls.getMethod("bytes").invoke(view);
+      assertEquals(12, raw.length);
+      // Named fields under FILLER OCCURS 2 must be exposed on the RecordView.
+      viewCls.getMethod("setLkItem", int.class, String.class).invoke(view, 1, "AA");
+      viewCls.getMethod("setLkItem", int.class, String.class).invoke(view, 2, "BB");
+      assertEquals("AA", viewCls.getMethod("getLkItem", int.class).invoke(view, 1));
+      assertEquals("BB", viewCls.getMethod("getLkItem", int.class).invoke(view, 2));
+
+      // Calling typed call(LkShortView) executes MOVE to 12-byte LK-WIDE without AIOOBE.
+      Class<?> progCls = cl.loadClass("P4ViewSub");
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      Object prog = progCls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      progCls.getMethod("call", viewCls).invoke(prog, view);
+      assertEquals("OK", viewCls.getMethod("getLkCode").invoke(view));
+      assertEquals("11", viewCls.getMethod("getLkItem", int.class).invoke(view, 1));
+      assertEquals("22", viewCls.getMethod("getLkItem", int.class).invoke(view, 2));
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));

@@ -60,8 +60,7 @@ final class FileInteropAnalyzer {
         String shadowReason = sem.describeProgramIdShadowing(ownerClass);
         if (shadowReason != null) {
           sem.diagnostics.error(
-              targetRef.span(),
-              "REPOSITORY class '" + ownerClass.getName() + "' " + shadowReason);
+              targetRef.span(), "REPOSITORY class '" + ownerClass.getName() + "' " + shadowReason);
           targetValid = false;
         }
       } else if (sem.invalidRepositoryAliases.contains(key)) {
@@ -670,14 +669,18 @@ final class FileInteropAnalyzer {
       if (file != null
           && entry.mode() == OpenMode.EXTEND
           && (file.organization() == FileOrganization.RELATIVE
-              || file.organization() == FileOrganization.INDEXED)) {
+              || (file.organization() == FileOrganization.INDEXED
+                  && file.accessMode() != FileAccessMode.SEQUENTIAL))) {
         sem.diagnostics.error(
             entry.span(),
             "OPEN EXTEND is not supported for "
                 + file.organization().name()
                 + " file '"
                 + file.cobolName()
-                + "'");
+                + "'"
+                + (file.organization() == FileOrganization.INDEXED
+                    ? " with ACCESS MODE " + file.accessMode().name()
+                    : ""));
       }
     }
   }
@@ -1025,13 +1028,18 @@ final class FileInteropAnalyzer {
                     "START KEY reference modification must start at position 1, got "
                         + staticStart);
               } else if (staticStart == null
-                  && rm.start() instanceof OperandExpr(NumericLiteral sLit, SourceSpan ignoredS)
-                  && sLit.value().stripTrailingZeros().scale() <= 0
-                  && sLit.value().compareTo(BigDecimal.ONE) != 0) {
-                sem.diagnostics.error(
-                    rm.start().span(),
-                    "START KEY reference modification must start at position 1, got "
-                        + sLit.value().stripTrailingZeros().toPlainString());
+                  && rm.start() instanceof OperandExpr(NumericLiteral sLit, SourceSpan ignoredS)) {
+                if (sLit.value().stripTrailingZeros().scale() > 0) {
+                  sem.diagnostics.error(
+                      rm.start().span(),
+                      "START KEY reference modification start must be an integer, got "
+                          + sLit.value().stripTrailingZeros().toPlainString());
+                } else if (sLit.value().compareTo(BigDecimal.ONE) != 0) {
+                  sem.diagnostics.error(
+                      rm.start().span(),
+                      "START KEY reference modification must start at position 1, got "
+                          + sLit.value().stripTrailingZeros().toPlainString());
+                }
               }
               if (rm.length() != null) {
                 Long staticLen = ProcedureStatementAnalyzer.evalStaticLong(rm.length());
@@ -1043,17 +1051,24 @@ final class FileInteropAnalyzer {
                           + ", got "
                           + staticLen);
                 } else if (staticLen == null
-                    && rm.length() instanceof OperandExpr(NumericLiteral lLit, SourceSpan ignoredL)
-                    && lLit.value().stripTrailingZeros().scale() <= 0) {
-                  BigDecimal maxLen = BigDecimal.valueOf(keyItem.byteLength());
-                  if (lLit.value().compareTo(BigDecimal.ONE) < 0
-                      || lLit.value().compareTo(maxLen) > 0) {
+                    && rm.length()
+                        instanceof OperandExpr(NumericLiteral lLit, SourceSpan ignoredL)) {
+                  if (lLit.value().stripTrailingZeros().scale() > 0) {
                     sem.diagnostics.error(
                         rm.length().span(),
-                        "START KEY reference modification length must be between 1 and "
-                            + keyItem.byteLength()
-                            + ", got "
+                        "START KEY reference modification length must be an integer, got "
                             + lLit.value().stripTrailingZeros().toPlainString());
+                  } else {
+                    BigDecimal maxLen = BigDecimal.valueOf(keyItem.byteLength());
+                    if (lLit.value().compareTo(BigDecimal.ONE) < 0
+                        || lLit.value().compareTo(maxLen) > 0) {
+                      sem.diagnostics.error(
+                          rm.length().span(),
+                          "START KEY reference modification length must be between 1 and "
+                              + keyItem.byteLength()
+                              + ", got "
+                              + lLit.value().stripTrailingZeros().toPlainString());
+                    }
                   }
                 }
               }

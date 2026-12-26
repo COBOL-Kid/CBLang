@@ -88,7 +88,9 @@ public sealed interface OffsetExpr {
       steps.add(new Step(rel, ownDim));
     }
     int maxOff =
-        ancestor == null ? target.byteOffset() : target.byteOffset() - ancestor.byteOffset();
+        ancestor == null
+            ? Objects.requireNonNull(target, "target").byteOffset()
+            : Objects.requireNonNull(target, "target").byteOffset() - ancestor.byteOffset();
     if (allConstant) {
       return new Constant(maxOff);
     }

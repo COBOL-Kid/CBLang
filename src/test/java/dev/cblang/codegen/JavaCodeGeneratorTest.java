@@ -1560,7 +1560,8 @@ class JavaCodeGeneratorTest {
     GeneratedJava odoGen = JavaCodeGenerator.generate(odoAnalyzed);
     assertStandaloneInvariants(odoGen);
     assertNoUnusedImports(odoGen);
-    assertEquals("11|22|33|77|77|00\n", compileAndRun(odoGen).replace("\r\n", "\n"));
+    // IBM Enterprise COBOL 6.4: INITIALIZE skips variable-length ODO tables.
+    assertEquals("11|22|33|00|00|00\n", compileAndRun(odoGen).replace("\r\n", "\n"));
 
     // 2. Mixed multi-target MOVE (group + buffer COMP-3, group + plain LONG) and MOVE group TO
     //    plain LONG / BIG_DECIMAL.
@@ -3592,7 +3593,7 @@ class JavaCodeGeneratorTest {
     assertStandaloneInvariants(gen);
     assertNoUnusedImports(gen);
     assertEquals(
-        "C1=0.3000\nGRP-EQ=YES\nP1=NUM\nP2=NONNUM\nODO=[      ]\n",
+        "C1=0.3000\nGRP-EQ=YES\nP1=NUM\nP2=NONNUM\nODO=[AABBCC]\n",
         compileAndRun(gen).replace("\r\n", "\n"));
 
     // 2. Repeated run() calls on one instance retain both PLAIN and BUFFER WORKING-STORAGE state.
@@ -4016,7 +4017,7 @@ class JavaCodeGeneratorTest {
     assertFalse(snapBag.hasErrors(), () -> "Errors: " + snapBag.errors());
     GeneratedJava snapGen = JavaCodeGenerator.generate(snapAnalyzed);
     String snapOut = compileAndRun(snapGen);
-    assertEquals("IC:0\nE:      DD:I:        \nIS:XX4:AA1\nC:1:8\n", snapOut.replace("\r\n", "\n"));
+    assertEquals("IC:0\nE:AABBCCDD:I:AABBCCDD\nIS:XX4:AA1\nC:1:8\n", snapOut.replace("\r\n", "\n"));
   }
 
   @Test
@@ -4177,7 +4178,9 @@ class JavaCodeGeneratorTest {
   }
 
   @Test
-  void inspectUsesReceivingWidthForOwnCounterButSendingWidthForTallyOnly() throws Exception {
+  void inspectUsesEffectiveWidthForOwnCounterAcrossTallyReplaceAndConvert() throws Exception {
+    // IBM Enterprise COBOL 6.4: INSPECT is not in the ODO maximum-length rule list, so it always
+    // uses the actual/effective length of identifier-1 (for TALLYING, REPLACING, and CONVERTING).
     String src =
         programWithWs(
             "INSPECT-SELF-ODO",
@@ -4185,20 +4188,27 @@ class JavaCodeGeneratorTest {
                 areaA("01 GR."),
                 areaA("   05 CNT PIC 9 VALUE 1."),
                 areaA("   05 ITEMS PIC X OCCURS 1 TO 4 DEPENDING ON CNT."),
+                areaA("01 SIB-REC."),
+                areaA("   05 SUB-GR."),
+                areaA("      10 S-CNT PIC 9 VALUE 1."),
+                areaA("      10 S-IT PIC X OCCURS 1 TO 3 DEPENDING ON S-CNT."),
+                areaA("   05 S-TAIL PIC X(4) VALUE \"DDDD\"."),
                 areaA("01 TALLY-COUNT PIC 9 VALUE 0.")),
             fixedLines(
                 areaB("MOVE \"1ABCD\" TO GR"),
                 areaB("INSPECT GR TALLYING TALLY-COUNT FOR CHARACTERS"),
-                areaB("INSPECT GR REPLACING ALL \"Z\" BY \"Y\""),
+                areaB("INSPECT GR REPLACING ALL \"D\" BY \"K\""),
+                areaB("INSPECT GR(2:1) CONVERTING \"A\" TO \"X\""),
                 areaB("MOVE 4 TO CNT"),
                 areaB("DISPLAY TALLY-COUNT \":[\" GR \"]\""),
-                areaB("MOVE 1 TO CNT"),
                 areaB("INSPECT GR REPLACING ALL \"D\" BY \"K\""),
-                areaB("INSPECT GR(3:) CONVERTING \"BC\" TO \"XY\""),
-                areaB("MOVE 4 TO CNT"),
+                areaB("INSPECT GR(3:) CONVERTING \"BC\" TO \"YZ\""),
                 areaB("DISPLAY \"[\" GR \"]\""),
+                areaB("MOVE \"A\" TO S-IT(1)"),
+                areaB("INSPECT SUB-GR REPLACING ALL \"D\" BY \"!\""),
+                areaB("DISPLAY \"T:[\" S-TAIL \"]\""),
                 areaB("STOP RUN.")));
-    assertEquals("2:[4ABCD]\n[4AXYK]\n", compileAndRun(transpile(src)));
+    assertEquals("2:[4XBCD]\n[4XYZK]\nT:[DDDD]\n", compileAndRun(transpile(src)));
   }
 
   @Test
@@ -4914,7 +4924,7 @@ class JavaCodeGeneratorTest {
             + "O0:[    ][  ]\n"
             + "FG:[    X ]\n"
             + "FT:[ABCDXABCDXA]\n"
-            + "FO:[  KBBK]\n",
+            + "FO:[AAKBBK]\n",
         compileAndRun(gen).replace("\r\n", "\n"));
   }
 
@@ -6621,7 +6631,13 @@ class JavaCodeGeneratorTest {
            05 LK-EXT-TBL PIC X(2) OCCURS 0 TO 2 DEPENDING ON LK-EXT-CNT.
            05 LK-EXT-TAIL PIC X(2).
               88 TAIL-OK VALUE "OK".
-        PROCEDURE DIVISION USING LK-EXT-CNT LK-REQ LK-EXT-REC.
+        01 LK-TRAIL-REQ.
+           05 LK-HDR2 PIC X(2).
+           05 LK-TAIL-SUB.
+              88 TAIL-SUB-BLANK VALUE SPACES.
+              10 LK-N2 PIC 9.
+              10 LK-T2 OCCURS 0 TO 3 DEPENDING ON LK-N2 PIC X(2).
+        PROCEDURE DIVISION USING LK-EXT-CNT LK-REQ LK-EXT-REC LK-TRAIL-REQ.
             GOBACK.
         END PROGRAM NESTED-ODO-VIEW.
         """;
@@ -6647,10 +6663,25 @@ class JavaCodeGeneratorTest {
       subCls.getMethod("setLkT", int.class, String.class).invoke(sub, 2, "YY");
       subCls.getMethod("setLkT", int.class, String.class).invoke(sub, 3, "ZZ");
       subCls.getMethod("setLkN", long.class).invoke(sub, 0L);
-      // Even with LK-N = 0, setSubBlank() must clear the full 7-byte nested ODO sub-group.
+      // LK-SUB is followed by nonsubordinate sibling LK-WIDE, so IBM 6.4 uses actual length (1)
+      // when LK-N = 0 and must not overwrite LK-WIDE starting at byte 3.
       subCls.getMethod("setSubBlank").invoke(sub);
       byte[] raw = (byte[]) reqCls.getMethod("bytes").invoke(req);
-      assertEquals("       ", new String(raw, 2, 7, StandardCharsets.ISO_8859_1));
+      assertEquals(" XXYYZZ", new String(raw, 2, 7, StandardCharsets.ISO_8859_1));
+
+      Class<?> trailCls = Class.forName("NestedOdoView$LkTrailReqView", true, loader);
+      Object trail = trailCls.getConstructor().newInstance();
+      Object tailSub = trailCls.getMethod("getLkTailSub").invoke(trail);
+      Class<?> tailSubCls = tailSub.getClass();
+      tailSubCls.getMethod("setLkN2", long.class).invoke(tailSub, 3L);
+      tailSubCls.getMethod("setLkT2", int.class, String.class).invoke(tailSub, 1, "XX");
+      tailSubCls.getMethod("setLkT2", int.class, String.class).invoke(tailSub, 2, "YY");
+      tailSubCls.getMethod("setLkT2", int.class, String.class).invoke(tailSub, 3, "ZZ");
+      tailSubCls.getMethod("setLkN2", long.class).invoke(tailSub, 0L);
+      // LK-TAIL-SUB has no following nonsubordinate sibling, so setTailSubBlank() clears full 7B.
+      tailSubCls.getMethod("setTailSubBlank").invoke(tailSub);
+      byte[] trailRaw = (byte[]) trailCls.getMethod("bytes").invoke(trail);
+      assertEquals("       ", new String(trailRaw, 2, 7, StandardCharsets.ISO_8859_1));
 
       Class<?> extCls = Class.forName("NestedOdoView$LkExtRecView", true, loader);
       Object ext = extCls.getConstructor().newInstance();

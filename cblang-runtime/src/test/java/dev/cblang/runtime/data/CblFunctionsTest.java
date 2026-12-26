@@ -156,4 +156,15 @@ class CblFunctionsTest {
     assertThrows(
         ArithmeticException.class, () -> CblFunctions.integer(new BigDecimal("1E+500000000")));
   }
+
+  @Test
+  void upperCaseAndLowerCaseFoldAsciiLettersOnlyWithoutExpandingOrCrashingOnHighBytes() {
+    // Latin-1 high bytes: 0xFF (HIGH-VALUES -> 'ÿ'), 0xB5 ('µ'), 0xDF ('ß') must stay unchanged.
+    String mixed = "aZ\u00FF\u00B5\u00DF";
+    assertEquals("AZ\u00FF\u00B5\u00DF", CblFunctions.upperCase(mixed));
+    assertEquals(mixed.length(), CblFunctions.upperCase(mixed).length());
+    assertEquals("az\u00FF\u00B5\u00DF", CblFunctions.lowerCase("AZ\u00FF\u00B5\u00DF"));
+    assertEquals("", CblFunctions.upperCase(""));
+    assertEquals("", CblFunctions.lowerCase(""));
+  }
 }

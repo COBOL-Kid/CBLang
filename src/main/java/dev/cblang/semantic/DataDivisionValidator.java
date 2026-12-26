@@ -1297,6 +1297,13 @@ final class DataDivisionValidator {
                 + "'");
         continue;
       }
+      if (item.isVariablyLocated()) {
+        diagnostics.warning(
+            init.span(),
+            "VALUE clause on variably located item '"
+                + item.cobolName()
+                + "' is a CBLang extension (disallowed in IBM Enterprise COBOL 6.4)");
+      }
       if (item.isGroup()) {
         if (hasSubordinateValueOrOccursOrRedefines(item)) {
           diagnostics.error(
@@ -1558,6 +1565,7 @@ final class DataDivisionValidator {
       ResolvedFile.ResolvedFileKey primaryKey = null;
       Set<ResolvedDataItem> seenKeyItems = Collections.newSetFromMap(new IdentityHashMap<>());
       Set<KeySlice> seenKeySlices = new HashSet<>();
+      Set<Integer> seenKeyOffsets = new HashSet<>();
       Set<String> seenKeyNames = new HashSet<>();
       if (select.recordKey() != null) {
         IdentifierRef recKeyRef = select.recordKey();
@@ -1577,6 +1585,7 @@ final class DataDivisionValidator {
           if (primaryKey != null) {
             seenKeyItems.add(primaryKey.item());
             seenKeySlices.add(new KeySlice(primaryKey.byteOffset(), primaryKey.byteLength()));
+            seenKeyOffsets.add(primaryKey.byteOffset());
             seenKeyNames.add(primaryKey.canonicalName());
           }
         }
@@ -1627,6 +1636,16 @@ final class DataDivisionValidator {
                     + "' in SELECT for file '"
                     + select.fileName()
                     + "'");
+          } else if (!seenKeyOffsets.add(resolvedAlt.byteOffset())) {
+            sem.diagnostics.error(
+                altSpec.span(),
+                "ALTERNATE RECORD KEY '"
+                    + resolvedAlt.item().cobolName()
+                    + "' cannot share leftmost byte offset "
+                    + resolvedAlt.byteOffset()
+                    + " with another key in SELECT for file '"
+                    + select.fileName()
+                    + "'");
           } else {
             String keyName = resolvedAlt.canonicalName();
             if (!seenKeyNames.add(keyName)) {
@@ -1651,10 +1670,11 @@ final class DataDivisionValidator {
       ResolvedDataItem varyingDependingOn = null;
       if (fd != null && fd.recordVarying() != null) {
         RecordVaryingClause varying = fd.recordVarying();
-        if (org != FileOrganization.SEQUENTIAL) {
+        if (org != FileOrganization.SEQUENTIAL && org != FileOrganization.INDEXED) {
           sem.diagnostics.error(
               varying.span(),
-              "RECORD IS VARYING is only supported for ORGANIZATION IS SEQUENTIAL files");
+              "RECORD IS VARYING is only supported for ORGANIZATION IS SEQUENTIAL or INDEXED"
+                  + " files");
         } else {
           int recordLen = fdLayout.buffer().byteLength();
           int maxLen = varying.maxLength() != null ? varying.maxLength() : recordLen;
@@ -1664,6 +1684,15 @@ final class DataDivisionValidator {
           } else {
             for (ResolvedDataItem rec : fdLayout.records()) {
               minLen = Math.min(minLen, rec.byteLength() - unusedOdoByteLength(rec));
+            }
+          }
+          int maxKeyEnd = 0;
+          if (org == FileOrganization.INDEXED) {
+            if (primaryKey != null) {
+              maxKeyEnd = Math.max(maxKeyEnd, primaryKey.byteOffset() + primaryKey.byteLength());
+            }
+            for (ResolvedFile.ResolvedFileKey altKey : alternateKeys) {
+              maxKeyEnd = Math.max(maxKeyEnd, altKey.byteOffset() + altKey.byteLength());
             }
           }
           boolean boundsValid = false;
@@ -1678,6 +1707,16 @@ final class DataDivisionValidator {
                     + select.fileName()
                     + "' with record length "
                     + recordLen);
+          } else if (org == FileOrganization.INDEXED && maxKeyEnd > 0 && minLen < maxKeyEnd) {
+            sem.diagnostics.error(
+                varying.span(),
+                "RECORD IS VARYING minimum length ("
+                    + minLen
+                    + ") for INDEXED file '"
+                    + select.fileName()
+                    + "' must be at least "
+                    + maxKeyEnd
+                    + " to cover all declared keys");
           } else {
             minRecordLength = minLen;
             maxRecordLength = maxLen;
@@ -1791,7 +1830,7 @@ final class DataDivisionValidator {
               minRecordLength,
               maxRecordLength,
               varyingDependingOn,
-              fd.global(),
+              fd != null && fd.global(),
               select.span()));
     }
     if (resolvedFiles.isEmpty()) {
@@ -2252,7 +2291,7 @@ final class DataDivisionValidator {
     if (lowStr == null || highStr == null) {
       return false;
     }
-    if (collatingAlphabet == null || collatingAlphabet.kind() == Alphabet.Kind.NATIVE) {
+    if (collatingAlphabet == null) {
       // Build-once semantics: only reject when inverted under every built-in runtime encoding.
       return isInvertedWithCollation(
               low, high, baseWidth, justifiedRight, CblCollation.nativeFor(CblEncoding.ASCII))
@@ -2262,25 +2301,40 @@ final class DataDivisionValidator {
               low, high, baseWidth, justifiedRight, CblCollation.nativeFor(CblEncoding.IBM_1047));
     }
     return switch (collatingAlphabet.kind()) {
+      case NATIVE ->
+          isInvertedWithCollation(
+                  low, high, baseWidth, justifiedRight, CblCollation.nativeFor(CblEncoding.ASCII))
+              && isInvertedWithCollation(
+                  low, high, baseWidth, justifiedRight, CblCollation.nativeFor(CblEncoding.IBM_037))
+              && isInvertedWithCollation(
+                  low,
+                  high,
+                  baseWidth,
+                  justifiedRight,
+                  CblCollation.nativeFor(CblEncoding.IBM_1047));
       case STANDARD_1 -> CblCollation.standard1().compare(lowStr, highStr) > 0;
       case STANDARD_2 -> CblCollation.standard2().compare(lowStr, highStr) > 0;
       case EBCDIC ->
           isInvertedWithCollation(low, high, baseWidth, justifiedRight, CblCollation.ebcdic());
       case CUSTOM -> {
-        try {
-          CblCollation asciiCol = buildCollation(collatingAlphabet, CblEncoding.ASCII);
-          CblCollation cp037Col = buildCollation(collatingAlphabet, CblEncoding.IBM_037);
-          CblCollation cp1047Col = buildCollation(collatingAlphabet, CblEncoding.IBM_1047);
-          yield isInvertedWithCollation(low, high, baseWidth, justifiedRight, asciiCol)
-              && isInvertedWithCollation(low, high, baseWidth, justifiedRight, cp037Col)
-              && isInvertedWithCollation(low, high, baseWidth, justifiedRight, cp1047Col);
-        } catch (IllegalArgumentException ignored) {
-          // Invalid custom alphabet diagnostics are reported in
-          // SemanticAnalyzer.validateCustomAlphabet.
-          yield false;
+        int validEncodings = 0;
+        for (CblEncoding enc :
+            new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+          CblCollation col;
+          try {
+            col = buildCollation(collatingAlphabet, enc);
+          } catch (IllegalArgumentException ignored) {
+            // Invalid custom alphabet diagnostics are reported in
+            // SemanticAnalyzer.validateCustomAlphabet; check remaining valid encodings.
+            continue;
+          }
+          validEncodings++;
+          if (!isInvertedWithCollation(low, high, baseWidth, justifiedRight, col)) {
+            yield false;
+          }
         }
+        yield validEncodings > 0;
       }
-      case NATIVE -> false;
     };
   }
 
@@ -2401,6 +2455,8 @@ final class DataDivisionValidator {
   }
 
   void resolveOdoDimensions(List<ResolvedDataItem> allItems) {
+    Set<ResolvedDataItem> localItems = Collections.newSetFromMap(new IdentityHashMap<>());
+    localItems.addAll(allItems);
     for (ResolvedDataItem item : allItems) {
       if (item.ast().occurs() == null || !item.ast().occurs().isVariable()) {
         continue;
@@ -2428,6 +2484,26 @@ final class DataDivisionValidator {
             depRef.span(), "OCCURS DEPENDING ON object cannot be special register RETURN-CODE");
         continue;
       }
+      if (!localItems.contains(depItem)) {
+        sem.diagnostics.error(
+            depRef.span(),
+            "OCCURS DEPENDING ON object '"
+                + depItem.cobolName()
+                + "' must be declared in the same DATA DIVISION as '"
+                + item.cobolName()
+                + "'");
+        continue;
+      }
+      if (item.isGlobal() && !depItem.isGlobal()) {
+        sem.diagnostics.error(
+            depRef.span(),
+            "OCCURS DEPENDING ON object '"
+                + depItem.cobolName()
+                + "' must be GLOBAL when referenced by GLOBAL item '"
+                + item.cobolName()
+                + "'");
+        continue;
+      }
       if (!depItem.isNumeric()
           || depItem.isFloatingPoint()
           || depItem.fractionalDigits() != 0
@@ -2453,6 +2529,19 @@ final class DataDivisionValidator {
             "OCCURS DEPENDING ON object '"
                 + depItem.cobolName()
                 + "' cannot be subordinate to the OCCURS item '"
+                + item.cobolName()
+                + "'");
+        continue;
+      }
+      if (depItem.recordBuffer() != null
+          && depItem.recordBuffer() == item.recordBuffer()
+          && depItem.byteOffset() < item.byteOffset() + item.byteLength()
+          && depItem.byteOffset() + depItem.byteLength() > item.byteOffset()) {
+        sem.diagnostics.error(
+            depRef.span(),
+            "OCCURS DEPENDING ON object '"
+                + depItem.cobolName()
+                + "' cannot overlap storage of OCCURS item '"
                 + item.cobolName()
                 + "'");
         continue;

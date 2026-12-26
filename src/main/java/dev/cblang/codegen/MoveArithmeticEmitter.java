@@ -34,7 +34,6 @@ import dev.cblang.semantic.ResolvedIndexName;
 import dev.cblang.semantic.ResolvedRef;
 import java.util.ArrayList;
 import java.util.EnumMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -3432,63 +3431,27 @@ final class MoveArithmeticEmitter {
 
     for (IdentifierRef targetRef : stmt.targets()) {
       ResolvedDataItem target = em.resolve(targetRef);
+      // IBM Enterprise COBOL 6.4: INITIALIZE does not initialize variable-length ODO tables,
+      // tables with variable-length elements, or variably located items.
+      if (target.isVariablyLocated()) {
+        continue;
+      }
       String baseOff = em.emitOffsetExpr(target, targetRef.subscripts());
-      if (target.isBufferBacked()
-          && (!targetRef.subscripts().isEmpty() || target.isVariablyLocated())) {
+      if (target.isBufferBacked() && !targetRef.subscripts().isEmpty()) {
         String offVar = em.nextTemp();
         em.line(indent, "int " + offVar + " = " + baseOff + ";");
         baseOff = offVar;
       }
-      boolean numericInitialized =
-          replacing.isEmpty() || replacing.containsKey(DataCategory.NUMERIC);
-      Map<OccursDimension, String> odoLimitVars = new IdentityHashMap<>();
-      snapshotInitializeOdoLimits(target, target, odoLimitVars, numericInitialized, indent);
-      emitInitializeNode(target, target, baseOff, replacing, odoLimitVars, indent, 0, false);
-    }
-  }
-
-  private void snapshotInitializeOdoLimits(
-      ResolvedDataItem rootTarget,
-      ResolvedDataItem item,
-      Map<OccursDimension, String> odoLimitVars,
-      boolean numericInitialized,
-      int indent) {
-    if (!item.isGroup()) {
-      return;
-    }
-    for (ResolvedDataItem child : item.children()) {
-      if (child.isRedefines()) {
-        continue;
-      }
-      if (child.ast().occurs() != null) {
-        OccursDimension dim = child.dimensions().getLast();
-        boolean internal =
-            dim.dependingOnItem() != null
-                && JavaCodeGenerator.Emitter.isAncestorOrSelf(rootTarget, dim.dependingOnItem());
-        if (dim.isVariable()
-            && dim.dependingOnItem() != null
-            && (!internal || !numericInitialized)
-            && !odoLimitVars.containsKey(dim)) {
-          String limVar = em.nextTemp();
-          em.line(indent, "int " + limVar + " = " + em.emitOccursLimitExpr(dim) + ";");
-          odoLimitVars.put(dim, limVar);
-        }
-      }
-      if (child.isGroup()) {
-        snapshotInitializeOdoLimits(rootTarget, child, odoLimitVars, numericInitialized, indent);
-      }
+      emitInitializeNode(target, baseOff, replacing, indent, 0);
     }
   }
 
   private void emitInitializeNode(
-      ResolvedDataItem rootTarget,
       ResolvedDataItem item,
       String offExpr,
       Map<DataCategory, ReplacingSnapshot> replacing,
-      Map<OccursDimension, String> odoLimitVars,
       int indent,
-      int loopDepth,
-      boolean insideVariableElementTable) {
+      int loopDepth) {
     if (!item.isGroup()) {
       if (item.isUsageIndex() || item.isObjectRef()) {
         return;
@@ -3531,56 +3494,36 @@ final class MoveArithmeticEmitter {
       if (child.isRedefines() || (child.isFiller() && !child.isGroup())) {
         continue;
       }
+      if (child.isVariablyLocated()) {
+        continue;
+      }
       String childBaseOff =
-          child.relativeOffsetExpr().isConstant()
-              ? JavaCodeGenerator.Emitter.addOffset(offExpr, child.byteOffset() - item.byteOffset())
-              : JavaCodeGenerator.Emitter.addOffsetExpr(
-                  offExpr, em.emitLengthExpr(child.relativeOffsetExpr(), odoLimitVars, null));
+          JavaCodeGenerator.Emitter.addOffset(offExpr, child.byteOffset() - item.byteOffset());
       if (child.ast().occurs() != null) {
         OccursDimension dim = child.dimensions().getLast();
-        String idxVar = "_i" + loopDepth;
-        boolean boundToActive =
-            dim.isVariable()
-                && (JavaCodeGenerator.Emitter.hasVariablyLocatedSiblingAfter(child)
-                    || insideVariableElementTable);
-        String limitExpr;
-        if (odoLimitVars.containsKey(dim)) {
-          limitExpr = odoLimitVars.get(dim);
-        } else if (!boundToActive
-            && dim.dependingOnItem() != null
-            && JavaCodeGenerator.Emitter.isAncestorOrSelf(rootTarget, dim.dependingOnItem())) {
-          limitExpr = String.valueOf(dim.maxTimes());
-        } else {
-          limitExpr = em.emitOccursLimitExpr(dim);
+        if (dim.isVariable() || dim.hasVariableElementLength()) {
+          continue;
         }
-        String strideExpr = em.emitElementStrideExpr(dim, odoLimitVars, null);
+        String idxVar = "_i" + loopDepth;
+        int stride = dim.elementStride();
         em.line(
             indent,
-            "for (int " + idxVar + " = 0; " + idxVar + " < " + limitExpr + "; " + idxVar + "++) {");
+            "for (int "
+                + idxVar
+                + " = 0; "
+                + idxVar
+                + " < "
+                + dim.maxTimes()
+                + "; "
+                + idxVar
+                + "++) {");
         String elemOff =
             JavaCodeGenerator.Emitter.addOffsetExpr(
-                childBaseOff,
-                strideExpr.equals("1") ? idxVar : "(" + idxVar + " * " + strideExpr + ")");
-        emitInitializeNode(
-            rootTarget,
-            child,
-            elemOff,
-            replacing,
-            odoLimitVars,
-            indent + 1,
-            loopDepth + 1,
-            insideVariableElementTable || dim.hasVariableElementLength());
+                childBaseOff, stride == 1 ? idxVar : "(" + idxVar + " * " + stride + ")");
+        emitInitializeNode(child, elemOff, replacing, indent + 1, loopDepth + 1);
         em.line(indent, "}");
       } else {
-        emitInitializeNode(
-            rootTarget,
-            child,
-            childBaseOff,
-            replacing,
-            odoLimitVars,
-            indent,
-            loopDepth,
-            insideVariableElementTable);
+        emitInitializeNode(child, childBaseOff, replacing, indent, loopDepth);
       }
     }
   }

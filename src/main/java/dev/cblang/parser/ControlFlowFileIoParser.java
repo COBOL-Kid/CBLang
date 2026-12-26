@@ -1788,7 +1788,13 @@ final class ControlFlowFileIoParser {
     if (p.at(TokenType.STRING)) {
       Token tok = p.advance();
       target = new StringLiteral(tok.lexeme(), tok.span());
-    } else if (p.at(TokenType.IDENT) && !p.isStatementStart()) {
+    } else if (p.at(TokenType.IDENT)
+        && !p.isDeferredKeywordAtCurrentPos(true, false, true)
+        && !p.isExceptionStart()
+        && !p.isOverflowStart()
+        && !p.isAtEndStart()
+        && !p.isInvalidKeyStart()
+        && !p.isStatementStart()) {
       target = p.exprParser.parseIdentifierRef();
     } else {
       p.diagnostics.error(
@@ -1878,7 +1884,9 @@ final class ControlFlowFileIoParser {
           continue;
         }
         if (currentMode == CallArgMode.VALUE) {
-          if (p.isExceptionStart()
+          if (p.isIdentAt(0, "RETURNING")
+              || p.isDivisionOrEndProgramStart()
+              || p.isExceptionStart()
               || p.isOverflowStart()
               || (!p.at(TokenType.LPAREN)
                   && !p.at(TokenType.PLUS)
@@ -1898,7 +1906,9 @@ final class ControlFlowFileIoParser {
               CallArg.ofExpr(expr, currentMode, Parser.span(argStart.span(), expr.span())));
           continue;
         }
-        if (!p.exprParser.isRequiredOperandStart(true, false)
+        if (p.isIdentAt(0, "RETURNING")
+            || p.isDivisionOrEndProgramStart()
+            || !p.exprParser.isRequiredOperandStart(true, false)
             || p.isExceptionStart()
             || p.isOverflowStart()) {
           p.diagnostics.error(

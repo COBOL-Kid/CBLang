@@ -1282,7 +1282,7 @@ final class FileIoInteropEmitter {
           em.line(indent, "}");
           prefixLenArg = "(int) " + lenVar;
         }
-      } else if (fk != null && keyItem != null && keyItem.byteLength() < fk.byteLength()) {
+      } else if (fk != null && keyItem.byteLength() < fk.byteLength()) {
         prefixLenArg = String.valueOf(keyItem.byteLength());
       }
       if (prefixLenArg != null) {

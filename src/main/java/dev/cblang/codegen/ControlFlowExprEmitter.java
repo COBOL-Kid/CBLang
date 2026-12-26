@@ -1652,6 +1652,8 @@ final class ControlFlowExprEmitter {
                   + ", "
                   + item.signed()
                   + ")";
+        } else if (item.isLinkage() && item.isBufferBacked()) {
+          testExpr = "(" + em.bufExpr(item) + " != null)";
         } else {
           testExpr = "true";
         }

@@ -420,8 +420,7 @@ final class EnvironmentDivisionParser {
               p.peek().span(),
               "ALSO cannot be combined with THRU in ALPHABET '" + nameTok.lexeme() + "'");
         }
-        entries.add(
-            new AlphabetEntry.RangeItem(first, end, Parser.span(first.span(), end.span())));
+        entries.add(new AlphabetEntry.RangeItem(first, end, Parser.span(first.span(), end.span())));
       } else if (p.at(TokenType.ALSO)) {
         List<AlphabetEntry.LiteralItem> items = new ArrayList<>();
         items.add(first);

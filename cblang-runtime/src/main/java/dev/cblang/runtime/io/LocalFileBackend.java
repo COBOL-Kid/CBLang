@@ -327,7 +327,9 @@ public final class LocalFileBackend implements CblFileBackend {
 
   private OpenResult openIndexed(
       CblFileSpec spec, CblOpenMode openMode, String resolvedTarget, CblEncoding encoding) {
-    if (openMode == CblOpenMode.EXTEND || spec.primaryKey() == null) {
+    if (spec.primaryKey() == null
+        || (openMode == CblOpenMode.EXTEND
+            && spec.accessMode() != CblFileSpec.AccessMode.SEQUENTIAL)) {
       return OpenResult.error("30");
     }
     try {
@@ -362,7 +364,7 @@ public final class LocalFileBackend implements CblFileBackend {
             throw t;
           }
         }
-        case OUTPUT, IO -> {
+        case OUTPUT, IO, EXTEND -> {
           return openWritableIndexed(spec, openMode, p, encoding);
         }
         default -> {
@@ -377,8 +379,9 @@ public final class LocalFileBackend implements CblFileBackend {
   private OpenResult openWritableIndexed(
       CblFileSpec spec, CblOpenMode mode, Path path, CblEncoding encoding) throws IOException {
     // Reject-only: a missing required file needs no sidecar, even if its parent is absent.
-    boolean requiredIo = mode == CblOpenMode.IO && !spec.optional();
-    if (requiredIo && !Files.exists(path)) {
+    boolean requiredExisting =
+        (mode == CblOpenMode.IO || mode == CblOpenMode.EXTEND) && !spec.optional();
+    if (requiredExisting && !Files.exists(path)) {
       return OpenResult.error("35");
     }
     LocalIndexedHandle handle = new LocalIndexedHandle(spec, mode, path, encoding);
@@ -392,7 +395,7 @@ public final class LocalFileBackend implements CblFileBackend {
       if (Files.isDirectory(target)) {
         return OpenResult.error("30");
       }
-      if (requiredIo && !existed) {
+      if (requiredExisting && !existed) {
         return OpenResult.error("35");
       }
       if (mode == CblOpenMode.OUTPUT || !existed || Files.size(target) == 0L) {
@@ -407,9 +410,13 @@ public final class LocalFileBackend implements CblFileBackend {
         if (!handle.openWritableChannel() || !handle.flushPendingV1UpgradeOnLockedChannel()) {
           return OpenResult.error("30");
         }
+        if (mode == CblOpenMode.EXTEND) {
+          handle.initExtendSequenceBound();
+        }
       }
       opened = true;
-      return OpenResult.ok(mode == CblOpenMode.IO && !existed ? "05" : "00", handle);
+      return OpenResult.ok(
+          (mode == CblOpenMode.IO || mode == CblOpenMode.EXTEND) && !existed ? "05" : "00", handle);
     } finally {
       if (!opened) {
         handle.closeResources();

@@ -16,7 +16,7 @@ public record CallArg(
       if (value == null && valueExpr instanceof OperandExpr opExpr) {
         value = opExpr.operand();
       }
-      if (valueExpr == null && value != null) {
+      if (valueExpr == null) {
         valueExpr = new OperandExpr(value, value.span());
       }
     }

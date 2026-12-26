@@ -5100,8 +5100,7 @@ class ParserTest {
         new CopybookResolver(List.of(tempDir), Map.of(), List.of(), name -> null, List.of());
     DiagnosticBag bag = new DiagnosticBag();
     PreprocessedSource expanded =
-        CopybookExpander.expand(
-            "copy_alpha.cbl", src, SourceFormat.FREE, tempDir, resolver, bag);
+        CopybookExpander.expand("copy_alpha.cbl", src, SourceFormat.FREE, tempDir, resolver, bag);
     Program prog = Parser.parse(Lexer.tokenize(expanded, bag), bag);
     assertFalse(bag.hasErrors(), () -> bag.errors().toString());
     assertEquals(2, prog.specialNames().alphabets().size());
@@ -5116,14 +5115,7 @@ class ParserTest {
         new SourceSpan("TPL.cpy", 1, 1, 4, 20, new SourcePosition("main.cbl", 2, 1));
     Program p1 =
         new Program(
-            "P1",
-            firstSpan,
-            List.of(),
-            List.of(),
-            List.of(),
-            List.of(),
-            List.of(),
-            List.of(),
+            "P1", firstSpan, List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
             firstSpan);
     Program p2 =
         new Program(
@@ -5197,9 +5189,10 @@ class ParserTest {
     LogicalCondition orCond = assertInstanceOf(LogicalCondition.class, if4.condition());
     assertInstanceOf(OmittedCondition.class, orCond.right());
     EvaluateStmt ev = assertInstanceOf(EvaluateStmt.class, prog.statements().get(4));
-    EvaluateStmt.ConditionWhenItem cwi =
+    EvaluateStmt.EvaluateObject.ConditionObj cwi =
         assertInstanceOf(
-            EvaluateStmt.ConditionWhenItem.class, ev.whenBranches().get(0).objects().get(0));
+            EvaluateStmt.EvaluateObject.ConditionObj.class,
+            ev.whenBranches().get(0).tuples().get(0).get(0));
     assertInstanceOf(OmittedCondition.class, cwi.condition());
 
     String errSrc =
@@ -5228,5 +5221,68 @@ class ParserTest {
         hasErrorContaining(
             errBag, "Unexpected 'ON OVERFLOW' without matching STRING/UNSTRING/CALL statement"),
         () -> errBag.errors().toString());
+  }
+
+  @Test
+  void pass4ParserBoundaryGuardsAndEndProgramWithoutProcedureDivision() {
+    // 1. Batched compilation unit where first program has no PROCEDURE DIVISION still splits at
+    //    END PROGRAM cleanly.
+    String batchSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DATA-ONLY.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC X(2) VALUE "OK".
+        END PROGRAM DATA-ONLY.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SECOND-PROG.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        END PROGRAM SECOND-PROG.
+        """;
+    DiagnosticBag batchBag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "batch_noproc.cbl", batchSrc, SourceFormat.FREE, batchBag),
+                batchBag),
+            batchBag);
+    // DATA-ONLY lacks a PROCEDURE DIVISION (reported cleanly), and END PROGRAM still terminates it
+    // so SECOND-PROG parses cleanly as a separate program in the compilation unit.
+    assertTrue(
+        hasErrorContaining(batchBag, "Missing required PROCEDURE DIVISION"),
+        () -> batchBag.errors().toString());
+    assertEquals(2, unit.programs().size());
+    assertEquals("DATA-ONLY", unit.programs().get(0).programId());
+    assertEquals("SECOND-PROG", unit.programs().get(1).programId());
+
+    // 2. Missing parameter/argument before RETURNING and truncated CANCEL before END PROGRAM emit
+    //    diagnostics without swallowing boundary keywords as identifiers.
+    String boundaryErrSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BND-ERR.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RET PIC 9(4).
+        LINKAGE SECTION.
+        01 LK-RET PIC 9(4).
+        PROCEDURE DIVISION USING BY VALUE RETURNING LK-RET.
+            CALL "SUB" USING BY REFERENCE RETURNING WS-RET.
+            CANCEL
+        END PROGRAM BND-ERR.
+        """;
+    DiagnosticBag bndBag = new DiagnosticBag();
+    Parser.parseCompilationUnit(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("bnd_err.cbl", boundaryErrSrc, SourceFormat.FREE, bndBag),
+            bndBag),
+        bndBag);
+    assertTrue(bndBag.hasErrors(), "Expected parse errors for missing operands before boundaries");
+    assertTrue(
+        bndBag.errors().size() >= 3,
+        () -> "Expected at least 3 boundary errors, got: " + bndBag.errors());
   }
 }

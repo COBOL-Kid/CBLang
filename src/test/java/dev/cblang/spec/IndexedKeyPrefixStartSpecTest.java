@@ -3,6 +3,7 @@ package dev.cblang.spec;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.ast.CompilationUnit;
 import dev.cblang.codegen.GeneratedJava;
@@ -537,11 +538,14 @@ final class IndexedKeyPrefixStartSpecTest {
   }
 
   @Test
-  void prefixStartPrefersEnclosingAlternateKeyWhenRedefiningPrimaryKey() throws Exception {
-    String src =
+  void alternateKeySharingPrimaryLeftmostOffsetRejectedAndDistinctOffsetPrefixStartWorks()
+      throws Exception {
+    // IBM Enterprise COBOL 6.4 forbids ALTERNATE RECORD KEY sharing the leftmost byte offset
+    // with RECORD KEY (even via REDEFINES).
+    String invalidSrc =
         """
         IDENTIFICATION DIVISION.
-        PROGRAM-ID. OVLP-START.
+        PROGRAM-ID. OVLP-BAD.
         ENVIRONMENT DIVISION.
         INPUT-OUTPUT SECTION.
         FILE-CONTROL.
@@ -563,11 +567,53 @@ final class IndexedKeyPrefixStartSpecTest {
         WORKING-STORAGE SECTION.
         01 WS-FS PIC X(2).
         PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    PreprocessedSource badPre =
+        SourcePreprocessor.preprocess("ovlp_bad.cbl", invalidSrc, SourceFormat.FREE, badBag);
+    List<Token> badTokens = Lexer.tokenize(badPre, badBag);
+    CompilationUnit badUnit = Parser.parseCompilationUnit(badTokens, badBag);
+    assertFalse(badBag.hasErrors(), () -> "Unexpected parse errors: " + badBag.errors());
+    SemanticAnalyzer.analyzeCompilationUnit(
+        badUnit, badBag, List.of(), "", null, JavaSourceCompiler.TARGET_RELEASE);
+    assertTrue(
+        badBag.errors().stream().anyMatch(d -> d.message().contains("share leftmost byte offset")),
+        () -> "Expected duplicate leftmost byte offset error, got: " + badBag.errors());
+
+    // Prefix START on a subordinate of an ALTERNATE RECORD KEY at a distinct leftmost offset.
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OVLP-START.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT OVLF ASSIGN TO OVLF
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS PK-KEY
+                ALTERNATE RECORD KEY IS AK-KEY WITH DUPLICATES
+                FILE STATUS IS WS-FS.
+        DATA DIVISION.
+        FILE SECTION.
+        FD OVLF.
+        01 OVREC.
+           05 PK-KEY PIC X(4).
+           05 AK-KEY.
+              10 AK-SUB PIC X(2).
+              10 AK-END PIC X(2).
+           05 PAYLOAD PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 WS-FS PIC X(2).
+        PROCEDURE DIVISION.
             OPEN OUTPUT OVLF.
-            MOVE "AB11ZZZZ" TO PK-KEY.
+            MOVE "0001" TO PK-KEY.
+            MOVE "AB11" TO AK-KEY.
             MOVE "REC1" TO PAYLOAD.
             WRITE OVREC.
-            MOVE "AB11AAAA" TO PK-KEY.
+            MOVE "0002" TO PK-KEY.
+            MOVE "AB22" TO AK-KEY.
             MOVE "REC2" TO PAYLOAD.
             WRITE OVREC.
             CLOSE OVLF.
@@ -588,7 +634,7 @@ final class IndexedKeyPrefixStartSpecTest {
       Path subDir =
           Files.createDirectories(tempDir.resolve("ovlp-" + enc.name().toLowerCase(Locale.ROOT)));
       String out = compileAndRunStrict(src, subDir, enc, "OVLP-START");
-      assertEquals("1:REC1:02\n2:REC2:00\n", out, "encoding=" + enc.name());
+      assertEquals("1:REC1:00\n2:REC2:00\n", out, "encoding=" + enc.name());
     }
   }
 

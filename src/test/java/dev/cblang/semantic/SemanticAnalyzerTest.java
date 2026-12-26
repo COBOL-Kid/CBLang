@@ -1359,7 +1359,7 @@ class SemanticAnalyzerTest {
             "01 WS-SCALED PIC 9P.",
             "PROCEDURE DIVISION.",
             "    OPEN EXTEND REL-BAD.",
-            "    OPEN EXTEND IDX-NOKEY.",
+            "    OPEN EXTEND IDX-BADKEY.",
             "    START SEQ-BAD INVALID KEY CONTINUE END-START.",
             "    START IDX-BADKEY KEY NOT = WS-SIGNED INVALID KEY CONTINUE END-START.",
             "    DELETE SEQ-BAD.",
@@ -5293,7 +5293,7 @@ class SemanticAnalyzerTest {
     assertTrue(
         callErrs.contains("Subscripts are not allowed in IS OMITTED condition for 'LK-TAB'"),
         () -> callErrs);
-    assertTrue(callErrs.contains("OMITTED cannot be passed BY CONTENT"), () -> callErrs);
+    assertFalse(callErrs.contains("OMITTED cannot be passed BY CONTENT"), () -> callErrs);
     assertTrue(
         callErrs.contains("USAGE INDEX item 'WS-IX' cannot be passed BY REFERENCE"),
         () -> callErrs);
@@ -5348,8 +5348,11 @@ class SemanticAnalyzerTest {
             visBag);
     SemanticAnalyzer.analyzeCompilationUnit(visUnit, visBag, List.of(), "", null, 0);
     String visErrs = visBag.errors().toString();
-    assertTrue(visErrs.contains("Nested program 'GRAND-ONLY' is not visible"), () -> visErrs);
-    assertTrue(visErrs.contains("Nested program 'SIB-B' is not visible"), () -> visErrs);
+    String visWarns = visBag.warnings().toString();
+    assertTrue(visWarns.contains("Nested program 'GRAND-ONLY' is not visible"), () -> visWarns);
+    assertTrue(visWarns.contains("Nested program 'SIB-B' is not visible"), () -> visWarns);
+    assertFalse(visErrs.contains("Nested program 'GRAND-ONLY' is not visible"), () -> visErrs);
+    assertFalse(visErrs.contains("Nested program 'SIB-B' is not visible"), () -> visErrs);
     assertTrue(visErrs.contains("cannot CALL enclosing program 'TOP-VIS'"), () -> visErrs);
     assertTrue(visErrs.contains("cannot CANCEL enclosing program 'TOP-VIS'"), () -> visErrs);
     assertTrue(visErrs.contains("cannot CALL enclosing program 'SIB-A'"), () -> visErrs);
@@ -5725,10 +5728,10 @@ class SemanticAnalyzerTest {
                 bag),
             bag);
     SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
-    assertTrue(hasErrorContaining(bag, "not visible"), () -> bag.errors().toString());
+    assertTrue(bag.warnings().toString().contains("not visible"), () -> bag.warnings().toString());
     assertTrue(
-        bag.errors().stream().noneMatch(d -> d.message().contains("declares 2 USING parameter")),
-        () -> "Spurious top-level signature mismatch: " + bag.errors());
+        hasErrorContaining(bag, "declares 2 USING parameter"),
+        () -> "Expected external top-level signature check: " + bag.errors());
   }
 
   @Test
@@ -6347,8 +6350,7 @@ class SemanticAnalyzerTest {
                     "nested_shadow.cbl", shadowSrc, SourceFormat.FREE, shadowBag),
                 shadowBag),
             shadowBag);
-    SemanticAnalyzer.analyzeCompilationUnit(
-        shadowUnit, shadowBag, List.of(helperDir), "", null, 0);
+    SemanticAnalyzer.analyzeCompilationUnit(shadowUnit, shadowBag, List.of(helperDir), "", null, 0);
     assertTrue(
         hasErrorContaining(
             shadowBag, "unnamed-package type 'Helper' is shadowed by generated program class"),
@@ -6439,5 +6441,142 @@ class SemanticAnalyzerTest {
     assertTrue(
         hasErrorContaining(bag, "Subscripts are not allowed in IS OMITTED condition for 'LK-A'"),
         () -> bag.errors().toString());
+  }
+
+  @Test
+  void pass4SemanticOdoScopeAlphabetIndexedAndCallByContentChecks() {
+    // 1. ODO scope (outer DATA DIVISION), GLOBAL subject -> non-GLOBAL object, FD 01 sibling
+    //    overlap, mixed numeric/alpha ALSO, fractional START ref-mod, and RECORD VARYING < key.
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-P.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        SPECIAL-NAMES.
+            ALPHABET MIX-ALPHA IS 65 ALSO "B".
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT IDXF ASSIGN TO IDXF
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS IK-KEY.
+            SELECT VARF ASSIGN TO VARF
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS VK-KEY.
+        DATA DIVISION.
+        FILE SECTION.
+        FD IDXF.
+        01 REC-A.
+           05 IK-KEY PIC X(4).
+           05 OV-TBL PIC X(2) OCCURS 1 TO 4 DEPENDING ON OV-CNT.
+        01 REC-B.
+           05 FILLER PIC X(4).
+           05 OV-CNT PIC 9.
+        FD VARF RECORD IS VARYING FROM 2 TO 20 CHARACTERS.
+        01 VREC.
+           05 VK-KEY PIC X(6).
+           05 VDATA  PIC X(14).
+        WORKING-STORAGE SECTION.
+        01 OUTER-CNT PIC 9 IS GLOBAL VALUE 2.
+        01 LOCAL-CNT PIC 9 VALUE 2.
+        01 G-REC IS GLOBAL.
+           05 G-TBL PIC X(2) OCCURS 1 TO 4 DEPENDING ON LOCAL-CNT.
+        01 WS-PACK PIC S9(4) COMP-3 VALUE 10.
+        PROCEDURE DIVISION.
+            START IDXF KEY = IK-KEY(1:2.5) END-START.
+            CALL "VAL-TARGET" USING BY CONTENT WS-PACK.
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INNER-P.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 IN-REC.
+           05 IN-TBL PIC X(2) OCCURS 1 TO 3 DEPENDING ON OUTER-CNT.
+        PROCEDURE DIVISION.
+            GOBACK.
+        END PROGRAM INNER-P.
+        END PROGRAM OUTER-P.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VAL-TARGET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC S9(4) COMP.
+        PROCEDURE DIVISION USING BY VALUE LK-N.
+            GOBACK.
+        END PROGRAM VAL-TARGET.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("pass4_sem.cbl", badSrc, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected parse errors: " + bag.errors());
+    SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertTrue(hasErrorContaining(bag, "ALSO"), () -> "Expected mixed ALSO error: " + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "overlap"),
+        () -> "Expected FD 01 sibling ODO overlap error: " + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "GLOBAL"),
+        () -> "Expected GLOBAL subject / non-GLOBAL ODO object error: " + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "same DATA DIVISION"),
+        () -> "Expected same DATA DIVISION ODO error: " + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "integer"),
+        () -> "Expected fractional START ref-mod error: " + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "BY VALUE"),
+        () -> "Expected BY CONTENT mismatched numeric USAGE into BY VALUE error: " + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "RECORD IS VARYING"),
+        () -> "Expected RECORD IS VARYING min < key end error: " + bag.errors());
+
+    // 2. Valid RECORD IS VARYING on INDEXED when min >= key end, plus partial-encoding ALPHABET
+    //    with level-88 THRU range (must not throw).
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PASS4-OK.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS PARTIAL-A.
+        SPECIAL-NAMES.
+            ALPHABET PARTIAL-A IS 65 THRU 90.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT VAROK ASSIGN TO VAROK
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS SEQUENTIAL
+                RECORD KEY IS OK-KEY.
+        DATA DIVISION.
+        FILE SECTION.
+        FD VAROK RECORD IS VARYING FROM 8 TO 20 CHARACTERS.
+        01 OKREC.
+           05 OK-KEY PIC X(6).
+           05 OK-DATA PIC X(14).
+        WORKING-STORAGE SECTION.
+        01 WS-CH PIC X VALUE "A".
+           88 IS-AZ VALUE "A" THRU "Z".
+        PROCEDURE DIVISION.
+            OPEN EXTEND VAROK.
+            CLOSE VAROK.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("pass4_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag),
+        okBag);
+    assertFalse(okBag.hasErrors(), () -> "Expected zero errors, got: " + okBag.errors());
   }
 }

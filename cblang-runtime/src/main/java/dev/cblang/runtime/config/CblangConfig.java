@@ -114,8 +114,8 @@ public record CblangConfig(
       if (encoding != null) {
         CblEncoding.of(encoding);
       }
-      files = copyNonNullStringMap(files);
-      programs = copyNonNullStringMap(programs);
+      files = copyNonNullStringMap(files, true);
+      programs = copyNonNullStringMap(programs, false);
     }
   }
 
@@ -548,12 +548,28 @@ public record CblangConfig(
   }
 
   private static Map<String, String> copyNonNullStringMap(Map<String, String> source) {
+    return copyNonNullStringMap(source, true);
+  }
+
+  private static Map<String, String> copyNonNullStringMap(
+      Map<String, String> source, boolean allowBlankKeys) {
     if (source == null || source.isEmpty()) {
       return Map.of();
     }
     Map<String, String> copy = new LinkedHashMap<>(source.size());
+    Map<String, String> seen = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     for (Map.Entry<String, String> entry : source.entrySet()) {
-      String k = Objects.requireNonNull(entry.getKey(), "Map key must not be null");
+      String rawKey = Objects.requireNonNull(entry.getKey(), "Map key must not be null");
+      String k = allowBlankKeys ? rawKey : rawKey.trim();
+      if (!allowBlankKeys && k.isEmpty()) {
+        throw new IllegalArgumentException("Map key must not be blank");
+      }
+      String normKey = rawKey.trim();
+      String previous = seen.putIfAbsent(normKey, rawKey);
+      if (previous != null) {
+        throw new IllegalArgumentException(
+            "Duplicate case-insensitive key '" + rawKey + "' conflicts with '" + previous + "'");
+      }
       String v =
           Objects.requireNonNull(entry.getValue(), "Map value for '" + k + "' must not be null");
       copy.put(k, v);
@@ -672,11 +688,10 @@ public record CblangConfig(
       // always see the profile override rather than a shadowed base key.
       merged
           .keySet()
-          .removeIf(
-              existing ->
-                  key == null
-                      ? existing == null
-                      : (existing != null && existing.trim().equalsIgnoreCase(key)));
+          .removeIf(existing ->
+              key == null
+                  ? existing == null
+                  : (existing != null && existing.trim().equalsIgnoreCase(key)));
       merged.put(key, entry.getValue());
     }
     return merged;
@@ -855,7 +870,8 @@ public record CblangConfig(
             getTable(table, "programs", programsPath, lines),
             section + ".programs",
             programsPath,
-            lines);
+            lines,
+            false);
     return new RuntimeConfig(backend, encoding, files, programs);
   }
 
@@ -1039,6 +1055,15 @@ public record CblangConfig(
       String section,
       List<String> tablePath,
       Map<List<String>, Integer> lines) {
+    return getStringMap(table, section, tablePath, lines, true);
+  }
+
+  private static Map<String, String> getStringMap(
+      Map<String, Object> table,
+      String section,
+      List<String> tablePath,
+      Map<List<String>, Integer> lines,
+      boolean allowBlankKeys) {
     if (table == null) {
       return Map.of();
     }
@@ -1048,6 +1073,10 @@ public record CblangConfig(
       String rawKey = entry.getKey();
       String key = rawKey.trim();
       List<String> keyPath = appendPath(tablePath, rawKey);
+      if (!allowBlankKeys && key.isEmpty()) {
+        throw new TomlParseException(
+            lineOf(lines, keyPath), "Key in '" + section + "' must not be blank");
+      }
       String previous = spellings.putIfAbsent(key, rawKey);
       if (previous != null) {
         throw new TomlParseException(

@@ -13,7 +13,7 @@ public final class CblCollation {
   private static final CblCollation NATIVE_IBM_037 = buildFromEncoding(CblEncoding.IBM_037);
   private static final CblCollation NATIVE_IBM_1047 = buildFromEncoding(CblEncoding.IBM_1047);
   private static final CblCollation STANDARD_1 = NATIVE_ASCII;
-  // ISO 646 IRV shares exact 0x00..0x7F ordering with ASCII; 0x80..0xFF follow natively.
+  // ISO 646 IRV shares exact 0x00..0x7F ordering with ASCII; 0x80..0xFF follow ISO-8859-1 order.
   private static final CblCollation STANDARD_2 = NATIVE_ASCII;
 
   private final int[] weights;

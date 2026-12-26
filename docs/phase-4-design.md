@@ -60,7 +60,7 @@ Multi-Unit JavaSourceCompiler & Runner   (javac --release 21 + cblang-runtime.ja
   - Required to close every nested program and every program preceding another top-level program in a batched `.cbl` file. Mismatched or missing `END PROGRAM` headers fail cleanly with diagnostics pointing to the opening `PROGRAM-ID`.
 - **Emitted Java Structure:**
   - Each **top-level** `Program` in a batched `.cbl` file emits its own `<TopLevelClass>.java` (with FQCN collision checking across all top-level programs in the build, case-insensitive).
-  - Each **nested** `Program` emits as a `private static final class` (or package-visible static nested class for debugging clarity) inside its enclosing program's Java class, holding a reference to its enclosing parent instance to access `IS GLOBAL` items and `FD`s directly without polluting the external `CALL` registry.
+  - Each **nested** `Program` emits as a `private static final class` inside its enclosing program's Java class, holding a reference to its enclosing parent instance to access `IS GLOBAL` items and `FD`s directly without polluting the external `CALL` registry.
 - **Automatic Program Index (`META-INF/cblang/programs`):**
   - `cblang build --compile`, `cblang build --jar`, and `cblang run` (both single-unit and multi-unit) automatically emit `META-INF/cblang/programs` mapping canonical uppercase `PROGRAM-ID` → FQCN for all compiled top-level programs (omitting nested programs, which are scoped lexically to their enclosing compilation unit; sequential `build --compile` runs into the same `-o` directory merge into an existing index).
   - Format: UTF-8 line-oriented `PROGRAM-ID=fully.qualified.ClassName` entries sorted deterministically, ignoring blank lines and unescaped `#` comments (quoted `PROGRAM-ID` keys starting with `#` or `\` are escaped with a leading `\`).
@@ -72,9 +72,9 @@ Each compiled subprogram instance lives within a run unit owned by `CblRuntimeCo
 
 | Program Attribute | `WORKING-STORAGE` & Open Files | `LOCAL-STORAGE` & `LINKAGE` Bindings | Re-entry / Recursion |
 | :--- | :--- | :--- | :--- |
-| **Default (neither)** | Allocated once per run unit, cached in `CblRuntimeContext` across calls; open internal files stay open until explicit `CLOSE`, `CANCEL`, or run-unit `STOP RUN`. | Re-initialized (from `VALUE` / defaults) on every invocation; `LINKAGE` bound per call. | Non-reentrant. Active-stack guard throws `CblCallException` if called recursively before returning. |
+| **Default (neither)** | Allocated once per run unit, cached in `CblRuntimeContext` across calls; open internal files stay open until explicit `CLOSE`, `CANCEL`, or run-unit `STOP RUN`. | Re-initialized (from `VALUE` / defaults) on every invocation; `LINKAGE` bound per call and cleared on exit. | Non-reentrant. Active-stack guard (keyed by both canonical name and instance identity) throws `CblCallException` if called recursively before returning. |
 | **`IS INITIAL`** | Fresh instance and `WORKING-STORAGE` initialized on every entry; all internal non-`GLOBAL` open files are closed automatically on exit (normal return, `EXIT PROGRAM`, `GOBACK`, or exception unwind). | Re-initialized on every invocation. | Allowed only after previous activation exits; active-stack recursion throws `CblCallException` (`CANCEL` is a no-op for `INITIAL` programs once exited). |
-| **`IS RECURSIVE`** | Shared across concurrent activations of the program within the run unit (cached once in `CblRuntimeContext`). | Allocated in a dedicated per-invocation activation frame (`_Frame` holding `LOCAL-STORAGE` and `LINKAGE` slice/object bindings; `RETURN-CODE` lives on `CblRuntimeContext` and dispatcher state is local to `_cblExec`). | Permitted up to JVM stack depth. `CANCEL` while any activation is active on the call stack throws `CblCallException`. |
+| **`IS RECURSIVE`** | Shared across concurrent activations of the program within the run unit (cached once in `CblRuntimeContext`). | Allocated in a dedicated per-invocation activation frame (`_Frame` holding `LOCAL-STORAGE` and `LINKAGE` slice/object bindings; `RETURN-CODE` is saved/isolated across separately compiled `CALL`s on `CblRuntimeContext` and dispatcher state is local to `_cblExec`). | Permitted up to JVM stack depth. `CANCEL` while any activation is active on the call stack throws `CblCallException`. |
 
 - **Mutual Exclusion:** `IS INITIAL` and `IS RECURSIVE` cannot be specified together on the same `PROGRAM-ID` (compile-time error per IBM Enterprise COBOL 6.4).
 - **`COMMON`:** Permitted only on nested programs immediately contained in another program; rejected on top-level programs.
@@ -86,20 +86,20 @@ Each compiled subprogram instance lives within a run unit owned by `CblRuntimeCo
   - `VALUE` clauses on non-level-88 items inside `LINKAGE SECTION` emit a compile-time warning and are ignored (level-88 `VALUE` condition definitions remain fully supported).
 - **Zero-Copy `BY REFERENCE` & `CblSlice`:**
   - `CblSlice(byte[] buf, int offset, int length)` binds a `LINKAGE SECTION` `01`/`77` item directly onto the caller's backing buffer slice with zero copying and live aliasing across updates.
-  - Standalone `WORKING-STORAGE` `01`/`77` items that are passed `BY REFERENCE` (or declared `IS GLOBAL` and mutated/aliased across nested scopes) are selectively promoted from `StorageKind.PLAIN` to `StorageKind.BUFFER` in `DataLayoutCalculator`—extending the exact pattern used in Phase 3 for `refModTargetKeys` and `rawTransferTargets`—so unreferenced standalone items keep clean plain Java fields.
-  - `USAGE OBJECT REFERENCE` items passed `BY REFERENCE` use a mutable single-slot holder `CblObjectRef<T>` (with optional runtime `elementType` checking and `narrow(Class<U>)` live-aliasing views) so callees can reassign the caller's object reference safely without heap pollution.
-  - Passing an item whose backing slice is shorter than the callee's fixed `LINKAGE` minimum throws `CblLinkageException` unless wrapped in explicit `ON EXCEPTION`.
+  - Standalone `WORKING-STORAGE` `01`/`77` items passed `BY REFERENCE` are selectively promoted from `StorageKind.PLAIN` to `StorageKind.BUFFER` in `DataLayoutCalculator`—extending the pattern used in Phase 3 for `refModTargetKeys` and `rawTransferTargets`—and `IS GLOBAL` level `01` non-object-reference `WORKING-STORAGE` items are promoted to `StorageKind.BUFFER` so nested programs alias them directly; unreferenced standalone non-global items keep clean plain Java fields.
+  - `USAGE OBJECT REFERENCE` items passed `BY REFERENCE` use a mutable single-slot holder `CblObjectRef<T>` (with optional runtime `elementType` checking and `narrow(Class<U>)` live-aliasing views; `IS GLOBAL` and `IS RECURSIVE` `WORKING-STORAGE` object references are stored directly in `CblObjectRef<T>` boxes) so callees can reassign the caller's object reference safely without heap pollution.
+  - Passing an item whose backing slice is shorter than the callee's fixed `LINKAGE` minimum (`Math.max(item.byteLength(), recordBuffer().byteLength())` to cover wider `01 REDEFINES`) throws `CblLinkageException` unless wrapped in explicit `ON EXCEPTION`.
 - **`BY CONTENT` & `BY VALUE`:**
-  - `BY CONTENT` allocates a fresh copy of the sender's bytes (effective length for ODO senders) into a `CblSlice` so mutations inside the callee never affect the caller.
-  - `BY VALUE` passes a value copy (matching primitive Java types `long`/`int`/`float`/`double`/`Object` in typed overloads, or copied bytes in raw/record calls) and accepts literals and arithmetic expressions directly where compatible.
+  - `BY CONTENT` allocates a fresh copy of the sender's bytes (effective length for ODO senders) into a `CblSlice` so mutations inside the callee never affect the caller; figurative constants (`SPACES`, `ZERO`, `HIGH-VALUES`, `LOW-VALUES`, `QUOTES`, `ALL literal`) are passed via `CblArg.Figurative` and expanded to the callee parameter's length, and `BY CONTENT OMITTED` is accepted per IBM 6.4.
+  - `BY VALUE` passes a value copy (matching primitive Java types `long`/`int`/`float`/`double`/`Object` in typed overloads, or copied bytes in raw/record calls) and accepts literals and arithmetic expressions directly where compatible; dynamic `BY REFERENCE` slices are rejected when bound to a `BY VALUE` parameter.
 - **`OMITTED` & Presence Tests:**
-  - Callers may pass `OMITTED` for `BY REFERENCE` parameters, lowered to the singleton `CblArg.OMITTED`.
-  - Callees check presence with `IF <param> IS OMITTED` / `IF <param> IS NOT OMITTED` (referencing the `01`/`77` `LINKAGE` parameter name). Reading or writing an omitted `LINKAGE` item throws `CblLinkageException`.
+  - Callers may pass `OMITTED` for `BY REFERENCE` (and `BY CONTENT`) parameters, lowered to the singleton `CblArg.OMITTED`.
+  - Callees check presence with `IF <param> IS OMITTED` / `IF <param> IS NOT OMITTED` (referencing the `01`/`77` `LINKAGE` parameter name). Reading, testing class (`IS NUMERIC`), or writing an omitted `LINKAGE` item throws `CblLinkageException`.
   - `BY VALUE` arguments cannot be `OMITTED` (compile-time error).
 - **`PROCEDURE DIVISION USING ... [RETURNING <ret>]`:**
   - Every `USING` name must reference a `01` or `77` entry in `LINKAGE SECTION` (no duplicate parameters, no `REDEFINES` root entries).
   - The `RETURNING` item must be a `01` or `77` entry in `LINKAGE SECTION` (non-`REDEFINES`, and must not also appear in `USING`). When the caller omits `RETURNING` / `GIVING`, the runtime allocates a scratch return buffer so the callee executes uniformly without branching on null.
-  - `CALL` accepts `RETURNING` and `GIVING` as synonyms.
+  - `CALL` accepts `RETURNING` and `GIVING` as synonyms, staging buffer-backed return values into a temporary buffer before writing back so `ON EXCEPTION` never mutates caller storage.
 
 ### 3.3 `CALL`, `CANCEL`, `EXIT PROGRAM`, `GOBACK`, and `STOP RUN`
 - **`CALL` Syntax:**
@@ -122,13 +122,14 @@ Each compiled subprogram instance lives within a run unit owned by `CblRuntimeCo
 - **`GOBACK`:**
   - In a subprogram (called via `CALL` or Java `call(...)`), returns control to the caller (equivalent to `EXIT PROGRAM`, leaving the run unit alive).
   - In the main program (`run()` / `main(String[])`), terminates the run unit with `RETURN-CODE` (equivalent to `STOP RUN`).
-  - A program invoked dynamically tracks `boolean isMainInvocation` so the same compiled class behaves accurately whether launched via `main()`/`run()` or `CALL`ed as a subprogram.
-- **`STOP RUN [RETURNING <val>]`:**
-  - Updates the shared run-unit `returnCode` on `CblRuntimeContext` (when `RETURNING` is given), closes all open files across all cached and active subprograms in the run unit, and unwinds the entire call stack via `CblStopRun`.
+  - A program tracks `boolean _cblIsSubprogram` so the same compiled class behaves accurately whether launched via `main()`/`run()` or `CALL`ed as a subprogram.
+- **`RETURN-CODE` & `STOP RUN [RETURNING <val>]`:**
+  - Per IBM Enterprise COBOL 6.4, `RETURN-CODE` is isolated across separately compiled programs (`CblProgramRegistry` saves the caller's `RETURN-CODE` and resets it to `0` on callee entry; normal `CALL` propagates the callee's `RETURN-CODE` back to the caller, whereas `CALL ... RETURNING` and non-`STOP RUN` exceptions restore the caller's `RETURN-CODE`). Nested programs share their enclosing compilation unit's `RETURN-CODE`.
+  - `STOP RUN [RETURNING <val>]` updates `returnCode` on `CblRuntimeContext` (when `RETURNING` is given), closes all open files across all cached and active subprograms in the run unit, and unwinds the entire call stack via `CblStopRun`.
 - **`CANCEL {literal | identifier}`:**
   - Closes all open files owned by the target cached subprogram instance and removes it from `CblRuntimeContext`'s program cache so the next `CALL` starts with fresh `WORKING-STORAGE`.
   - No-op if the target program has never been called or was already canceled.
-  - Throws `CblCallException` if the target program is currently active on the call stack.
+  - Throws `CblCallException` if the target program (or any alias pointing to the same active instance) is currently active on the call stack.
   - `CANCEL` targeting a nested program is rejected if it names an enclosing or active ancestor; otherwise resets that nested instance's cached state within the enclosing program.
 
 ### 3.4 Nested Programs (`COMMON`, `IS GLOBAL`) & Batched Files
@@ -137,7 +138,7 @@ Phase 4 enforces IBM Enterprise COBOL 6.4 lexical containment rules:
   - A program may `CALL` any **direct child** nested program.
   - A program may `CALL` any sibling nested program marked `IS COMMON` that is **not** itself an ancestor of the caller, and any `IS COMMON` program directly contained in an enclosing ancestor (again excluding the caller's own ancestors).
   - Lexical scope always takes precedence over the external `CblProgramRegistry` when resolving a `CALL` literal whose name matches a visible nested program.
-  - Calling a non-`COMMON` sibling or a grandchild nested program directly is a compile-time error unless resolved as an external program.
+  - Calling a name matching a non-`COMMON` sibling or grandchild nested program emits a compile-time warning and resolves externally (matching IBM Enterprise COBOL 6.4, where non-visible nested program names do not block external resolution).
 - **`IS GLOBAL` Data & Files:**
   - `IS GLOBAL` is permitted on level `01` `WORKING-STORAGE` items (recursively making all subordinate items and level-88 condition names global) and on `FD` entries within a containing program.
   - `IS GLOBAL` is rejected at compile time on `LINKAGE SECTION` items, `LOCAL-STORAGE SECTION` items, and non-`01` data description entries.
@@ -262,8 +263,9 @@ Phase 4 removes Phase 3's Simple-ODO layout gate in `DataLayoutCalculator` and i
 4. **Table with variable-length elements (plus `INDEXED BY`):** An `OCCURS` (fixed or ODO) table containing a subordinate ODO table. Because IBM Enterprise COBOL 6.4 forbids subscripted ODO objects, every row of the outer table shares the same runtime ODO count, giving a uniform runtime element stride `sum(childEffectiveBytes)` across occurrences of the outer table. `INDEXED BY` on such tables tracks logical 1-based occurrence numbers (or computes byte offsets dynamically via the runtime stride rather than assuming a compile-time constant stride).
 
 ### Semantic Restrictions (Compile-Time Validated)
-- An ODO object (`DEPENDING ON <obj>`) cannot be variably located, cannot be subscripted, and cannot reside inside a table element with variable length.
+- An ODO object (`DEPENDING ON <obj>`) must reside in the same `DATA DIVISION`, must be `GLOBAL` whenever its ODO subject is `GLOBAL`, cannot be variably located, cannot be subscripted, cannot reside inside a table element with variable length, and cannot overlap the subject's storage (including across implicit `FD` `01` redefinitions).
 - `REDEFINES` cannot directly redefine an item containing an ODO table (except implicit `01` redefinitions under an `FD`), and cannot follow an ODO sibling if its offset would overlap variably located storage ambiguously.
+- `VALUE` clauses on variably located items emit a compile-time warning (supported as a Phase 4 extension, with `REDEFINES`-aliased cross-root ODO objects pre-initialized before variably located `VALUE` clauses).
 - `RECORD KEY` and `ALTERNATE RECORD KEY` cannot be variably located or contain an ODO descendant (per IBM Enterprise COBOL 6.4 / VSAM rules).
 - Bounds remain mandatory: `min >= 0`, `max >= 1`, `min <= max`, and total maximum allocated buffer size cannot exceed `DataLayoutCalculator.MAX_RECORD_BUFFER_BYTES`.
 
@@ -274,12 +276,12 @@ Phase 4 removes Phase 3's Simple-ODO layout gate in `DataLayoutCalculator` and i
 - **Buffer Allocation & Access:**
   - The backing `byte[]` record buffer is always allocated at the static **maximum** capacity (`byteLength()`).
   - Effective vs. maximum length rules match IBM Enterprise COBOL 6.4 across every statement:
-    - **Sending items** (`MOVE` source, `DISPLAY`, `STRING` sender, `INSPECT` pattern/source, `FUNCTION LENGTH`, `WRITE` without `RECORD VARYING`, `INVOKE BY VALUE byte[]`, `CALL BY CONTENT`) use the **effective** dynamic byte length.
-    - **Receiving groups containing their own ODO object** (`MOVE`, `ACCEPT`, `READ INTO`, `STRING INTO`, `UNSTRING INTO`, `INVOKE BY REFERENCE byte[]`, `CALL BY REFERENCE`) use the **maximum** allocated capacity.
-    - **Receiving groups whose ODO object is external** use the **effective** length computed at statement entry (`CALL BY REFERENCE` and `CALL RETURNING` pass allocated capacity `item.byteLength()` to satisfy callee fixed-minimum bounds checks, while `CALL BY CONTENT` passes the effective length).
-  - `INITIALIZE` traverses actual effective offsets for variably located items and tables (initializing up to each table's current clamped ODO count or fixed `maxTimes` per IBM rules).
+    - **Sending items and `INSPECT`** (`MOVE` source, `DISPLAY`, `STRING` sender, `INSPECT` target/pattern/source, `FUNCTION LENGTH`, `WRITE` without `RECORD VARYING`, `INVOKE BY VALUE byte[]`, `CALL BY CONTENT`) always use the **effective** dynamic byte length.
+    - **Receiving groups containing their own ODO object** (`MOVE`, `ACCEPT`, `READ INTO`, `STRING INTO`, `UNSTRING INTO`, `INVOKE BY REFERENCE byte[]`, `CALL BY REFERENCE`) use the **maximum** allocated capacity **unless** the receiving group is followed by a nonsubordinate sibling in the same record, in which case the **effective** length is used so the sibling is not overwritten. Groups mixing internal and external ODO tables use max for internal ODO terms and active runtime counts for external ODO terms.
+    - **Receiving groups whose ODO object is external** use the **effective** length computed at statement entry (`CALL BY REFERENCE` and `CALL RETURNING` pass allocated capacity `item.byteLength()` for non-sibling-constrained targets to satisfy callee fixed-minimum bounds checks, while `CALL BY CONTENT` passes the effective length).
+  - `INITIALIZE` follows strict IBM Enterprise COBOL 6.4 semantics: initializes fixed non-ODO items (including ODO objects) and skips variable-length ODO tables, tables with variable-length elements, and variably located items.
   - `SEARCH` / `SEARCH ALL` compute element offsets dynamically using the uniform runtime element stride for tables with variable-length elements.
-  - Generated typed Java record views (Section 4) delegate `get`/`set` offset calculation to the same runtime `OffsetExpr` helpers so Java callers read and write variably located fields transparently.
+  - Generated typed Java record views (Section 4) delegate `get`/`set` offset calculation to the same runtime `OffsetExpr` helpers so Java callers read and write variably located fields transparently (including named fields inside `FILLER OCCURS` and full `recordBuffer().byteLength()` sizing for wider `01 REDEFINES`).
 
 ## 7. Extended `INDEXED` File Keys (IBM Enterprise COBOL 6.4 / VSAM KSDS)
 
@@ -293,14 +295,16 @@ Phase 4 removes the key-category restriction in `DataDivisionValidator` while ke
   - Items with `OCCURS` or subordinate to `OCCURS`
   - Groups containing an ODO descendant
   - Variably located Complex ODO items
-  - Keys exceeding the shortest `01` record length or FD buffer bounds (preserving Phase 3's `min01Len` safety rule)
-  - Duplicate `(byteOffset, byteLength)` key slices across `01` / `REDEFINES` aliases within the same `FD`
+  - Keys exceeding the shortest `01` record length, FD buffer bounds, or `RECORD IS VARYING` minimum record length (`minLen >= maxKeyEnd` is enforced for variable-length `INDEXED` files)
+  - `ALTERNATE RECORD KEY` sharing the same leftmost byte offset (`byteOffset`) with `RECORD KEY` or another `ALTERNATE RECORD KEY` (per IBM Enterprise COBOL 6.4)
+- **Sequential `OPEN EXTEND` on `INDEXED` Files:**
+  - `OPEN EXTEND` is supported for `ORGANIZATION IS INDEXED` with `ACCESS MODE IS SEQUENTIAL`, requiring strictly ascending primary keys above the existing maximum primary key (returning file status `"21"` otherwise; missing `OPTIONAL` files return `"05"` and create the file).
 - **Collation Order — Raw Unsigned Byte Order (`Arrays.compareUnsigned`):**
   - Every `INDEXED` key compares strictly as raw unsigned bytes (`Arrays.compareUnsigned`) regardless of COBOL category (`DISPLAY`, `COMP-3`, signed `COMP`, `COMP-1`/`COMP-2`) and regardless of `PROGRAM COLLATING SEQUENCE`, matching IBM Enterprise COBOL 6.4 Language Reference and z/OS VSAM KSDS 1:1.
   - `CblFileSpec.KeySpec` and the local `CBLI` v2 file header/journal format remain completely unchanged and backward compatible with Phase 3 files (record padding in `LocalIndexedHandle` uses `encoding.spaceByte()` under EBCDIC).
   - *Note:* Algebraic signed numeric collation (where e.g. `-10 < 0 < 5` in `COMP`/`COMP-3` instead of raw two's-complement/BCD byte order) is intentionally **not** used in Phase 4 so Phase 5's `cblang-zos-jzos` VSAM backend produces identical key ordering to the local backend without semantic drift.
 - **Generic / Prefix `START` Key Support:**
-  - `START <file> KEY <op> <subkey>` accepts a subordinate non-repeating item whose `byteOffset` equals the start offset of a declared `RECORD KEY` or `ALTERNATE RECORD KEY` and whose `byteLength <= keySpec.byteLength()`, as well as a leading reference-modified key starting at position `1` (`key(1:<len>)`, static or dynamic length, while `READ KEY IS` remains strictly exact-match).
+  - `START <file> KEY <op> <subkey>` accepts a subordinate non-repeating item whose `byteOffset` equals the start offset of a declared `RECORD KEY` or `ALTERNATE RECORD KEY` and whose `byteLength <= keySpec.byteLength()`, as well as a leading reference-modified key starting at position `1` (`key(1:<len>)`, integer literal or dynamic length, while `READ KEY IS` remains strictly exact-match).
   - Adds a backward-compatible default method to `CblFileHandle` (while `CblFile.startIndexed` dispatches exact full-key calls directly to the 3-arg overload so legacy Phase 3 backends stay compatible without silently ignoring strict prefixes):
     ```java
     default String startIndexed(

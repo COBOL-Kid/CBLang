@@ -459,10 +459,7 @@ class SubprogramE2eTest {
         """,
         StandardCharsets.UTF_8);
 
-    String cp =
-        jarPath
-            + System.getProperty("path.separator")
-            + jarPath.resolveSibling("cblang-runtime.jar");
+    String cp = jarPath + java.io.File.pathSeparator + jarPath.resolveSibling("cblang-runtime.jar");
     Path driverOut = Files.createDirectory(tempDir.resolve("driver-classes"));
     ProcessResult javacRes =
         exec(
@@ -476,7 +473,7 @@ class SubprogramE2eTest {
             tempDir);
     assertEquals(0, javacRes.exitCode(), () -> "javac stderr: " + javacRes.stderr());
 
-    String runCp = driverOut + System.getProperty("path.separator") + cp;
+    String runCp = driverOut + java.io.File.pathSeparator + cp;
     for (String enc : List.of("ascii", "ibm-1047")) {
       ProcessResult javaRes =
           exec(List.of(resolveJdkTool("java").toString(), "-cp", runCp, "Driver", enc), tempDir);

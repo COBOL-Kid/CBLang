@@ -820,5 +820,24 @@ class CblangConfigTest {
                     """));
     assertEquals(6, profEncEx.line());
     assertTrue(profEncEx.getMessage().contains("Unsupported encoding"));
+
+    // Blank key in [runtime.programs] is rejected in TOML and in RuntimeConfig constructor.
+    assertThrows(
+        TomlParseException.class,
+        () ->
+            CblangConfig.parse(
+                """
+                [runtime.programs]
+                "   " = "com.acme.Blank"
+                """));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new CblangConfig.RuntimeConfig(null, null, Map.of(), Map.of(" ", "com.acme.Blank")));
+    Map<String, String> dupFiles = new LinkedHashMap<>();
+    dupFiles.put("INFILE", "a.dat");
+    dupFiles.put("infile", "b.dat");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new CblangConfig.RuntimeConfig(null, null, dupFiles, Map.of()));
   }
 }

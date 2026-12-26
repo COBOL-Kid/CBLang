@@ -59,7 +59,7 @@ public final class CblCodec {
       boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
       if (overpunch) {
         if (c == '{') {
-          d = 0;
+          // Positive overpunched zero; d is already 0.
         } else if (c >= 'A' && c <= 'I') {
           d = c - 'A' + 1;
         } else if (c == '}') {
@@ -189,7 +189,7 @@ public final class CblCodec {
       boolean overpunch = (signMode == 1 && i == digits - 1) || (signMode == 2 && i == 0);
       if (overpunch) {
         if (c == '{') {
-          d = 0;
+          // Positive overpunched zero; d is already 0.
         } else if (c >= 'A' && c <= 'I') {
           d = c - 'A' + 1;
         } else if (c == '}') {

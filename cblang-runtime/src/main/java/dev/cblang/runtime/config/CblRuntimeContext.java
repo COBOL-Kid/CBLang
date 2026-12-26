@@ -41,11 +41,13 @@ import java.util.jar.Manifest;
  *
  * <ol>
  *   <li>Programmatic {@link Builder} overrides
- *   <li>JVM system properties ({@code -Dcblang.file.backend}, {@code -Dcblang.profile}, {@code
- *       -Dcblang.config}, {@code -Dcblang.noConfig}) and environment variables ({@code
- *       CBLANG_FILE_BACKEND}, {@code CBLANG_PROFILE}, {@code DD_<NAME>}, {@code <NAME>})
- *   <li>Active {@code [runtime]} / {@code [profile.<name>.runtime]} from {@code cblang.toml}
- *   <li>Built-in default ({@code file-backend = "local"})
+ *   <li>JVM system properties ({@code -Dcblang.file.backend}, {@code -Dcblang.encoding}, {@code
+ *       -Dcblang.profile}, {@code -Dcblang.config}, {@code -Dcblang.noConfig}) and environment
+ *       variables ({@code CBLANG_FILE_BACKEND}, {@code CBLANG_ENCODING}, {@code CBLANG_PROFILE},
+ *       {@code DD_<NAME>}, {@code <NAME>})
+ *   <li>Active {@code [runtime]} / {@code [runtime.files]} / {@code [runtime.programs]} and {@code
+ *       [profile.<name>.runtime]} from {@code cblang.toml}
+ *   <li>Built-in defaults ({@code file-backend = "local"}, {@code encoding = "ascii"})
  * </ol>
  */
 public final class CblRuntimeContext {
@@ -886,9 +888,14 @@ public final class CblRuntimeContext {
 
     public Builder config(CblangConfig config) {
       if (config != null) {
-        this.configFileBackend = config.runtime().fileBackend();
+        String backend = trimToNull(config.runtime().fileBackend());
+        if (backend != null) {
+          this.configFileBackend = backend;
+        }
         String enc = trimToNull(config.runtime().encoding());
-        this.configEncoding = enc == null ? null : CblEncoding.of(enc);
+        if (enc != null) {
+          this.configEncoding = CblEncoding.of(enc);
+        }
         for (Map.Entry<String, String> entry : config.runtime().files().entrySet()) {
           putCaseInsensitive(this.configFiles, entry.getKey(), entry.getValue());
         }
@@ -902,11 +909,10 @@ public final class CblRuntimeContext {
     private static void putCaseInsensitive(Map<String, String> map, String key, String value) {
       String norm = key == null ? null : key.trim();
       map.keySet()
-          .removeIf(
-              existing ->
-                  norm == null
-                      ? existing == null
-                      : (existing != null && existing.trim().equalsIgnoreCase(norm)));
+          .removeIf(existing ->
+              norm == null
+                  ? existing == null
+                  : (existing != null && existing.trim().equalsIgnoreCase(norm)));
       map.put(norm, value);
     }
 

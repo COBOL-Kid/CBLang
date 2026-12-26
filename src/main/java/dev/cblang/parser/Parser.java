@@ -282,7 +282,7 @@ public final class Parser {
           if (!match(TokenType.PERIOD)) {
             diagnostics.error(peek().span(), "Expected '.' after END PROGRAM");
           }
-          if (allowMultiAndNested && seenIdentification && seenProcedure) {
+          if (allowMultiAndNested && seenIdentification) {
             break;
           }
           continue;
@@ -560,11 +560,16 @@ public final class Parser {
           mode = UsingParam.ParamMode.VALUE;
         } else if (isIdentAt(0, "REFERENCE")
             && atOffset(1, TokenType.IDENT)
-            && !isIdentAt(1, "RETURNING")) {
+            && !isIdentAt(1, "RETURNING")
+            && !(isIdentAt(1, "ID") && atOffset(2, TokenType.DIVISION))
+            && !(isIdentAt(1, "END") && isIdentAt(2, "PROGRAM"))) {
           advance();
           mode = UsingParam.ParamMode.REFERENCE;
         }
-        if (!at(TokenType.IDENT)) {
+        if (!at(TokenType.IDENT)
+            || isIdentAt(0, "RETURNING")
+            || isDivisionOrEndProgramStart()
+            || isStatementStart()) {
           diagnostics.error(
               peek().span(),
               "Expected LINKAGE parameter name in PROCEDURE DIVISION USING, found "
@@ -572,9 +577,6 @@ public final class Parser {
           break;
         }
         IdentifierRef ref = exprParser.parseIdentifierRef();
-        if (ref == null) {
-          break;
-        }
         usingParams.add(new UsingParam(ref, mode, span(paramStart.span(), ref.span())));
       }
       if (usingParams.isEmpty()) {
@@ -585,7 +587,7 @@ public final class Parser {
 
     if (isIdentAt(0, "RETURNING")) {
       advance();
-      if (!at(TokenType.IDENT)) {
+      if (!at(TokenType.IDENT) || isDivisionOrEndProgramStart() || isStatementStart()) {
         diagnostics.error(
             peek().span(),
             "Expected LINKAGE item name after PROCEDURE DIVISION RETURNING, found "

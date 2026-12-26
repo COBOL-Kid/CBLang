@@ -1317,16 +1317,35 @@ public final class JavaCodeGenerator {
       return false;
     }
 
+    static boolean hasFollowingNonsubordinateSibling(ResolvedDataItem item) {
+      ResolvedDataItem curr = item;
+      while (curr != null && curr.parent() != null) {
+        ResolvedDataItem parent = curr.parent();
+        List<ResolvedDataItem> siblings = parent.children();
+        int idx = siblings.indexOf(curr);
+        for (int i = idx + 1; i < siblings.size(); i++) {
+          if (!siblings.get(i).isRedefines()) {
+            return true;
+          }
+        }
+        curr = parent;
+      }
+      return false;
+    }
+
     boolean isDynamicOdoGroup(ResolvedDataItem item) {
-      return item.isGroup() && item.isBufferBacked() && containsOdo(item);
+      return item.isGroup() && item.isBufferBacked() && item.hasVariableElementLength();
     }
 
     String emitGroupEffectiveByteLengthExpr(ResolvedDataItem group, boolean receiving) {
       if (!group.isGroup() || !group.isBufferBacked()) {
         return String.valueOf(group.storageByteLength());
       }
-      if (receiving && containsOwnOdoObject(group, group)) {
-        return String.valueOf(group.byteLength());
+      // IBM Enterprise COBOL 6.4: a receiving group containing its own ODO object uses maximum
+      // length for internal ODO tables only if not followed by a nonsubordinate item in the record;
+      // external ODO tables always use their active count.
+      if (receiving && !hasFollowingNonsubordinateSibling(group)) {
+        return emitLengthExpr(group.elementLengthExpr(), null, group);
       }
       return emitLengthExpr(group.elementLengthExpr());
     }
@@ -1970,7 +1989,7 @@ public final class JavaCodeGenerator {
                 && !dep.isLocalStorage()
                 && !dep.isLinkage()
                 && dynamicRoots.contains(rootOf(dep))) {
-              ResolvedDataItem initTarget = outermostValueAncestor(dep);
+              ResolvedDataItem initTarget = preInitTargetForOdoObject(dep);
               if (preInitialized.add(initTarget)) {
                 emitInitBufferNodeBody(
                     initTarget, String.valueOf(initTarget.byteOffset()), 2, 0, false);
@@ -2035,7 +2054,7 @@ public final class JavaCodeGenerator {
             if (dep.isBufferBacked()
                 && dep.isLocalStorage()
                 && dynamicRoots.contains(rootOf(dep))) {
-              ResolvedDataItem initTarget = outermostValueAncestor(dep);
+              ResolvedDataItem initTarget = preInitTargetForOdoObject(dep);
               if (preInitialized.add(initTarget)) {
                 emitInitBufferNodeBody(
                     initTarget, String.valueOf(initTarget.byteOffset()), 2, 0, false);
@@ -2054,6 +2073,19 @@ public final class JavaCodeGenerator {
         activeInitBuf = prev;
         initContext = prevCtx;
       }
+    }
+
+    private static ResolvedDataItem preInitTargetForOdoObject(ResolvedDataItem dep) {
+      for (ResolvedDataItem curr = dep; curr != null; curr = curr.parent()) {
+        if (curr.redefinesTarget() != null) {
+          ResolvedDataItem base = curr.redefinesTarget();
+          while (base.redefinesTarget() != null) {
+            base = base.redefinesTarget();
+          }
+          return outermostValueAncestor(base);
+        }
+      }
+      return outermostValueAncestor(dep);
     }
 
     private static ResolvedDataItem outermostValueAncestor(ResolvedDataItem dep) {
@@ -2326,7 +2358,7 @@ public final class JavaCodeGenerator {
 
     String emitCollationInitExpr(String encodingExpr) {
       Alphabet alpha = program.resolvedCollatingAlphabet();
-      if (alpha == null || alpha.kind() == Alphabet.Kind.NATIVE) {
+      if (alpha == null) {
         return "CblCollation.nativeFor(" + encodingExpr + ")";
       }
       return switch (alpha.kind()) {
