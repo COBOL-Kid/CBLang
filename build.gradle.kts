@@ -1,7 +1,7 @@
 plugins {
     application
     id("com.diffplug.spotless") version "8.12.0"
-    id("org.jetbrains.qodana") version "2026.3.2"
+    id("org.jetbrains.qodana") version "2026.3.4"
 }
 
 group = "dev.cblang"
