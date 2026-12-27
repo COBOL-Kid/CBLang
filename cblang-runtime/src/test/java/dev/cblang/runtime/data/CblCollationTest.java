@@ -1,6 +1,7 @@
 package dev.cblang.runtime.data;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -121,5 +122,42 @@ class CblCollationTest {
     assertEquals('\u00FF', col.highValue());
     assertEquals(0, col.compare("\u0000", "\u0001"));
     assertEquals(0, col.compare("\u00FE", "\u00FF"));
+  }
+
+  @Test
+  void equalsAndHashCodeCompareWeightTableAndLowHighValues() {
+    CblCollation customA =
+        CblCollation.custom(CblEncoding.ASCII, List.of(new CblCollation.CharRange('Z', 'A')));
+    CblCollation customB =
+        CblCollation.custom(CblEncoding.ASCII, List.of(new CblCollation.CharRange('Z', 'A')));
+    assertEquals(customA, customB);
+    assertEquals(customA.hashCode(), customB.hashCode());
+
+    CblCollation emptyAscii = CblCollation.custom(CblEncoding.ASCII, List.of());
+    assertEquals(CblCollation.nativeFor(CblEncoding.ASCII), emptyAscii);
+    assertEquals(CblCollation.nativeFor(CblEncoding.ASCII).hashCode(), emptyAscii.hashCode());
+
+    CblCollation emptyEbcdic = CblCollation.custom(CblEncoding.IBM_037, List.of());
+    assertEquals(CblCollation.ebcdic(), emptyEbcdic);
+    assertEquals(CblCollation.ebcdic().hashCode(), emptyEbcdic.hashCode());
+
+    assertNotEquals(
+        CblCollation.nativeFor(CblEncoding.IBM_037), CblCollation.nativeFor(CblEncoding.IBM_1047));
+    assertNotEquals(CblCollation.nativeFor(CblEncoding.ASCII), customA);
+
+    // Same weights with different min-rank ALSO ordering differ in lowValue() and are not equal.
+    CblCollation alsoAb =
+        CblCollation.custom(
+            CblEncoding.ASCII,
+            List.of(
+                new CblCollation.Also(
+                    List.of(new CblCollation.SingleChar('A'), new CblCollation.SingleChar('B')))));
+    CblCollation alsoBa =
+        CblCollation.custom(
+            CblEncoding.ASCII,
+            List.of(
+                new CblCollation.Also(
+                    List.of(new CblCollation.SingleChar('B'), new CblCollation.SingleChar('A')))));
+    assertNotEquals(alsoAb, alsoBa);
   }
 }

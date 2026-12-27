@@ -1,6 +1,7 @@
 package dev.cblang.runtime.data;
 
 import java.util.Locale;
+import java.util.Objects;
 
 /**
  * Pure-{@code java.base} single-byte COBOL character encoding tables with zero {@code jdk.charsets}
@@ -127,6 +128,9 @@ public final class CblEncoding {
   }
 
   public void encodeAlpha(String s, byte[] buf, int off, int len) {
+    Objects.requireNonNull(s, "s must not be null");
+    Objects.requireNonNull(buf, "buf must not be null");
+    Objects.checkFromIndexSize(off, len, buf.length);
     int n = Math.min(s.length(), len);
     for (int i = 0; i < n; i++) {
       char c = s.charAt(i);

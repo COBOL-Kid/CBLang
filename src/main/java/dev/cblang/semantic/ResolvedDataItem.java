@@ -241,7 +241,8 @@ public final class ResolvedDataItem {
             || fractionalDigits != 0
             || length != integerDigits) {
           throw new IllegalArgumentException(
-              "LONG item must have 1 <= integerDigits <= 18, fractionalDigits=0, length==integerDigits");
+              "LONG item must have 1 <= integerDigits <= 18, fractionalDigits=0,"
+                  + " length==integerDigits");
         }
         if (integerDigits != ast.pic().integerDigits()
             || ast.pic().fractionalDigits() != 0
@@ -309,7 +310,8 @@ public final class ResolvedDataItem {
         }
         if (integerDigits != 0 || fractionalDigits != 0 || signed || length != 0) {
           throw new IllegalArgumentException(
-              "OBJECT_REF item must have integerDigits=0, fractionalDigits=0, signed=false, length=0");
+              "OBJECT_REF item must have integerDigits=0, fractionalDigits=0, signed=false,"
+                  + " length=0");
         }
       }
     }
@@ -656,12 +658,18 @@ public final class ResolvedDataItem {
         && group == other.group
         && byteOffset == other.byteOffset
         && byteLength == other.byteLength
+        && global == other.global
+        && variablyLocated == other.variablyLocated
+        && section == other.section
         && ast.equals(other.ast)
         && javaType == other.javaType
         && javaFieldName.equals(other.javaFieldName)
         && effectiveUsage == other.effectiveUsage
         && storageKind == other.storageKind
-        && Objects.equals(recordBuffer, other.recordBuffer);
+        && Objects.equals(recordBuffer, other.recordBuffer)
+        && Objects.equals(relativeOffsetExpr, other.relativeOffsetExpr)
+        && Objects.equals(elementLengthExpr(), other.elementLengthExpr())
+        && Objects.equals(totalLengthExpr(), other.totalLengthExpr());
   }
 
   @Override
@@ -679,7 +687,13 @@ public final class ResolvedDataItem {
         group,
         recordBuffer,
         byteOffset,
-        byteLength);
+        byteLength,
+        section,
+        global,
+        relativeOffsetExpr,
+        elementLengthExpr(),
+        totalLengthExpr(),
+        variablyLocated);
   }
 
   @Override

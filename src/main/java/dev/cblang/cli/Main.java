@@ -21,6 +21,7 @@ import dev.cblang.frontend.SourceFormat;
 import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
+import dev.cblang.runtime.call.CblProgramsIndex;
 import dev.cblang.runtime.config.CblangConfig;
 import dev.cblang.runtime.config.TomlParseException;
 import dev.cblang.semantic.AnalyzedProgram;
@@ -1915,11 +1916,24 @@ public final class Main {
       if (generatedUnits.size() > 1 && mainClass == null) {
         if (!options.sourceFiles().isEmpty()) {
           err.println(
-              "warning: multiple source files packaged into JAR; omitting Main-Class from MANIFEST.MF");
+              "warning: multiple source files packaged into JAR; omitting Main-Class from"
+                  + " MANIFEST.MF");
         } else {
           err.println(
-              "warning: multiple source files packaged into JAR without project.entrypoint; omitting Main-Class from MANIFEST.MF");
+              "warning: multiple source files packaged into JAR without project.entrypoint;"
+                  + " omitting Main-Class from MANIFEST.MF");
         }
+      } else if (generatedUnits.size() > 1
+          && mainClass != null
+          && hasSingleSourceFile(transpiledUnits)) {
+        err.println(
+            "warning: source file '"
+                + transpiledUnits.get(0).sourceFile()
+                + "' defines "
+                + generatedUnits.size()
+                + " programs; selecting first program '"
+                + mainClass
+                + "' as Main-Class");
       }
       String runtimeCpEntry = computeRuntimeClassPath(jarParent, runtimeJarTarget);
       Path rawJarParent = resolveJarLookupParent(options.jarFile().toAbsolutePath(), jarParent);
@@ -2110,6 +2124,19 @@ public final class Main {
     }
   }
 
+  private static boolean hasSingleSourceFile(List<TranspiledUnit> units) {
+    if (units.size() <= 1) {
+      return !units.isEmpty();
+    }
+    Path first = units.get(0).resolvedSourcePath();
+    for (int i = 1; i < units.size(); i++) {
+      if (!Objects.equals(first, units.get(i).resolvedSourcePath())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private static void writeProgramsIndex(Path classesDir, List<TranspiledUnit> transpiledUnits)
       throws IOException {
     writeProgramsIndex(classesDir, transpiledUnits, null);
@@ -2123,35 +2150,7 @@ public final class Main {
     }
     java.util.TreeMap<String, String> entries = new java.util.TreeMap<>();
     if (existingIndex != null && Files.isRegularFile(existingIndex)) {
-      List<String> existingLines = Files.readAllLines(existingIndex, StandardCharsets.UTF_8);
-      for (int i = 0; i < existingLines.size(); i++) {
-        String line = existingLines.get(i);
-        if (i == 0) {
-          int bomEnd = 0;
-          while (bomEnd < line.length() && line.charAt(bomEnd) == '\uFEFF') {
-            bomEnd++;
-          }
-          if (bomEnd > 0) {
-            line = line.substring(bomEnd);
-          }
-        }
-        String trimmed = line.trim();
-        if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-          continue;
-        }
-        int eq = trimmed.lastIndexOf('=');
-        if (eq <= 0 || eq == trimmed.length() - 1) {
-          continue;
-        }
-        String key = trimmed.substring(0, eq).trim().toUpperCase(Locale.ROOT);
-        if (key.startsWith("\\#") || key.startsWith("\\\\")) {
-          key = key.substring(1);
-        }
-        String fqcn = trimmed.substring(eq + 1).trim();
-        if (!key.isEmpty() && !fqcn.isEmpty()) {
-          entries.putIfAbsent(key, fqcn);
-        }
-      }
+      entries.putAll(CblProgramsIndex.parse(existingIndex));
     }
     Map<String, String> currentBuildEntries = new LinkedHashMap<>();
     for (TranspiledUnit unit : transpiledUnits) {
@@ -2176,20 +2175,12 @@ public final class Main {
     if (entries.isEmpty()) {
       return;
     }
-    Path indexPath = classesDir.resolve(JarPackager.EMBEDDED_PROGRAMS_ENTRY);
+    Path indexPath = classesDir.resolve(CblProgramsIndex.RESOURCE_PATH);
     Path parent = indexPath.getParent();
     if (parent != null) {
       Files.createDirectories(parent);
     }
-    StringBuilder sb = new StringBuilder();
-    for (Map.Entry<String, String> entry : entries.entrySet()) {
-      String key = entry.getKey();
-      if (key.startsWith("#") || key.startsWith("\\")) {
-        sb.append('\\');
-      }
-      sb.append(key).append('=').append(entry.getValue()).append('\n');
-    }
-    Files.writeString(indexPath, sb.toString(), StandardCharsets.UTF_8);
+    Files.writeString(indexPath, CblProgramsIndex.format(entries), StandardCharsets.UTF_8);
   }
 
   private static boolean hasAliasJar(List<ClasspathEntry> entries) {

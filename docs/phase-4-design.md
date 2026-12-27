@@ -177,13 +177,13 @@ For each `01` group in `LINKAGE SECTION`, emit a nested `public static final cla
   - `public static <ViewClass> wrap(byte[] buf, int offset, CblEncoding encoding)` — validates bounds (`offset >= 0 && maxBytes <= buf.length - offset`) and wraps
   - `public byte[] bytes()` and `public CblSlice slice()` — expose the underlying backing buffer / slice
 - **Typed Accessors:**
-  - `PIC X` / `PIC A` / edited / group items: `get<Field>()` / `set<Field>(String)` (or subordinate nested `<SubView>` getter for child groups)
+  - `PIC X` / `PIC A` / edited / group items: `get<Field>()` / `set<Field>(String)` (or subordinate nested `<SubView>` getter for child groups; sub-views of variably located groups compute their dynamic offset lazily from the root buffer's live ODO counters rather than eagerly capturing a stale offset, while fixed sub-views remain zero-overhead)
   - Integer `DISPLAY` / `COMP` / `COMP-4` / `COMP-5` / `BINARY`: `get<Field>()` / `set<Field>(long)` (and `BigDecimal` when trailing-`P` or >18 digits exceeds `long`)
   - Scaled / `COMP-3` / `PACKED-DECIMAL`: `get<Field>()` / `set<Field>(BigDecimal)`
   - `COMP-1` / `COMP-2`: `get<Field>()` / `set<Field>(float)` / `set<Field>(double)`
   - `USAGE INDEX`: `get<Field>()` / `set<Field>(int)` *(standalone level `01`/`77` `USAGE OBJECT REFERENCE` parameters appear directly in `call(...)` signatures rather than inside record views)*
   - `OCCURS` tables (fixed, Simple ODO, and Complex ODO): 1-based indexed accessors `get<Elem>(int idx1, ...)` / `set<Elem>(int idx1, ..., value)` computing dynamic offsets/strides for Complex ODO items automatically
-  - Level-88 condition names: `is<Cond>()` returning `boolean` and `set<Cond>()` (for non-`THRU` first-value entries, setting the first value on single- or multi-value `VALUE` lists)
+  - Level-88 condition names: `is<Cond>()` returning `boolean` and `set<Cond>()` (for non-`THRU` first-value entries, setting the first value on single- or multi-value `VALUE` lists; emitted for named items, groups, elementary `FILLER` items, and flattened `FILLER` groups without colliding with sibling methods)
 
 ### Dual `call(...)` Overloads
 For a program with `PROCEDURE DIVISION USING ... [RETURNING ...]`, emit two matching `public` overloads (de-duplicating into one when all parameters are already identical Java types):
@@ -237,15 +237,15 @@ Generated `.java` files do **not** hardcode `[runtime].encoding`. A single compi
 ### 5.4 `SPECIAL-NAMES` (`ALPHABET`) & `PROGRAM COLLATING SEQUENCE`
 Phase 4 expands `CONFIGURATION SECTION` parsing beyond Phase 3's `REPOSITORY` support to accept:
 - **`SOURCE-COMPUTER.`** (optional computer name and ignored documentation metadata, matching IBM Enterprise COBOL 6.4).
-- **`OBJECT-COMPUTER.`** (optional computer name + optional `PROGRAM COLLATING SEQUENCE IS <alphabet-name>`).
+- **`OBJECT-COMPUTER.`** (optional computer name + optional `[PROGRAM] [COLLATING] SEQUENCE [IS] <alphabet-name>`, where `PROGRAM`, `COLLATING`, and `IS` are all optional per IBM Enterprise COBOL 6.4, and unrecognized clauses emit diagnostics).
 - **`SPECIAL-NAMES.`**
   - `ALPHABET <alphabet-name> IS STANDARD-1 | STANDARD-2 | NATIVE | EBCDIC`
-  - Custom alphabet sequences: literal / ordinal lists with `THROUGH`/`THRU` (ascending or descending) and `ALSO` (equivalent collating weight), with characters not listed appended in native order.
+  - Custom alphabet sequences: literal / ordinal lists (including `HIGH-VALUE(S)` and `LOW-VALUE(S)` mapped to native ordinals `256` and `1`) with `THROUGH`/`THRU` (ascending or descending) and `ALSO` (equivalent collating weight), with characters not listed appended in native order.
   - Note: Other `SPECIAL-NAMES` clauses (`DECIMAL-POINT IS COMMA`, `CURRENCY SIGN`, `SYMBOLIC CHARACTERS`, `CLASS`) remain deferred to Phase 5+.
 
 **Runtime Representation (`CblCollation`):**
 - `dev.cblang.runtime.data.CblCollation` holds an immutable `int[256]` weight table (indexed by Latin-1 character code `0..255` to its collating rank `0..255`), plus `char lowValue()` and `char highValue()` for the sequence's minimum and maximum ranks.
-- `NATIVE` dynamically follows the active `CblRuntimeContext.encoding()` (`ASCII` byte order under ASCII; `EBCDIC` byte order under `IBM-037`/`IBM-1047`), while `STANDARD-1` (ASCII), `STANDARD-2` (ISO 646), and `EBCDIC` (fixed `IBM-037` order) use fixed tables regardless of runtime encoding.
+- `NATIVE` dynamically follows the active `CblRuntimeContext.encoding()` (`ASCII` byte order under ASCII; `EBCDIC` byte order under `IBM-037`/`IBM-1047`). `STANDARD-1` (ASCII) and `STANDARD-2` (ISO 646) follow ISO-8859-1 order for `0x80..0xFF` (intentional Phase 4 behavior), and `EBCDIC` (`CblCollation.ebcdic(...)`) intentionally returns fixed `IBM-037` order independent of the active runtime codepage.
 - **Where `CblCollation` Applies (per IBM Enterprise COBOL 6.4):**
   - Nonnumeric relation conditions (`<`, `<=`, `>`, `>=`, `=`, `NOT =`), `EVALUATE`, Level-88 `THRU` checks, `SEARCH ALL` binary search comparisons, `FUNCTION MAX` / `FUNCTION MIN` on alphanumeric items.
   - `PROCEDURE DIVISION` `HIGH-VALUE(S)` and `LOW-VALUE(S)` resolve to the highest and lowest characters of the program's collating sequence.
@@ -263,9 +263,9 @@ Phase 4 removes Phase 3's Simple-ODO layout gate in `DataLayoutCalculator` and i
 4. **Table with variable-length elements (plus `INDEXED BY`):** An `OCCURS` (fixed or ODO) table containing a subordinate ODO table. Because IBM Enterprise COBOL 6.4 forbids subscripted ODO objects, every row of the outer table shares the same runtime ODO count, giving a uniform runtime element stride `sum(childEffectiveBytes)` across occurrences of the outer table. `INDEXED BY` on such tables tracks logical 1-based occurrence numbers (or computes byte offsets dynamically via the runtime stride rather than assuming a compile-time constant stride).
 
 ### Semantic Restrictions (Compile-Time Validated)
-- An ODO object (`DEPENDING ON <obj>`) must reside in the same `DATA DIVISION`, must be `GLOBAL` whenever its ODO subject is `GLOBAL`, cannot be variably located, cannot be subscripted, cannot reside inside a table element with variable length, and cannot overlap the subject's storage (including across implicit `FD` `01` redefinitions).
+- An ODO object (`DEPENDING ON <obj>`) must reside in the same `DATA DIVISION`, must be `GLOBAL` whenever its ODO subject is `GLOBAL`, cannot be variably located, cannot be subscripted, cannot reside inside a table element with variable length, and cannot overlap the subject's full runtime storage envelope (from minimum start offset to maximum end offset of the outermost `OCCURS` ancestor, including across implicit `FD` `01` redefinitions).
 - `REDEFINES` cannot directly redefine an item containing an ODO table (except implicit `01` redefinitions under an `FD`), and cannot follow an ODO sibling if its offset would overlap variably located storage ambiguously.
-- `VALUE` clauses on variably located items emit a compile-time warning (supported as a Phase 4 extension, with `REDEFINES`-aliased cross-root ODO objects pre-initialized before variably located `VALUE` clauses).
+- `VALUE` clauses on ODO subjects, ODO subordinates, items inside variable-length-element tables, and variably located items emit a compile-time warning (supported as a Phase 4 extension, with `REDEFINES`-aliased cross-root ODO objects pre-initialized before variably located `VALUE` clauses).
 - `RECORD KEY` and `ALTERNATE RECORD KEY` cannot be variably located or contain an ODO descendant (per IBM Enterprise COBOL 6.4 / VSAM rules).
 - Bounds remain mandatory: `min >= 0`, `max >= 1`, `min <= max`, and total maximum allocated buffer size cannot exceed `DataLayoutCalculator.MAX_RECORD_BUFFER_BYTES`.
 
@@ -277,11 +277,11 @@ Phase 4 removes Phase 3's Simple-ODO layout gate in `DataLayoutCalculator` and i
   - The backing `byte[]` record buffer is always allocated at the static **maximum** capacity (`byteLength()`).
   - Effective vs. maximum length rules match IBM Enterprise COBOL 6.4 across every statement:
     - **Sending items and `INSPECT`** (`MOVE` source, `DISPLAY`, `STRING` sender, `INSPECT` target/pattern/source, `FUNCTION LENGTH`, `WRITE` without `RECORD VARYING`, `INVOKE BY VALUE byte[]`, `CALL BY CONTENT`) always use the **effective** dynamic byte length.
-    - **Receiving groups containing their own ODO object** (`MOVE`, `ACCEPT`, `READ INTO`, `STRING INTO`, `UNSTRING INTO`, `INVOKE BY REFERENCE byte[]`, `CALL BY REFERENCE`) use the **maximum** allocated capacity **unless** the receiving group is followed by a nonsubordinate sibling in the same record, in which case the **effective** length is used so the sibling is not overwritten. Groups mixing internal and external ODO tables use max for internal ODO terms and active runtime counts for external ODO terms.
-    - **Receiving groups whose ODO object is external** use the **effective** length computed at statement entry (`CALL BY REFERENCE` and `CALL RETURNING` pass allocated capacity `item.byteLength()` for non-sibling-constrained targets to satisfy callee fixed-minimum bounds checks, while `CALL BY CONTENT` passes the effective length).
+    - **Receiving groups containing their own ODO object** (`MOVE`, `ACCEPT`, `READ INTO`, `STRING INTO`, `UNSTRING INTO`, `INVOKE BY REFERENCE byte[]`, `CALL BY REFERENCE`, `CALL RETURNING`) use the **maximum** allocated capacity **unless** the receiving group is followed by a nonsubordinate sibling in the same record, in which case the **effective** length is used so the sibling is not overwritten (with ODO `LINKAGE` callees validating `minPossibleLength` before binding and active effective length once bound). Groups mixing internal and external ODO tables use max for internal ODO terms and active runtime counts for external ODO terms.
+    - **Receiving groups whose ODO object is external** use the **effective** length computed at statement entry (`CALL BY REFERENCE` and `CALL RETURNING` pass allocated capacity `item.byteLength()` for non-sibling-constrained targets and active effective length when sibling-followed, while `CALL BY CONTENT` always passes the effective length).
   - `INITIALIZE` follows strict IBM Enterprise COBOL 6.4 semantics: initializes fixed non-ODO items (including ODO objects) and skips variable-length ODO tables, tables with variable-length elements, and variably located items.
   - `SEARCH` / `SEARCH ALL` compute element offsets dynamically using the uniform runtime element stride for tables with variable-length elements.
-  - Generated typed Java record views (Section 4) delegate `get`/`set` offset calculation to the same runtime `OffsetExpr` helpers so Java callers read and write variably located fields transparently (including named fields inside `FILLER OCCURS` and full `recordBuffer().byteLength()` sizing for wider `01 REDEFINES`).
+  - Generated typed Java record views (Section 4) delegate `get`/`set` offset calculation to the same runtime `OffsetExpr` helpers so Java callers read and write variably located fields transparently (including live lazy offset computation on variably located sub-views, named fields inside `FILLER OCCURS`, level-88 helpers on elementary `FILLER` items and flattened `FILLER` groups, and full `recordBuffer().byteLength()` sizing for wider `01 REDEFINES`).
 
 ## 7. Extended `INDEXED` File Keys (IBM Enterprise COBOL 6.4 / VSAM KSDS)
 

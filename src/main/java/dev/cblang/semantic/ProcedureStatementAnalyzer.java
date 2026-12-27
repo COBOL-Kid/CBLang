@@ -1723,7 +1723,8 @@ final class ProcedureStatementAnalyzer {
             if (!SemanticAnalyzer.isAlphabeticString(str.value())) {
               sem.diagnostics.error(
                   span,
-                  "INITIALIZE REPLACING ALPHABETIC BY string literal must contain only ASCII letters and spaces");
+                  "INITIALIZE REPLACING ALPHABETIC BY string literal must contain only ASCII"
+                      + " letters and spaces");
             }
           }
           case FunctionCall ignored -> {}
@@ -2327,7 +2328,8 @@ final class ProcedureStatementAnalyzer {
                 } else if (!leftCand.invalidTableRef() && !rightCand.invalidTableRef()) {
                   sem.diagnostics.error(
                       cmp.span(),
-                      "SEARCH ALL WHEN comparison must compare a table KEY item against a search value");
+                      "SEARCH ALL WHEN comparison must compare a table KEY item against a search"
+                          + " value");
                 }
                 hasConjunctError = true;
                 continue;
@@ -2381,7 +2383,8 @@ final class ProcedureStatementAnalyzer {
               } else if (keyMatches.size() != conjuncts.size()) {
                 sem.diagnostics.error(
                     stmt.whenClauses().getFirst().condition().span(),
-                    "SEARCH ALL WHEN condition must match a contiguous prefix of declared OCCURS KEYs of '"
+                    "SEARCH ALL WHEN condition must match a contiguous prefix of declared OCCURS"
+                        + " KEYs of '"
                         + tableItem.cobolName()
                         + "'");
               }
@@ -3428,13 +3431,14 @@ final class ProcedureStatementAnalyzer {
         if (visible != null) {
           sem.resolvedNestedCancels.put(stmt, visible);
         } else if (sem.allNestedKeysInUnit.contains(targetKey)) {
-          sem.diagnostics.error(
+          sem.diagnostics.warning(
               strLit.span(),
               "Nested program '"
                   + targetName
                   + "' is not visible from '"
                   + sem.currentProgramId
-                  + "' for CANCEL");
+                  + "' (must be a direct child or an enclosing IS COMMON sibling); resolving as"
+                  + " external CANCEL");
         }
       }
     }

@@ -1488,6 +1488,180 @@ final class ComplexOdoSpecTest {
     }
   }
 
+  @Test
+  void pass5ComplexOdoCallByRefReturningSubViewSliceAndLiveOffsets() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-ODO-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REF-REC.
+           05 WR-HDR PIC X(2) VALUE "HD".
+           05 WR-SUB.
+              10 WR-N PIC 9 VALUE 2.
+              10 WR-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON WR-N.
+           05 WR-SIB PIC X(4).
+        01 WS-RET-REC.
+           05 WT-HDR PIC X(2) VALUE "RH".
+           05 WT-SUB.
+              10 WT-N PIC 9 VALUE 2.
+              10 WT-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON WT-N.
+           05 WT-SIB PIC X(4).
+        PROCEDURE DIVISION.
+            MOVE "A1" TO WR-T(1).
+            MOVE "B2" TO WR-T(2).
+            MOVE "KEEP" TO WR-SIB.
+            CALL "P5-ODO-REF" USING BY REFERENCE WR-SUB.
+            DISPLAY "REF=" WR-N "|" WR-T(1) WR-T(2) "|" WR-SIB.
+            MOVE "11" TO WT-T(1).
+            MOVE "22" TO WT-T(2).
+            MOVE "SAFE" TO WT-SIB.
+            CALL "P5-ODO-RET" RETURNING WT-SUB.
+            DISPLAY "RET=" WT-N "|" WT-T(1) WT-T(2) "|" WT-SIB.
+            STOP RUN.
+        END PROGRAM P5-ODO-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-ODO-REF.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-SUB.
+           05 LK-N PIC 9.
+           05 LK-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON LK-N.
+        PROCEDURE DIVISION USING BY REFERENCE LK-SUB.
+            MOVE "X1" TO LK-T(1).
+            MOVE "Y2" TO LK-T(2).
+            GOBACK.
+        END PROGRAM P5-ODO-REF.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-ODO-RET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OUT.
+           05 LO-N PIC 9.
+           05 LO-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON LO-N.
+        PROCEDURE DIVISION RETURNING LK-OUT.
+            MOVE "P1" TO LO-T(1).
+            MOVE "Q2" TO LO-T(2).
+            GOBACK.
+        END PROGRAM P5-ODO-RET.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-ODO-VIEW.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-HOST.
+           05 LH-N PIC 9.
+           05 FILLER PIC X(2).
+              88 HDR-OK VALUE "OK".
+              88 HDR-HI VALUE "HI" THRU "ZZ".
+           05 FILLER.
+              88 PAIR-EMPTY VALUE SPACES.
+              10 LH-P1 PIC X(2).
+              10 LH-P2 PIC X(2).
+           05 LH-SUB.
+              10 LHS-N PIC 9.
+              10 LHS-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON LHS-N.
+           05 LH-ITEMS PIC X(2) OCCURS 0 TO 4 DEPENDING ON LH-N.
+           05 LH-TAIL.
+              88 TAIL-BLANK VALUE SPACES.
+              10 LHT-CODE PIC X(4).
+              10 LHT-INNER.
+                 15 LHT-IN PIC X(2).
+        PROCEDURE DIVISION USING LK-HOST.
+            GOBACK.
+        END PROGRAM P5-ODO-VIEW.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected = "REF=2|X1Y2|KEEP\nRET=2|P1Q2|SAFE\n";
+
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, "P5OdoMain", enc, Map.of()), enc.name());
+
+      try (URLClassLoader cl =
+          new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+        CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(enc).build();
+        CblSubprogram refSub =
+            (CblSubprogram)
+                cl.loadClass("P5OdoRef").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        CblSubprogram retSub =
+            (CblSubprogram)
+                cl.loadClass("P5OdoRet").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+
+        // Active slice from RecordView sub-view (LHS-N=2 -> 5 bytes < max 9) passes to callee,
+        // mutates in place, and leaves sibling fields intact.
+        Class<?> hostCls = cl.loadClass("P5OdoView$LkHostView");
+        Object host = hostCls.getConstructor(CblEncoding.class).newInstance(enc);
+        Object subView = hostCls.getMethod("getLhSub").invoke(host);
+        Class<?> subViewCls = subView.getClass();
+        subViewCls.getMethod("setLhsN", long.class).invoke(subView, 2L);
+        subViewCls.getMethod("setLhsT", int.class, String.class).invoke(subView, 1, "M1");
+        subViewCls.getMethod("setLhsT", int.class, String.class).invoke(subView, 2, "M2");
+        CblSlice activeSlice = (CblSlice) subViewCls.getMethod("slice").invoke(subView);
+        assertEquals(5, activeSlice.length(), enc.name());
+        refSub.invoke(new CblArg[] {CblArg.byReference(activeSlice)}, false);
+        assertEquals(
+            "X1", subViewCls.getMethod("getLhsT", int.class).invoke(subView, 1), enc.name());
+        assertEquals(
+            "Y2", subViewCls.getMethod("getLhsT", int.class).invoke(subView, 2), enc.name());
+
+        // Undersized active slice (CNT=2 needs 5 bytes, only 3 supplied) throws
+        // CblLinkageException.
+        byte[] undersized = new byte[3];
+        enc.encodeAlpha("2AB", undersized, 0, 3);
+        assertThrows(
+            CblLinkageException.class,
+            () ->
+                refSub.invoke(
+                    new CblArg[] {CblArg.byReference(new CblSlice(undersized, 0, 3))}, false),
+            enc.name());
+        assertThrows(
+            CblLinkageException.class,
+            () ->
+                retSub.invoke(
+                    new CblArg[] {CblArg.byReference(new CblSlice(undersized, 0, 3))}, true),
+            enc.name());
+
+        // FILLER level-88 helpers (elementary + flattened group).
+        assertFalse((Boolean) hostCls.getMethod("isHdrOk").invoke(host), enc.name());
+        hostCls.getMethod("setHdrOk").invoke(host);
+        assertTrue((Boolean) hostCls.getMethod("isHdrOk").invoke(host), enc.name());
+        assertTrue((Boolean) hostCls.getMethod("isHdrHi").invoke(host), enc.name());
+        assertTrue((Boolean) hostCls.getMethod("isPairEmpty").invoke(host), enc.name());
+        hostCls.getMethod("setLhP1", String.class).invoke(host, "ZZ");
+        assertFalse((Boolean) hostCls.getMethod("isPairEmpty").invoke(host), enc.name());
+        hostCls.getMethod("setPairEmpty").invoke(host);
+        assertTrue((Boolean) hostCls.getMethod("isPairEmpty").invoke(host), enc.name());
+
+        // Live variably located sub-view tracks root ODO counter mutations dynamically.
+        hostCls.getMethod("setLhN", long.class).invoke(host, 0L);
+        Object tail = hostCls.getMethod("getLhTail").invoke(host);
+        Class<?> tailCls = tail.getClass();
+        Object inner = tailCls.getMethod("getLhtInner").invoke(tail);
+        Class<?> innerCls = inner.getClass();
+        int off0 = ((CblSlice) tailCls.getMethod("slice").invoke(tail)).offset();
+        tailCls.getMethod("setLhtCode", String.class).invoke(tail, "ZERO");
+        innerCls.getMethod("setLhtIn", String.class).invoke(inner, "Z0");
+
+        hostCls.getMethod("setLhN", long.class).invoke(host, 4L);
+        int off4 = ((CblSlice) tailCls.getMethod("slice").invoke(tail)).offset();
+        assertEquals(off0 + 8, off4, enc.name());
+        tailCls.getMethod("setLhtCode", String.class).invoke(tail, "FOR4");
+        innerCls.getMethod("setLhtIn", String.class).invoke(inner, "I4");
+        assertEquals("FOR4", tailCls.getMethod("getLhtCode").invoke(tail), enc.name());
+        assertEquals("I4", innerCls.getMethod("getLhtIn").invoke(inner), enc.name());
+
+        // Restoring LH-N=0 reads back the untouched bytes written at offset off0.
+        hostCls.getMethod("setLhN", long.class).invoke(host, 0L);
+        assertEquals("ZERO", tailCls.getMethod("getLhtCode").invoke(tail), enc.name());
+        assertEquals("Z0", innerCls.getMethod("getLhtIn").invoke(inner), enc.name());
+      }
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));

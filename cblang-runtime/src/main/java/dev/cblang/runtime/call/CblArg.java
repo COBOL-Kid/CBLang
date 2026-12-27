@@ -71,6 +71,16 @@ public sealed interface CblArg
         || cls == BigInteger.class) {
       return value;
     }
+    if (value instanceof BigDecimal bd) {
+      BigInteger unscaled = bd.unscaledValue();
+      if (unscaled.getClass() != BigInteger.class) {
+        unscaled = new BigInteger(unscaled.toByteArray());
+      }
+      return new BigDecimal(unscaled, bd.scale());
+    }
+    if (value instanceof BigInteger bi) {
+      return new BigInteger(bi.toByteArray());
+    }
     if (value instanceof AtomicInteger ai) {
       return ai.get();
     }
@@ -113,6 +123,14 @@ public sealed interface CblArg
     }
   }
 
+  /**
+   * {@code BY CONTENT} byte-slice argument.
+   *
+   * <p>The constructor defensively copies the source slice so mutations by the callee cannot affect
+   * the caller's storage. Because {@link #slice()} exposes that copied buffer directly for callee
+   * access, each {@code Content} instance is single-use and must not be reused across multiple
+   * {@code CALL} invocations.
+   */
   record Content(CblSlice slice) implements CblArg {
     public Content {
       Objects.requireNonNull(slice, "slice must not be null");

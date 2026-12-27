@@ -914,6 +914,13 @@ final class DataDivisionValidator {
           markNodeInvalid(node, invalidSymbols);
           continue;
         }
+        if (item.filler() || item.name() == null) {
+          diagnostics.error(
+              item.span(),
+              "IS GLOBAL cannot be specified on FILLER; an explicit data-name is required");
+          markNodeInvalid(node, invalidSymbols);
+          continue;
+        }
         if (item.redefinesTarget() != null) {
           diagnostics.error(
               item.span(),
@@ -1297,10 +1304,18 @@ final class DataDivisionValidator {
                 + "'");
         continue;
       }
-      if (item.isVariablyLocated()) {
+      boolean hasVariableDim =
+          item.dimensions().stream().anyMatch(d -> d.isVariable() || d.hasVariableElementLength());
+      if (item.isVariablyLocated() || hasVariableDim) {
+        String kind =
+            item.isVariablyLocated()
+                ? "variably located item"
+                : "OCCURS DEPENDING ON item/subordinate";
         diagnostics.warning(
             init.span(),
-            "VALUE clause on variably located item '"
+            "VALUE clause on "
+                + kind
+                + " '"
                 + item.cobolName()
                 + "' is a CBLang extension (disallowed in IBM Enterprise COBOL 6.4)");
       }
@@ -1349,9 +1364,9 @@ final class DataDivisionValidator {
       Map<String, FileControlEntry> selectsByKey,
       Map<String, FileDescription> fdsByKey,
       DataLayoutCalculator.LayoutResult layout,
+      FileTable parentFiles,
       Set<String> usedJavaFieldNames,
       Set<String> reservedPackageRoots) {
-    FileTable parentFiles = sem.files.parent();
     if (selectsByKey.isEmpty()) {
       return parentFiles != null ? new FileTable(List.of(), parentFiles) : FileTable.empty();
     }
@@ -1558,7 +1573,7 @@ final class DataDivisionValidator {
 
       int min01LenForKeys = fdLayout.buffer().byteLength();
       for (ResolvedDataItem rec : fdLayout.records()) {
-        min01LenForKeys = Math.min(min01LenForKeys, rec.byteLength());
+        min01LenForKeys = Math.min(min01LenForKeys, minElementByteLength(rec));
       }
 
       // RECORD KEY validation.
@@ -2533,19 +2548,6 @@ final class DataDivisionValidator {
                 + "'");
         continue;
       }
-      if (depItem.recordBuffer() != null
-          && depItem.recordBuffer() == item.recordBuffer()
-          && depItem.byteOffset() < item.byteOffset() + item.byteLength()
-          && depItem.byteOffset() + depItem.byteLength() > item.byteOffset()) {
-        sem.diagnostics.error(
-            depRef.span(),
-            "OCCURS DEPENDING ON object '"
-                + depItem.cobolName()
-                + "' cannot overlap storage of OCCURS item '"
-                + item.cobolName()
-                + "'");
-        continue;
-      }
       if (depItem.isVariablyLocated()) {
         sem.diagnostics.error(
             depRef.span(),
@@ -2554,8 +2556,50 @@ final class DataDivisionValidator {
                 + "' cannot be variably located (following an OCCURS DEPENDING ON item)");
         continue;
       }
+      if (depItem.recordBuffer() != null && depItem.recordBuffer() == item.recordBuffer()) {
+        ResolvedDataItem outermost = item;
+        for (ResolvedDataItem curr = item.parent(); curr != null; curr = curr.parent()) {
+          if (curr.ownDimension() != null) {
+            outermost = curr;
+          }
+        }
+        int minStartOffset = minStartByteOffset(outermost);
+        long maxEndOffset = (long) outermost.byteOffset() + outermost.totalLengthExpr().maxBytes();
+        int depStart = depItem.byteOffset();
+        long depEnd = (long) depStart + depItem.byteLength();
+        if (depStart < maxEndOffset && depEnd > minStartOffset) {
+          sem.diagnostics.error(
+              depRef.span(),
+              "OCCURS DEPENDING ON object '"
+                  + depItem.cobolName()
+                  + "' cannot overlap storage of OCCURS item '"
+                  + item.cobolName()
+                  + "'");
+          continue;
+        }
+      }
       dim.setDependingOnItem(depItem);
     }
+  }
+
+  private static int minStartByteOffset(ResolvedDataItem item) {
+    int minOffset = 0;
+    for (ResolvedDataItem curr = item; curr != null; curr = curr.parent()) {
+      minOffset += minLengthBytes(curr.relativeOffsetExpr());
+    }
+    return minOffset;
+  }
+
+  private static int minLengthBytes(LengthExpr expr) {
+    return switch (expr) {
+      case LengthExpr.Constant(int bytes) -> bytes;
+      case LengthExpr.Add(LengthExpr left, LengthExpr right) ->
+          minLengthBytes(left) + minLengthBytes(right);
+      case LengthExpr.Max(LengthExpr left, LengthExpr right) ->
+          Math.max(minLengthBytes(left), minLengthBytes(right));
+      case LengthExpr.Occurs(OccursDimension dim, LengthExpr elem) ->
+          dim.minTimes() * minLengthBytes(elem);
+    };
   }
 
   void resolveOccursKeys(List<ResolvedDataItem> allItems) {

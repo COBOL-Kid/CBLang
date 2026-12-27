@@ -107,4 +107,34 @@ class CblEncodingTest {
       assertArrayEquals(new byte[] {1, 2, 3, 4}, untouched);
     }
   }
+
+  @Test
+  void encodeAlphaValidatesBoundsAtomicallyWithoutMutatingBuffer() {
+    for (CblEncoding enc : new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_1047}) {
+      byte[] sentinel = new byte[] {11, 22, 33, 44};
+      byte[] buf = sentinel.clone();
+
+      assertThrows(NullPointerException.class, () -> enc.encodeAlpha(null, buf, 0, 0));
+      assertArrayEquals(sentinel, buf);
+
+      assertThrows(NullPointerException.class, () -> enc.encodeAlpha("AB", null, 0, 2));
+
+      assertThrows(IndexOutOfBoundsException.class, () -> enc.encodeAlpha("AB", buf, -1, 2));
+      assertArrayEquals(sentinel, buf);
+
+      assertThrows(IndexOutOfBoundsException.class, () -> enc.encodeAlpha("AB", buf, 0, -1));
+      assertArrayEquals(sentinel, buf);
+
+      assertThrows(IndexOutOfBoundsException.class, () -> enc.encodeAlpha("ABCD", buf, 2, 3));
+      assertArrayEquals(sentinel, buf);
+
+      assertThrows(
+          IndexOutOfBoundsException.class, () -> enc.encodeAlpha("A", buf, Integer.MAX_VALUE, 1));
+      assertArrayEquals(sentinel, buf);
+
+      // Empty slice at end of buffer is valid and leaves buffer unchanged.
+      enc.encodeAlpha("AB", buf, buf.length, 0);
+      assertArrayEquals(sentinel, buf);
+    }
+  }
 }

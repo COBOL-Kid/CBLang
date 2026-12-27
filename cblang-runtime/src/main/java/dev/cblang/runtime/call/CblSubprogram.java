@@ -19,12 +19,22 @@ public interface CblSubprogram {
    */
   Object invoke(CblArg[] args, boolean hasReturning);
 
-  /** Returns {@code true} when declared {@code IS INITIAL}. */
+  /**
+   * Returns {@code true} when declared {@code IS INITIAL}.
+   *
+   * <p>Mutually exclusive with {@link #isRecursive()}: a subprogram must not return {@code true}
+   * for both {@code isInitial()} and {@code isRecursive()}.
+   */
   default boolean isInitial() {
     return false;
   }
 
-  /** Returns {@code true} when declared {@code IS RECURSIVE}. */
+  /**
+   * Returns {@code true} when declared {@code IS RECURSIVE}.
+   *
+   * <p>Mutually exclusive with {@link #isInitial()}: a subprogram must not return {@code true} for
+   * both {@code isInitial()} and {@code isRecursive()}.
+   */
   default boolean isRecursive() {
     return false;
   }

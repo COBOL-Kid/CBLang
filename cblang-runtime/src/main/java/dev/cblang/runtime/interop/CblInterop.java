@@ -46,7 +46,7 @@ public final class CblInterop {
     if (bytes == null) {
       return "";
     }
-    if (encoding == null || !encoding.isEbcdic()) {
+    if (encoding == null || encoding == CblEncoding.ASCII) {
       return new String(bytes, StandardCharsets.ISO_8859_1);
     }
     return encoding.decode(bytes);

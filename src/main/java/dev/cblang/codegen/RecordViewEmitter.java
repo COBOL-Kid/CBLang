@@ -50,6 +50,13 @@ final class RecordViewEmitter {
     return names;
   }
 
+  private record DynamicSubViewSpec(
+      ResolvedDataItem parentGroup,
+      String parentViewName,
+      boolean parentIsRoot,
+      boolean parentIsDynamic,
+      List<OccursDimension> localDims) {}
+
   void emitRootViewClasses(StringBuilder out, Map<ResolvedDataItem, String> rootViewNames) {
     List<ResolvedDataItem> roots = em.program.linkageRootGroups();
     if (roots.isEmpty()) {
@@ -67,8 +74,9 @@ final class RecordViewEmitter {
         Set<String> enclosingTypes = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         enclosingTypes.add(em.program.javaClassName());
         enclosingTypes.add(viewName);
-        boolean trackRootOffset = hasInternalOdo(root, root);
-        emitViewClass(out, root, root, viewName, true, trackRootOffset, "    ", 0, enclosingTypes);
+        boolean trackRootOffset = JavaCodeGenerator.Emitter.containsOwnOdoObject(root, root);
+        emitViewClass(
+            out, root, root, viewName, true, trackRootOffset, null, "    ", 0, enclosingTypes);
       }
     } finally {
       em.encodingOverride = prevEnc;
@@ -82,9 +90,12 @@ final class RecordViewEmitter {
       String viewName,
       boolean isRoot,
       boolean trackRootOffset,
+      DynamicSubViewSpec dynamicSpec,
       String indent,
       int parentDimCount,
       Set<String> enclosingTypeNames) {
+    boolean isDynamic = dynamicSpec != null;
+    String selfOffExpr = isDynamic ? "this._offset()" : "this._offset";
     int maxBytes = group.byteLength();
     int allocBytes =
         isRoot && group.recordBuffer() != null
@@ -97,11 +108,26 @@ final class RecordViewEmitter {
     String i3 = i2 + "    ";
 
     out.append(i1).append("private final byte[] _buf;\n");
-    out.append(i1).append("private final int _offset;\n");
+    if (!isDynamic) {
+      out.append(i1).append("private final int _offset;\n");
+    } else if (dynamicSpec.parentIsDynamic()) {
+      out.append(i1)
+          .append("private final ")
+          .append(dynamicSpec.parentViewName())
+          .append(" _parent;\n");
+    } else if (!dynamicSpec.parentIsRoot()) {
+      out.append(i1).append("private final int _parentOffset;\n");
+    }
     if (trackRootOffset) {
       out.append(i1).append("private final int _rootOffset;\n");
     }
-    out.append(i1).append("private final CblEncoding _encoding;\n\n");
+    out.append(i1).append("private final CblEncoding _encoding;\n");
+    if (isDynamic) {
+      for (int i = 0; i < dynamicSpec.localDims().size(); i++) {
+        out.append(i1).append("private final int _idx").append(i).append(";\n");
+      }
+    }
+    out.append('\n');
 
     if (isRoot) {
       out.append(i1).append("public ").append(viewName).append("() {\n");
@@ -120,20 +146,62 @@ final class RecordViewEmitter {
       out.append(i1).append("}\n\n");
     }
 
-    out.append(i1)
-        .append("private ")
-        .append(viewName)
-        .append(
-            trackRootOffset
-                ? "(byte[] buf, int offset, int rootOffset, CblEncoding encoding) {\n"
-                : "(byte[] buf, int offset, CblEncoding encoding) {\n");
-    out.append(i2).append("this._buf = buf;\n");
-    out.append(i2).append("this._offset = offset;\n");
-    if (trackRootOffset) {
+    if (isDynamic) {
+      StringBuilder ctorParams = new StringBuilder("byte[] buf");
+      if (dynamicSpec.parentIsDynamic()) {
+        ctorParams.append(", ").append(dynamicSpec.parentViewName()).append(" parent");
+      } else if (!dynamicSpec.parentIsRoot()) {
+        ctorParams.append(", int parentOffset");
+      }
+      ctorParams.append(", int rootOffset, CblEncoding encoding");
+      for (int i = 0; i < dynamicSpec.localDims().size(); i++) {
+        ctorParams.append(", int idx").append(i);
+      }
+      out.append(i1)
+          .append("private ")
+          .append(viewName)
+          .append('(')
+          .append(ctorParams)
+          .append(") {\n");
+      out.append(i2).append("this._buf = buf;\n");
+      if (dynamicSpec.parentIsDynamic()) {
+        out.append(i2).append("this._parent = parent;\n");
+      } else if (!dynamicSpec.parentIsRoot()) {
+        out.append(i2).append("this._parentOffset = parentOffset;\n");
+      }
       out.append(i2).append("this._rootOffset = rootOffset;\n");
+      out.append(i2).append("this._encoding = encoding;\n");
+      for (int i = 0; i < dynamicSpec.localDims().size(); i++) {
+        out.append(i2).append("this._idx").append(i).append(" = idx").append(i).append(";\n");
+      }
+      out.append(i1).append("}\n\n");
+
+      String baseExpr =
+          dynamicSpec.parentIsDynamic()
+              ? "this._parent._offset()"
+              : (dynamicSpec.parentIsRoot() ? "this._rootOffset" : "this._parentOffset");
+      String liveOffExpr =
+          buildDynamicSubViewOffsetExpr(
+              group, dynamicSpec.parentGroup(), dynamicSpec.localDims(), rootGroup, baseExpr);
+      out.append(i1).append("private int _offset() {\n");
+      out.append(i2).append("return ").append(liveOffExpr).append(";\n");
+      out.append(i1).append("}\n\n");
+    } else {
+      out.append(i1)
+          .append("private ")
+          .append(viewName)
+          .append(
+              trackRootOffset
+                  ? "(byte[] buf, int offset, int rootOffset, CblEncoding encoding) {\n"
+                  : "(byte[] buf, int offset, CblEncoding encoding) {\n");
+      out.append(i2).append("this._buf = buf;\n");
+      out.append(i2).append("this._offset = offset;\n");
+      if (trackRootOffset) {
+        out.append(i2).append("this._rootOffset = rootOffset;\n");
+      }
+      out.append(i2).append("this._encoding = encoding;\n");
+      out.append(i1).append("}\n\n");
     }
-    out.append(i2).append("this._encoding = encoding;\n");
-    out.append(i1).append("}\n\n");
 
     if (isRoot) {
       out.append(i1).append("public static ").append(viewName).append(" wrap(byte[] buf) {\n");
@@ -181,12 +249,15 @@ final class RecordViewEmitter {
             : String.valueOf(allocBytes);
     out.append(i1).append("public CblSlice slice() {\n");
     out.append(i2)
-        .append("return new CblSlice(this._buf, this._offset, ")
+        .append("return new CblSlice(this._buf, ")
+        .append(selfOffExpr)
+        .append(", ")
         .append(sliceLenExpr)
         .append(");\n");
     out.append(i1).append("}\n");
 
-    Set<String> usedMembers = new HashSet<>(Set.of("wrap", "bytes", "slice", "checkIndex"));
+    Set<String> usedMembers =
+        new HashSet<>(Set.of("wrap", "bytes", "slice", "checkIndex", "_offset", "_collation"));
     Set<String> usedNestedTypes = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
     usedNestedTypes.addAll(enclosingTypeNames);
     boolean[] needsCheckIndex = {false};
@@ -194,10 +265,12 @@ final class RecordViewEmitter {
 
     List<ResolvedDataItem> subGroupsToEmit = new ArrayList<>();
     List<String> subGroupNames = new ArrayList<>();
+    List<DynamicSubViewSpec> subGroupDynamicSpecs = new ArrayList<>();
     List<String> stubSubGroupNames = new ArrayList<>();
 
     List<ResolvedDataItem> visibleChildren = new ArrayList<>();
-    collectVisibleChildren(group, visibleChildren);
+    List<ResolvedDataItem> fillerWithConditions = new ArrayList<>();
+    collectVisibleChildren(group, visibleChildren, fillerWithConditions);
     for (ResolvedDataItem child : visibleChildren) {
       int localDims = child.dimensions().size() - parentDimCount;
       List<OccursDimension> dims =
@@ -271,34 +344,8 @@ final class RecordViewEmitter {
               .append(") {\n");
           out.append(i2).append(throwStmt).append('\n');
           out.append(i1).append("}\n");
-          for (ResolvedConditionName cond : child.conditionNames()) {
-            String isName =
-                NamingUtil.resolveUniqueViewMethodName("is", cond.cobolName(), usedMembers);
-            usedMembers.add(isName);
-            out.append('\n');
-            out.append(i1)
-                .append("public boolean ")
-                .append(isName)
-                .append('(')
-                .append(paramList)
-                .append(") {\n");
-            out.append(i2).append(throwStmt).append('\n');
-            out.append(i1).append("}\n");
-            if (cond.values().getFirst().high() == null) {
-              String setName =
-                  NamingUtil.resolveUniqueViewMethodName("set", cond.cobolName(), usedMembers);
-              usedMembers.add(setName);
-              out.append('\n');
-              out.append(i1)
-                  .append("public void ")
-                  .append(setName)
-                  .append('(')
-                  .append(paramList)
-                  .append(") {\n");
-              out.append(i2).append(throwStmt).append('\n');
-              out.append(i1).append("}\n");
-            }
-          }
+          emitUnsupportedConditionStubs(
+              out, i1, i2, child.conditionNames(), paramList, throwStmt, usedMembers);
         }
         continue;
       }
@@ -306,14 +353,17 @@ final class RecordViewEmitter {
         needsCheckIndex[0] = true;
       }
 
-      String offExpr = buildRelativeOffsetExpr(child, group, dims, rootGroup);
-
       if (child.isGroup()) {
         String subViewName =
             NamingUtil.resolveUniqueViewClassName(child.cobolName(), usedNestedTypes);
         usedNestedTypes.add(subViewName);
         subGroupsToEmit.add(child);
         subGroupNames.add(subViewName);
+        boolean childIsDynamic = !OffsetExpr.relative(rootGroup, child).isConstant();
+        subGroupDynamicSpecs.add(
+            childIsDynamic
+                ? new DynamicSubViewSpec(group, viewName, isRoot, isDynamic, dims)
+                : null);
 
         String getter =
             NamingUtil.resolveUniqueViewMethodName("get", child.cobolName(), usedMembers);
@@ -327,17 +377,47 @@ final class RecordViewEmitter {
             .append('(')
             .append(paramList)
             .append(") {\n");
-        out.append(i2)
-            .append("return new ")
-            .append(subViewName)
-            .append("(this._buf, ")
-            .append(offExpr)
-            .append(
-                trackRootOffset
-                    ? ", this._rootOffset, this._encoding);\n"
-                    : ", this._encoding);\n");
+        if (childIsDynamic) {
+          StringBuilder ctorArgs = new StringBuilder("this._buf");
+          if (isDynamic) {
+            ctorArgs.append(", this");
+          } else if (!isRoot) {
+            ctorArgs.append(", this._offset");
+          }
+          ctorArgs.append(", this._rootOffset, this._encoding");
+          for (int i = 0; i < dims.size(); i++) {
+            OccursDimension dim = dims.get(i);
+            String maxExpr = emitViewOccursLimitExpr(dim, rootGroup);
+            ctorArgs
+                .append(", checkIndex(idx")
+                .append(i + 1)
+                .append(", ")
+                .append(maxExpr)
+                .append(", ")
+                .append(CodegenHelpers.escapeJavaString(child.cobolName()))
+                .append(')');
+          }
+          out.append(i2)
+              .append("return new ")
+              .append(subViewName)
+              .append('(')
+              .append(ctorArgs)
+              .append(");\n");
+        } else {
+          String offExpr = buildRelativeOffsetExpr(child, group, dims, rootGroup, selfOffExpr);
+          out.append(i2)
+              .append("return new ")
+              .append(subViewName)
+              .append("(this._buf, ")
+              .append(offExpr)
+              .append(
+                  trackRootOffset
+                      ? ", this._rootOffset, this._encoding);\n"
+                      : ", this._encoding);\n");
+        }
         out.append(i1).append("}\n");
       } else {
+        String offExpr = buildRelativeOffsetExpr(child, group, dims, rootGroup, selfOffExpr);
         String javaType = elementaryJavaType(child);
         String getter =
             NamingUtil.resolveUniqueViewMethodName("get", child.cobolName(), usedMembers);
@@ -368,7 +448,7 @@ final class RecordViewEmitter {
             .append('(')
             .append(setterParams)
             .append(") {\n");
-        out.append(i2).append(writeFieldToViewBuf(child, offExpr, "value")).append('\n');
+        out.append(i2).append(writeFieldToViewBuf(child, offExpr, "value", false)).append('\n');
         out.append(i1).append("}\n");
 
         for (ResolvedConditionName cond : child.conditionNames()) {
@@ -381,6 +461,7 @@ final class RecordViewEmitter {
               javaType,
               getter,
               setter,
+              null,
               paramList,
               argList,
               usedMembers,
@@ -389,9 +470,86 @@ final class RecordViewEmitter {
       }
     }
 
+    for (ResolvedDataItem filler : fillerWithConditions) {
+      int localDims = filler.dimensions().size() - parentDimCount;
+      List<OccursDimension> dims =
+          localDims > 0
+              ? filler.dimensions().subList(parentDimCount, filler.dimensions().size())
+              : List.of();
+      String paramList = buildIndexParams(dims);
+      OccursDimension extOdo = findExternalOdo(filler, group, dims, rootGroup);
+      if (extOdo != null) {
+        String extName =
+            extOdo.dependingOnItem() != null
+                ? extOdo.dependingOnItem().cobolName()
+                : extOdo.dependingOnRef().name();
+        String throwStmt =
+            "throw new java.lang.UnsupportedOperationException("
+                + CodegenHelpers.escapeJavaString(
+                    "Dynamic offset for '"
+                        + filler.cobolName()
+                        + "' requires external DEPENDING ON item '"
+                        + extName
+                        + "' unavailable in standalone view "
+                        + viewName)
+                + ");";
+        emitUnsupportedConditionStubs(
+            out, i1, i2, filler.conditionNames(), paramList, throwStmt, usedMembers);
+        continue;
+      }
+      if (!dims.isEmpty()) {
+        needsCheckIndex[0] = true;
+      }
+      String offExpr = buildRelativeOffsetExpr(filler, group, dims, rootGroup, selfOffExpr);
+      if (filler.isGroup()) {
+        for (ResolvedConditionName cond : filler.conditionNames()) {
+          emitGroupConditionHelpers(
+              out,
+              i1,
+              i2,
+              rootGroup,
+              filler,
+              viewName,
+              cond,
+              offExpr,
+              paramList,
+              usedMembers,
+              needsCollation);
+        }
+      } else {
+        String javaType = elementaryJavaType(filler);
+        for (ResolvedConditionName cond : filler.conditionNames()) {
+          emitConditionHelpers(
+              out,
+              i1,
+              i2,
+              filler,
+              cond,
+              javaType,
+              null,
+              null,
+              offExpr,
+              paramList,
+              "",
+              usedMembers,
+              needsCollation);
+        }
+      }
+    }
+
     for (ResolvedConditionName cond : group.conditionNames()) {
       emitGroupConditionHelpers(
-          out, i1, i2, rootGroup, group, viewName, cond, usedMembers, needsCollation);
+          out,
+          i1,
+          i2,
+          rootGroup,
+          group,
+          viewName,
+          cond,
+          selfOffExpr,
+          "",
+          usedMembers,
+          needsCollation);
     }
 
     for (int i = 0; i < subGroupsToEmit.size(); i++) {
@@ -400,8 +558,8 @@ final class RecordViewEmitter {
       Set<String> childEnclosing = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
       childEnclosing.addAll(enclosingTypeNames);
       childEnclosing.add(subViewName);
-      // Sub-view receives a slice shifted by the sub-group's own base offset, including any
-      // parent-relative OCCURS dimensions already applied when constructing the sub-view.
+      // Fixed sub-views receive a slice shifted by their static base offset; variably located
+      // sub-views resolve their live offset lazily from the root buffer.
       emitViewClass(
           out,
           rootGroup,
@@ -409,6 +567,7 @@ final class RecordViewEmitter {
           subViewName,
           false,
           trackRootOffset,
+          subGroupDynamicSpecs.get(i),
           i1,
           subGroup.dimensions().size(),
           childEnclosing);
@@ -468,9 +627,10 @@ final class RecordViewEmitter {
     if (trackRootOffset) {
       // Initialize internal ODO objects before any dynamic offset or loop reads them.
       Set<ResolvedDataItem> odoObjs = Collections.newSetFromMap(new IdentityHashMap<>());
-      collectInternalOdoObjects(rootGroup, rootGroup, odoObjs);
+      JavaCodeGenerator.Emitter.collectOdoObjects(rootGroup, odoObjs);
       for (ResolvedDataItem dep : odoObjs) {
-        if (!dep.isString()
+        if (JavaCodeGenerator.Emitter.isAncestorOrSelf(rootGroup, dep)
+            && !dep.isString()
             && !dep.isObjectRef()
             && dep.relativeOffsetExpr().isConstant()
             && dep.dimensions().isEmpty()) {
@@ -608,22 +768,6 @@ final class RecordViewEmitter {
     return false;
   }
 
-  private static void collectInternalOdoObjects(
-      ResolvedDataItem rootGroup, ResolvedDataItem node, Set<ResolvedDataItem> out) {
-    OccursDimension dim = node.ownDimension();
-    if (dim != null
-        && dim.isVariable()
-        && dim.dependingOnItem() != null
-        && JavaCodeGenerator.Emitter.isAncestorOrSelf(rootGroup, dim.dependingOnItem())) {
-      out.add(dim.dependingOnItem());
-    }
-    for (ResolvedDataItem child : node.children()) {
-      if (!child.isRedefines()) {
-        collectInternalOdoObjects(rootGroup, child, out);
-      }
-    }
-  }
-
   private String defaultZeroExpr(ResolvedDataItem item) {
     return switch (item.javaType()) {
       case LONG -> "0L";
@@ -638,6 +782,43 @@ final class RecordViewEmitter {
     };
   }
 
+  private static void emitUnsupportedConditionStubs(
+      StringBuilder out,
+      String i1,
+      String i2,
+      List<ResolvedConditionName> conditions,
+      String paramList,
+      String throwStmt,
+      Set<String> usedMembers) {
+    for (ResolvedConditionName cond : conditions) {
+      String isName = NamingUtil.resolveUniqueViewMethodName("is", cond.cobolName(), usedMembers);
+      usedMembers.add(isName);
+      out.append('\n');
+      out.append(i1)
+          .append("public boolean ")
+          .append(isName)
+          .append('(')
+          .append(paramList)
+          .append(") {\n");
+      out.append(i2).append(throwStmt).append('\n');
+      out.append(i1).append("}\n");
+      if (cond.values().getFirst().high() == null) {
+        String setName =
+            NamingUtil.resolveUniqueViewMethodName("set", cond.cobolName(), usedMembers);
+        usedMembers.add(setName);
+        out.append('\n');
+        out.append(i1)
+            .append("public void ")
+            .append(setName)
+            .append('(')
+            .append(paramList)
+            .append(") {\n");
+        out.append(i2).append(throwStmt).append('\n');
+        out.append(i1).append("}\n");
+      }
+    }
+  }
+
   private void emitConditionHelpers(
       StringBuilder out,
       String i1,
@@ -647,6 +828,7 @@ final class RecordViewEmitter {
       String javaType,
       String getter,
       String setter,
+      String directOffExpr,
       String paramList,
       String argList,
       Set<String> usedMembers,
@@ -681,13 +863,9 @@ final class RecordViewEmitter {
         .append('(')
         .append(paramList)
         .append(") {\n");
-    out.append(i2)
-        .append(javaType)
-        .append(" _v = ")
-        .append(getter)
-        .append('(')
-        .append(argList)
-        .append(");\n");
+    String readExpr =
+        getter != null ? getter + "(" + argList + ")" : readFieldFromViewBuf(item, directOffExpr);
+    out.append(i2).append(javaType).append(" _v = ").append(readExpr).append(";\n");
     String colExpr = null;
     if (needsCollation) {
       needsCollationFlag[0] = true;
@@ -723,18 +901,30 @@ final class RecordViewEmitter {
             .append('(')
             .append(paramList)
             .append(") {\n");
-        String callArgs = argList.isEmpty() ? litExpr : argList + ", " + litExpr;
-        out.append(i2).append(setter).append('(').append(callArgs).append(");\n");
+        if (setter != null) {
+          String callArgs = argList.isEmpty() ? litExpr : argList + ", " + litExpr;
+          out.append(i2).append(setter).append('(').append(callArgs).append(");\n");
+        } else {
+          out.append(i2)
+              .append(writeFieldToViewBuf(item, directOffExpr, litExpr, true))
+              .append('\n');
+        }
         out.append(i1).append("}\n");
       }
     }
   }
 
-  private static void collectVisibleChildren(ResolvedDataItem group, List<ResolvedDataItem> out) {
+  private static void collectVisibleChildren(
+      ResolvedDataItem group,
+      List<ResolvedDataItem> out,
+      List<ResolvedDataItem> fillerWithConditions) {
     for (ResolvedDataItem child : group.children()) {
       if (child.isFiller()) {
+        if (!child.conditionNames().isEmpty()) {
+          fillerWithConditions.add(child);
+        }
         if (child.isGroup()) {
-          collectVisibleChildren(child, out);
+          collectVisibleChildren(child, out, fillerWithConditions);
         }
         continue;
       }
@@ -750,6 +940,8 @@ final class RecordViewEmitter {
       ResolvedDataItem group,
       String viewName,
       ResolvedConditionName cond,
+      String offExpr,
+      String paramList,
       Set<String> usedMembers,
       boolean[] needsCollationFlag) {
     boolean dynamicGroup = group.hasVariableElementLength();
@@ -772,21 +964,7 @@ final class RecordViewEmitter {
                       + "' unavailable in standalone view "
                       + viewName)
               + ");";
-      String isName = NamingUtil.resolveUniqueViewMethodName("is", cond.cobolName(), usedMembers);
-      usedMembers.add(isName);
-      out.append('\n');
-      out.append(i1).append("public boolean ").append(isName).append("() {\n");
-      out.append(i2).append(throwStmt).append('\n');
-      out.append(i1).append("}\n");
-      if (cond.values().getFirst().high() == null) {
-        String setName =
-            NamingUtil.resolveUniqueViewMethodName("set", cond.cobolName(), usedMembers);
-        usedMembers.add(setName);
-        out.append('\n');
-        out.append(i1).append("public void ").append(setName).append("() {\n");
-        out.append(i2).append(throwStmt).append('\n');
-        out.append(i1).append("}\n");
-      }
+      emitUnsupportedConditionStubs(out, i1, i2, List.of(cond), paramList, throwStmt, usedMembers);
       return;
     }
 
@@ -816,9 +994,16 @@ final class RecordViewEmitter {
     String isName = NamingUtil.resolveUniqueViewMethodName("is", cond.cobolName(), usedMembers);
     usedMembers.add(isName);
     out.append('\n');
-    out.append(i1).append("public boolean ").append(isName).append("() {\n");
+    out.append(i1)
+        .append("public boolean ")
+        .append(isName)
+        .append('(')
+        .append(paramList)
+        .append(") {\n");
     out.append(i2)
-        .append("String _v = CblCodec.getAlpha(this._buf, this._offset, ")
+        .append("String _v = CblCodec.getAlpha(this._buf, ")
+        .append(offExpr)
+        .append(", ")
         .append(readLenExpr)
         .append(", this._encoding);\n");
     String colExpr = null;
@@ -854,9 +1039,16 @@ final class RecordViewEmitter {
             NamingUtil.resolveUniqueViewMethodName("set", cond.cobolName(), usedMembers);
         usedMembers.add(setName);
         out.append('\n');
-        out.append(i1).append("public void ").append(setName).append("() {\n");
+        out.append(i1)
+            .append("public void ")
+            .append(setName)
+            .append('(')
+            .append(paramList)
+            .append(") {\n");
         out.append(i2)
-            .append("CblCodec.putAlpha(this._buf, this._offset, ")
+            .append("CblCodec.putAlpha(this._buf, ")
+            .append(offExpr)
+            .append(", ")
             .append(writeLenExpr)
             .append(", ")
             .append(litExpr)
@@ -1129,22 +1321,17 @@ final class RecordViewEmitter {
     return em.emitBufferReadExpr(item, "this._buf", offExpr);
   }
 
-  private String writeFieldToViewBuf(ResolvedDataItem item, String offExpr, String valExpr) {
+  private String writeFieldToViewBuf(
+      ResolvedDataItem item, String offExpr, String valExpr, boolean knownNonNull) {
     if (item.isString()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+      String nonNullVal = knownNonNull ? valExpr : valExpr + " == null ? \"\" : " + valExpr;
       String fitted;
       if (item.isJustifiedRight()) {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-        fitted =
-            "CblData.fixAlphaRight("
-                + valExpr
-                + " == null ? \"\" : "
-                + valExpr
-                + ", "
-                + item.length()
-                + ")";
+        fitted = "CblData.fixAlphaRight(" + nonNullVal + ", " + item.length() + ")";
       } else {
-        fitted = valExpr + " == null ? \"\" : " + valExpr;
+        fitted = nonNullVal;
       }
       return "CblCodec.putAlpha(this._buf, "
           + offExpr
@@ -1155,7 +1342,7 @@ final class RecordViewEmitter {
           + ", this._encoding);";
     }
     String rawExpr =
-        item.javaType() == JavaTypeKind.BIG_DECIMAL
+        !knownNonNull && item.javaType() == JavaTypeKind.BIG_DECIMAL
             ? valExpr + " == null ? BigDecimal.ZERO : " + valExpr
             : valExpr;
     String kind = numericKindName(item.javaType());
@@ -1219,12 +1406,11 @@ final class RecordViewEmitter {
     return sb.toString();
   }
 
-  private String buildRelativeOffsetExpr(
-      ResolvedDataItem child,
+  private void appendPathOffsetTerms(
+      StringBuilder sb,
       ResolvedDataItem parentGroup,
-      List<OccursDimension> localDims,
+      ResolvedDataItem child,
       ResolvedDataItem rootGroup) {
-    StringBuilder sb = new StringBuilder("this._offset");
     OffsetExpr pathOff = OffsetExpr.relative(parentGroup, child);
     if (pathOff instanceof OffsetExpr.Constant(int relOff)) {
       if (relOff != 0) {
@@ -1237,6 +1423,40 @@ final class RecordViewEmitter {
         }
       }
     }
+  }
+
+  private String buildDynamicSubViewOffsetExpr(
+      ResolvedDataItem child,
+      ResolvedDataItem parentGroup,
+      List<OccursDimension> localDims,
+      ResolvedDataItem rootGroup,
+      String baseExpr) {
+    StringBuilder sb = new StringBuilder(baseExpr);
+    appendPathOffsetTerms(sb, parentGroup, child, rootGroup);
+    for (int i = 0; i < localDims.size(); i++) {
+      OccursDimension dim = localDims.get(i);
+      String strideExpr =
+          dim.hasVariableElementLength()
+              ? emitViewLengthExpr(dim.elementLengthExpr(), rootGroup)
+              : String.valueOf(dim.elementStride());
+      sb.append(" + ");
+      if ("1".equals(strideExpr)) {
+        sb.append("this._idx").append(i);
+      } else {
+        sb.append("(this._idx").append(i).append(" * ").append(strideExpr).append(')');
+      }
+    }
+    return sb.toString();
+  }
+
+  private String buildRelativeOffsetExpr(
+      ResolvedDataItem child,
+      ResolvedDataItem parentGroup,
+      List<OccursDimension> localDims,
+      ResolvedDataItem rootGroup,
+      String baseExpr) {
+    StringBuilder sb = new StringBuilder(baseExpr);
+    appendPathOffsetTerms(sb, parentGroup, child, rootGroup);
     for (int i = 0; i < localDims.size(); i++) {
       OccursDimension dim = localDims.get(i);
       String maxExpr = emitViewOccursLimitExpr(dim, rootGroup);
@@ -1262,38 +1482,8 @@ final class RecordViewEmitter {
 
   private String emitViewLengthExpr(
       LengthExpr expr, ResolvedDataItem rootGroup, ResolvedDataItem maxTarget) {
-    return switch (expr) {
-      case LengthExpr.Constant(int bytes) -> String.valueOf(bytes);
-      case LengthExpr.Add(LengthExpr left, LengthExpr right) ->
-          "("
-              + emitViewLengthExpr(left, rootGroup, maxTarget)
-              + " + "
-              + emitViewLengthExpr(right, rootGroup, maxTarget)
-              + ")";
-      case LengthExpr.Max(LengthExpr left, LengthExpr right) ->
-          "Math.max("
-              + emitViewLengthExpr(left, rootGroup, maxTarget)
-              + ", "
-              + emitViewLengthExpr(right, rootGroup, maxTarget)
-              + ")";
-      case LengthExpr.Occurs(OccursDimension dim, LengthExpr elemLen) -> {
-        String countExpr =
-            maxTarget != null
-                    && dim.isVariable()
-                    && dim.dependingOnItem() != null
-                    && JavaCodeGenerator.Emitter.isAncestorOrSelf(maxTarget, dim.dependingOnItem())
-                ? String.valueOf(dim.maxTimes())
-                : emitViewOccursLimitExpr(dim, rootGroup);
-        String elemExpr = emitViewLengthExpr(elemLen, rootGroup, maxTarget);
-        if (elemExpr.equals("1")) {
-          yield countExpr;
-        }
-        if (elemExpr.equals("0")) {
-          yield "0";
-        }
-        yield "(" + countExpr + " * " + elemExpr + ")";
-      }
-    };
+    return JavaCodeGenerator.Emitter.formatLengthExpr(
+        expr, null, maxTarget, dim -> emitViewOccursLimitExpr(dim, rootGroup));
   }
 
   private String emitViewOccursLimitExpr(OccursDimension dim, ResolvedDataItem rootGroup) {
@@ -1304,36 +1494,10 @@ final class RecordViewEmitter {
       int depRelOff = dep.byteOffset() - rootGroup.byteOffset();
       String depOff = JavaCodeGenerator.Emitter.addOffset("this._rootOffset", depRelOff);
       String read = em.emitBufferReadExpr(dep, "this._buf", depOff);
-      String asLong =
-          switch (dep.javaType()) {
-            case LONG -> read;
-            case INT -> "((long) " + read + ")";
-            case BIG_DECIMAL -> {
-              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-              yield "CblData.clampToLong(" + read + ")";
-            }
-            case FLOAT, DOUBLE -> "((long) " + read + ")";
-            default -> "0L";
-          };
-      return "(int) Math.min(Math.max(" + asLong + ", 0L), " + dim.maxTimes() + "L)";
+      String asLong = em.coerceNumericReadToLong(dep, read);
+      return JavaCodeGenerator.Emitter.clampOccursLimitExpr(asLong, dim.maxTimes());
     }
     return String.valueOf(dim.maxTimes());
-  }
-
-  private static boolean hasInternalOdo(ResolvedDataItem rootGroup, ResolvedDataItem node) {
-    OccursDimension dim = node.ownDimension();
-    if (dim != null
-        && dim.isVariable()
-        && dim.dependingOnItem() != null
-        && JavaCodeGenerator.Emitter.isAncestorOrSelf(rootGroup, dim.dependingOnItem())) {
-      return true;
-    }
-    for (ResolvedDataItem child : node.children()) {
-      if (!child.isRedefines() && hasInternalOdo(rootGroup, child)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   private static OccursDimension findExternalOdo(

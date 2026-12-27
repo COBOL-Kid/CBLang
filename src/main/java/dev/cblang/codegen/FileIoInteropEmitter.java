@@ -66,7 +66,7 @@ final class FileIoInteropEmitter {
       em.line(indent + 2, "throw " + sigVar + ";");
       em.line(indent + 1, "}");
       if (em.program.usesExceptionObject()) {
-        em.line(indent + 1, "_cblExceptionObject = " + exVar + ";");
+        em.line(indent + 1, em.exceptionObjectExpr() + " = " + exVar + ";");
       }
       em.line(indent, "}");
 
@@ -288,12 +288,64 @@ final class FileIoInteropEmitter {
         };
 
     if (stmt.returningTarget() != null) {
+      IdentifierRef retRef = stmt.returningTarget();
+      ResolvedDataItem retTarget = em.resolve(retRef);
+      String retOffExpr = null;
+      String retLenExpr = null;
+      String retRefModStartExpr = null;
+      String retRefModLenExpr = null;
+      if (retTarget.isBufferBacked()) {
+        String rawOff = em.emitOffsetExpr(retTarget, retRef.subscripts());
+        if (!retRef.subscripts().isEmpty()
+            || retTarget.isVariablyLocated()
+            || !retTarget.offsetExpr().isConstant()) {
+          retOffExpr = em.nextTemp();
+          em.line(indent, "int " + retOffExpr + " = " + rawOff + ";");
+        } else {
+          retOffExpr = rawOff;
+        }
+        String rawLen = em.emitGroupEffectiveByteLengthExpr(retTarget, true);
+        if (em.isDynamicOdoGroup(retTarget)) {
+          retLenExpr = em.nextTemp();
+          em.line(indent, "int " + retLenExpr + " = " + rawLen + ";");
+        } else {
+          retLenExpr = rawLen;
+        }
+        if (retRef.hasRefMod()) {
+          retRefModStartExpr = em.nextTemp();
+          em.line(
+              indent,
+              "long "
+                  + retRefModStartExpr
+                  + " = "
+                  + em.emitSubscriptLongExpr(retRef.refMod().start())
+                  + ";");
+          if (retRef.refMod().length() != null) {
+            retRefModLenExpr = em.nextTemp();
+            em.line(
+                indent,
+                "long "
+                    + retRefModLenExpr
+                    + " = "
+                    + em.emitSubscriptLongExpr(retRef.refMod().length())
+                    + ";");
+          }
+        }
+      }
       String retVar = em.nextTemp();
       em.line(indent, resolved.returnJavaTypeName() + " " + retVar + " = " + callExpr + ";");
       for (String cb : copyBackStmts) {
         em.line(indent, cb);
       }
-      emitInvokeReturnAssign(stmt.returningTarget(), resolved, retVar, indent);
+      emitInvokeReturnAssign(
+          retRef,
+          resolved,
+          retVar,
+          retOffExpr,
+          retLenExpr,
+          retRefModStartExpr,
+          retRefModLenExpr,
+          indent);
     } else {
       em.line(indent, callExpr + ";");
       for (String cb : copyBackStmts) {
@@ -410,7 +462,14 @@ final class FileIoInteropEmitter {
   }
 
   private void emitInvokeReturnAssign(
-      IdentifierRef targetRef, ResolvedInvoke resolved, String retVar, int indent) {
+      IdentifierRef targetRef,
+      ResolvedInvoke resolved,
+      String retVar,
+      String retOffExpr,
+      String retLenExpr,
+      String retRefModStartExpr,
+      String retRefModLenExpr,
+      int indent) {
     ResolvedDataItem target = em.resolve(targetRef);
     if (target.isObjectRef()) {
       em.line(indent, em.emitWriteStmt(targetRef, retVar));
@@ -444,19 +503,43 @@ final class FileIoInteropEmitter {
                 + ", "
                 + em.bufExpr(target)
                 + ", "
-                + em.emitOffsetExpr(target, targetRef.subscripts())
+                + retOffExpr
                 + ", "
-                + em.emitGroupEffectiveByteLengthExpr(target, true)
+                + retLenExpr
                 + ", "
                 + em.encodingExpr()
                 + ");");
         return;
       }
       if (targetRef.hasRefMod()) {
-        em.line(indent, em.emitWriteStmt(targetRef, strExpr));
+        if (target.isBufferBacked()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
+          String lenArg = retRefModLenExpr != null ? ", " + retRefModLenExpr : "";
+          em.line(
+              indent,
+              "CblStringOps.refModSet("
+                  + em.bufExpr(target)
+                  + ", "
+                  + retOffExpr
+                  + ", "
+                  + retLenExpr
+                  + ", "
+                  + retRefModStartExpr
+                  + lenArg
+                  + ", "
+                  + strExpr
+                  + ", "
+                  + em.encodingExpr()
+                  + ");");
+        } else {
+          em.line(indent, em.emitWriteStmt(targetRef, strExpr));
+        }
+      } else if (target.isGroup() && target.isBufferBacked()) {
+        em.line(
+            indent,
+            em.emitBufferAlphaWriteStmt(em.bufExpr(target), retOffExpr, retLenExpr, strExpr));
       } else {
-        em.moveArithEmitter.emitMoveStringExprToTarget(
-            strExpr, target, em.emitOffsetExpr(target, targetRef.subscripts()), indent);
+        em.moveArithEmitter.emitMoveStringExprToTarget(strExpr, target, retOffExpr, indent);
       }
       return;
     }
@@ -467,7 +550,7 @@ final class FileIoInteropEmitter {
       case BOOLEAN -> {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
         String longVal = "CblInterop.fromBoolean(" + retVar + ")";
-        assignNumericFromLong(targetRef, target, longVal, indent);
+        assignNumericFromLong(target, retOffExpr, longVal, indent);
       }
       case BYTE, SHORT, INT, LONG -> {
         String longVal;
@@ -480,7 +563,7 @@ final class FileIoInteropEmitter {
                   ? retVar
                   : "((long) " + retVar + ")";
         }
-        assignNumericFromLong(targetRef, target, longVal, indent);
+        assignNumericFromLong(target, retOffExpr, longVal, indent);
       }
       case FLOAT -> {
         String floatVal;
@@ -494,23 +577,22 @@ final class FileIoInteropEmitter {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
           em.line(
               indent,
-              em.emitWriteStmt(targetRef, "CblInterop.requireFiniteFloat(" + floatVal + ")"));
+              em.emitWriteStmtAtOffset(
+                  target, retOffExpr, "CblInterop.requireFiniteFloat(" + floatVal + ")"));
         } else if (target.javaType() == JavaTypeKind.DOUBLE) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
           em.line(
               indent,
-              em.emitWriteStmt(
-                  targetRef, "CblInterop.requireFiniteDouble((double) (" + floatVal + "))"));
+              em.emitWriteStmtAtOffset(
+                  target,
+                  retOffExpr,
+                  "CblInterop.requireFiniteDouble((double) (" + floatVal + "))"));
         } else {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          em.moveArithEmitter.assignFromBigDecimal(
-              targetRef,
-              target,
-              "CblData.floatToDec(" + floatVal + ")",
-              false,
-              null,
-              false,
-              indent);
+          String fit =
+              em.moveArithEmitter.fitFromBigDecimal(
+                  target, "CblData.floatToDec(" + floatVal + ")", false, false);
+          em.line(indent, em.emitWriteStmtAtOffset(target, retOffExpr, fit));
         }
       }
       case DOUBLE -> {
@@ -525,8 +607,9 @@ final class FileIoInteropEmitter {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
           em.line(
               indent,
-              em.emitWriteStmt(
-                  targetRef,
+              em.emitWriteStmtAtOffset(
+                  target,
+                  retOffExpr,
                   "CblInterop.requireFiniteFloat((float) CblInterop.requireFiniteDouble("
                       + dblVal
                       + "))"));
@@ -534,28 +617,31 @@ final class FileIoInteropEmitter {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
           em.line(
               indent,
-              em.emitWriteStmt(targetRef, "CblInterop.requireFiniteDouble(" + dblVal + ")"));
+              em.emitWriteStmtAtOffset(
+                  target, retOffExpr, "CblInterop.requireFiniteDouble(" + dblVal + ")"));
         } else {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          em.moveArithEmitter.assignFromBigDecimal(
-              targetRef, target, "CblData.doubleToDec(" + dblVal + ")", false, null, false, indent);
+          String fit =
+              em.moveArithEmitter.fitFromBigDecimal(
+                  target, "CblData.doubleToDec(" + dblVal + ")", false, false);
+          em.line(indent, em.emitWriteStmtAtOffset(target, retOffExpr, fit));
         }
       }
       case BIG_DECIMAL -> {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
         em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
         String decVal = "CblInterop.nonNullDec(" + retVar + ")";
-        em.moveArithEmitter.assignFromBigDecimal(
-            targetRef, target, decVal, false, null, false, indent);
+        String fit = em.moveArithEmitter.fitFromBigDecimal(target, decVal, false, false);
+        em.line(indent, em.emitWriteStmtAtOffset(target, retOffExpr, fit));
       }
       default -> throw new IllegalStateException("Unexpected numeric return marshal");
     }
   }
 
   private void assignNumericFromLong(
-      IdentifierRef targetRef, ResolvedDataItem target, String longExpr, int indent) {
+      ResolvedDataItem target, String offExpr, String longExpr, int indent) {
     if (target.isUsageIndex()) {
-      em.line(indent, em.emitWriteStmt(targetRef, "((int) (" + longExpr + "))"));
+      em.line(indent, em.emitWriteStmtAtOffset(target, offExpr, "((int) (" + longExpr + "))"));
       return;
     }
     if (target.javaType() == JavaTypeKind.LONG) {
@@ -563,8 +649,9 @@ final class FileIoInteropEmitter {
       if (target.isComp5()) {
         em.line(
             indent,
-            em.emitWriteStmt(
-                targetRef,
+            em.emitWriteStmtAtOffset(
+                target,
+                offExpr,
                 "CblData.fixComp5Long("
                     + longExpr
                     + ", "
@@ -575,8 +662,9 @@ final class FileIoInteropEmitter {
       } else if (target.scalingPositions() > 0) {
         em.line(
             indent,
-            em.emitWriteStmt(
-                targetRef,
+            em.emitWriteStmtAtOffset(
+                target,
+                offExpr,
                 "CblData.fixScaledLong("
                     + longExpr
                     + ", "
@@ -590,18 +678,21 @@ final class FileIoInteropEmitter {
         long mod = CodegenHelpers.pow10Long(target.integerDigits());
         em.line(
             indent,
-            em.emitWriteStmt(
-                targetRef,
+            em.emitWriteStmtAtOffset(
+                target,
+                offExpr,
                 "CblData.fixLong(" + longExpr + ", " + mod + "L, " + target.signed() + ")"));
       }
     } else if (target.javaType() == JavaTypeKind.FLOAT) {
-      em.line(indent, em.emitWriteStmt(targetRef, "((float) (" + longExpr + "))"));
+      em.line(indent, em.emitWriteStmtAtOffset(target, offExpr, "((float) (" + longExpr + "))"));
     } else if (target.javaType() == JavaTypeKind.DOUBLE) {
-      em.line(indent, em.emitWriteStmt(targetRef, "((double) (" + longExpr + "))"));
+      em.line(indent, em.emitWriteStmtAtOffset(target, offExpr, "((double) (" + longExpr + "))"));
     } else {
       em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
-      em.moveArithEmitter.assignFromBigDecimal(
-          targetRef, target, "BigDecimal.valueOf(" + longExpr + ")", false, null, false, indent);
+      String fit =
+          em.moveArithEmitter.fitFromBigDecimal(
+              target, "BigDecimal.valueOf(" + longExpr + ")", false, false);
+      em.line(indent, em.emitWriteStmtAtOffset(target, offExpr, fit));
     }
   }
 
@@ -1253,7 +1344,8 @@ final class FileIoInteropEmitter {
           em.line(indent, "if (" + startVar + " != 1L) {");
           em.line(
               indent + 1,
-              "throw new java.lang.IllegalArgumentException(\"START KEY reference modification must start at position 1, got \" + "
+              "throw new java.lang.IllegalArgumentException(\"START KEY reference modification must"
+                  + " start at position 1, got \" + "
                   + startVar
                   + ");");
           em.line(indent, "}");
@@ -1274,7 +1366,8 @@ final class FileIoInteropEmitter {
           em.line(indent, "if (" + lenVar + " < 1L || " + lenVar + " > " + maxLen + "L) {");
           em.line(
               indent + 1,
-              "throw new java.lang.IllegalArgumentException(\"START KEY prefix length must be between 1 and "
+              "throw new java.lang.IllegalArgumentException(\"START KEY prefix length must be"
+                  + " between 1 and "
                   + maxLen
                   + ", got \" + "
                   + lenVar

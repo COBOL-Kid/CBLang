@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import dev.cblang.runtime.config.CblRuntimeContext;
 import dev.cblang.runtime.data.CblCodec;
 import dev.cblang.runtime.data.CblEncoding;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -310,6 +312,125 @@ final class LocalIndexedHandlePrefixAndKeysTest {
       assertEquals("10", reader.read());
       assertEquals("00", reader.close());
     }
+  }
+
+  @Test
+  void openExtendUpgradesLegacyV1IndexedFileAndReopensCleanly() throws IOException {
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            8,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of());
+    CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(CblEncoding.ASCII).build();
+    Path v1File = tempDir.resolve("legacy-v1-extend.cbli");
+
+    try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(v1File))) {
+      out.writeInt(LocalFileBackend.INDEXED_MAGIC);
+      out.writeInt(1);
+      out.writeInt(2);
+      out.writeInt(8);
+      out.write("0010REC1".getBytes(StandardCharsets.ISO_8859_1));
+      out.writeInt(8);
+      out.write("0020REC2".getBytes(StandardCharsets.ISO_8859_1));
+    }
+
+    byte[] rec = new byte[8];
+    CblFile ext = new CblFile(ctx, spec, rec);
+    assertEquals("00", ext.open(CblOpenMode.EXTEND, v1File.toString(), false));
+    try (DataInputStream in = new DataInputStream(Files.newInputStream(v1File))) {
+      assertEquals(LocalFileBackend.INDEXED_MAGIC, in.readInt());
+      assertEquals(LocalFileBackend.INDEXED_FORMAT_VERSION, in.readInt());
+    }
+
+    // Keys <= existing max ("0020") fail with status 21; strictly greater key appends cleanly.
+    CblCodec.putAlpha(rec, 0, 8, "0020DUP!");
+    assertEquals("21", ext.write(8, 0, 0));
+    CblCodec.putAlpha(rec, 0, 8, "0030REC3");
+    assertEquals("00", ext.write(8, 0, 0));
+    assertEquals("00", ext.close());
+
+    // Reopen INPUT must succeed with status "00" (not "39") and read all three records in order.
+    CblFile reader = new CblFile(ctx, spec, rec);
+    assertEquals("00", reader.open(CblOpenMode.INPUT, v1File.toString(), false));
+    assertEquals("00", reader.read());
+    assertEquals("0010REC1", CblCodec.getAlpha(rec, 0, 8));
+    assertEquals("00", reader.read());
+    assertEquals("0020REC2", CblCodec.getAlpha(rec, 0, 8));
+    assertEquals("00", reader.read());
+    assertEquals("0030REC3", CblCodec.getAlpha(rec, 0, 8));
+    assertEquals("10", reader.read());
+    assertEquals("00", reader.close());
+  }
+
+  @Test
+  void invalidKeyPrefixLengthPreservesCursorAndSequentialReadEligibility() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(CblEncoding.ASCII).build();
+    Path filePath = tempDir.resolve("cursor-preserve.cbli");
+    CblFileSpec dynamicSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            8,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of());
+    CblFileSpec seqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            8,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of());
+    byte[] buf = new byte[8];
+
+    CblFile writer = new CblFile(ctx, dynamicSpec, buf);
+    assertEquals("00", writer.open(CblOpenMode.OUTPUT, filePath.toString(), false));
+    for (String r : List.of("0010REC1", "0020REC2", "0030REC3")) {
+      CblCodec.putAlpha(buf, 0, 8, r);
+      assertEquals("00", writer.write(8));
+    }
+    assertEquals("00", writer.close());
+
+    // DYNAMIC: invalid keyPrefixLength must not invalidate active scan cursor or pending START.
+    CblFile dyn = new CblFile(ctx, dynamicSpec, buf);
+    assertEquals("00", dyn.open(CblOpenMode.INPUT, filePath.toString(), false));
+    assertEquals("00", dyn.read());
+    assertEquals("0010REC1", CblCodec.getAlpha(buf, 0, 8));
+    assertThrows(IllegalArgumentException.class, () -> dyn.startIndexed(null, 0, CblStartOp.EQUAL));
+    assertThrows(
+        IllegalArgumentException.class, () -> dyn.startIndexed(null, -1, CblStartOp.EQUAL));
+    assertThrows(IllegalArgumentException.class, () -> dyn.startIndexed(null, 5, CblStartOp.EQUAL));
+    assertEquals("00", dyn.read());
+    assertEquals("0020REC2", CblCodec.getAlpha(buf, 0, 8));
+
+    CblCodec.putAlpha(buf, 0, 4, "0030");
+    assertEquals("00", dyn.startIndexed(null, 3, CblStartOp.EQUAL));
+    assertThrows(IllegalArgumentException.class, () -> dyn.startIndexed(null, 0, CblStartOp.EQUAL));
+    assertEquals("00", dyn.read());
+    assertEquals("0030REC3", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", dyn.close());
+
+    // SEQUENTIAL I-O: invalid keyPrefixLength preserves prior READ eligibility for REWRITE.
+    CblFile seq = new CblFile(ctx, seqSpec, buf);
+    assertEquals("00", seq.open(CblOpenMode.IO, filePath.toString(), false));
+    assertEquals("00", seq.read());
+    assertEquals("0010REC1", CblCodec.getAlpha(buf, 0, 8));
+    assertThrows(IllegalArgumentException.class, () -> seq.startIndexed(null, 0, CblStartOp.EQUAL));
+    CblCodec.putAlpha(buf, 4, 4, "UPD1");
+    assertEquals("00", seq.rewrite());
+    assertEquals("00", seq.read());
+    assertEquals("0020REC2", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", seq.close());
   }
 
   public static final class LegacyStartBackend implements CblFileBackend {

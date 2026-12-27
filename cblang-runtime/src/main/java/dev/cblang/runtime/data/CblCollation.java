@@ -1,5 +1,6 @@
 package dev.cblang.runtime.data;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
@@ -99,9 +100,9 @@ public final class CblCollation {
   }
 
   /**
-   * Returns the fixed {@code IBM-037} EBCDIC collating sequence regardless of runtime encoding, per
-   * {@code SPECIAL-NAMES ALPHABET ... IS EBCDIC}. Use {@link #nativeFor(CblEncoding)} for {@code
-   * NATIVE} encoding-dependent order.
+   * Returns the fixed {@code IBM-037} EBCDIC collating sequence regardless of the supplied runtime
+   * encoding, intentionally per Phase 4 design for {@code SPECIAL-NAMES ALPHABET ... IS EBCDIC}.
+   * Use {@link #nativeFor(CblEncoding)} for {@code NATIVE} encoding-dependent order.
    */
   public static CblCollation ebcdic(CblEncoding encoding) {
     return NATIVE_IBM_037;
@@ -261,6 +262,25 @@ public final class CblCollation {
 
   public boolean isNativeAscii() {
     return identityAscii;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    return obj instanceof CblCollation other
+        && lowValue == other.lowValue
+        && highValue == other.highValue
+        && Arrays.equals(weights, other.weights);
+  }
+
+  @Override
+  public int hashCode() {
+    int result = Arrays.hashCode(weights);
+    result = 31 * result + lowValue;
+    result = 31 * result + highValue;
+    return result;
   }
 
   private static CblCollation buildFromEncoding(CblEncoding encoding) {

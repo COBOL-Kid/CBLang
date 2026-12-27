@@ -225,4 +225,39 @@ class CblCodecTest {
     assertEquals('A', buf[1] & 0xFF);
     assertEquals(0xFF, buf[2] & 0xFF);
   }
+
+  @Test
+  void zonedToAlphaOverloadsHonorEncodingAndPreserveAsciiCompatibility() {
+    byte[] buf = new byte[16];
+    for (int signMode = 0; signMode <= 4; signMode++) {
+      long longVal = signMode == 0 ? 1230L : -1230L;
+      String legacyLong = CblCodec.zonedLongToAlpha(4, signMode, longVal);
+      assertEquals(legacyLong, CblCodec.zonedLongToAlpha(4, signMode, longVal, null));
+      assertEquals(legacyLong, CblCodec.zonedLongToAlpha(4, signMode, longVal, CblEncoding.ASCII));
+
+      String ebcdicLong = CblCodec.zonedLongToAlpha(4, signMode, longVal, CblEncoding.IBM_1047);
+      int byteLen = 4 + (signMode == 3 || signMode == 4 ? 1 : 0);
+      assertEquals(byteLen, ebcdicLong.length());
+      CblCodec.putRawAlpha(buf, 0, byteLen, ebcdicLong, CblEncoding.IBM_1047.spaceByte());
+      assertEquals(longVal, CblCodec.getZonedLong(buf, 0, 4, signMode, CblEncoding.IBM_1047));
+
+      BigDecimal decVal = signMode == 0 ? new BigDecimal("12.34") : new BigDecimal("-12.34");
+      String legacyDec = CblCodec.zonedDecToAlpha(2, 2, signMode, decVal);
+      assertEquals(legacyDec, CblCodec.zonedDecToAlpha(2, 2, signMode, decVal, null));
+      assertEquals(legacyDec, CblCodec.zonedDecToAlpha(2, 2, signMode, decVal, CblEncoding.ASCII));
+
+      String ebcdicDec = CblCodec.zonedDecToAlpha(2, 2, signMode, decVal, CblEncoding.IBM_037);
+      assertEquals(byteLen, ebcdicDec.length());
+      CblCodec.putRawAlpha(buf, 0, byteLen, ebcdicDec, CblEncoding.IBM_037.spaceByte());
+      assertEquals(decVal, CblCodec.getZonedDec(buf, 0, 2, 2, signMode, CblEncoding.IBM_037));
+    }
+
+    // Verify exact raw EBCDIC zoned bytes for trailing overpunch (-1230 -> F1 F2 F3 D0)
+    // and trailing separate (-12.34 -> F1 F2 F3 F4 60).
+    String rawNegOverpunch = CblCodec.zonedLongToAlpha(4, 1, -1230L, CblEncoding.IBM_1047);
+    assertEquals("\u00F1\u00F2\u00F3\u00D0", rawNegOverpunch);
+    String rawNegSeparate =
+        CblCodec.zonedDecToAlpha(2, 2, 3, new BigDecimal("-12.34"), CblEncoding.IBM_037);
+    assertEquals("\u00F1\u00F2\u00F3\u00F4\u0060", rawNegSeparate);
+  }
 }

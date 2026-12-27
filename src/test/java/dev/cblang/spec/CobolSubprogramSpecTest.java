@@ -3231,6 +3231,186 @@ class CobolSubprogramSpecTest {
     }
   }
 
+  @Test
+  void pass5SignedByValueNestedHandlersGivingStagingAndRecursiveExceptionObject() throws Exception {
+    String mainSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-SUB-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-SUM    PIC S9(4) VALUE 0.
+        01 WS-GIV    PIC S9(4) VALUE 0.
+        01 WS-STAGE  PIC X(6) VALUE "SAFE!!".
+        01 WS-STR    PIC X(3) VALUE SPACES.
+        01 WS-PTR    PIC 9(2) VALUE 1.
+        01 WS-RES    PIC X(40) VALUE SPACES.
+        PROCEDURE DIVISION.
+            CALL "P5-ADD-SGN" USING BY VALUE 10 -5 RETURNING WS-SUM.
+            DISPLAY "SGN=" WS-SUM.
+
+            CALL "P5-ADD-SGN" USING BY VALUE 20 7 GIVING WS-GIV.
+            DISPLAY "GIV=" WS-GIV.
+
+            CALL "NO-OUTER"
+                ON EXCEPTION
+                    CALL "P5-OK"
+                        NOT ON EXCEPTION
+                            DISPLAY "INNER-NOT-EX"
+                    END-CALL
+                NOT ON EXCEPTION
+                    DISPLAY "OUTER-NOT-EX-BAD"
+            END-CALL.
+
+            CALL "P5-OK"
+                ON EXCEPTION
+                    CALL "NO-INNER"
+                        NOT ON EXCEPTION
+                            DISPLAY "INNER-BAD"
+                    END-CALL
+                NOT ON EXCEPTION
+                    DISPLAY "OUTER-NOT-EX-OK"
+            END-CALL.
+
+            MOVE 1 TO WS-PTR.
+            CALL "NO-OVF"
+                ON OVERFLOW
+                    STRING "ABCDEF" DELIMITED BY SIZE INTO WS-STR WITH POINTER WS-PTR
+                NOT ON OVERFLOW
+                    DISPLAY "OVF-NOT-BAD"
+            END-CALL.
+            DISPLAY "STR=" WS-STR "|PTR=" WS-PTR.
+
+            MOVE 1 TO WS-PTR.
+            CALL "P5-OK"
+                ON OVERFLOW
+                    STRING "ZZZ" DELIMITED BY SIZE INTO WS-STR WITH POINTER WS-PTR
+                NOT ON OVERFLOW
+                    DISPLAY "OVF-NOT-OK"
+            END-CALL.
+
+            MOVE "SAFE!!" TO WS-STAGE.
+            CALL "P5-STAGE-BOOM" RETURNING WS-STAGE
+                ON EXCEPTION
+                    DISPLAY "STAGE-EX=" WS-STAGE
+                NOT ON EXCEPTION
+                    DISPLAY "STAGE-BAD=" WS-STAGE
+            END-CALL.
+
+            CALL "P5-REC-EX" USING BY VALUE 2.
+            STOP RUN.
+        """;
+    String addSgnSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-ADD-SGN.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-A   PIC S9(4).
+        01 LK-B   PIC S9(4).
+        01 LK-OUT PIC S9(4).
+        PROCEDURE DIVISION USING BY VALUE LK-A LK-B RETURNING LK-OUT.
+            DISPLAY "ARGS=" LK-A "|" LK-B.
+            COMPUTE LK-OUT = LK-A + LK-B.
+            GOBACK.
+        """;
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-OK.
+        PROCEDURE DIVISION.
+            GOBACK.
+        """;
+    String stageBoomSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-STAGE-BOOM.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OUT PIC X(6).
+        PROCEDURE DIVISION RETURNING LK-OUT.
+            MOVE "DIRTY!" TO LK-OUT.
+            CALL "P5-MISSING-CALLEE".
+            GOBACK.
+        """;
+    String recExSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-REC-EX IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-INT IS "java.lang.Integer".
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-NEXT PIC 9 VALUE 0.
+        01 LS-MSG  PIC X(36) VALUE SPACES.
+        01 LS-VAL  PIC S9(9) COMP-5 VALUE 0.
+        LINKAGE SECTION.
+        01 LK-DEPTH PIC 9.
+        PROCEDURE DIVISION USING BY VALUE LK-DEPTH.
+            IF EXCEPTION-OBJECT = NULL
+                DISPLAY "D" LK-DEPTH "-INIT=NULL"
+            ELSE
+                DISPLAY "D" LK-DEPTH "-INIT=SET"
+            END-IF.
+            IF LK-DEPTH = 2
+                INVOKE J-INT "parseInt" USING BY VALUE "OUTER-BAD" RETURNING LS-VAL
+                    ON EXCEPTION
+                        INVOKE EXCEPTION-OBJECT "getMessage" RETURNING LS-MSG
+                        DISPLAY "D2-PRE=" LS-MSG
+                        COMPUTE LS-NEXT = LK-DEPTH - 1
+                        CALL "P5-REC-EX" USING BY VALUE LS-NEXT
+                        INVOKE EXCEPTION-OBJECT "getMessage" RETURNING LS-MSG
+                        DISPLAY "D2-POST=" LS-MSG
+                END-INVOKE
+            ELSE
+                INVOKE J-INT "parseInt" USING BY VALUE "INNER-BAD" RETURNING LS-VAL
+                    ON EXCEPTION
+                        INVOKE EXCEPTION-OBJECT "getMessage" RETURNING LS-MSG
+                        DISPLAY "D1-EX=" LS-MSG
+                END-INVOKE
+            END-IF.
+            GOBACK.
+        """;
+
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      String out =
+          compileAndRun(
+                  "P5-SUB-MAIN",
+                  Map.of(
+                      "main", mainSrc,
+                      "addsgn", addSgnSrc,
+                      "ok", okSrc,
+                      "stageboom", stageBoomSrc,
+                      "recex", recExSrc),
+                  enc)
+              .replace("\r\n", "\n");
+      String[] lines = out.split("\n");
+      assertEquals(14, lines.length, () -> enc.name() + ":\n" + out);
+      assertEquals("ARGS=0010|-0005", lines[0], enc.name());
+      assertEquals("SGN=0005", lines[1], enc.name());
+      assertEquals("ARGS=0020|0007", lines[2], enc.name());
+      assertEquals("GIV=0027", lines[3], enc.name());
+      assertEquals("INNER-NOT-EX", lines[4], enc.name());
+      assertEquals("OUTER-NOT-EX-OK", lines[5], enc.name());
+      assertEquals("STR=ABC|PTR=04", lines[6], enc.name());
+      assertEquals("OVF-NOT-OK", lines[7], enc.name());
+      assertEquals("STAGE-EX=SAFE!!", lines[8], enc.name());
+      assertEquals("D2-INIT=NULL", lines[9], enc.name());
+      assertTrue(
+          lines[10].startsWith("D2-PRE=") && lines[10].contains("OUTER-BAD"),
+          () -> enc.name() + ": " + lines[10]);
+      assertEquals("D1-INIT=NULL", lines[11], enc.name());
+      assertTrue(
+          lines[12].startsWith("D1-EX=") && lines[12].contains("INNER-BAD"),
+          () -> enc.name() + ": " + lines[12]);
+      assertTrue(
+          lines[13].startsWith("D2-POST=") && lines[13].contains("OUTER-BAD"),
+          () -> enc.name() + ": " + lines[13]);
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));

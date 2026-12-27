@@ -398,12 +398,13 @@ public final class CblFile {
     if (handle == null) {
       return "47";
     }
-    sequentialReadAuthorized = false;
     CblFileSpec.KeySpec ks = resolveIndexedKey(keyName);
-    if (ks != null && keyPrefixLength == ks.byteLength()) {
-      return handle.startIndexed(buf, keyName, op);
-    }
-    return handle.startIndexed(buf, keyName, keyPrefixLength, op);
+    String status =
+        (ks != null && keyPrefixLength == ks.byteLength())
+            ? handle.startIndexed(buf, keyName, op)
+            : handle.startIndexed(buf, keyName, keyPrefixLength, op);
+    sequentialReadAuthorized = false;
+    return status;
   }
 
   private CblFileSpec.KeySpec resolveIndexedKey(String keyName) {

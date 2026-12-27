@@ -75,7 +75,7 @@ public final class Parser {
   int nestingDepth;
   int lastExprHeight;
   int lastCondHeight;
-  boolean inFunctionArgList;
+  boolean inSpaceSeparatedExprList;
   final ArrayDeque<TokenType> activeTerminators = new ArrayDeque<>();
   int openIfsWithoutElse;
   int openSizeErrorAwaitingNot;
@@ -115,7 +115,7 @@ public final class Parser {
     Objects.requireNonNull(tokens, "tokens");
     Objects.requireNonNull(diagnostics, "diagnostics");
     List<Token> normalized = normalizeTokens(tokens);
-    return new Parser(normalized, diagnostics).parseProgram(false, false, Set.of()).program();
+    return new Parser(normalized, diagnostics).parseProgram(false, false, Set.of());
   }
 
   public static CompilationUnit parseCompilationUnit(
@@ -126,29 +126,15 @@ public final class Parser {
     return new Parser(normalized, diagnostics).parseCompilationUnitInternal();
   }
 
-  private record ParsedProgramResult(Program program, boolean hadEndProgram) {}
-
   private CompilationUnit parseCompilationUnitInternal() {
     List<Program> programs = new ArrayList<>();
     if (tokens.get(0).type() == TokenType.EOF) {
       diagnostics.error(tokens.get(0).span(), "Expected IDENTIFICATION DIVISION");
       return new CompilationUnit(List.of(), tokens.get(0).span());
     }
-    ParsedProgramResult prev = null;
     while (!at(TokenType.EOF)) {
       int before = pos;
-      ParsedProgramResult cur = parseProgram(true, false, Set.of());
-      if (prev != null && !prev.hadEndProgram()) {
-        diagnostics.error(
-            prev.program().programIdSpan(),
-            "Missing required END PROGRAM for program '"
-                + prev.program().programId()
-                + "' before next program '"
-                + cur.program().programId()
-                + "'");
-      }
-      programs.add(cur.program());
-      prev = cur;
+      programs.add(parseProgram(true, false, Set.of()));
       if (pos == before && !at(TokenType.EOF)) {
         advance();
       }
@@ -176,7 +162,7 @@ public final class Parser {
   // Program structure (F10)
   // -------------------------------------------------------------------------
 
-  private ParsedProgramResult parseProgram(
+  private Program parseProgram(
       boolean allowMultiAndNested, boolean isNested, Set<String> enclosingIds) {
     boolean prevSeenProgramId = this.seenProgramId;
     String prevProgramId = this.programId;
@@ -300,8 +286,7 @@ public final class Parser {
               childEnclosing.add(programId.toUpperCase(Locale.ROOT));
             }
             try {
-              ParsedProgramResult child = parseProgram(true, true, childEnclosing);
-              nestedPrograms.add(child.program());
+              nestedPrograms.add(parseProgram(true, true, childEnclosing));
             } finally {
               nestingDepth--;
             }
@@ -336,7 +321,8 @@ public final class Parser {
             } else if (maxDivisionOrder > 2) {
               diagnostics.error(
                   peek().span(),
-                  "ENVIRONMENT DIVISION is out of order (must precede DATA and PROCEDURE divisions)");
+                  "ENVIRONMENT DIVISION is out of order (must precede DATA and PROCEDURE"
+                      + " divisions)");
             }
             seenEnvironment = true;
             maxDivisionOrder = Math.max(maxDivisionOrder, 2);
@@ -450,26 +436,24 @@ public final class Parser {
       }
 
       SourceSpan programSpan = computeProgramSpan(startPos, Math.max(startPos, pos - 1));
-      Program parsed =
-          new Program(
-              programId,
-              resolvedProgramIdSpan,
-              programAttributes,
-              specialNamesHolder[0],
-              repositoryEntries,
-              fileControls,
-              fileDescriptions,
-              workingStorage,
-              localStorage,
-              linkageSection,
-              usingParams,
-              returningItemHolder[0],
-              statements,
-              paragraphs,
-              sections,
-              nestedPrograms,
-              programSpan);
-      return new ParsedProgramResult(parsed, seenEndProgram);
+      return new Program(
+          programId,
+          resolvedProgramIdSpan,
+          programAttributes,
+          specialNamesHolder[0],
+          repositoryEntries,
+          fileControls,
+          fileDescriptions,
+          workingStorage,
+          localStorage,
+          linkageSection,
+          usingParams,
+          returningItemHolder[0],
+          statements,
+          paragraphs,
+          sections,
+          nestedPrograms,
+          programSpan);
     } finally {
       this.seenProgramId = prevSeenProgramId;
       this.programId = prevProgramId;
@@ -536,12 +520,14 @@ public final class Parser {
     }
 
     if (isIdentAt(0, "USING")) {
+      checkAreaB(peek());
       advance();
       UsingParam.ParamMode mode = UsingParam.ParamMode.REFERENCE;
       while (!at(TokenType.EOF)
           && !at(TokenType.PERIOD)
           && !isIdentAt(0, "RETURNING")
-          && !isDivisionOrEndProgramStart()) {
+          && !isDivisionOrEndProgramStart()
+          && !isStatementStart()) {
         Token paramStart = peek();
         if (match(TokenType.BY)) {
           if (match(TokenType.VALUE)) {
@@ -586,6 +572,7 @@ public final class Parser {
     }
 
     if (isIdentAt(0, "RETURNING")) {
+      checkAreaB(peek());
       advance();
       if (!at(TokenType.IDENT) || isDivisionOrEndProgramStart() || isStatementStart()) {
         diagnostics.error(
@@ -971,6 +958,12 @@ public final class Parser {
         global = true;
         seenGlobal = true;
         globalFileNames.add(fileNameTok.lexeme().toUpperCase(Locale.ROOT));
+      } else if (isIdentAt(0, "EXTERNAL") || (at(TokenType.IS) && isIdentAt(1, "EXTERNAL"))) {
+        if (at(TokenType.IS)) {
+          advance();
+        }
+        Token extTok = advance();
+        diagnostics.error(extTok.span(), "Unsupported FD clause 'EXTERNAL'");
       } else if (isIdentAt(0, "LABEL")) {
         advance();
         if (isIdentAt(0, "RECORD") || isIdentAt(0, "RECORDS")) {
@@ -1148,6 +1141,7 @@ public final class Parser {
             && !isIdentAt(0, "BLOCK")
             && !isIdentAt(0, "RECORD")
             && !isIdentAt(0, "GLOBAL")
+            && !isIdentAt(0, "EXTERNAL")
             && !isIdentAt(0, "FD")) {
           advance();
         }
@@ -1516,6 +1510,12 @@ public final class Parser {
         }
         global = true;
         seenGlobal = true;
+      } else if (at(TokenType.IS) && isIdentAt(1, "EXTERNAL")) {
+        advance();
+        Token extTok = advance();
+        diagnostics.error(extTok.span(), "Unsupported data clause 'EXTERNAL'");
+        recoverDataItem();
+        break;
       } else if (at(TokenType.VALUE) || (level == 88 && isIdentAt(0, "VALUES"))) {
         checkAreaB(peek());
         Token valueKw = advance();
@@ -2048,7 +2048,8 @@ public final class Parser {
   }
 
   private boolean isContextualDataClauseStartAt(int offset) {
-    if (peekAt(offset).type() == TokenType.IS && isIdentAt(offset + 1, "GLOBAL")) {
+    if (peekAt(offset).type() == TokenType.IS
+        && (isIdentAt(offset + 1, "GLOBAL") || isIdentAt(offset + 1, "EXTERNAL"))) {
       return true;
     }
     if (!atOffset(offset, TokenType.IDENT)) {
@@ -2498,12 +2499,22 @@ public final class Parser {
         || atOffset(offset + 2, TokenType.END_DELETE);
   }
 
+  boolean isOnInvalidKeyStartAt(int offset) {
+    return isIdentAt(offset, "INVALID") && isIdentAt(offset + 1, "KEY");
+  }
+
   boolean isOnInvalidKeyStart() {
-    return isIdentAt(0, "INVALID") && isIdentAt(1, "KEY");
+    return isOnInvalidKeyStartAt(0);
+  }
+
+  boolean isNotInvalidKeyStartAt(int offset) {
+    return atOffset(offset, TokenType.NOT)
+        && isIdentAt(offset + 1, "INVALID")
+        && isIdentAt(offset + 2, "KEY");
   }
 
   boolean isNotInvalidKeyStart() {
-    return at(TokenType.NOT) && isIdentAt(1, "INVALID") && isIdentAt(2, "KEY");
+    return isNotInvalidKeyStartAt(0);
   }
 
   boolean isInvalidKeyStart() {
@@ -2554,17 +2565,29 @@ public final class Parser {
     return !(upper.equals("SIZE") && afterType == TokenType.PERIOD);
   }
 
+  boolean isOnSizeErrorStartAt(int offset) {
+    return (isIdentAt(offset, "ON")
+            && isIdentAt(offset + 1, "SIZE")
+            && isIdentAt(offset + 2, "ERROR"))
+        || (isIdentAt(offset, "SIZE") && isIdentAt(offset + 1, "ERROR"));
+  }
+
   boolean isOnSizeErrorStart() {
-    return (isIdentAt(0, "ON") && isIdentAt(1, "SIZE") && isIdentAt(2, "ERROR"))
-        || (isIdentAt(0, "SIZE") && isIdentAt(1, "ERROR"));
+    return isOnSizeErrorStartAt(0);
+  }
+
+  boolean isNotOnSizeErrorStartAt(int offset) {
+    if (!atOffset(offset, TokenType.NOT)) {
+      return false;
+    }
+    return (isIdentAt(offset + 1, "ON")
+            && isIdentAt(offset + 2, "SIZE")
+            && isIdentAt(offset + 3, "ERROR"))
+        || (isIdentAt(offset + 1, "SIZE") && isIdentAt(offset + 2, "ERROR"));
   }
 
   boolean isNotOnSizeErrorStart() {
-    if (!at(TokenType.NOT)) {
-      return false;
-    }
-    return (isIdentAt(1, "ON") && isIdentAt(2, "SIZE") && isIdentAt(3, "ERROR"))
-        || (isIdentAt(1, "SIZE") && isIdentAt(2, "ERROR"));
+    return isNotOnSizeErrorStartAt(0);
   }
 
   boolean isSizeErrorStart() {
@@ -2697,6 +2720,558 @@ public final class Parser {
     return startTok;
   }
 
+  record HandlerClausesResult(
+      List<Statement> onClause, List<Statement> notOnClause, boolean overflowKeyword) {
+    static final HandlerClausesResult EMPTY = new HandlerClausesResult(List.of(), List.of(), false);
+  }
+
+  boolean shouldAttachLeadingNotHandler(TokenType innerEndToken, boolean overflow) {
+    return shouldAttachLeadingNotHandler(innerEndToken, overflow, false);
+  }
+
+  private boolean shouldAttachLeadingNotHandler(
+      TokenType innerEndToken, boolean overflow, boolean alreadyPushedOwnEnd) {
+    int openAwaitingNot = overflow ? openOverflowAwaitingNot : openExceptionAwaitingNot;
+    if (openAwaitingNot == 0) {
+      return true;
+    }
+    int sameEndInOuter = alreadyPushedOwnEnd ? -1 : 0;
+    for (TokenType t : activeTerminators) {
+      if (t == innerEndToken) {
+        sameEndInOuter++;
+      }
+    }
+    if (sameEndInOuter < 0) {
+      sameEndInOuter = 0;
+    }
+    int headerLen = handlerHeaderLengthAt(0, overflow, true);
+    if (headerLen <= 0) {
+      return false;
+    }
+    int idx = pos + headerLen;
+    ArrayDeque<TokenType> nestedScopes = new ArrayDeque<>();
+    TokenType pendingImperativeEnd = null;
+    boolean sawOwnClose = false;
+    int unmatchedSameEnd = 0;
+    int unmatchedSameNot = 1;
+
+    while (idx < tokens.size()) {
+      int offset = idx - pos;
+      Token tok = tokens.get(idx);
+      TokenType type = tok.type();
+      if (type == TokenType.EOF
+          || type == TokenType.PERIOD
+          || isDivisionOrEndProgramStartAt(offset)
+          || (isProcedureNameToken(tok) && atOffset(offset + 1, TokenType.SECTION))) {
+        break;
+      }
+
+      if (pendingImperativeEnd != null) {
+        if (type == pendingImperativeEnd) {
+          pendingImperativeEnd = null;
+          idx++;
+          continue;
+        }
+        int nestedHandlerLen = matchingHandlerHeaderLengthAt(offset, pendingImperativeEnd);
+        if (nestedHandlerLen > 0) {
+          nestedScopes.push(pendingImperativeEnd);
+          pendingImperativeEnd = null;
+          idx += nestedHandlerLen;
+          continue;
+        }
+        if (isStatementStartAt(offset)) {
+          pendingImperativeEnd = null;
+        }
+      }
+
+      if (matchingVerbForTerminator(type) != null) {
+        if (nestedScopes.contains(type)) {
+          while (!nestedScopes.isEmpty()) {
+            if (nestedScopes.pop() == type) {
+              break;
+            }
+          }
+          pendingImperativeEnd = null;
+          idx++;
+          continue;
+        }
+        if (type == innerEndToken) {
+          if (!sawOwnClose) {
+            sawOwnClose = true;
+            if (sameEndInOuter == 0) {
+              return true;
+            }
+          }
+          unmatchedSameEnd++;
+          if (unmatchedSameEnd > sameEndInOuter) {
+            return true;
+          }
+          pendingImperativeEnd = null;
+          idx++;
+          continue;
+        }
+        if (activeTerminators.contains(type)) {
+          break;
+        }
+        idx++;
+        continue;
+      }
+
+      if (type == TokenType.ELSE
+          && !nestedScopes.contains(TokenType.END_IF)
+          && openIfsWithoutElse > 0) {
+        break;
+      }
+      if (type == TokenType.WHEN
+          && !nestedScopes.contains(TokenType.END_EVALUATE)
+          && !nestedScopes.contains(TokenType.END_SEARCH)
+          && (activeTerminators.contains(TokenType.END_EVALUATE)
+              || activeTerminators.contains(TokenType.END_SEARCH))) {
+        break;
+      }
+
+      int sameNotLen = handlerHeaderLengthAt(offset, overflow, true);
+      if (sameNotLen > 0 && !containsScopeForHandler(nestedScopes, overflow)) {
+        if (!sawOwnClose) {
+          return false;
+        }
+        unmatchedSameNot++;
+        if (unmatchedSameNot > openAwaitingNot) {
+          return true;
+        }
+        idx += sameNotLen;
+        continue;
+      }
+
+      if (isEnclosingOtherNotBoundaryAt(offset, nestedScopes, overflow)) {
+        break;
+      }
+
+      if (isStatementStartAt(offset)) {
+        TokenType stmtEnd = statementEndTokenAt(offset);
+        if (stmtEnd != null) {
+          if (stmtEnd == TokenType.END_IF
+              || stmtEnd == TokenType.END_EVALUATE
+              || stmtEnd == TokenType.END_SEARCH) {
+            nestedScopes.push(stmtEnd);
+          } else if (stmtEnd == TokenType.END_PERFORM) {
+            if (isInlinePerformAt(offset)) {
+              nestedScopes.push(stmtEnd);
+            }
+          } else {
+            pendingImperativeEnd = stmtEnd;
+          }
+        }
+      }
+      idx++;
+    }
+    return sawOwnClose && (unmatchedSameEnd > sameEndInOuter || unmatchedSameNot > openAwaitingNot);
+  }
+
+  private int handlerHeaderLengthAt(int offset, boolean overflow, boolean requireNot) {
+    if (overflow) {
+      if (isNotOnOverflowStartAt(offset)) {
+        return isIdentAt(offset + 1, "ON") ? 3 : 2;
+      }
+      if (!requireNot && isOnOverflowStartAt(offset)) {
+        return isIdentAt(offset, "ON") ? 2 : 1;
+      }
+      return 0;
+    }
+    if (isNotOnExceptionStartAt(offset)) {
+      return isIdentAt(offset + 1, "ON") ? 3 : 2;
+    }
+    if (!requireNot && isOnExceptionStartAt(offset)) {
+      return isIdentAt(offset, "ON") ? 2 : 1;
+    }
+    return 0;
+  }
+
+  private int matchingHandlerHeaderLengthAt(int offset, TokenType endTok) {
+    return switch (endTok) {
+      case END_CALL -> {
+        int exLen = handlerHeaderLengthAt(offset, false, false);
+        yield exLen > 0 ? exLen : handlerHeaderLengthAt(offset, true, false);
+      }
+      case END_INVOKE -> handlerHeaderLengthAt(offset, false, false);
+      case END_STRING, END_UNSTRING -> handlerHeaderLengthAt(offset, true, false);
+      case END_ADD, END_SUBTRACT, END_MULTIPLY, END_DIVIDE, END_COMPUTE -> {
+        if (isNotOnSizeErrorStartAt(offset)) {
+          yield isIdentAt(offset + 1, "ON") ? 4 : 3;
+        }
+        if (isOnSizeErrorStartAt(offset)) {
+          yield isIdentAt(offset, "ON") ? 3 : 2;
+        }
+        yield 0;
+      }
+      case END_READ -> {
+        if (isNotAtEndStartAt(offset)) {
+          yield isIdentAt(offset + 1, "AT") ? 3 : 2;
+        }
+        if (isOnAtEndStartAt(offset)) {
+          yield isIdentAt(offset, "AT") ? 2 : 1;
+        }
+        if (isNotInvalidKeyStartAt(offset)) {
+          yield 3;
+        }
+        if (isOnInvalidKeyStartAt(offset)) {
+          yield 2;
+        }
+        yield 0;
+      }
+      case END_WRITE, END_REWRITE, END_START, END_DELETE -> {
+        if (isNotInvalidKeyStartAt(offset)) {
+          yield 3;
+        }
+        if (isOnInvalidKeyStartAt(offset)) {
+          yield 2;
+        }
+        yield 0;
+      }
+      default -> 0;
+    };
+  }
+
+  private static boolean containsScopeForHandler(
+      ArrayDeque<TokenType> nestedScopes, boolean overflow) {
+    if (overflow) {
+      return nestedScopes.contains(TokenType.END_CALL)
+          || nestedScopes.contains(TokenType.END_STRING)
+          || nestedScopes.contains(TokenType.END_UNSTRING);
+    }
+    return nestedScopes.contains(TokenType.END_CALL) || nestedScopes.contains(TokenType.END_INVOKE);
+  }
+
+  private boolean isEnclosingOtherNotBoundaryAt(
+      int offset, ArrayDeque<TokenType> nestedScopes, boolean overflow) {
+    if (!nestedScopes.contains(TokenType.END_READ)
+        && isNotAtEndStartAt(offset)
+        && openAtEndAwaitingNot > 0) {
+      return true;
+    }
+    if (!nestedScopes.contains(TokenType.END_READ)
+        && !nestedScopes.contains(TokenType.END_WRITE)
+        && !nestedScopes.contains(TokenType.END_REWRITE)
+        && !nestedScopes.contains(TokenType.END_START)
+        && !nestedScopes.contains(TokenType.END_DELETE)
+        && isNotInvalidKeyStartAt(offset)
+        && openInvalidKeyAwaitingNot > 0) {
+      return true;
+    }
+    if (!nestedScopes.contains(TokenType.END_ADD)
+        && !nestedScopes.contains(TokenType.END_SUBTRACT)
+        && !nestedScopes.contains(TokenType.END_MULTIPLY)
+        && !nestedScopes.contains(TokenType.END_DIVIDE)
+        && !nestedScopes.contains(TokenType.END_COMPUTE)
+        && isNotOnSizeErrorStartAt(offset)
+        && openSizeErrorAwaitingNot > 0) {
+      return true;
+    }
+    if (overflow) {
+      return !containsScopeForHandler(nestedScopes, false)
+          && isNotOnExceptionStartAt(offset)
+          && openExceptionAwaitingNot > 0;
+    }
+    return !containsScopeForHandler(nestedScopes, true)
+        && isNotOnOverflowStartAt(offset)
+        && openOverflowAwaitingNot > 0;
+  }
+
+  private TokenType statementEndTokenAt(int offset) {
+    return switch (peekAt(offset).type()) {
+      case IF -> TokenType.END_IF;
+      case EVALUATE -> TokenType.END_EVALUATE;
+      case PERFORM -> TokenType.END_PERFORM;
+      case SEARCH -> TokenType.END_SEARCH;
+      case CALL -> TokenType.END_CALL;
+      case INVOKE -> TokenType.END_INVOKE;
+      case UNSTRING -> TokenType.END_UNSTRING;
+      case ADD -> TokenType.END_ADD;
+      case SUBTRACT -> TokenType.END_SUBTRACT;
+      case MULTIPLY -> TokenType.END_MULTIPLY;
+      case DIVIDE -> TokenType.END_DIVIDE;
+      case COMPUTE -> TokenType.END_COMPUTE;
+      case DISPLAY -> TokenType.END_DISPLAY;
+      case READ -> TokenType.END_READ;
+      case WRITE -> TokenType.END_WRITE;
+      case REWRITE -> TokenType.END_REWRITE;
+      case IDENT -> {
+        if (isIdentAt(offset, "STRING") && isStringStatementStartAt(offset)) {
+          yield TokenType.END_STRING;
+        }
+        if (isIdentAt(offset, "START") && isStartStatementStartAt(offset)) {
+          yield TokenType.END_START;
+        }
+        if (isIdentAt(offset, "DELETE") && isDeleteStatementStartAt(offset)) {
+          yield TokenType.END_DELETE;
+        }
+        yield null;
+      }
+      default -> null;
+    };
+  }
+
+  private boolean isInlinePerformAt(int offset) {
+    int next = offset + 1;
+    TokenType nextType = peekAt(next).type();
+    if (nextType == TokenType.WITH
+        || nextType == TokenType.TEST
+        || nextType == TokenType.UNTIL
+        || nextType == TokenType.VARYING
+        || nextType == TokenType.END_PERFORM
+        || isStatementStartAt(next)) {
+      return true;
+    }
+    if (nextType == TokenType.NUMBER
+        || nextType == TokenType.ZERO
+        || nextType == TokenType.ZEROS
+        || nextType == TokenType.ZEROES) {
+      return atOffset(next + 1, TokenType.TIMES);
+    }
+    if ((nextType == TokenType.PLUS || nextType == TokenType.MINUS)
+        && atOffset(next + 1, TokenType.NUMBER)
+        && !peekAt(next + 1).precededByWhitespace()) {
+      return atOffset(next + 2, TokenType.TIMES);
+    }
+    if (nextType == TokenType.IDENT) {
+      int scan = next + 1;
+      int maxOffset = tokens.size() - pos;
+      while (scan < maxOffset) {
+        TokenType t = peekAt(scan).type();
+        if ((t == TokenType.OF || t == TokenType.IN) && atOffset(scan + 1, TokenType.IDENT)) {
+          scan += 2;
+        } else if (t == TokenType.LPAREN) {
+          int depth = 1;
+          scan++;
+          while (depth > 0 && scan < maxOffset) {
+            TokenType pt = peekAt(scan).type();
+            if (pt == TokenType.LPAREN) {
+              depth++;
+            } else if (pt == TokenType.RPAREN) {
+              depth--;
+            } else if (pt == TokenType.EOF || pt == TokenType.PERIOD) {
+              return false;
+            }
+            scan++;
+          }
+        } else {
+          break;
+        }
+      }
+      return atOffset(scan, TokenType.TIMES);
+    }
+    return false;
+  }
+
+  HandlerClausesResult parseHandlerClauses(
+      String verb,
+      TokenType endToken,
+      Token startTok,
+      boolean allowException,
+      boolean allowOverflow) {
+    boolean startsException =
+        allowException
+            && (isOnExceptionStart()
+                || (isNotOnExceptionStart() && shouldAttachLeadingNotHandler(endToken, false)));
+    boolean startsOverflow =
+        allowOverflow
+            && (isOnOverflowStart()
+                || (isNotOnOverflowStart() && shouldAttachLeadingNotHandler(endToken, true)));
+    if (!startsException && !startsOverflow) {
+      matchAreaBClause(endToken);
+      return HandlerClausesResult.EMPTY;
+    }
+    boolean isOverflow = startsOverflow;
+    if (!enterNesting(startTok)) {
+      synchronizeToPeriod();
+      return new HandlerClausesResult(List.of(), List.of(), isOverflow);
+    }
+    String label = isOverflow ? "OVERFLOW" : "EXCEPTION";
+    activeTerminators.push(endToken);
+    if (isOverflow) {
+      activeOverflowDepth++;
+    } else {
+      activeExceptionDepth++;
+    }
+    boolean holdingNotSlot = false;
+    try {
+      List<Statement> onClause = new ArrayList<>();
+      List<Statement> notOnClause = new ArrayList<>();
+      boolean sawOn = false;
+
+      if ((allowException && isOnExceptionStart()) || (allowOverflow && isOnOverflowStart())) {
+        sawOn = true;
+        boolean onIsOverflow = allowOverflow && isOnOverflowStart();
+        if (onIsOverflow != isOverflow) {
+          diagnostics.error(
+              peek().span(),
+              "Cannot mix ON EXCEPTION and ON OVERFLOW in the same " + verb + " statement");
+        }
+        Token clauseStart = onIsOverflow ? consumeOverflowHeader() : consumeExceptionHeader();
+        boolean onAttempted = false;
+        if (isOverflow) {
+          openOverflowAwaitingNot++;
+        } else {
+          openExceptionAwaitingNot++;
+        }
+        holdingNotSlot = true;
+        while (!isAtProcedureEnd()
+            && !isProcedureHeaderStart()
+            && !at(TokenType.PERIOD)
+            && !at(endToken)
+            && !(allowException && isNotOnExceptionStart())
+            && !(allowOverflow && isNotOnOverflowStart())
+            && !isEnclosingScopeBoundary(endToken)) {
+          if ((allowException && isOnExceptionStart()) || (allowOverflow && isOnOverflowStart())) {
+            boolean dupOverflow = allowOverflow && isOnOverflowStart();
+            Token dup = dupOverflow ? consumeOverflowHeader() : consumeExceptionHeader();
+            diagnostics.error(
+                dup.span(),
+                dupOverflow != isOverflow
+                    ? "Cannot mix ON EXCEPTION and ON OVERFLOW in the same " + verb + " statement"
+                    : "Duplicate 'ON " + label + "' clause in " + verb + " statement");
+            onAttempted = true;
+            continue;
+          }
+          int before = pos;
+          Statement s = stmtParser.parseStatement();
+          if (s != null) {
+            onClause.add(s);
+          }
+          onAttempted = true;
+          if (pos == before && !isAtProcedureEnd() && !isProcedureHeaderStart()) {
+            advance();
+          }
+        }
+        if (onClause.isEmpty() && !onAttempted) {
+          diagnostics.error(
+              clauseStart.span(), "'ON " + label + "' clause requires at least one statement");
+        }
+      }
+
+      boolean canConsumeNot =
+          (allowException
+                  && isNotOnExceptionStart()
+                  && (!isOverflow || shouldAttachLeadingNotHandler(endToken, false, true)))
+              || (allowOverflow
+                  && isNotOnOverflowStart()
+                  && (isOverflow || shouldAttachLeadingNotHandler(endToken, true, true)));
+      if (canConsumeNot) {
+        if (holdingNotSlot) {
+          if (isOverflow) {
+            openOverflowAwaitingNot--;
+          } else {
+            openExceptionAwaitingNot--;
+          }
+          holdingNotSlot = false;
+        }
+        boolean notIsOverflow = allowOverflow && isNotOnOverflowStart();
+        if (notIsOverflow != isOverflow) {
+          diagnostics.error(
+              peek().span(),
+              "Cannot mix ON EXCEPTION and ON OVERFLOW in the same " + verb + " statement");
+        }
+        Token clauseStart = notIsOverflow ? consumeOverflowHeader() : consumeExceptionHeader();
+        boolean notOnAttempted = false;
+        while (!isAtProcedureEnd()
+            && !isProcedureHeaderStart()
+            && !at(TokenType.PERIOD)
+            && !at(endToken)
+            && !isEnclosingScopeBoundary(endToken)
+            && !(allowOverflow && isNotOnOverflowStart() && openOverflowAwaitingNot > 0)
+            && !(allowException && isNotOnExceptionStart() && openExceptionAwaitingNot > 0)) {
+          if ((allowException && isOnExceptionStart()) || (allowOverflow && isOnOverflowStart())) {
+            boolean badOverflow = allowOverflow && isOnOverflowStart();
+            Token badOn = badOverflow ? consumeOverflowHeader() : consumeExceptionHeader();
+            diagnostics.error(
+                badOn.span(),
+                badOverflow != isOverflow
+                    ? "Cannot mix ON EXCEPTION and ON OVERFLOW in the same " + verb + " statement"
+                    : sawOn
+                        ? "Duplicate 'ON " + label + "' clause in " + verb + " statement"
+                        : "'ON "
+                            + label
+                            + "' must precede 'NOT ON "
+                            + label
+                            + "' in "
+                            + verb
+                            + " statement");
+            notOnAttempted = true;
+            continue;
+          }
+          if ((allowException && isNotOnExceptionStart())
+              || (allowOverflow && isNotOnOverflowStart())) {
+            boolean dupNotOverflow = allowOverflow && isNotOnOverflowStart();
+            Token dupNot = dupNotOverflow ? consumeOverflowHeader() : consumeExceptionHeader();
+            diagnostics.error(
+                dupNot.span(),
+                dupNotOverflow != isOverflow
+                    ? "Cannot mix ON EXCEPTION and ON OVERFLOW in the same " + verb + " statement"
+                    : "Duplicate 'NOT ON " + label + "' clause in " + verb + " statement");
+            notOnAttempted = true;
+            continue;
+          }
+          int before = pos;
+          Statement s = stmtParser.parseStatement();
+          if (s != null) {
+            notOnClause.add(s);
+          }
+          notOnAttempted = true;
+          if (pos == before && !isAtProcedureEnd() && !isProcedureHeaderStart()) {
+            advance();
+          }
+        }
+        if (notOnClause.isEmpty() && !notOnAttempted) {
+          diagnostics.error(
+              clauseStart.span(), "'NOT ON " + label + "' clause requires at least one statement");
+        }
+      }
+
+      if (holdingNotSlot) {
+        if (isOverflow) {
+          openOverflowAwaitingNot--;
+        } else {
+          openExceptionAwaitingNot--;
+        }
+        holdingNotSlot = false;
+      }
+
+      if (at(endToken)) {
+        consumeAreaB();
+      } else if (!at(TokenType.PERIOD)
+          && !isEnclosingScopeBoundary(endToken)
+          && !(allowOverflow && isNotOnOverflowStart() && openOverflowAwaitingNot > 0)
+          && !(allowException && isNotOnExceptionStart() && openExceptionAwaitingNot > 0)) {
+        diagnostics.error(
+            startTok.span(),
+            "Unterminated "
+                + verb
+                + " statement: expected '"
+                + endTokenName(endToken)
+                + "' or '.' before "
+                + describeFound(peek()));
+        unterminatedBlockAtProcedureEnd = true;
+      }
+
+      return new HandlerClausesResult(onClause, notOnClause, isOverflow);
+    } finally {
+      if (holdingNotSlot) {
+        if (isOverflow) {
+          openOverflowAwaitingNot--;
+        } else {
+          openExceptionAwaitingNot--;
+        }
+      }
+      if (isOverflow) {
+        activeOverflowDepth--;
+      } else {
+        activeExceptionDepth--;
+      }
+      activeTerminators.pop();
+      nestingDepth--;
+    }
+  }
+
   boolean isEndProgramStart() {
     return isEndProgramStartAt(0);
   }
@@ -2705,17 +3280,27 @@ public final class Parser {
     return isIdentAt(offset, "END") && isIdentAt(offset + 1, "PROGRAM");
   }
 
+  boolean isOnAtEndStartAt(int offset) {
+    return (isIdentAt(offset, "AT") && isIdentAt(offset + 1, "END"))
+        || (isIdentAt(offset, "END")
+            && !isEndProgramStartAt(offset)
+            && isUnprefixedHandlerBodyStartAt(offset + 1));
+  }
+
   boolean isOnAtEndStart() {
-    return (isIdentAt(0, "AT") && isIdentAt(1, "END"))
-        || (isIdentAt(0, "END") && !isEndProgramStart() && isUnprefixedHandlerBodyStartAt(1));
+    return isOnAtEndStartAt(0);
+  }
+
+  boolean isNotAtEndStartAt(int offset) {
+    if (!atOffset(offset, TokenType.NOT)) {
+      return false;
+    }
+    return (isIdentAt(offset + 1, "AT") && isIdentAt(offset + 2, "END"))
+        || (isIdentAt(offset + 1, "END") && !isEndProgramStartAt(offset + 1));
   }
 
   boolean isNotAtEndStart() {
-    if (!at(TokenType.NOT)) {
-      return false;
-    }
-    return (isIdentAt(1, "AT") && isIdentAt(2, "END"))
-        || (isIdentAt(1, "END") && !isEndProgramStartAt(1));
+    return isNotAtEndStartAt(0);
   }
 
   boolean isAtEndStart() {
@@ -2939,15 +3524,23 @@ public final class Parser {
     return isIdentAt(offset, "ID") && atOffset(offset + 1, TokenType.DIVISION);
   }
 
-  boolean isDivisionStart() {
-    return switch (peek().type()) {
-      case IDENTIFICATION, ENVIRONMENT, DATA, PROCEDURE -> atOffset(1, TokenType.DIVISION);
-      default -> isIdDivisionStart();
+  private boolean isDivisionStartAt(int offset) {
+    return switch (peekAt(offset).type()) {
+      case IDENTIFICATION, ENVIRONMENT, DATA, PROCEDURE -> atOffset(offset + 1, TokenType.DIVISION);
+      default -> isIdDivisionStartAt(offset);
     };
   }
 
+  boolean isDivisionStart() {
+    return isDivisionStartAt(0);
+  }
+
+  private boolean isDivisionOrEndProgramStartAt(int offset) {
+    return isDivisionStartAt(offset) || isEndProgramStartAt(offset);
+  }
+
   boolean isDivisionOrEndProgramStart() {
-    return isDivisionStart() || isEndProgramStart();
+    return isDivisionOrEndProgramStartAt(0);
   }
 
   boolean isDataSectionStart() {

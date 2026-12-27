@@ -73,6 +73,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.IntConsumer;
 
 public final class JavaCodeGenerator {
@@ -138,7 +139,12 @@ public final class JavaCodeGenerator {
         packageName.isEmpty()
             ? program.javaClassName()
             : packageName + "." + program.javaClassName();
-    for (AnalyzedProgram.ReferencedInteropType rt : program.referencedInteropTypes()) {
+    validateOverriddenPackageTree(program, packageName, program.javaClassName(), fqcn);
+  }
+
+  private static void validateOverriddenPackageTree(
+      AnalyzedProgram prog, String packageName, String rootClassName, String rootFqcn) {
+    for (AnalyzedProgram.ReferencedInteropType rt : prog.referencedInteropTypes()) {
       if (!packageName.isEmpty() && !rt.binaryName().contains(".")) {
         throw new IllegalArgumentException(
             "Cannot reference unnamed-package interop class '"
@@ -149,11 +155,14 @@ public final class JavaCodeGenerator {
       }
       String shadowReason =
           SemanticAnalyzer.describeProgramIdShadowing(
-              rt.javaSourceTypeName(), rt.binaryName(), program.javaClassName(), fqcn);
+              rt.javaSourceTypeName(), rt.binaryName(), rootClassName, rootFqcn);
       if (shadowReason != null) {
         throw new IllegalArgumentException(
             "Referenced Java class '" + rt.javaSourceTypeName() + "' " + shadowReason);
       }
+    }
+    for (AnalyzedProgram child : prog.nestedPrograms()) {
+      validateOverriddenPackageTree(child, packageName, rootClassName, rootFqcn);
     }
   }
 
@@ -456,6 +465,10 @@ public final class JavaCodeGenerator {
       return isRecursive ? "Boolean.TRUE.equals(_cblIsSubprogram.get())" : "_cblIsSubprogram";
     }
 
+    String exceptionObjectExpr() {
+      return isRecursive ? "_cblFrame.get()._cblExceptionObject" : "_cblExceptionObject";
+    }
+
     boolean hasLocalStorageState() {
       return !localStorageBuffers.isEmpty()
           || !localStoragePlainItems.isEmpty()
@@ -473,9 +486,11 @@ public final class JavaCodeGenerator {
       fieldsBuf.append("    private final CblRuntimeContext _cblCtx;\n");
       if (isRecursive) {
         fieldsBuf.append(
-            "    private final java.lang.ThreadLocal<Boolean> _cblIsSubprogram = new java.lang.ThreadLocal<>();\n");
+            "    private final java.lang.ThreadLocal<Boolean> _cblIsSubprogram = new"
+                + " java.lang.ThreadLocal<>();\n");
         fieldsBuf.append(
-            "    private final java.lang.ThreadLocal<_Frame> _cblFrame = new java.lang.ThreadLocal<>();\n");
+            "    private final java.lang.ThreadLocal<_Frame> _cblFrame = new"
+                + " java.lang.ThreadLocal<>();\n");
       } else if (isSubprogram) {
         fieldsBuf.append("    private boolean _cblIsSubprogram;\n");
       }
@@ -527,10 +542,7 @@ public final class JavaCodeGenerator {
             line(1, "}");
             currentBuf = bodyBuf;
           }
-          case DISPATCHER -> {
-            emitDispatcherProcedures(needsCloseAll, hasInvokes);
-            bodyBuf.setLength(0);
-          }
+          case DISPATCHER -> emitDispatcherProcedures(needsCloseAll, hasInvokes, false);
         }
         if (!program.isNested()) {
           subprogramEmitter.emitSubprogramRunBody(needsCloseAll, hasInvokes, emitInitLocal);
@@ -546,7 +558,7 @@ public final class JavaCodeGenerator {
                   false,
                   indent -> emitStatements(program.ast().statements(), indent));
           case STRUCTURED -> emitStructuredProcedures(needsCloseAll, hasInvokes);
-          case DISPATCHER -> emitDispatcherProcedures(needsCloseAll, hasInvokes);
+          case DISPATCHER -> emitDispatcherProcedures(needsCloseAll, hasInvokes, true);
         }
       }
 
@@ -868,7 +880,8 @@ public final class JavaCodeGenerator {
       }
     }
 
-    private void emitDispatcherProcedures(boolean hasFiles, boolean hasInvokes) {
+    private void emitDispatcherProcedures(
+        boolean hasFiles, boolean hasInvokes, boolean emitRunBody) {
       List<ProcedureTable.ProcedureUnit> units = procedures.units();
       currentBuf = methodsBuf;
       for (ProcedureTable.ProcedureUnit unit : units) {
@@ -969,7 +982,7 @@ public final class JavaCodeGenerator {
       }
 
       currentBuf = bodyBuf;
-      if (!units.isEmpty()) {
+      if (emitRunBody && !units.isEmpty()) {
         emitRunTryWrapper(
             false,
             hasInvokes,
@@ -1196,19 +1209,27 @@ public final class JavaCodeGenerator {
 
     String emitLengthExpr(
         LengthExpr expr, Map<OccursDimension, String> odoLimitVars, ResolvedDataItem rootTarget) {
+      return formatLengthExpr(expr, odoLimitVars, rootTarget, this::emitOccursLimitExpr);
+    }
+
+    static String formatLengthExpr(
+        LengthExpr expr,
+        Map<OccursDimension, String> odoLimitVars,
+        ResolvedDataItem maxTarget,
+        Function<OccursDimension, String> occursLimitFn) {
       return switch (expr) {
         case LengthExpr.Constant(int bytes) -> String.valueOf(bytes);
         case LengthExpr.Add(LengthExpr left, LengthExpr right) ->
             "("
-                + emitLengthExpr(left, odoLimitVars, rootTarget)
+                + formatLengthExpr(left, odoLimitVars, maxTarget, occursLimitFn)
                 + " + "
-                + emitLengthExpr(right, odoLimitVars, rootTarget)
+                + formatLengthExpr(right, odoLimitVars, maxTarget, occursLimitFn)
                 + ")";
         case LengthExpr.Max(LengthExpr left, LengthExpr right) ->
             "Math.max("
-                + emitLengthExpr(left, odoLimitVars, rootTarget)
+                + formatLengthExpr(left, odoLimitVars, maxTarget, occursLimitFn)
                 + ", "
-                + emitLengthExpr(right, odoLimitVars, rootTarget)
+                + formatLengthExpr(right, odoLimitVars, maxTarget, occursLimitFn)
                 + ")";
         case LengthExpr.Occurs(OccursDimension dim, LengthExpr elemLen) -> {
           String countExpr;
@@ -1216,14 +1237,14 @@ public final class JavaCodeGenerator {
             countExpr = odoLimitVars.get(dim);
           } else if (!dim.isVariable()) {
             countExpr = String.valueOf(dim.maxTimes());
-          } else if (rootTarget != null
+          } else if (maxTarget != null
               && dim.dependingOnItem() != null
-              && isAncestorOrSelf(rootTarget, dim.dependingOnItem())) {
+              && isAncestorOrSelf(maxTarget, dim.dependingOnItem())) {
             countExpr = String.valueOf(dim.maxTimes());
           } else {
-            countExpr = emitOccursLimitExpr(dim);
+            countExpr = occursLimitFn.apply(dim);
           }
-          String elemExpr = emitLengthExpr(elemLen, odoLimitVars, rootTarget);
+          String elemExpr = formatLengthExpr(elemLen, odoLimitVars, maxTarget, occursLimitFn);
           if (elemExpr.equals("1")) {
             yield countExpr;
           }
@@ -1235,6 +1256,11 @@ public final class JavaCodeGenerator {
       };
     }
 
+    static String clampOccursLimitExpr(String odoLongExpr, int maxTimes) {
+      // Keep 0L lower-bound clamp per Decision #10 for Phase 3 Simple ODO compatibility.
+      return "(int) Math.min(Math.max(" + odoLongExpr + ", 0L), " + maxTimes + "L)";
+    }
+
     String emitOccursLimitExpr(OccursDimension dim) {
       if (dim.isVariable() && dim.dependingOnItem() != null) {
         ResolvedDataItem dep = dim.dependingOnItem();
@@ -1242,8 +1268,7 @@ public final class JavaCodeGenerator {
           return "0";
         }
         String odoLong = emitReadAsLong(dep, emitOffsetExpr(dep, List.of()));
-        // Keep 0L lower-bound clamp per Decision #10 for Phase 3 Simple ODO compatibility.
-        String limitExpr = "(int) Math.min(Math.max(" + odoLong + ", 0L), " + dim.maxTimes() + "L)";
+        String limitExpr = clampOccursLimitExpr(odoLong, dim.maxTimes());
         if (initContext == InitContext.LOCAL_STORAGE && dep.isLinkage() && dep.isBufferBacked()) {
           return "(" + rawBufRef(dep) + " == null ? 0 : " + limitExpr + ")";
         }
@@ -1265,15 +1290,18 @@ public final class JavaCodeGenerator {
     }
 
     String emitReadAsLong(ResolvedDataItem item, String offExpr) {
-      String read = emitReadAtOffset(item, offExpr);
+      return coerceNumericReadToLong(item, emitReadAtOffset(item, offExpr));
+    }
+
+    String coerceNumericReadToLong(ResolvedDataItem item, String readExpr) {
       return switch (item.javaType()) {
-        case LONG -> read;
-        case INT -> "((long) " + read + ")";
+        case LONG -> readExpr;
+        case INT -> "((long) " + readExpr + ")";
         case BIG_DECIMAL -> {
           useImport(IMPORT_CBL_DATA);
-          yield "CblData.clampToLong(" + read + ")";
+          yield "CblData.clampToLong(" + readExpr + ")";
         }
-        case FLOAT, DOUBLE -> "((long) " + read + ")";
+        case FLOAT, DOUBLE -> "((long) " + readExpr + ")";
         case STRING, OBJECT_REF ->
             throw new IllegalArgumentException("Expected numeric item: " + item.cobolName());
       };
@@ -1303,11 +1331,12 @@ public final class JavaCodeGenerator {
     }
 
     static boolean containsOwnOdoObject(ResolvedDataItem rootGroup, ResolvedDataItem node) {
-      if (node.ast().occurs() != null && node.ast().occurs().isVariable()) {
-        OccursDimension dim = node.dimensions().getLast();
-        if (dim.dependingOnItem() != null && isAncestorOrSelf(rootGroup, dim.dependingOnItem())) {
-          return true;
-        }
+      OccursDimension dim = node.ownDimension();
+      if (dim != null
+          && dim.isVariable()
+          && dim.dependingOnItem() != null
+          && isAncestorOrSelf(rootGroup, dim.dependingOnItem())) {
+        return true;
       }
       for (ResolvedDataItem child : node.children()) {
         if (!child.isRedefines() && containsOwnOdoObject(rootGroup, child)) {
@@ -1392,7 +1421,7 @@ public final class JavaCodeGenerator {
         return "((long) _cblCtx.returnCode())";
       }
       if (item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
-        return "_cblExceptionObject";
+        return exceptionObjectExpr();
       }
       if (!item.isBufferBacked()) {
         return plainFieldExpr(item);
@@ -1629,7 +1658,7 @@ public final class JavaCodeGenerator {
         return "_cblCtx.setReturnCode((int) (" + valExpr + "));";
       }
       if (item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
-        return "_cblExceptionObject = " + valExpr + ";";
+        return exceptionObjectExpr() + " = " + valExpr + ";";
       }
       if (!item.isBufferBacked()) {
         if (isBoxedWsObjectRef(item)) {
@@ -1847,7 +1876,7 @@ public final class JavaCodeGenerator {
     }
 
     private void emitFields() {
-      if (program.usesExceptionObject()) {
+      if (program.usesExceptionObject() && !isRecursive) {
         fieldsBuf.append("    private java.lang.Throwable _cblExceptionObject = null;\n");
       }
       for (ResolvedDataItem item : symbols.items()) {
@@ -1956,50 +1985,7 @@ public final class JavaCodeGenerator {
         for (RecordBuffer buf : wsAndFdBuffers) {
           initLine(2, "Arrays.fill(" + buf.javaFieldName() + ", _cblCtx.encoding().spaceByte());");
         }
-        List<ResolvedDataItem> fixedRoots = new ArrayList<>();
-        List<ResolvedDataItem> dynamicRoots = new ArrayList<>();
-        for (ResolvedDataItem root : symbols.rootItems()) {
-          if (!root.isBufferBacked()
-              || root.isRedefines()
-              || root.isLocalStorage()
-              || root.isLinkage()) {
-            continue;
-          }
-          if (hasDynamicLayout(root)) {
-            dynamicRoots.add(root);
-          } else {
-            fixedRoots.add(root);
-          }
-        }
-        for (ResolvedDataItem root : fixedRoots) {
-          emitInitBufferNode(root, String.valueOf(root.byteOffset()), 2, 0, false);
-        }
-        if (!dynamicRoots.isEmpty()) {
-          // Ensure buffer-backed ODO objects inside dynamic roots are initialized before any
-          // dynamic offset/loop reads them, regardless of declaration order.
-          Set<ResolvedDataItem> odoObjs =
-              java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-          for (ResolvedDataItem root : dynamicRoots) {
-            collectOdoObjects(root, odoObjs);
-          }
-          Set<ResolvedDataItem> preInitialized =
-              java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-          for (ResolvedDataItem dep : odoObjs) {
-            if (dep.isBufferBacked()
-                && !dep.isLocalStorage()
-                && !dep.isLinkage()
-                && dynamicRoots.contains(rootOf(dep))) {
-              ResolvedDataItem initTarget = preInitTargetForOdoObject(dep);
-              if (preInitialized.add(initTarget)) {
-                emitInitBufferNodeBody(
-                    initTarget, String.valueOf(initTarget.byteOffset()), 2, 0, false);
-              }
-            }
-          }
-          for (ResolvedDataItem root : dynamicRoots) {
-            emitInitBufferNode(root, String.valueOf(root.byteOffset()), 2, 0, false);
-          }
-        }
+        emitInitSectionBufferRoots(false);
         initLine(1, "}");
       } finally {
         activeInitBuf = prev;
@@ -2027,44 +2013,7 @@ public final class JavaCodeGenerator {
           String ref = isRecursive ? "_cblFrame.get()." + buf.javaFieldName() : buf.javaFieldName();
           initLine(2, "Arrays.fill(" + ref + ", _cblCtx.encoding().spaceByte());");
         }
-        List<ResolvedDataItem> fixedRoots = new ArrayList<>();
-        List<ResolvedDataItem> dynamicRoots = new ArrayList<>();
-        for (ResolvedDataItem root : symbols.rootItems()) {
-          if (!root.isBufferBacked() || root.isRedefines() || !root.isLocalStorage()) {
-            continue;
-          }
-          if (hasDynamicLayout(root)) {
-            dynamicRoots.add(root);
-          } else {
-            fixedRoots.add(root);
-          }
-        }
-        for (ResolvedDataItem root : fixedRoots) {
-          emitInitBufferNode(root, String.valueOf(root.byteOffset()), 2, 0, false);
-        }
-        if (!dynamicRoots.isEmpty()) {
-          Set<ResolvedDataItem> odoObjs =
-              java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-          for (ResolvedDataItem root : dynamicRoots) {
-            collectOdoObjects(root, odoObjs);
-          }
-          Set<ResolvedDataItem> preInitialized =
-              java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-          for (ResolvedDataItem dep : odoObjs) {
-            if (dep.isBufferBacked()
-                && dep.isLocalStorage()
-                && dynamicRoots.contains(rootOf(dep))) {
-              ResolvedDataItem initTarget = preInitTargetForOdoObject(dep);
-              if (preInitialized.add(initTarget)) {
-                emitInitBufferNodeBody(
-                    initTarget, String.valueOf(initTarget.byteOffset()), 2, 0, false);
-              }
-            }
-          }
-          for (ResolvedDataItem root : dynamicRoots) {
-            emitInitBufferNode(root, String.valueOf(root.byteOffset()), 2, 0, false);
-          }
-        }
+        emitInitSectionBufferRoots(true);
         for (ResolvedIndexName idx : localStorageIndexNames) {
           initLine(2, indexFieldExpr(idx) + " = 1;");
         }
@@ -2073,6 +2022,53 @@ public final class JavaCodeGenerator {
         activeInitBuf = prev;
         initContext = prevCtx;
       }
+    }
+
+    private void emitInitSectionBufferRoots(boolean localStorage) {
+      List<ResolvedDataItem> fixedRoots = new ArrayList<>();
+      List<ResolvedDataItem> dynamicRoots = new ArrayList<>();
+      for (ResolvedDataItem root : symbols.rootItems()) {
+        if (!root.isBufferBacked()
+            || root.isRedefines()
+            || !matchesInitSection(root, localStorage)) {
+          continue;
+        }
+        if (hasDynamicLayout(root)) {
+          dynamicRoots.add(root);
+        } else {
+          fixedRoots.add(root);
+        }
+      }
+      for (ResolvedDataItem root : fixedRoots) {
+        emitInitBufferNode(root, String.valueOf(root.byteOffset()), 2, 0, false);
+      }
+      if (!dynamicRoots.isEmpty()) {
+        // Ensure buffer-backed ODO objects inside dynamic roots are initialized before any
+        // dynamic offset/loop reads them, regardless of declaration order.
+        Set<ResolvedDataItem> odoObjs = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (ResolvedDataItem root : dynamicRoots) {
+          collectOdoObjects(root, odoObjs);
+        }
+        Set<ResolvedDataItem> preInitialized = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (ResolvedDataItem dep : odoObjs) {
+          if (dep.isBufferBacked()
+              && matchesInitSection(dep, localStorage)
+              && dynamicRoots.contains(rootOf(dep))) {
+            ResolvedDataItem initTarget = preInitTargetForOdoObject(dep);
+            if (preInitialized.add(initTarget)) {
+              emitInitBufferNodeBody(
+                  initTarget, String.valueOf(initTarget.byteOffset()), 2, 0, false);
+            }
+          }
+        }
+        for (ResolvedDataItem root : dynamicRoots) {
+          emitInitBufferNode(root, String.valueOf(root.byteOffset()), 2, 0, false);
+        }
+      }
+    }
+
+    private static boolean matchesInitSection(ResolvedDataItem item, boolean localStorage) {
+      return localStorage ? item.isLocalStorage() : (!item.isLocalStorage() && !item.isLinkage());
     }
 
     private static ResolvedDataItem preInitTargetForOdoObject(ResolvedDataItem dep) {
@@ -2118,7 +2114,7 @@ public final class JavaCodeGenerator {
       return false;
     }
 
-    private static void collectOdoObjects(ResolvedDataItem item, Set<ResolvedDataItem> out) {
+    static void collectOdoObjects(ResolvedDataItem item, Set<ResolvedDataItem> out) {
       OccursDimension dim = item.ownDimension();
       if (dim != null && dim.isVariable() && dim.dependingOnItem() != null) {
         out.add(dim.dependingOnItem());

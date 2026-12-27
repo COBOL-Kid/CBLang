@@ -233,6 +233,10 @@ final class LocalIndexedHandle implements CblFileHandle {
     return true;
   }
 
+  private static boolean isMutatingExisting(CblOpenMode mode) {
+    return mode == CblOpenMode.IO || mode == CblOpenMode.EXTEND;
+  }
+
   String loadFromDisk() {
     pendingV1Upgrade = false;
     try (DataInputStream in =
@@ -247,7 +251,7 @@ final class LocalIndexedHandle implements CblFileHandle {
         if (!"00".equals(v1Status)) {
           return v1Status;
         }
-        pendingV1Upgrade = (mode == CblOpenMode.IO);
+        pendingV1Upgrade = isMutatingExisting(mode);
       } else if (version == LocalFileBackend.INDEXED_FORMAT_VERSION) {
         String v2Status = loadV2FromDisk(in);
         if (!"00".equals(v2Status)) {
@@ -538,7 +542,7 @@ final class LocalIndexedHandle implements CblFileHandle {
         }
       }
     }
-    if (hasJournalOps && mode == CblOpenMode.IO) {
+    if (hasJournalOps && isMutatingExisting(mode)) {
       needsCompaction = true;
     }
     return "00";
@@ -1486,19 +1490,18 @@ final class LocalIndexedHandle implements CblFileHandle {
 
   @Override
   public String startIndexed(byte[] buf, String keyName, int keyPrefixLength, CblStartOp op) {
-    invalidateScanCursor();
     if (mode != CblOpenMode.INPUT && mode != CblOpenMode.IO) {
+      invalidateScanCursor();
       return "47";
     }
-    if (spec.accessMode() == CblFileSpec.AccessMode.RANDOM) {
-      return "30";
-    }
-    if (buf == null || op == null) {
+    if (spec.accessMode() == CblFileSpec.AccessMode.RANDOM || buf == null || op == null) {
+      invalidateScanCursor();
       return "30";
     }
     String normalized = normalizeKeyName(keyName);
     CblFileSpec.KeySpec ks = normalized == null ? primarySpec : altKeySpecs.get(normalized);
     if (ks == null || buf.length < ks.endOffset()) {
+      invalidateScanCursor();
       return "30";
     }
     if (keyPrefixLength < 1 || keyPrefixLength > ks.byteLength()) {
@@ -1508,6 +1511,7 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (keyPrefixLength == ks.byteLength()) {
       return startIndexed(buf, keyName, op);
     }
+    invalidateScanCursor();
 
     if (normalized == null) {
       Map.Entry<ByteKey, Integer> found =

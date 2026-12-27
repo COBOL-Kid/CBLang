@@ -1,15 +1,10 @@
 package dev.cblang.semantic;
 
 import dev.cblang.ast.Alphabet;
-import dev.cblang.ast.AlphabetEntry;
-import dev.cblang.ast.CallArg;
-import dev.cblang.ast.CallArgMode;
 import dev.cblang.ast.CallStmt;
 import dev.cblang.ast.CancelStmt;
 import dev.cblang.ast.CompilationUnit;
 import dev.cblang.ast.Expr;
-import dev.cblang.ast.FigurativeKind;
-import dev.cblang.ast.FigurativeLiteral;
 import dev.cblang.ast.FileControlEntry;
 import dev.cblang.ast.FileDescription;
 import dev.cblang.ast.FunctionCall;
@@ -21,13 +16,10 @@ import dev.cblang.ast.ProcedureSection;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.RepositoryEntry;
 import dev.cblang.ast.SearchStmt;
-import dev.cblang.ast.SpecialNames;
 import dev.cblang.ast.Statement;
-import dev.cblang.ast.StringLiteral;
 import dev.cblang.ast.Usage;
 import dev.cblang.ast.UsingParam;
 import dev.cblang.diagnostic.DiagnosticBag;
-import dev.cblang.runtime.data.CblEncoding;
 import dev.cblang.semantic.DataLayoutCalculator.BuildNode;
 import dev.cblang.semantic.DataLayoutCalculator.FdBuildGroup;
 import java.lang.reflect.Modifier;
@@ -308,16 +300,7 @@ public final class SemanticAnalyzer {
             analyzeProgramTree(
                 prog,
                 topClassNames.get(i),
-                null,
-                0,
-                null,
-                null,
-                Map.of(),
-                null,
-                Set.of(),
-                Set.of(),
-                InheritedConfig.EMPTY,
-                unitNestedKeys,
+                NestedScopeContext.root(unitNestedKeys),
                 resolverSupplier,
                 diagnostics,
                 effectivePackage,
@@ -333,7 +316,7 @@ public final class SemanticAnalyzer {
       // Cross-program static CALL signature validation (lexical nested first, then batch
       // top-level).
       for (int i = 0; i < analyzedTopLevel.size(); i++) {
-        validateStaticCallsRecursive(
+        CallSignatureValidator.validateStaticCallsRecursive(
             analyzedTopLevel.get(i),
             nestedMaps.get(i),
             Set.of(),
@@ -376,208 +359,6 @@ public final class SemanticAnalyzer {
     }
   }
 
-  private static void validateStaticCallsRecursive(
-      AnalyzedProgram prog,
-      Map<String, AnalyzedProgram> nestedByKey,
-      Set<String> enclosingKeys,
-      Map<String, AnalyzedProgram> topByIdKey,
-      Map<Program, List<CallStmt>> callsByProgram,
-      DiagnosticBag diagnostics) {
-    List<CallStmt> calls = callsByProgram.getOrDefault(prog.ast(), List.of());
-    for (CallStmt call : calls) {
-      if (!(call.target() instanceof StringLiteral strLit)) {
-        continue;
-      }
-      String targetKey = NamingUtil.canonicalCobolKey(strLit.value().trim());
-      AnalyzedProgram targetProg;
-      AnalyzedProgram.ResolvedNestedCall nestedCall = prog.resolvedNestedCall(call);
-      if (nestedCall != null) {
-        targetProg = nestedByKey.get(targetKey);
-      } else if (enclosingKeys.contains(targetKey)) {
-        // Enclosing ancestor CALL was already diagnosed as an error in ProcedureStatementAnalyzer.
-        continue;
-      } else {
-        targetProg = topByIdKey.get(targetKey);
-      }
-      if (targetProg == null) {
-        continue;
-      }
-      validateStaticCallSignature(prog, call, strLit.value().trim(), targetProg, diagnostics);
-    }
-    if (!prog.nestedPrograms().isEmpty()) {
-      Set<String> childEnclosing = new HashSet<>(enclosingKeys);
-      if (!prog.ast().programId().isBlank()) {
-        childEnclosing.add(NamingUtil.canonicalCobolKey(prog.ast().programId().trim()));
-      }
-      for (AnalyzedProgram child : prog.nestedPrograms()) {
-        validateStaticCallsRecursive(
-            child, nestedByKey, childEnclosing, topByIdKey, callsByProgram, diagnostics);
-      }
-    }
-  }
-
-  private static void validateStaticCallSignature(
-      AnalyzedProgram caller,
-      CallStmt call,
-      String targetName,
-      AnalyzedProgram callee,
-      DiagnosticBag diagnostics) {
-    List<CallArg> args = call.usingArgs();
-    List<AnalyzedProgram.ResolvedUsingParam> params = callee.resolvedUsingParams();
-    if (args.size() != params.size()) {
-      diagnostics.error(
-          call.span(),
-          "CALL '"
-              + targetName
-              + "' passed "
-              + args.size()
-              + " argument(s), but program '"
-              + callee.ast().programId()
-              + "' declares "
-              + params.size()
-              + " USING parameter(s)");
-      return;
-    }
-    for (int i = 0; i < args.size(); i++) {
-      CallArg arg = args.get(i);
-      AnalyzedProgram.ResolvedUsingParam param = params.get(i);
-      if (arg.omitted()) {
-        if (param.mode() == UsingParam.ParamMode.VALUE) {
-          diagnostics.error(
-              arg.span(),
-              "OMITTED cannot be passed to BY VALUE parameter '"
-                  + param.item().cobolName()
-                  + "' of '"
-                  + callee.ast().programId()
-                  + "'");
-        }
-        continue;
-      }
-      if (arg.mode() == CallArgMode.VALUE && param.mode() == UsingParam.ParamMode.REFERENCE) {
-        diagnostics.error(
-            arg.span(),
-            "CALL '"
-                + targetName
-                + "' argument "
-                + (i + 1)
-                + " passed BY VALUE to BY REFERENCE parameter '"
-                + param.item().cobolName()
-                + "'");
-        continue;
-      }
-      if (arg.mode() == CallArgMode.REFERENCE && param.mode() == UsingParam.ParamMode.VALUE) {
-        diagnostics.error(
-            arg.span(),
-            "CALL '"
-                + targetName
-                + "' argument "
-                + (i + 1)
-                + " passed BY REFERENCE to BY VALUE parameter '"
-                + param.item().cobolName()
-                + "'");
-        continue;
-      }
-      if (arg.mode() == CallArgMode.CONTENT
-          && param.mode() == UsingParam.ParamMode.VALUE
-          && arg.value() instanceof IdentifierRef argRef
-          && !argRef.hasRefMod()
-          && caller.resolve(argRef) instanceof ResolvedRef.DataItemRef(ResolvedDataItem argItem)
-          && argItem.isNumeric()
-          && !argItem.isGroup()
-          && param.item().isNumeric()
-          && !param.item().isGroup()
-          && (argItem.effectiveUsage() != param.item().effectiveUsage()
-              || argItem.storageByteLength() != param.item().storageByteLength()
-              || argItem.signed() != param.item().signed()
-              || argItem.fractionalDigits() != param.item().fractionalDigits()
-              || argItem.scalingPositions() != param.item().scalingPositions())) {
-        diagnostics.error(
-            arg.span(),
-            "CALL '"
-                + targetName
-                + "' argument "
-                + (i + 1)
-                + " passed BY CONTENT has incompatible numeric USAGE/PIC for BY VALUE parameter '"
-                + param.item().cobolName()
-                + "'; use BY VALUE or matching storage layout");
-        continue;
-      }
-      boolean paramIsObj = param.item().isObjectRef();
-      boolean argIsObjOrNull = isObjectOrNullArg(caller, arg);
-      if (paramIsObj && !argIsObjOrNull) {
-        diagnostics.error(
-            arg.span(),
-            "CALL '"
-                + targetName
-                + "' argument "
-                + (i + 1)
-                + " must be an OBJECT REFERENCE (or NULL) for parameter '"
-                + param.item().cobolName()
-                + "'");
-      } else if (!paramIsObj && argIsObjOrNull) {
-        diagnostics.error(
-            arg.span(),
-            "CALL '"
-                + targetName
-                + "' argument "
-                + (i + 1)
-                + " cannot pass OBJECT REFERENCE/NULL to non-object parameter '"
-                + param.item().cobolName()
-                + "'");
-      }
-    }
-    if (call.returningTarget() != null) {
-      if (callee.resolvedReturningItem() == null) {
-        diagnostics.error(
-            call.returningTarget().span(),
-            "CALL '"
-                + targetName
-                + "' specifies RETURNING, but program '"
-                + callee.ast().programId()
-                + "' does not declare PROCEDURE DIVISION RETURNING");
-      } else {
-        ResolvedRef retResolved = caller.resolve(call.returningTarget());
-        if (retResolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem retItem)) {
-          boolean calleeIsObj = callee.resolvedReturningItem().isObjectRef();
-          boolean callerIsObj = retItem.isObjectRef();
-          if (calleeIsObj && !callerIsObj) {
-            diagnostics.error(
-                call.returningTarget().span(),
-                "CALL '"
-                    + targetName
-                    + "' RETURNING target '"
-                    + retItem.cobolName()
-                    + "' must be an OBJECT REFERENCE to receive RETURNING item '"
-                    + callee.resolvedReturningItem().cobolName()
-                    + "'");
-          } else if (!calleeIsObj && callerIsObj) {
-            diagnostics.error(
-                call.returningTarget().span(),
-                "CALL '"
-                    + targetName
-                    + "' RETURNING target '"
-                    + retItem.cobolName()
-                    + "' cannot be an OBJECT REFERENCE for non-object RETURNING item '"
-                    + callee.resolvedReturningItem().cobolName()
-                    + "'");
-          }
-        }
-      }
-    }
-  }
-
-  private static boolean isObjectOrNullArg(AnalyzedProgram caller, CallArg arg) {
-    if (arg.value() instanceof FigurativeLiteral fig && fig.kind() == FigurativeKind.NULL) {
-      return true;
-    }
-    if (arg.value() instanceof IdentifierRef ref) {
-      ResolvedRef resolved = caller.resolve(ref);
-      return resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
-          && item.isObjectRef();
-    }
-    return false;
-  }
-
   public static AnalyzedProgram analyze(
       Program program,
       DiagnosticBag diagnostics,
@@ -586,84 +367,20 @@ public final class SemanticAnalyzer {
       Consumer<Path> dependencyOriginListener,
       int targetRelease) {
     Objects.requireNonNull(program, "program");
-    Objects.requireNonNull(diagnostics, "diagnostics");
-    Objects.requireNonNull(extraClasspath, "extraClasspath");
-    String effectivePackage = targetPackage == null ? "" : targetPackage;
-
-    ClasspathResolver lazyResolver = ClasspathResolver.createLazy(extraClasspath, targetRelease);
-    try (lazyResolver) {
-      Supplier<ClasspathResolver> resolverSupplier = () -> lazyResolver;
-      String javaClassName =
-          program.programId().isBlank()
-              ? "CobolProgram"
-              : NamingUtil.toPascalCaseClassName(program.programId());
-      Set<String> unitNestedKeys = new HashSet<>();
-      Map<String, Program> seenUnitIds = new LinkedHashMap<>();
-      if (!program.programId().isBlank()) {
-        seenUnitIds.put(NamingUtil.canonicalCobolKey(program.programId().trim()), program);
-      }
-      collectNestedProgramIds(program.nestedPrograms(), seenUnitIds, unitNestedKeys, diagnostics);
-      Map<Program, List<CallStmt>> callsByProgram = new IdentityHashMap<>();
-      Map<String, AnalyzedProgram> nestedByKey = new LinkedHashMap<>();
-      AnalyzedProgram analyzed =
-          analyzeProgramTree(
-              program,
-              javaClassName,
-              null,
-              0,
-              null,
-              null,
-              Map.of(),
-              null,
-              Set.of(),
-              Set.of(),
-              InheritedConfig.EMPTY,
-              unitNestedKeys,
-              resolverSupplier,
-              diagnostics,
-              effectivePackage,
-              callsByProgram,
-              nestedByKey);
-      Map<String, AnalyzedProgram> topMap =
-          program.programId().isBlank()
-              ? Map.of()
-              : Map.of(NamingUtil.canonicalCobolKey(program.programId().trim()), analyzed);
-      validateStaticCallsRecursive(
-          analyzed, nestedByKey, Set.of(), topMap, callsByProgram, diagnostics);
-      return analyzed;
-    } finally {
-      if (dependencyOriginListener != null) {
-        for (Path origin : lazyResolver.loadedDependencyPaths()) {
-          dependencyOriginListener.accept(origin);
-        }
-      }
-    }
-  }
-
-  private record InheritedConfig(
-      Map<String, Alphabet> alphabets,
-      Alphabet collatingAlphabet,
-      Map<String, ResolvedClass> resolvedClasses,
-      Map<String, Class<?>> loadedClasses,
-      Set<String> enclosingMemberTypeNames,
-      String topLevelFqcn) {
-    static final InheritedConfig EMPTY =
-        new InheritedConfig(Map.of(), null, Map.of(), Map.of(), Set.of(), null);
+    return analyzePrograms(
+            List.of(program),
+            diagnostics,
+            extraClasspath,
+            targetPackage,
+            dependencyOriginListener,
+            targetRelease)
+        .getFirst();
   }
 
   private static AnalyzedProgram analyzeProgramTree(
       Program program,
       String javaClassName,
-      String enclosingClassName,
-      int nestingDepth,
-      SymbolTable parentSymbols,
-      FileTable parentFiles,
-      Map<String, AnalyzedProgram.ResolvedNestedCall> inheritedVisibleCommon,
-      AnalyzedProgram.ResolvedNestedCall selfSlot,
-      Set<String> enclosingAncestorKeys,
-      Set<String> enclosingTypeNames,
-      InheritedConfig inheritedConfig,
-      Set<String> unitNestedKeys,
+      NestedScopeContext scope,
       Supplier<ClasspathResolver> resolverSupplier,
       DiagnosticBag diagnostics,
       String effectivePackage,
@@ -673,14 +390,14 @@ public final class SemanticAnalyzer {
       diagnostics.error(program.programIdSpan(), "PROGRAM-ID must not be blank");
     }
     String topLevelFqcn =
-        inheritedConfig.topLevelFqcn() != null
-            ? inheritedConfig.topLevelFqcn()
+        scope.topLevelFqcn() != null
+            ? scope.topLevelFqcn()
             : (effectivePackage.isEmpty() ? javaClassName : effectivePackage + "." + javaClassName);
 
     // Pre-allocate nested child class names and cache field bases for lexical CALL resolution.
-    Set<String> usedNestedTypeNames = new HashSet<>(enclosingTypeNames);
+    Set<String> usedNestedTypeNames = new HashSet<>(scope.enclosingTypeNames());
     usedNestedTypeNames.add(javaClassName);
-    for (AnalyzedProgram.ResolvedNestedCall inherited : inheritedVisibleCommon.values()) {
+    for (AnalyzedProgram.ResolvedNestedCall inherited : scope.inheritedVisibleCommon().values()) {
       usedNestedTypeNames.add(inherited.targetJavaType());
     }
     List<String> childClassNames = new ArrayList<>(program.nestedPrograms().size());
@@ -711,36 +428,36 @@ public final class SemanticAnalyzer {
       }
     }
 
-    Set<String> inScopeTypeNames = new HashSet<>(enclosingTypeNames);
+    Set<String> inScopeTypeNames = new HashSet<>(scope.enclosingTypeNames());
     inScopeTypeNames.add(javaClassName);
-    inScopeTypeNames.addAll(inheritedConfig.enclosingMemberTypeNames());
+    inScopeTypeNames.addAll(scope.enclosingMemberTypeNames());
     inScopeTypeNames.addAll(childClassNames);
 
     Map<String, AnalyzedProgram.ResolvedNestedCall> visibleTargets =
-        new LinkedHashMap<>(inheritedVisibleCommon);
+        new LinkedHashMap<>(scope.inheritedVisibleCommon());
     visibleTargets.putAll(directChildEntries);
-    if (selfSlot != null && !program.programId().isBlank()) {
+    if (scope.selfSlot() != null && !program.programId().isBlank()) {
       String selfKey = NamingUtil.canonicalCobolKey(program.programId().trim());
-      visibleTargets.putIfAbsent(selfKey, selfSlot);
+      visibleTargets.putIfAbsent(selfKey, scope.selfSlot());
     }
 
     Set<String> invalidSymbols = new HashSet<>();
     Set<String> invalidFiles = new HashSet<>();
     Set<String> usedJavaFieldNames = new HashSet<>();
 
-    Map<String, Alphabet> effectiveAlphabets = new LinkedHashMap<>(inheritedConfig.alphabets());
+    Map<String, Alphabet> effectiveAlphabets = new LinkedHashMap<>(scope.inheritedAlphabets());
     Alphabet resolvedCollatingAlphabet =
-        resolveSpecialNames(
+        AlphabetValidator.resolveSpecialNames(
             program.specialNames(),
             effectiveAlphabets,
-            inheritedConfig.collatingAlphabet(),
+            scope.inheritedCollatingAlphabet(),
             diagnostics);
 
     // Stage 0: Resolve REPOSITORY class entries via isolated ClasspathResolver, inheriting
     // enclosing CONFIGURATION SECTION entries while allowing local overrides.
     Map<String, ResolvedClass> resolvedClasses =
-        new LinkedHashMap<>(inheritedConfig.resolvedClasses());
-    Map<String, Class<?>> loadedClasses = new HashMap<>(inheritedConfig.loadedClasses());
+        new LinkedHashMap<>(scope.inheritedResolvedClasses());
+    Map<String, Class<?>> loadedClasses = new HashMap<>(scope.inheritedLoadedClasses());
     Set<String> localRepositoryAliases = new HashSet<>();
     Set<String> invalidRepositoryAliases = new HashSet<>();
     if (!program.repositoryEntries().isEmpty()) {
@@ -948,7 +665,7 @@ public final class SemanticAnalyzer {
     // Stage 2: Hybrid storage classification, byte layout, REDEFINES, OCCURS, and INDEXED BY.
     DataDivisionValidator.BufferPromotionKeys promotionKeys =
         DataDivisionValidator.collectBufferPromotionKeys(
-            program, roots, fdGroups, fdsByKey, parentSymbols, parentFiles);
+            program, roots, fdGroups, fdsByKey, scope.parentSymbols(), scope.parentFiles());
     DataLayoutCalculator.LayoutResult layout =
         DataLayoutCalculator.compute(
             roots,
@@ -988,6 +705,7 @@ public final class SemanticAnalyzer {
     }
 
     // Stage 3: Build hierarchical SymbolTable, validate VALUE/88s, ODOs, and FileTable.
+    SymbolTable parentSymbols = scope.parentSymbols();
     SymbolTable symbols =
         layout.allItems().isEmpty()
             ? (parentSymbols != null
@@ -1024,15 +742,18 @@ public final class SemanticAnalyzer {
             effectivePackage);
     analyzer.currentProgramId = program.programId();
     analyzer.visibleNestedTargets = visibleTargets;
-    analyzer.allNestedKeysInUnit = unitNestedKeys;
-    analyzer.enclosingAncestorKeys = enclosingAncestorKeys;
-    analyzer.files =
-        parentFiles != null ? new FileTable(List.of(), parentFiles) : FileTable.empty();
+    analyzer.allNestedKeysInUnit = scope.unitNestedKeys();
+    analyzer.enclosingAncestorKeys = scope.enclosingAncestorKeys();
     analyzer.dataValidator.resolveOdoDimensions(layout.allItems());
     analyzer.dataValidator.resolveOccursKeys(layout.allItems());
     FileTable fileTable =
         analyzer.dataValidator.buildFileTable(
-            selectsByKey, fdsByKey, layout, usedJavaFieldNames, reservedPackageRoots);
+            selectsByKey,
+            fdsByKey,
+            layout,
+            scope.parentFiles(),
+            usedJavaFieldNames,
+            reservedPackageRoots);
     analyzer.files = fileTable;
 
     // Stage 3b: Validate PROCEDURE DIVISION USING / RETURNING against LINKAGE SECTION.
@@ -1044,7 +765,7 @@ public final class SemanticAnalyzer {
             param.span(),
             "PROCEDURE DIVISION USING parameter '"
                 + param.target().name()
-                + "' must be an unqualified or qualified 01/77 LINKAGE SECTION name");
+                + "' must be a 01/77 LINKAGE SECTION data-name");
         continue;
       }
       ResolvedRef ref = analyzer.resolveRef(param.target());
@@ -1080,7 +801,7 @@ public final class SemanticAnalyzer {
             retRef.span(),
             "PROCEDURE DIVISION RETURNING item '"
                 + retRef.name()
-                + "' must be a 01/77 LINKAGE SECTION name");
+                + "' must be a 01/77 LINKAGE SECTION data-name");
       } else {
         ResolvedRef ref = analyzer.resolveRef(retRef);
         if (ref instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
@@ -1121,18 +842,10 @@ public final class SemanticAnalyzer {
 
     // Stage 5: Recursively analyze nested programs with parent-chained SymbolTable / FileTable.
     List<AnalyzedProgram> analyzedNested = new ArrayList<>(program.nestedPrograms().size());
-    Set<String> childEnclosingTypeNames = new HashSet<>(enclosingTypeNames);
+    Set<String> childEnclosingTypeNames = new HashSet<>(scope.enclosingTypeNames());
     childEnclosingTypeNames.add(javaClassName);
-    Set<String> childMemberTypeNames = new HashSet<>(inheritedConfig.enclosingMemberTypeNames());
+    Set<String> childMemberTypeNames = new HashSet<>(scope.enclosingMemberTypeNames());
     childMemberTypeNames.addAll(childClassNames);
-    InheritedConfig childInheritedConfig =
-        new InheritedConfig(
-            effectiveAlphabets,
-            resolvedCollatingAlphabet,
-            resolvedClasses,
-            loadedClasses,
-            childMemberTypeNames,
-            topLevelFqcn);
     for (int i = 0; i < program.nestedPrograms().size(); i++) {
       Program child = program.nestedPrograms().get(i);
       String childKey = NamingUtil.canonicalCobolKey(child.programId().trim());
@@ -1141,7 +854,7 @@ public final class SemanticAnalyzer {
 
       Map<String, AnalyzedProgram.ResolvedNestedCall> childInherited = new LinkedHashMap<>();
       for (Map.Entry<String, AnalyzedProgram.ResolvedNestedCall> e :
-          inheritedVisibleCommon.entrySet()) {
+          scope.inheritedVisibleCommon().entrySet()) {
         AnalyzedProgram.ResolvedNestedCall prev = e.getValue();
         if (prev.isCommon() && !e.getKey().equals(childKey)) {
           childInherited.put(
@@ -1184,25 +897,33 @@ public final class SemanticAnalyzer {
               child.attributes().common(),
               child.attributes().initial(),
               child.attributes().recursive());
-      Set<String> childAncestors = new HashSet<>(enclosingAncestorKeys);
+      Set<String> childAncestors = new HashSet<>(scope.enclosingAncestorKeys());
       if (!program.programId().isBlank()) {
         childAncestors.add(NamingUtil.canonicalCobolKey(program.programId().trim()));
       }
 
-      AnalyzedProgram analyzedChild =
-          analyzeProgramTree(
-              child,
-              childClassName,
+      NestedScopeContext childScope =
+          new NestedScopeContext(
               javaClassName,
-              nestingDepth + 1,
+              scope.nestingDepth() + 1,
               symbols,
               fileTable,
               childInherited,
               childSelfSlot,
               childAncestors,
               childEnclosingTypeNames,
-              childInheritedConfig,
-              unitNestedKeys,
+              childMemberTypeNames,
+              effectiveAlphabets,
+              resolvedCollatingAlphabet,
+              resolvedClasses,
+              loadedClasses,
+              topLevelFqcn,
+              scope.unitNestedKeys());
+      AnalyzedProgram analyzedChild =
+          analyzeProgramTree(
+              child,
+              childClassName,
+              childScope,
               resolverSupplier,
               diagnostics,
               effectivePackage,
@@ -1238,8 +959,8 @@ public final class SemanticAnalyzer {
         analyzedNested,
         analyzer.resolvedNestedCalls,
         analyzer.resolvedNestedCancels,
-        enclosingClassName,
-        nestingDepth);
+        scope.enclosingClassName(),
+        scope.nestingDepth());
   }
 
   private static boolean validateLinkageRootParam(
@@ -1278,237 +999,13 @@ public final class SemanticAnalyzer {
               + "' must not be a REDEFINES entry");
       return false;
     }
+    if ("RETURNING".equals(clauseName) && item.isUsageIndex()) {
+      diagnostics.error(
+          span,
+          "PROCEDURE DIVISION RETURNING item '" + item.cobolName() + "' cannot have USAGE INDEX");
+      return false;
+    }
     return true;
-  }
-
-  private static Alphabet resolveSpecialNames(
-      SpecialNames specialNames,
-      Map<String, Alphabet> effectiveAlphabets,
-      Alphabet inheritedCollatingAlphabet,
-      DiagnosticBag diagnostics) {
-    if (specialNames == null || specialNames.isEmpty()) {
-      return inheritedCollatingAlphabet;
-    }
-    Set<String> localAlphabetKeys = new HashSet<>();
-    Set<String> invalidCustomAlphabets = new HashSet<>();
-    for (Alphabet alpha : specialNames.alphabets()) {
-      String key = NamingUtil.canonicalCobolKey(alpha.name());
-      if (!localAlphabetKeys.add(key)) {
-        diagnostics.error(
-            alpha.nameSpan(), "Duplicate ALPHABET name '" + alpha.name() + "' in SPECIAL-NAMES");
-        continue;
-      }
-      if (alpha.kind() == Alphabet.Kind.CUSTOM) {
-        int errorsBefore = diagnostics.errors().size();
-        validateCustomAlphabet(alpha, diagnostics);
-        if (diagnostics.errors().size() > errorsBefore) {
-          invalidCustomAlphabets.add(key);
-          effectiveAlphabets.remove(key);
-          continue;
-        }
-      }
-      effectiveAlphabets.put(key, alpha);
-    }
-    if (specialNames.collatingSequence() == null) {
-      return inheritedCollatingAlphabet;
-    }
-    String seqName = specialNames.collatingSequence();
-    String seqKey = NamingUtil.canonicalCobolKey(seqName);
-    if (invalidCustomAlphabets.contains(seqKey)) {
-      return null;
-    }
-    Alphabet resolved = effectiveAlphabets.get(seqKey);
-    if (resolved == null) {
-      diagnostics.error(
-          specialNames.collatingSequenceSpan(),
-          "PROGRAM COLLATING SEQUENCE '"
-              + seqName
-              + "' does not match any ALPHABET declared in SPECIAL-NAMES");
-      return null;
-    }
-    return resolved;
-  }
-
-  private static void validateCustomAlphabet(Alphabet alpha, DiagnosticBag diagnostics) {
-    int errorsBefore = diagnostics.errors().size();
-    Set<Character> seenChars = new HashSet<>();
-    Set<Integer> seenOrdinals = new HashSet<>();
-    for (AlphabetEntry entry : alpha.entries()) {
-      if (entry instanceof AlphabetEntry.LiteralItem lit) {
-        validateAlphabetLiteral(alpha.name(), lit, false, seenChars, seenOrdinals, diagnostics);
-      } else if (entry instanceof AlphabetEntry.RangeItem range) {
-        AlphabetEntry.LiteralItem start = range.start();
-        AlphabetEntry.LiteralItem end = range.end();
-        if (start.numericOrdinal() != end.numericOrdinal()) {
-          diagnostics.error(
-              range.span(),
-              "THRU endpoints in ALPHABET '"
-                  + alpha.name()
-                  + "' must both be literals or both be ordinals");
-          continue;
-        }
-        if (start.numericOrdinal()) {
-          int s = parseAlphabetOrdinal(alpha.name(), start, diagnostics);
-          int e = parseAlphabetOrdinal(alpha.name(), end, diagnostics);
-          if (s >= 1 && e >= 1) {
-            int step = s <= e ? 1 : -1;
-            for (int ord = s; ; ord += step) {
-              if (!seenOrdinals.add(ord)) {
-                diagnostics.error(
-                    range.span(),
-                    "Duplicate ordinal " + ord + " in ALPHABET '" + alpha.name() + "'");
-                break;
-              }
-              if (ord == e) {
-                break;
-              }
-            }
-          }
-        } else {
-          if (start.value().length() != 1) {
-            diagnostics.error(
-                start.span(),
-                "THRU start literal in ALPHABET '" + alpha.name() + "' must be a single character");
-          } else if (end.value().length() != 1) {
-            diagnostics.error(
-                end.span(),
-                "THRU end literal in ALPHABET '" + alpha.name() + "' must be a single character");
-          } else {
-            char sc = start.value().charAt(0);
-            char ec = end.value().charAt(0);
-            if (sc > 0xFF || ec > 0xFF) {
-              diagnostics.error(
-                  range.span(),
-                  "THRU literals in ALPHABET '"
-                      + alpha.name()
-                      + "' must be single-byte Latin-1 characters");
-            } else {
-              if (!seenChars.add(sc)) {
-                diagnostics.error(
-                    start.span(),
-                    "Duplicate character '" + sc + "' in ALPHABET '" + alpha.name() + "'");
-              }
-              if (ec != sc && !seenChars.add(ec)) {
-                diagnostics.error(
-                    end.span(),
-                    "Duplicate character '" + ec + "' in ALPHABET '" + alpha.name() + "'");
-              }
-            }
-          }
-        }
-      } else if (entry instanceof AlphabetEntry.AlsoItem also) {
-        Boolean expectNumeric = null;
-        for (AlphabetEntry.LiteralItem item : also.items()) {
-          if (expectNumeric == null) {
-            expectNumeric = item.numericOrdinal();
-          } else if (expectNumeric != item.numericOrdinal()) {
-            diagnostics.error(
-                item.span(),
-                "ALSO entries in ALPHABET '"
-                    + alpha.name()
-                    + "' cannot mix numeric ordinals and alphanumeric literals");
-            continue;
-          }
-          validateAlphabetLiteral(alpha.name(), item, true, seenChars, seenOrdinals, diagnostics);
-        }
-      }
-    }
-    if (diagnostics.errors().size() == errorsBefore) {
-      CblEncoding[] encodings = {CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047};
-      List<String> failedEncodings = new ArrayList<>();
-      String firstFailure = null;
-      for (CblEncoding encoding : encodings) {
-        try {
-          DataDivisionValidator.buildCollation(alpha, encoding);
-        } catch (IllegalArgumentException ex) {
-          failedEncodings.add(encoding.name());
-          if (firstFailure == null) {
-            firstFailure = ex.getMessage();
-          }
-        }
-      }
-      if (failedEncodings.size() == encodings.length) {
-        diagnostics.error(
-            alpha.nameSpan(), "Invalid ALPHABET '" + alpha.name() + "': " + firstFailure);
-      } else if (!failedEncodings.isEmpty()) {
-        diagnostics.warning(
-            alpha.nameSpan(),
-            "ALPHABET '"
-                + alpha.name()
-                + "' is invalid under "
-                + String.join(", ", failedEncodings)
-                + ": "
-                + firstFailure);
-      }
-    }
-  }
-
-  private static void validateAlphabetLiteral(
-      String alphaName,
-      AlphabetEntry.LiteralItem lit,
-      boolean requireSingleChar,
-      Set<Character> seenChars,
-      Set<Integer> seenOrdinals,
-      DiagnosticBag diagnostics) {
-    if (lit.numericOrdinal()) {
-      int ord = parseAlphabetOrdinal(alphaName, lit, diagnostics);
-      if (ord >= 1 && !seenOrdinals.add(ord)) {
-        diagnostics.error(
-            lit.span(), "Duplicate ordinal " + ord + " in ALPHABET '" + alphaName + "'");
-      }
-      return;
-    }
-    String val = lit.value();
-    if (requireSingleChar && val.length() != 1) {
-      diagnostics.error(
-          lit.span(), "ALSO literal in ALPHABET '" + alphaName + "' must be a single character");
-      return;
-    }
-    if (val.isEmpty()) {
-      diagnostics.error(lit.span(), "Literal in ALPHABET '" + alphaName + "' must not be empty");
-      return;
-    }
-    for (int i = 0; i < val.length(); i++) {
-      char c = val.charAt(i);
-      if (c > 0xFF) {
-        diagnostics.error(
-            lit.span(),
-            "Character U+"
-                + Integer.toHexString(c)
-                + " in ALPHABET '"
-                + alphaName
-                + "' is not representable in a single-byte encoding");
-        return;
-      }
-      if (!seenChars.add(c)) {
-        diagnostics.error(
-            lit.span(), "Duplicate character '" + c + "' in ALPHABET '" + alphaName + "'");
-        return;
-      }
-    }
-  }
-
-  private static int parseAlphabetOrdinal(
-      String alphaName, AlphabetEntry.LiteralItem lit, DiagnosticBag diagnostics) {
-    try {
-      int ord = Integer.parseInt(lit.value());
-      if (ord < 1 || ord > 256) {
-        diagnostics.error(
-            lit.span(),
-            "Ordinal " + ord + " in ALPHABET '" + alphaName + "' must be between 1 and 256");
-        return -1;
-      }
-      return ord;
-    } catch (NumberFormatException e) {
-      diagnostics.error(
-          lit.span(),
-          "Ordinal '"
-              + lit.value()
-              + "' in ALPHABET '"
-              + alphaName
-              + "' must be an integer between 1 and 256");
-      return -1;
-    }
   }
 
   private ProcedureTable buildAndAnalyzeProcedures(
@@ -1743,9 +1240,25 @@ public final class SemanticAnalyzer {
     return switch (res) {
       case SymbolTable.ResolutionResult.Found(ResolvedRef found) -> {
         resolvedRefs.put(ref, found);
-        if (found instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
-            && item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
-          usesExceptionObject = true;
+        if (found instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+          if (item == SymbolTable.EXCEPTION_OBJECT_ITEM) {
+            usesExceptionObject = true;
+          } else if (item.isObjectRef() && symbols.ownerHops(item) > 0) {
+            Class<?> objCls = item.resolvedObjectClass();
+            if (objCls != null) {
+              String shadowReason = describeProgramIdShadowing(objCls);
+              if (shadowReason != null) {
+                diagnostics.error(
+                    ref.span(),
+                    "Inherited GLOBAL USAGE OBJECT REFERENCE '"
+                        + item.cobolName()
+                        + "' type '"
+                        + ClasspathResolver.javaSourceTypeName(objCls)
+                        + "' "
+                        + shadowReason);
+              }
+            }
+          }
         }
         if (validateSubscripts) {
           int expectedDims =
@@ -1792,7 +1305,8 @@ public final class SemanticAnalyzer {
                       ref.refMod().span(),
                       "Reference modification target '"
                           + item.cobolName()
-                          + "' must be alphanumeric, alphabetic, edited, group, or USAGE DISPLAY numeric");
+                          + "' must be alphanumeric, alphabetic, edited, group, or USAGE DISPLAY"
+                          + " numeric");
                 }
               }
             }

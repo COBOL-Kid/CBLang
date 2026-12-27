@@ -2629,13 +2629,16 @@ class JavaCodeGeneratorTest {
             "    CLOSE F-VINT.",
             "    OPEN INPUT F-VINT.",
             "    READ F-VINT INTO WS-N5 END-READ.",
-            "    IF WS-N5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-N5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-N5 TO WS-P5. DISPLAY \"VI1=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    READ F-VINT INTO WS-N5 END-READ.",
-            "    IF WS-N5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-N5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-N5 TO WS-P5. DISPLAY \"VI2=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    READ F-VINT INTO WS-N5 END-READ.",
-            "    IF WS-N5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-N5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-N5 TO WS-P5. DISPLAY \"VI3=[\" WS-P5 \"]\" WS-NUM-FLG \"=\" WS-N5.",
             "    CLOSE F-VINT.",
             "    OPEN OUTPUT F-VSLEAD.",
@@ -2644,10 +2647,12 @@ class JavaCodeGeneratorTest {
             "    CLOSE F-VSLEAD.",
             "    OPEN INPUT F-VSLEAD.",
             "    READ F-VSLEAD INTO WS-S5 END-READ.",
-            "    IF WS-S5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-S5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-S5 TO WS-P5. DISPLAY \"VSL1=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    READ F-VSLEAD INTO WS-S5 END-READ.",
-            "    IF WS-S5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-S5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-S5 TO WS-P5. DISPLAY \"VSL2=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    CLOSE F-VSLEAD.",
             "    OPEN OUTPUT F-VSTRAIL.",
@@ -2655,7 +2660,8 @@ class JavaCodeGeneratorTest {
             "    CLOSE F-VSTRAIL.",
             "    OPEN INPUT F-VSTRAIL.",
             "    READ F-VSTRAIL INTO WS-S5 END-READ.",
-            "    IF WS-S5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-S5 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-S5 TO WS-P5. DISPLAY \"VST1=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    CLOSE F-VSTRAIL.",
             "    OPEN OUTPUT F-VDEC.",
@@ -2665,13 +2671,16 @@ class JavaCodeGeneratorTest {
             "    CLOSE F-VDEC.",
             "    OPEN INPUT F-VDEC.",
             "    READ F-VDEC INTO WS-DEC END-READ.",
-            "    IF WS-DEC IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-DEC IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-DEC TO WS-P5. DISPLAY \"VD1=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    READ F-VDEC INTO WS-DEC END-READ.",
-            "    IF WS-DEC IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-DEC IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-DEC TO WS-P5. DISPLAY \"VD2=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    READ F-VDEC INTO WS-DEC END-READ.",
-            "    IF WS-DEC IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-DEC IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-DEC TO WS-P5. DISPLAY \"VD3=[\" WS-P5 \"]\" WS-NUM-FLG.",
             "    CLOSE F-VDEC.",
             "    OPEN INPUT F-VDEC.",
@@ -2691,10 +2700,12 @@ class JavaCodeGeneratorTest {
             "    CLOSE F-VC3.",
             "    OPEN INPUT F-VC3.",
             "    READ F-VC3 INTO WS-C3 END-READ.",
-            "    IF WS-C3 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-C3 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    MOVE WS-C3 TO WS-P3. DISPLAY \"VC1=[\" WS-P3 \"]\" WS-NUM-FLG.",
             "    READ F-VC3 INTO WS-C3 END-READ.",
-            "    IF WS-C3 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG END-IF.",
+            "    IF WS-C3 IS NUMERIC MOVE \"Y\" TO WS-NUM-FLG ELSE MOVE \"N\" TO WS-NUM-FLG"
+                + " END-IF.",
             "    DISPLAY \"VC2=\" WS-NUM-FLG \"=\" WS-C3.",
             "    CLOSE F-VC3.",
             "    STOP RUN.");
@@ -6693,6 +6704,508 @@ class JavaCodeGeneratorTest {
           assertThrows(
               InvocationTargetException.class, () -> extCls.getMethod("setTailOk").invoke(ext));
       assertInstanceOf(UnsupportedOperationException.class, setEx.getCause());
+    }
+  }
+
+  @Test
+  void siblingFollowedComplexOdoCallByRefReturningAndViewSlice() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-CALL-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REC.
+           05 WS-HDR PIC X(2) VALUE "HD".
+           05 WS-SUB.
+              10 WS-N PIC 9 VALUE 2.
+              10 WS-T OCCURS 0 TO 4 DEPENDING ON WS-N PIC X(2).
+           05 WS-SIB PIC X(4).
+        01 WS-RET-REC.
+           05 WS-RHDR PIC X(2) VALUE "RH".
+           05 WS-RSUB.
+              10 WS-RN PIC 9 VALUE 2.
+              10 WS-RT OCCURS 0 TO 4 DEPENDING ON WS-RN PIC X(2).
+           05 WS-RSIB PIC X(4).
+        PROCEDURE DIVISION.
+            MOVE "AA" TO WS-T(1).
+            MOVE "BB" TO WS-T(2).
+            MOVE "KEEP" TO WS-SIB.
+            CALL "ODO-REF-SUB" USING BY REFERENCE WS-SUB.
+            DISPLAY "REF=" WS-N ":" WS-T(1) ":" WS-T(2) ":" WS-SIB.
+            MOVE "11" TO WS-RT(1).
+            MOVE "22" TO WS-RT(2).
+            MOVE "SAFE" TO WS-RSIB.
+            CALL "ODO-RET-SUB" RETURNING WS-RSUB.
+            DISPLAY "RET=" WS-RN ":" WS-RT(1) ":" WS-RT(2) ":" WS-RSIB.
+            STOP RUN.
+        END PROGRAM ODO-CALL-MAIN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-REF-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-SUB.
+           05 LK-N PIC 9.
+           05 LK-T OCCURS 0 TO 4 DEPENDING ON LK-N PIC X(2).
+        PROCEDURE DIVISION USING BY REFERENCE LK-SUB.
+            MOVE "XX" TO LK-T(1).
+            MOVE "YY" TO LK-T(2).
+            GOBACK.
+        END PROGRAM ODO-REF-SUB.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-RET-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OUT.
+           05 LK-ON PIC 9.
+           05 LK-OT OCCURS 0 TO 4 DEPENDING ON LK-ON PIC X(2).
+        PROCEDURE DIVISION RETURNING LK-OUT.
+            MOVE "P1" TO LK-OT(1).
+            MOVE "Q2" TO LK-OT(2).
+            GOBACK.
+        END PROGRAM ODO-RET-SUB.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-VIEW-HOST.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-HOST.
+           05 LK-HH PIC X(2).
+           05 LK-HSUB.
+              10 LK-HN PIC 9.
+              10 LK-HT OCCURS 0 TO 4 DEPENDING ON LK-HN PIC X(2).
+           05 LK-HSIB PIC X(4).
+        PROCEDURE DIVISION USING LK-HOST.
+            GOBACK.
+        END PROGRAM ODO-VIEW-HOST.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("odo_call_ref_ret.cbl", cobol, List.of(), units);
+    assertEquals(
+        "REF=2:XX:YY:KEEP\nRET=2:P1:Q2:SAFE\n",
+        runCompiledUnit(dir, units.getFirst().className(), List.of()));
+
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {dir.toUri().toURL()}, JavaCodeGeneratorTest.class.getClassLoader())) {
+      Class<?> hostCls = Class.forName("OdoViewHost$LkHostView", true, loader);
+      Object host = hostCls.getConstructor().newInstance();
+      Object hsub = hostCls.getMethod("getLkHsub").invoke(host);
+      Class<?> hsubCls = hsub.getClass();
+      hsubCls.getMethod("setLkHn", long.class).invoke(hsub, 2L);
+      hsubCls.getMethod("setLkHt", int.class, String.class).invoke(hsub, 1, "M1");
+      hsubCls.getMethod("setLkHt", int.class, String.class).invoke(hsub, 2, "M2");
+      hostCls.getMethod("setLkHsib", String.class).invoke(host, "TAIL");
+
+      CblSlice subSlice = (CblSlice) hsubCls.getMethod("slice").invoke(hsub);
+      assertEquals(5, subSlice.length());
+
+      CblSubprogram refSub =
+          (CblSubprogram) Class.forName("OdoRefSub", true, loader).getConstructor().newInstance();
+      refSub.invoke(new CblArg[] {CblArg.byReference(subSlice)}, false);
+      assertEquals("XX", hsubCls.getMethod("getLkHt", int.class).invoke(hsub, 1));
+      assertEquals("YY", hsubCls.getMethod("getLkHt", int.class).invoke(hsub, 2));
+      assertEquals("TAIL", hostCls.getMethod("getLkHsib").invoke(host));
+
+      // Undersized active slice (count=3 needs 7 bytes, passed 3) must throw CblLinkageException.
+      byte[] undersized = "312".getBytes(StandardCharsets.ISO_8859_1);
+      assertThrows(
+          CblLinkageException.class,
+          () ->
+              refSub.invoke(
+                  new CblArg[] {CblArg.byReference(new CblSlice(undersized, 0, 3))}, false));
+      CblSubprogram retSub =
+          (CblSubprogram) Class.forName("OdoRetSub", true, loader).getConstructor().newInstance();
+      assertThrows(
+          CblLinkageException.class,
+          () ->
+              retSub.invoke(
+                  new CblArg[] {CblArg.byReference(new CblSlice(undersized, 0, 3))}, true));
+    }
+  }
+
+  @Test
+  void recursiveProgramKeepsExceptionObjectActivationLocalInFrame() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-EX-MAIN.
+        PROCEDURE DIVISION.
+            CALL "REC-EX-SUB" USING BY VALUE 2.
+            STOP RUN.
+        END PROGRAM REC-EX-MAIN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REC-EX-SUB IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JInt IS "java.lang.Integer".
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-NEXT PIC 9(2) VALUE 0.
+        01 LS-MSG PIC X(40) VALUE SPACES.
+        LINKAGE SECTION.
+        01 LK-DEPTH PIC 9(2).
+        PROCEDURE DIVISION USING BY VALUE LK-DEPTH.
+            IF LK-DEPTH = 2
+                INVOKE JInt "parseInt" USING BY VALUE "outer-bad"
+                    ON EXCEPTION
+                        CONTINUE
+                END-INVOKE
+                COMPUTE LS-NEXT = LK-DEPTH - 1
+                CALL "REC-EX-SUB" USING BY VALUE LS-NEXT
+                INVOKE EXCEPTION-OBJECT "getMessage" RETURNING LS-MSG
+                DISPLAY "D2=" LS-MSG
+            ELSE
+                INVOKE JInt "parseInt" USING BY VALUE "inner-bad"
+                    ON EXCEPTION
+                        CONTINUE
+                END-INVOKE
+                INVOKE EXCEPTION-OBJECT "getMessage" RETURNING LS-MSG
+                DISPLAY "D1=" LS-MSG
+            END-IF.
+            GOBACK.
+        END PROGRAM REC-EX-SUB.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("rec_ex_frame.cbl", cobol, List.of(), units);
+    String subSrc = units.get(1).sourceCode();
+    assertFalse(subSrc.contains("private java.lang.Throwable _cblExceptionObject"));
+    assertTrue(subSrc.contains("java.lang.Throwable _cblExceptionObject = null;"));
+    assertTrue(subSrc.contains("_cblFrame.get()._cblExceptionObject"));
+
+    String out = runCompiledUnit(dir, units.getFirst().className(), List.of());
+    String[] lines = out.split("\n");
+    assertEquals(2, lines.length);
+    assertTrue(lines[0].startsWith("D1=") && lines[0].contains("inner-bad"), out);
+    assertTrue(lines[1].startsWith("D2=") && lines[1].contains("outer-bad"), out);
+  }
+
+  @Test
+  void validateOverriddenPackageRecursesIntoNestedPrograms() throws Exception {
+    Path helperDir = Files.createTempDirectory(tempDir, "nested-pkg-");
+    CompileResult helperRes =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava(
+                    "",
+                    "NestedUnnamedHelper",
+                    """
+                    public class NestedUnnamedHelper {
+                      public static String hi() {
+                        return "HI";
+                      }
+                    }
+                    """),
+                new GeneratedJava(
+                    "com.example",
+                    "OuterHost",
+                    """
+                    package com.example;
+                    public class OuterHost {
+                      public static String ping() {
+                        return "OK";
+                      }
+                    }
+                    """)),
+            helperDir,
+            List.of());
+    assertTrue(helperRes.success());
+
+    String unnamedCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-UNNAMED.
+        PROCEDURE DIVISION.
+            CALL "INNER-USE".
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INNER-USE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JHelp IS "NestedUnnamedHelper".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-R PIC X(4).
+        PROCEDURE DIVISION.
+            INVOKE JHelp "hi" RETURNING WS-R.
+            GOBACK.
+        END PROGRAM INNER-USE.
+        END PROGRAM OUTER-UNNAMED.
+        """;
+    DiagnosticBag bag1 = new DiagnosticBag();
+    PreprocessedSource pp1 =
+        SourcePreprocessor.preprocess("nested_unnamed.cbl", unnamedCobol, SourceFormat.FREE, bag1);
+    CompilationUnit cu1 = Parser.parseCompilationUnit(Lexer.tokenize(pp1, bag1), bag1);
+    List<AnalyzedProgram> ap1 =
+        SemanticAnalyzer.analyzePrograms(
+            cu1.programs(), bag1, List.of(helperDir), "", ignored -> {}, 0);
+    assertFalse(bag1.hasErrors(), () -> bag1.errors().toString());
+    IllegalArgumentException unnamedEx =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> JavaCodeGenerator.generate(ap1.getFirst(), "com.example"));
+    assertTrue(unnamedEx.getMessage().contains("NestedUnnamedHelper"), unnamedEx.getMessage());
+
+    String shadowCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-HOST.
+        PROCEDURE DIVISION.
+            CALL "INNER-SHADOW".
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. INNER-SHADOW.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JOuter IS "com.example.OuterHost".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-R PIC X(4).
+        PROCEDURE DIVISION.
+            INVOKE JOuter "ping" RETURNING WS-R.
+            GOBACK.
+        END PROGRAM INNER-SHADOW.
+        END PROGRAM OUTER-HOST.
+        """;
+    DiagnosticBag bag2 = new DiagnosticBag();
+    PreprocessedSource pp2 =
+        SourcePreprocessor.preprocess("nested_shadow.cbl", shadowCobol, SourceFormat.FREE, bag2);
+    CompilationUnit cu2 = Parser.parseCompilationUnit(Lexer.tokenize(pp2, bag2), bag2);
+    List<AnalyzedProgram> ap2 =
+        SemanticAnalyzer.analyzePrograms(
+            cu2.programs(), bag2, List.of(helperDir), "", ignored -> {}, 0);
+    assertFalse(bag2.hasErrors(), () -> bag2.errors().toString());
+    IllegalArgumentException shadowEx =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> JavaCodeGenerator.generate(ap2.getFirst(), "com.example"));
+    assertTrue(
+        shadowEx.getMessage().contains("collides with generated program class"),
+        shadowEx.getMessage());
+  }
+
+  @Test
+  void nestedDispatcherSubprogramWithInvokeEmitsNoUnusedControlFlowSignalImport() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DISP-HOST.
+        PROCEDURE DIVISION.
+            CALL "NEST-DISP".
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NEST-DISP.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JStr IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RES PIC X(4).
+        PROCEDURE DIVISION.
+        MAIN-P.
+            GO TO STEP-2.
+        STEP-1.
+            MOVE "BAD " TO WS-RES.
+        STEP-2.
+            INVOKE JStr "valueOf" USING BY VALUE 42 RETURNING WS-RES.
+            DISPLAY "RES=" WS-RES.
+            GOBACK.
+        END PROGRAM NEST-DISP.
+        END PROGRAM DISP-HOST.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("nested_disp_invoke.cbl", cobol, List.of(), units);
+    String src = units.getFirst().sourceCode();
+    assertFalse(src.contains("import dev.cblang.runtime.data.CblControlFlowSignal;"), src);
+    assertEquals("RES=42  \n", runCompiledUnit(dir, units.getFirst().className(), List.of()));
+  }
+
+  @Test
+  void invokeReturningSnapshotsDynamicOdoTargetOffsetAndLengthBeforeCall() throws Exception {
+    Path helperDir = Files.createTempDirectory(tempDir, "odo-inv-");
+    CompileResult helperRes =
+        JavaSourceCompiler.compile(
+            List.of(
+                new GeneratedJava(
+                    "",
+                    "OdoInvokeMutator",
+                    """
+                    import java.nio.charset.StandardCharsets;
+                    public class OdoInvokeMutator {
+                      public static byte[] resizeAndReturnGroup(byte[] rec) {
+                        rec[0] = (byte) '3';
+                        return "1XX".getBytes(StandardCharsets.ISO_8859_1);
+                      }
+                      public static String resizeAndReturnTail(byte[] rec) {
+                        rec[0] = (byte) '3';
+                        return "TAIL";
+                      }
+                    }
+                    """)),
+            helperDir,
+            List.of());
+    assertTrue(helperRes.success());
+
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ODO-INV-SNAP.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JMut IS "OdoInvokeMutator".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REC1.
+           05 WS-SUB1.
+              10 WS-N1 PIC 9 VALUE 1.
+              10 WS-T1 OCCURS 0 TO 3 DEPENDING ON WS-N1 PIC X(2).
+           05 WS-SIB1 PIC X(4).
+        01 WS-REC2.
+           05 WS-N2 PIC 9 VALUE 1.
+           05 WS-T2 OCCURS 0 TO 3 DEPENDING ON WS-N2 PIC X(2).
+           05 WS-TAIL2 PIC X(4).
+        PROCEDURE DIVISION.
+            MOVE "AA" TO WS-T1(1).
+            MOVE "KEEP" TO WS-SIB1.
+            INVOKE JMut "resizeAndReturnGroup" USING BY REFERENCE WS-REC1 RETURNING WS-SUB1.
+            DISPLAY "R1=" WS-N1 ":" WS-T1(1) ":" WS-SIB1.
+            MOVE "11" TO WS-T2(1).
+            MOVE "ORIG" TO WS-TAIL2.
+            INVOKE JMut "resizeAndReturnTail" USING BY REFERENCE WS-REC2 RETURNING WS-TAIL2.
+            MOVE 1 TO WS-N2.
+            DISPLAY "R2=" WS-TAIL2.
+            STOP RUN.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("odo_inv_snap.cbl", cobol, List.of(helperDir), units);
+    assertEquals(
+        "R1=1:XX:KEEP\nR2=TAIL\n",
+        runCompiledUnit(dir, units.getFirst().className(), List.of(helperDir)));
+  }
+
+  @Test
+  void recordViewFillerConditionHelpersAndLiveVariablyLocatedSubViews() throws Exception {
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VIEW-FILLER-LIVE.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REC.
+           05 LK-N PIC 9.
+           05 CODE-1 PIC X(1).
+           05 FILLER PIC X(2).
+              88 HDR-OK VALUE "OK".
+              88 HDR-HI VALUE "HI" THRU "ZZ".
+           05 FILLER PIC X(1).
+              88 CODE1 VALUE "Y".
+           05 FILLER.
+              88 PAIR-BLANK VALUE SPACES.
+              10 LK-P1 PIC X(2).
+              10 LK-P2 PIC X(2).
+           05 LK-FIXED.
+              10 LK-FX PIC X(2).
+           05 LK-ITEMS PIC X(2) OCCURS 0 TO 4 DEPENDING ON LK-N.
+           05 LK-TAIL.
+              88 TAIL-EMPTY VALUE SPACES.
+              10 LK-TAIL-CODE PIC X(4).
+              10 LK-INNER.
+                 15 LK-IN-VAL PIC X(2).
+           05 LK-ROW-TBL OCCURS 2 TIMES.
+              10 LK-R-HDR PIC X(2).
+              10 LK-R-CELLS PIC X(2) OCCURS 0 TO 3 DEPENDING ON LK-N.
+        PROCEDURE DIVISION USING LK-REC.
+            GOBACK.
+        END PROGRAM VIEW-FILLER-LIVE.
+        """;
+    List<GeneratedJava> units = new ArrayList<>();
+    Path dir = compileUnitIsolated("view_filler_live.cbl", cobol, List.of(), units);
+    String src = units.getFirst().sourceCode();
+    // Fixed sub-view stays zero-overhead; variably located sub-views compute _offset() lazily.
+    int fixedIdx = src.indexOf("public static final class LkFixedView");
+    int tailIdx = src.indexOf("public static final class LkTailView");
+    assertTrue(fixedIdx > 0 && tailIdx > fixedIdx);
+    String fixedBody = src.substring(fixedIdx, tailIdx);
+    assertTrue(fixedBody.contains("private final int _offset;"));
+    assertFalse(fixedBody.contains("private int _offset()"));
+    assertTrue(src.substring(tailIdx).contains("private int _offset()"));
+
+    try (URLClassLoader loader =
+        new URLClassLoader(
+            new URL[] {dir.toUri().toURL()}, JavaCodeGeneratorTest.class.getClassLoader())) {
+      Class<?> recCls = Class.forName("ViewFillerLive$LkRecView", true, loader);
+      Object rec = recCls.getConstructor().newInstance();
+
+      // Elementary FILLER level-88s (single value + range THRU)
+      assertEquals(Boolean.FALSE, recCls.getMethod("isHdrOk").invoke(rec));
+      assertEquals(Boolean.FALSE, recCls.getMethod("isHdrHi").invoke(rec));
+      recCls.getMethod("setHdrOk").invoke(rec);
+      assertEquals(Boolean.TRUE, recCls.getMethod("isHdrOk").invoke(rec));
+      assertEquals(Boolean.TRUE, recCls.getMethod("isHdrHi").invoke(rec));
+      assertThrows(NoSuchMethodException.class, () -> recCls.getMethod("setHdrHi"));
+
+      // Elementary FILLER level-88 collision disambiguated against sibling CODE-1 setter
+      recCls.getMethod("setCode1", String.class).invoke(rec, "A");
+      assertEquals(Boolean.FALSE, recCls.getMethod("isCode1").invoke(rec));
+      recCls.getMethod("setCode12").invoke(rec);
+      assertEquals(Boolean.TRUE, recCls.getMethod("isCode1").invoke(rec));
+      assertEquals("A", recCls.getMethod("getCode1").invoke(rec));
+
+      // Flattened FILLER group level-88
+      assertEquals(Boolean.TRUE, recCls.getMethod("isPairBlank").invoke(rec));
+      recCls.getMethod("setLkP1", String.class).invoke(rec, "AB");
+      assertEquals(Boolean.FALSE, recCls.getMethod("isPairBlank").invoke(rec));
+      recCls.getMethod("setPairBlank").invoke(rec);
+      assertEquals(Boolean.TRUE, recCls.getMethod("isPairBlank").invoke(rec));
+      assertEquals("  ", recCls.getMethod("getLkP1").invoke(rec));
+
+      // Live variably located sub-view + nested sub-view + slice() across ODO resizes
+      recCls.getMethod("setLkN", long.class).invoke(rec, 0L);
+      Object tail = recCls.getMethod("getLkTail").invoke(rec);
+      Class<?> tailCls = tail.getClass();
+      Object inner = tailCls.getMethod("getLkInner").invoke(tail);
+      Class<?> innerCls = inner.getClass();
+
+      tailCls.getMethod("setLkTailCode", String.class).invoke(tail, "ZERO");
+      innerCls.getMethod("setLkInVal", String.class).invoke(inner, "Z0");
+      assertEquals(11, ((CblSlice) tailCls.getMethod("slice").invoke(tail)).offset());
+      assertEquals(15, ((CblSlice) innerCls.getMethod("slice").invoke(inner)).offset());
+
+      recCls.getMethod("setLkN", long.class).invoke(rec, 3L);
+      tailCls.getMethod("setLkTailCode", String.class).invoke(tail, "THR3");
+      innerCls.getMethod("setLkInVal", String.class).invoke(inner, "I3");
+      assertEquals(17, ((CblSlice) tailCls.getMethod("slice").invoke(tail)).offset());
+      assertEquals(21, ((CblSlice) innerCls.getMethod("slice").invoke(inner)).offset());
+      assertEquals("THR3", tailCls.getMethod("getLkTailCode").invoke(tail));
+      assertEquals("I3", innerCls.getMethod("getLkInVal").invoke(inner));
+      assertEquals(Boolean.FALSE, tailCls.getMethod("isTailEmpty").invoke(tail));
+      tailCls.getMethod("setTailEmpty").invoke(tail);
+      assertEquals(Boolean.TRUE, tailCls.getMethod("isTailEmpty").invoke(tail));
+
+      // Switching LK-N back to 0 proves held sub-views wrote to live offsets without corrupting old
+      // bytes.
+      recCls.getMethod("setLkN", long.class).invoke(rec, 0L);
+      assertEquals("ZERO", tailCls.getMethod("getLkTailCode").invoke(tail));
+      assertEquals("Z0", innerCls.getMethod("getLkInVal").invoke(inner));
+
+      // Variable-stride OCCURS sub-view updates offset live when root ODO counter changes.
+      recCls.getMethod("setLkN", long.class).invoke(rec, 1L);
+      Object row2 = recCls.getMethod("getLkRowTbl", int.class).invoke(rec, 2);
+      Class<?> rowCls = row2.getClass();
+      assertEquals(23, ((CblSlice) rowCls.getMethod("slice").invoke(row2)).offset());
+      rowCls.getMethod("setLkRHdr", String.class).invoke(row2, "R1");
+
+      recCls.getMethod("setLkN", long.class).invoke(rec, 3L);
+      assertEquals(31, ((CblSlice) rowCls.getMethod("slice").invoke(row2)).offset());
+      rowCls.getMethod("setLkRHdr", String.class).invoke(row2, "R3");
+      assertEquals("R3", rowCls.getMethod("getLkRHdr").invoke(row2));
+
+      recCls.getMethod("setLkN", long.class).invoke(rec, 1L);
+      assertEquals("R1", rowCls.getMethod("getLkRHdr").invoke(row2));
     }
   }
 }

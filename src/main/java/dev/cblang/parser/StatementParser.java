@@ -980,14 +980,15 @@ final class StatementParser {
       }
     }
 
-    OverflowResult ov = parseOverflowClauses("STRING", TokenType.END_STRING, startTok);
+    Parser.HandlerClausesResult ov =
+        p.parseHandlerClauses("STRING", TokenType.END_STRING, startTok, false, true);
     return valid
         ? new StringStmt(
             groups,
             intoTarget,
             pointer,
-            ov.onOverflow(),
-            ov.notOnOverflow(),
+            ov.onClause(),
+            ov.notOnClause(),
             Parser.span(startTok, p.lastConsumed()))
         : null;
   }
@@ -1146,7 +1147,8 @@ final class StatementParser {
       }
     }
 
-    OverflowResult ov = parseOverflowClauses("UNSTRING", TokenType.END_UNSTRING, startTok);
+    Parser.HandlerClausesResult ov =
+        p.parseHandlerClauses("UNSTRING", TokenType.END_UNSTRING, startTok, false, true);
     return valid
         ? new UnstringStmt(
             source,
@@ -1154,8 +1156,8 @@ final class StatementParser {
             intoTargets,
             pointer,
             tallying,
-            ov.onOverflow(),
-            ov.notOnOverflow(),
+            ov.onClause(),
+            ov.notOnClause(),
             Parser.span(startTok, p.lastConsumed()))
         : null;
   }
@@ -1523,138 +1525,6 @@ final class StatementParser {
               isAll, table, varying, atEnd, whenClauses, Parser.span(startTok, p.lastConsumed()))
           : null;
     } finally {
-      p.activeTerminators.pop();
-      p.nestingDepth--;
-    }
-  }
-
-  private record OverflowResult(List<Statement> onOverflow, List<Statement> notOnOverflow) {}
-
-  private OverflowResult parseOverflowClauses(String verb, TokenType endToken, Token startTok) {
-    if (!p.isOverflowStart()) {
-      p.matchAreaBClause(endToken);
-      return new OverflowResult(List.of(), List.of());
-    }
-    if (!p.enterNesting(startTok)) {
-      p.synchronizeToPeriod();
-      return new OverflowResult(List.of(), List.of());
-    }
-    p.activeTerminators.push(endToken);
-    p.activeOverflowDepth++;
-    boolean holdingNotSlot = false;
-    try {
-      List<Statement> onOverflow = new ArrayList<>();
-      List<Statement> notOnOverflow = new ArrayList<>();
-      boolean sawOn = false;
-
-      if (p.isOnOverflowStart()) {
-        sawOn = true;
-        Token clauseStart = p.consumeOverflowHeader();
-        boolean onAttempted = false;
-        p.openOverflowAwaitingNot++;
-        holdingNotSlot = true;
-        while (!p.isAtProcedureEnd()
-            && !p.isProcedureHeaderStart()
-            && !p.at(TokenType.PERIOD)
-            && !p.at(endToken)
-            && !p.isNotOnOverflowStart()
-            && !p.isEnclosingScopeBoundary(endToken)) {
-          if (p.isOnOverflowStart()) {
-            Token dup = p.consumeOverflowHeader();
-            p.diagnostics.error(
-                dup.span(), "Duplicate 'ON OVERFLOW' clause in " + verb + " statement");
-            onAttempted = true;
-            continue;
-          }
-          int before = p.pos;
-          Statement s = parseStatement();
-          if (s != null) {
-            onOverflow.add(s);
-          }
-          onAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
-            p.advance();
-          }
-        }
-        if (onOverflow.isEmpty() && !onAttempted) {
-          p.diagnostics.error(
-              clauseStart.span(), "'ON OVERFLOW' clause requires at least one statement");
-        }
-      }
-
-      if (p.isNotOnOverflowStart()) {
-        if (holdingNotSlot) {
-          p.openOverflowAwaitingNot--;
-          holdingNotSlot = false;
-        }
-        Token clauseStart = p.consumeOverflowHeader();
-        boolean notOnAttempted = false;
-        while (!p.isAtProcedureEnd()
-            && !p.isProcedureHeaderStart()
-            && !p.at(TokenType.PERIOD)
-            && !p.at(endToken)
-            && !p.isEnclosingScopeBoundary(endToken)
-            && !(p.isNotOnOverflowStart() && p.openOverflowAwaitingNot > 0)) {
-          if (p.isOnOverflowStart()) {
-            Token badOn = p.consumeOverflowHeader();
-            p.diagnostics.error(
-                badOn.span(),
-                sawOn
-                    ? "Duplicate 'ON OVERFLOW' clause in " + verb + " statement"
-                    : "'ON OVERFLOW' must precede 'NOT ON OVERFLOW' in " + verb + " statement");
-            notOnAttempted = true;
-            continue;
-          }
-          if (p.isNotOnOverflowStart()) {
-            Token dupNot = p.consumeOverflowHeader();
-            p.diagnostics.error(
-                dupNot.span(), "Duplicate 'NOT ON OVERFLOW' clause in " + verb + " statement");
-            notOnAttempted = true;
-            continue;
-          }
-          int before = p.pos;
-          Statement s = parseStatement();
-          if (s != null) {
-            notOnOverflow.add(s);
-          }
-          notOnAttempted = true;
-          if (p.pos == before && !p.isAtProcedureEnd() && !p.isProcedureHeaderStart()) {
-            p.advance();
-          }
-        }
-        if (notOnOverflow.isEmpty() && !notOnAttempted) {
-          p.diagnostics.error(
-              clauseStart.span(), "'NOT ON OVERFLOW' clause requires at least one statement");
-        }
-      }
-
-      if (holdingNotSlot) {
-        p.openOverflowAwaitingNot--;
-        holdingNotSlot = false;
-      }
-
-      if (p.at(endToken)) {
-        p.consumeAreaB();
-      } else if (!p.at(TokenType.PERIOD)
-          && !p.isEnclosingScopeBoundary(endToken)
-          && !(p.isNotOnOverflowStart() && p.openOverflowAwaitingNot > 0)) {
-        p.diagnostics.error(
-            startTok.span(),
-            "Unterminated "
-                + verb
-                + " statement: expected '"
-                + Parser.endTokenName(endToken)
-                + "' or '.' before "
-                + Parser.describeFound(p.peek()));
-        p.unterminatedBlockAtProcedureEnd = true;
-      }
-
-      return new OverflowResult(onOverflow, notOnOverflow);
-    } finally {
-      if (holdingNotSlot) {
-        p.openOverflowAwaitingNot--;
-      }
-      p.activeOverflowDepth--;
       p.activeTerminators.pop();
       p.nestingDepth--;
     }

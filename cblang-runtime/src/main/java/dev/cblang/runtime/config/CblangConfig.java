@@ -560,12 +560,11 @@ public record CblangConfig(
     Map<String, String> seen = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     for (Map.Entry<String, String> entry : source.entrySet()) {
       String rawKey = Objects.requireNonNull(entry.getKey(), "Map key must not be null");
-      String k = allowBlankKeys ? rawKey : rawKey.trim();
+      String k = rawKey.trim();
       if (!allowBlankKeys && k.isEmpty()) {
         throw new IllegalArgumentException("Map key must not be blank");
       }
-      String normKey = rawKey.trim();
-      String previous = seen.putIfAbsent(normKey, rawKey);
+      String previous = seen.putIfAbsent(k, rawKey);
       if (previous != null) {
         throw new IllegalArgumentException(
             "Duplicate case-insensitive key '" + rawKey + "' conflicts with '" + previous + "'");

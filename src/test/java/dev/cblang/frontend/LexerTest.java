@@ -224,7 +224,8 @@ class LexerTest {
     DiagnosticBag bag = new DiagnosticBag();
     List<Token> tokens =
         lex(
-            "WS-A-1 WS--A 1ST-VAL 100-MAIN 9A 1-A 12-34-A -42 +42 -.5 -WS-B WS-A - WS-B 2 ** -3 (A)-B",
+            "WS-A-1 WS--A 1ST-VAL 100-MAIN 9A 1-A 12-34-A -42 +42 -.5 -WS-B WS-A - WS-B 2 ** -3"
+                + " (A)-B",
             bag);
     assertFalse(bag.hasErrors());
 
@@ -1389,5 +1390,80 @@ class LexerTest {
     assertFalse(nlBag.hasErrors());
     assertTrue(trailingNlToks.get(1).precededByNewline());
     assertTrue(trailingNlToks.get(trailingNlToks.size() - 1).precededByNewline());
+  }
+
+  @Test
+  void freeFormatIdCommentEntryTerminatesAtProcedureDivisionUsingAndReturning() {
+    String usingSrc =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SUB-USING.",
+            "AUTHOR. Alice's $100 subprogram; PROCEDURE DIVISION uses LK-A.",
+            "PROCEDURE DIVISION USING LK-A.",
+            "    GOBACK.");
+    DiagnosticBag usingBag = new DiagnosticBag();
+    PreprocessedSource usingPre =
+        SourcePreprocessor.preprocess("sub_using.cbl", usingSrc, SourceFormat.FREE, usingBag);
+    List<Token> usingToks = Lexer.tokenize(usingPre, usingBag);
+    assertFalse(usingBag.hasErrors(), () -> "Errors: " + usingBag.all());
+    assertEquals(
+        List.of(
+            TokenType.IDENTIFICATION,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.PROGRAM_ID,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.PROCEDURE,
+            TokenType.DIVISION,
+            TokenType.IDENT,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.GOBACK,
+            TokenType.PERIOD,
+            TokenType.EOF),
+        types(usingToks));
+    assertEquals("USING", usingToks.get(11).lexeme());
+    assertEquals("LK-A", usingToks.get(12).lexeme());
+
+    String returningSrc =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SUB-RET.",
+            "REMARKS. Free prose ' $ 2026- ==",
+            "PROCEDURE DIVISION RETURNING LK-R.",
+            "    GOBACK.");
+    DiagnosticBag retBag = new DiagnosticBag();
+    PreprocessedSource retPre =
+        SourcePreprocessor.preprocess("sub_ret.cbl", returningSrc, SourceFormat.FREE, retBag);
+    List<Token> retToks = Lexer.tokenize(retPre, retBag);
+    assertFalse(retBag.hasErrors(), () -> "Errors: " + retBag.all());
+    assertEquals(
+        List.of(
+            TokenType.IDENTIFICATION,
+            TokenType.DIVISION,
+            TokenType.PERIOD,
+            TokenType.PROGRAM_ID,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.PROCEDURE,
+            TokenType.DIVISION,
+            TokenType.IDENT,
+            TokenType.IDENT,
+            TokenType.PERIOD,
+            TokenType.GOBACK,
+            TokenType.PERIOD,
+            TokenType.EOF),
+        types(retToks));
+    assertEquals("RETURNING", retToks.get(11).lexeme());
+    assertEquals("LK-R", retToks.get(12).lexeme());
   }
 }

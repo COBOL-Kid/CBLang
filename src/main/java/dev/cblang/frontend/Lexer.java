@@ -59,7 +59,7 @@ public final class Lexer {
     kw.put("ALL", TokenType.ALL);
     kw.put("NULL", TokenType.NULL);
     kw.put("NULLS", TokenType.NULLS);
-    // Statements / Clauses (73)
+    // Statements / Clauses (77)
     kw.put("WITH", TokenType.WITH);
     kw.put("NO", TokenType.NO);
     kw.put("ADVANCING", TokenType.ADVANCING);
@@ -813,8 +813,14 @@ public final class Lexer {
                   || upper.equals("PROCEDURE"))
               ? nextFreeWordEndOnLine(pos, "DIVISION")
               : -1;
+      boolean isProcDivClause =
+          upper.equals("PROCEDURE")
+              && divEnd > 0
+              && (nextFreeWordEndOnLine(divEnd, "USING") > 0
+                  || nextFreeWordEndOnLine(divEnd, "RETURNING") > 0);
       if ((upper.equals("PROGRAM-ID") && hasFreePeriodAfter(pos))
           || (divEnd > 0 && hasFreePeriodAfter(divEnd))
+          || isProcDivClause
           || (upper.equals("END") && isFreeEndProgramHeaderAfter(pos))
           || (atLineStart && isIdMetadataParagraphName(upper) && hasFreePeriodAfter(pos))) {
         pos = wordStart;

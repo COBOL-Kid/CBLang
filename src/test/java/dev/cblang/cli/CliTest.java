@@ -2142,7 +2142,9 @@ class CliTest {
                 new dev.cblang.codegen.GeneratedJava(
                     "com.fac",
                     "Maker",
-                    "package com.fac;\npublic class Maker { public static com.ret.Widget make() { return new com.ret.Widget(); } }\n")),
+                    "package com.fac;\n"
+                        + "public class Maker { public static com.ret.Widget make() { return new"
+                        + " com.ret.Widget(); } }\n")),
             cpDir,
             List.of());
     assertTrue(cr.success(), () -> "Helper compile failed: " + cr.diagnostics());
@@ -5003,5 +5005,106 @@ class CliTest {
         res.stderr().contains("referenced Java class 'Helper'")
             && res.stderr().contains("collides with generated program class 'Helper'"),
         () -> res.stderr());
+  }
+
+  @Test
+  void cliOptionsConstructorCanonicalizesEncoding() {
+    CliOptions ibm037 =
+        new CliOptions(
+            CliOptions.Command.RUN,
+            List.of("app.cbl"),
+            null,
+            dev.cblang.frontend.SourceFormat.FREE,
+            false,
+            true,
+            null,
+            true,
+            null,
+            false,
+            null,
+            false,
+            List.of(),
+            List.of(),
+            null,
+            List.of(),
+            "CP037");
+    assertEquals("ibm-037", ibm037.encoding());
+
+    CliOptions ibm1047 =
+        new CliOptions(
+            CliOptions.Command.RUN,
+            List.of("app.cbl"),
+            null,
+            dev.cblang.frontend.SourceFormat.FREE,
+            false,
+            true,
+            null,
+            true,
+            null,
+            false,
+            null,
+            false,
+            List.of(),
+            List.of(),
+            null,
+            List.of(),
+            " IBM1047 ");
+    assertEquals("ibm-1047", ibm1047.encoding());
+
+    CliOptions ascii =
+        new CliOptions(
+            CliOptions.Command.RUN,
+            List.of("app.cbl"),
+            null,
+            dev.cblang.frontend.SourceFormat.FREE,
+            false,
+            true,
+            null,
+            true,
+            null,
+            false,
+            null,
+            false,
+            List.of(),
+            List.of(),
+            null,
+            List.of(),
+            "latin1");
+    assertEquals("ascii", ascii.encoding());
+  }
+
+  @Test
+  void buildJarSingleMultiProgramFileWarnsFirstProgramSelectedAsMainClass() throws Exception {
+    Path workDir = Files.createDirectories(tempDir.resolve("multi-prog-jar-warn"));
+    Path src = workDir.resolve("multi.cbl");
+    Path jarOut = workDir.resolve("multi.jar");
+    Files.writeString(
+        src,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. FIRST-MAIN.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        END PROGRAM FIRST-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SECOND-SUB.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM SECOND-SUB.
+        """,
+        StandardCharsets.UTF_8);
+
+    CliResult res =
+        runCli("build", "--free", "--no-config", "--jar", jarOut.toString(), src.toString());
+    assertEquals(0, res.exitCode(), () -> res.stderr());
+    assertTrue(
+        res.stderr().contains("warning:")
+            && res.stderr().contains("FirstMain")
+            && res.stderr().contains("Main-Class"),
+        () -> res.stderr());
+    try (JarFile jf = new JarFile(jarOut.toFile())) {
+      assertEquals("FirstMain", jf.getManifest().getMainAttributes().getValue("Main-Class"));
+    }
   }
 }

@@ -568,7 +568,13 @@ class CblangConfigTest {
     // resolveRelativePaths.
     CblangConfig crCfg =
         CblangConfig.parse(
-            "[runtime]\r# comment with bare CR\rfile-backend = \"local\"\r[profile.win.runtime.files]\rWIN = \"C:\\\\prod\\\\in.dat\"\rPOSIX = \"/var/app/in.dat\"\rREL = \"data/in.dat\"\r");
+            "[runtime]\r"
+                + "# comment with bare CR\r"
+                + "file-backend = \"local\"\r"
+                + "[profile.win.runtime.files]\r"
+                + "WIN = \"C:\\\\prod\\\\in.dat\"\r"
+                + "POSIX = \"/var/app/in.dat\"\r"
+                + "REL = \"data/in.dat\"\r");
     CblangConfig rebasedCrossOs = crCfg.resolveRelativePaths(Path.of("sub"));
     assertEquals(
         "C:\\prod\\in.dat", rebasedCrossOs.withProfile("win").runtime().files().get("WIN"));
@@ -839,5 +845,56 @@ class CblangConfigTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> new CblangConfig.RuntimeConfig(null, null, dupFiles, Map.of()));
+  }
+
+  @Test
+  void javaConstructedConfigsTrimMapKeysAndRoundTripThroughToml() {
+    Map<String, String> copyLibs = new LinkedHashMap<>();
+    copyLibs.put(" PAYLIB ", "copy/pay");
+    copyLibs.put("   ", "copy/blank");
+
+    Map<String, String> files = new LinkedHashMap<>();
+    files.put(" INFILE ", "data/in.dat");
+    files.put("  ", "data/blank.dat");
+
+    Map<String, String> programs = new LinkedHashMap<>();
+    programs.put(" SUB-A ", "com.acme.SubA");
+
+    Map<String, String> profCopyLibs = new LinkedHashMap<>();
+    profCopyLibs.put(" ZLIB ", "copy/z");
+
+    Map<String, String> profFiles = new LinkedHashMap<>();
+    profFiles.put(" OUTFILE ", "//DD:OUT");
+
+    Map<String, String> profPrograms = new LinkedHashMap<>();
+    profPrograms.put(" SUB-B ", "com.acme.SubB");
+
+    CblangConfig cfg =
+        new CblangConfig(
+            CblangConfig.ProjectConfig.EMPTY,
+            CblangConfig.CompilerConfig.EMPTY,
+            new CblangConfig.CopybooksConfig(List.of("copy"), copyLibs),
+            CblangConfig.LibrariesConfig.EMPTY,
+            new CblangConfig.RuntimeConfig("local", "ascii", files, programs),
+            Map.of(
+                "zos",
+                new CblangConfig.ProfileConfig(
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    profCopyLibs,
+                    null,
+                    null,
+                    new CblangConfig.RuntimeConfig("jzos", "ibm-1047", profFiles, profPrograms))));
+
+    assertEquals(Map.of("PAYLIB", "copy/pay", "", "copy/blank"), cfg.copybooks().libraries());
+    assertEquals(Map.of("INFILE", "data/in.dat", "", "data/blank.dat"), cfg.runtime().files());
+    assertEquals(Map.of("SUB-A", "com.acme.SubA"), cfg.runtime().programs());
+    assertEquals(Map.of("ZLIB", "copy/z"), cfg.profiles().get("zos").copybookLibraries());
+    assertEquals(Map.of("OUTFILE", "//DD:OUT"), cfg.profiles().get("zos").runtime().files());
+    assertEquals(Map.of("SUB-B", "com.acme.SubB"), cfg.profiles().get("zos").runtime().programs());
+    assertEquals(cfg, CblangConfig.parse(cfg.toToml()));
   }
 }

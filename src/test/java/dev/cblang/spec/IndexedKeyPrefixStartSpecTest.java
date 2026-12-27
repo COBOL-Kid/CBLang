@@ -638,6 +638,150 @@ final class IndexedKeyPrefixStartSpecTest {
     }
   }
 
+  @Test
+  void pass5IndexedOpenExtendAndRecordIsVaryingEndToEnd() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VIDX-EXTEND.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT VIDX-SEQ ASSIGN TO VIDXF
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS SEQUENTIAL
+                RECORD KEY IS VS-PK
+                ALTERNATE RECORD KEY IS VS-ALT WITH DUPLICATES
+                FILE STATUS IS WS-FS.
+            SELECT VIDX-DYN ASSIGN TO VIDXF
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS VD-PK
+                ALTERNATE RECORD KEY IS VD-ALT WITH DUPLICATES
+                FILE STATUS IS WS-FS.
+        DATA DIVISION.
+        FILE SECTION.
+        FD VIDX-SEQ
+            RECORD IS VARYING IN SIZE FROM 8 TO 20 CHARACTERS
+            DEPENDING ON WS-SLEN.
+        01 VS-REC.
+           05 VS-PK.
+              10 VS-PFX PIC X(2).
+              10 VS-SEQ PIC X(2).
+           05 VS-ALT PIC X(4).
+           05 VS-PAY PIC X(12).
+        FD VIDX-DYN
+            RECORD IS VARYING IN SIZE FROM 8 TO 20 CHARACTERS
+            DEPENDING ON WS-DLEN.
+        01 VD-REC.
+           05 VD-PK.
+              10 VD-PFX PIC X(2).
+              10 VD-SEQ PIC X(2).
+           05 VD-ALT PIC X(4).
+           05 VD-PAY PIC X(12).
+        WORKING-STORAGE SECTION.
+        01 WS-SLEN PIC 9(2) VALUE 0.
+        01 WS-DLEN PIC 9(2) VALUE 0.
+        01 WS-FS   PIC X(2) VALUE SPACES.
+        01 WS-DONE PIC 9 VALUE 0.
+        PROCEDURE DIVISION.
+            OPEN OUTPUT VIDX-SEQ.
+            MOVE "AA01" TO VS-PK.
+            MOVE "G100" TO VS-ALT.
+            MOVE "HI" TO VS-PAY.
+            MOVE 10 TO WS-SLEN.
+            WRITE VS-REC.
+            MOVE "AB01" TO VS-PK.
+            MOVE "G200" TO VS-ALT.
+            MOVE "MEDIUM" TO VS-PAY.
+            MOVE 14 TO WS-SLEN.
+            WRITE VS-REC.
+            CLOSE VIDX-SEQ.
+
+            OPEN EXTEND VIDX-SEQ.
+            DISPLAY "EXT-OPEN=" WS-FS.
+            MOVE "AB09" TO VS-PK.
+            MOVE "G200" TO VS-ALT.
+            MOVE "EXTENDED!!" TO VS-PAY.
+            MOVE 18 TO WS-SLEN.
+            WRITE VS-REC.
+            DISPLAY "EXT-OK=" WS-FS.
+            MOVE "AA50" TO VS-PK.
+            MOVE "G100" TO VS-ALT.
+            MOVE "BAD" TO VS-PAY.
+            MOVE 11 TO WS-SLEN.
+            WRITE VS-REC
+                INVALID KEY DISPLAY "EXT-SEQ-ERR=" WS-FS
+            END-WRITE.
+            CLOSE VIDX-SEQ.
+
+            OPEN I-O VIDX-DYN.
+            MOVE "AB09" TO VD-PK.
+            MOVE SPACES TO VD-PAY.
+            READ VIDX-DYN KEY IS VD-PK END-READ.
+            DISPLAY "RD-EXT=" WS-DLEN "|" VD-PK "|" VD-PAY(1:10).
+
+            MOVE "AA01" TO VD-PK.
+            READ VIDX-DYN KEY IS VD-PK END-READ.
+            DISPLAY "RD-AA=" WS-DLEN "|" VD-PAY(1:2).
+            MOVE "GROWN-PAYLOAD" TO VD-PAY.
+            MOVE 16 TO WS-DLEN.
+            REWRITE VD-REC.
+            DISPLAY "RW-AA=" WS-FS.
+
+            MOVE "AB09" TO VD-PK.
+            MOVE "G200" TO VD-ALT.
+            MOVE "TINY" TO VD-PAY.
+            MOVE 12 TO WS-DLEN.
+            REWRITE VD-REC.
+            DISPLAY "RW-AB=" WS-FS.
+
+            MOVE "AB" TO VD-PFX.
+            MOVE "ZZ" TO VD-SEQ.
+            START VIDX-DYN KEY = VD-PFX END-START.
+            READ VIDX-DYN NEXT END-READ.
+            DISPLAY "PFX1=" VD-PK "|" WS-DLEN "|" VD-PAY(1:6).
+            READ VIDX-DYN NEXT END-READ.
+            DISPLAY "PFX2=" VD-PK "|" WS-DLEN "|" VD-PAY(1:4).
+            CLOSE VIDX-DYN.
+
+            OPEN INPUT VIDX-DYN.
+            MOVE 0 TO WS-DONE.
+            PERFORM UNTIL WS-DONE = 1
+                READ VIDX-DYN NEXT
+                    AT END MOVE 1 TO WS-DONE
+                    NOT AT END DISPLAY "ALL=" VD-PK "|" WS-DLEN "|" VD-PAY(1:8)
+                END-READ
+            END-PERFORM.
+            CLOSE VIDX-DYN.
+            STOP RUN.
+        """;
+
+    // AB01 and AB09 share alternate key "G200" (WITH DUPLICATES), so WRITE/REWRITE on AB09
+    // returns COBOL file status 02 (success with duplicate alternate key).
+    String expected =
+        """
+        EXT-OPEN=00
+        EXT-OK=02
+        EXT-SEQ-ERR=21
+        RD-EXT=18|AB09|EXTENDED!!
+        RD-AA=10|HI
+        RW-AA=00
+        RW-AB=02
+        PFX1=AB01|14|MEDIUM
+        PFX2=AB09|12|TINY
+        ALL=AA01|16|GROWN-PA
+        ALL=AB01|14|MEDIUM \s
+        ALL=AB09|12|TINY   \s
+        """;
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      Path subDir =
+          Files.createDirectories(tempDir.resolve("vidx-" + enc.name().toLowerCase(Locale.ROOT)));
+      assertEquals(
+          expected, compileAndRunStrict(src, subDir, enc, "VIDX-EXTEND"), "encoding=" + enc.name());
+    }
+  }
+
   private String compileAndRunStrict(
       String source, Path workDir, CblEncoding encoding, String mainProgramId) throws Exception {
     Files.createDirectories(workDir);
@@ -712,7 +856,7 @@ final class IndexedKeyPrefixStartSpecTest {
       }
     }
 
-    String[] ddNames = {"COMPF", "ORDF", "DYNF", "LEDGERF", "OVLF"};
+    String[] ddNames = {"COMPF", "ORDF", "DYNF", "LEDGERF", "OVLF", "VIDXF"};
     for (String dd : ddNames) {
       Files.deleteIfExists(workDir.resolve(dd + ".cbli"));
     }

@@ -126,7 +126,7 @@ public record CliOptions(
       throw new IllegalArgumentException("Invalid Java package name: '" + packageName + "'");
     }
     if (encoding != null) {
-      CblEncoding.of(encoding);
+      encoding = CblEncoding.of(encoding).name();
     }
     if (command == Command.BUILD) {
       Objects.requireNonNull(outputDir, "outputDir");

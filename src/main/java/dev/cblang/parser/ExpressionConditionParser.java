@@ -209,8 +209,8 @@ final class ExpressionConditionParser {
     if (!p.enterNesting(lparen)) {
       return null;
     }
-    boolean savedInFnArg = p.inFunctionArgList;
-    p.inFunctionArgList = false;
+    boolean savedInSpaceSep = p.inSpaceSeparatedExprList;
+    p.inSpaceSeparatedExprList = false;
     try {
       Expr start = parseExpr();
       if (start == null) {
@@ -234,7 +234,7 @@ final class ExpressionConditionParser {
               start, length, Parser.span(lparen.span(), p.lastConsumed().span()))
           : null;
     } finally {
-      p.inFunctionArgList = savedInFnArg;
+      p.inSpaceSeparatedExprList = savedInSpaceSep;
       p.nestingDepth--;
     }
   }
@@ -274,8 +274,8 @@ final class ExpressionConditionParser {
           if (!p.enterNesting(lparen)) {
             break;
           }
-          boolean savedInFnArg = p.inFunctionArgList;
-          p.inFunctionArgList = false;
+          boolean savedInSpaceSep = p.inSpaceSeparatedExprList;
+          p.inSpaceSeparatedExprList = false;
           try {
             while (!p.at(TokenType.RPAREN)
                 && !p.at(TokenType.EOF)
@@ -287,7 +287,7 @@ final class ExpressionConditionParser {
             }
             p.match(TokenType.RPAREN);
           } finally {
-            p.inFunctionArgList = savedInFnArg;
+            p.inSpaceSeparatedExprList = savedInSpaceSep;
             p.nestingDepth--;
           }
         } else {
@@ -296,14 +296,15 @@ final class ExpressionConditionParser {
           if (duplicateSubscripts) {
             p.diagnostics.error(
                 lparen.span(),
-                "Identifier reference cannot have multiple subscript lists; combine subscripts in a single '(...)'");
+                "Identifier reference cannot have multiple subscript lists; combine subscripts in a"
+                    + " single '(...)'");
           }
           seenSubscripts = true;
           if (!p.enterNesting(lparen)) {
             break;
           }
-          boolean savedInFnArg = p.inFunctionArgList;
-          p.inFunctionArgList = false;
+          boolean savedInSpaceSep = p.inSpaceSeparatedExprList;
+          p.inSpaceSeparatedExprList = false;
           try {
             boolean parsedAny = false;
             while (!p.at(TokenType.RPAREN)
@@ -327,7 +328,7 @@ final class ExpressionConditionParser {
               p.diagnostics.error(p.peek().span(), "Expected ')' to close subscript list");
             }
           } finally {
-            p.inFunctionArgList = savedInFnArg;
+            p.inSpaceSeparatedExprList = savedInSpaceSep;
             p.nestingDepth--;
           }
         }
@@ -366,8 +367,8 @@ final class ExpressionConditionParser {
       } else {
         Token lparen = p.advance();
         if (p.enterNesting(lparen)) {
-          boolean savedInFnArg = p.inFunctionArgList;
-          p.inFunctionArgList = true;
+          boolean savedInSpaceSep = p.inSpaceSeparatedExprList;
+          p.inSpaceSeparatedExprList = true;
           try {
             while (!p.at(TokenType.RPAREN)
                 && !p.at(TokenType.EOF)
@@ -393,7 +394,7 @@ final class ExpressionConditionParser {
               p.diagnostics.error(p.peek().span(), "Expected ')' to close FUNCTION argument list");
             }
           } finally {
-            p.inFunctionArgList = savedInFnArg;
+            p.inSpaceSeparatedExprList = savedInSpaceSep;
             p.nestingDepth--;
           }
         }
@@ -538,11 +539,12 @@ final class ExpressionConditionParser {
     if (opTok.precededByComma()) {
       return true;
     }
-    if (!p.inFunctionArgList) {
+    if (!p.inSpaceSeparatedExprList) {
       return false;
     }
-    // Space-separated signed argument inside FUNCTION(...): whitespace before sign, no whitespace
-    // between sign and operand/parenthesized expression (e.g. FUNCTION MAX(10 -WS-X)).
+    // Space-separated signed argument inside FUNCTION(...) or CALL USING BY VALUE: whitespace
+    // before sign, no whitespace between sign and operand/parenthesized expression (e.g.
+    // FUNCTION MAX(10 -WS-X) or CALL "SUB" USING BY VALUE 10 -5).
     Token nextTok = p.peekAt(1);
     if (opTok.precededByWhitespace() && !nextTok.precededByWhitespace()) {
       return switch (nextTok.type()) {
@@ -689,8 +691,8 @@ final class ExpressionConditionParser {
           p.synchronizeToStatementOrPeriod();
           yield null;
         }
-        boolean savedInFnArg = p.inFunctionArgList;
-        p.inFunctionArgList = false;
+        boolean savedInSpaceSep = p.inSpaceSeparatedExprList;
+        p.inSpaceSeparatedExprList = false;
         try {
           Expr inner = parseExpr();
           if (inner == null) {
@@ -704,7 +706,7 @@ final class ExpressionConditionParser {
           // Preserve lastExprHeight from inner so enclosing tail loops see true subtree height.
           yield inner.withSpan(Parser.span(lparen.span(), p.lastConsumed().span()));
         } finally {
-          p.inFunctionArgList = savedInFnArg;
+          p.inSpaceSeparatedExprList = savedInSpaceSep;
           p.nestingDepth--;
         }
       }

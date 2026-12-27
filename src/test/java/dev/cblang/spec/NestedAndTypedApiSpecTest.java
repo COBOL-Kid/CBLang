@@ -1202,6 +1202,111 @@ final class NestedAndTypedApiSpecTest {
     }
   }
 
+  @Test
+  void pass5NonVisibleNestedCancelWarnsAndCancelsExternalTopLevelProgram() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CANCEL-HOST.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-VAL PIC 9(2) VALUE 0.
+        PROCEDURE DIVISION.
+            CALL "CHILD-A".
+            CALL "CHILD-B".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHILD-A.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-DUMMY PIC 9(2) VALUE 0.
+        PROCEDURE DIVISION.
+            CALL "HIDDEN-TARGET" USING BY REFERENCE WS-DUMMY.
+            GOBACK.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. HIDDEN-TARGET.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-NEST-CNT PIC 9(2) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT PIC 9(2).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-NEST-CNT.
+            MOVE WS-NEST-CNT TO LK-OUT.
+            DISPLAY "NESTED=" LK-OUT.
+            GOBACK.
+        END PROGRAM HIDDEN-TARGET.
+        END PROGRAM CHILD-A.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHILD-B.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-B PIC 9(2) VALUE 0.
+        PROCEDURE DIVISION.
+            CALL "HIDDEN-TARGET" USING BY REFERENCE WS-B.
+            DISPLAY "B1=" WS-B.
+            CALL "HIDDEN-TARGET" USING BY REFERENCE WS-B.
+            DISPLAY "B2=" WS-B.
+            CANCEL "HIDDEN-TARGET".
+            CALL "HIDDEN-TARGET" USING BY REFERENCE WS-B.
+            DISPLAY "B3=" WS-B.
+            GOBACK.
+        END PROGRAM CHILD-B.
+        END PROGRAM CANCEL-HOST.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. HIDDEN-TARGET.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-EXT-CNT PIC 9(2) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT PIC 9(2).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-EXT-CNT.
+            MOVE WS-EXT-CNT TO LK-OUT.
+            GOBACK.
+        END PROGRAM HIDDEN-TARGET.
+        """;
+
+    DiagnosticBag bag = new DiagnosticBag();
+    PreprocessedSource pre =
+        SourcePreprocessor.preprocess("nested_cancel.cbl", src, SourceFormat.FREE, bag);
+    List<Token> tokens = Lexer.tokenize(pre, bag);
+    CompilationUnit unit = Parser.parseCompilationUnit(tokens, bag);
+    assertFalse(bag.hasErrors(), () -> "Parse errors: " + bag.errors());
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzeCompilationUnit(
+            unit, bag, List.of(), "", null, JavaSourceCompiler.TARGET_RELEASE);
+    assertFalse(bag.hasErrors(), () -> "Semantic errors: " + bag.errors());
+    assertTrue(
+        bag.warnings().stream()
+            .anyMatch(d ->
+                d.message().contains("HIDDEN-TARGET")
+                    && d.message().contains("resolving as external CANCEL")),
+        () -> "Expected external CANCEL warning, got: " + bag.warnings());
+
+    List<GeneratedJava> units =
+        analyzed.stream().map(a -> JavaCodeGenerator.generate(a, "")).toList();
+    Path classesDir = compileWithXlintAllWerror(units);
+    Path metaDir = classesDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    Files.writeString(
+        metaDir.resolve("programs"),
+        "CANCEL-HOST=CancelHost\nHIDDEN-TARGET=HiddenTarget\n",
+        StandardCharsets.UTF_8);
+
+    // CHILD-A calls its private nested HIDDEN-TARGET ("NESTED=01").
+    // CHILD-B cannot see CHILD-A's private child, so both CALL and CANCEL resolve to the external
+    // top-level HIDDEN-TARGET: count goes 01 -> 02, then CANCEL resets it back to 01.
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      String out = runMainClass(classesDir, "CancelHost", enc).replace("\r\n", "\n");
+      assertEquals("NESTED=01\nB1=01\nB2=02\nB3=01\n", out, enc.name());
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));

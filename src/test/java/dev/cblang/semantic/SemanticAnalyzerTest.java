@@ -6,11 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.cblang.ast.AddStmt;
+import dev.cblang.ast.CancelStmt;
 import dev.cblang.ast.CompilationUnit;
 import dev.cblang.ast.ComputeStmt;
 import dev.cblang.ast.DataCategory;
@@ -1216,7 +1218,8 @@ class SemanticAnalyzerTest {
             "ENVIRONMENT DIVISION.",
             "INPUT-OUTPUT SECTION.",
             "FILE-CONTROL.",
-            "    SELECT F-LIT ASSIGN TO \"a.txt\" ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS WS-S1.",
+            "    SELECT F-LIT ASSIGN TO \"a.txt\" ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS"
+                + " WS-S1.",
             "    SELECT F-DYN ASSIGN TO WS-PATH FILE STATUS IS WS-S2.",
             "    SELECT F-DD ASSIGN TO MYDD FILE STATUS IS WS-S3.",
             "DATA DIVISION.",
@@ -1281,7 +1284,8 @@ class SemanticAnalyzerTest {
             "INPUT-OUTPUT SECTION.",
             "FILE-CONTROL.",
             "    SELECT ONLY-SEL ASSIGN TO \"a.dat\".",
-            "    SELECT F-BAD ASSIGN TO \"b.txt\" ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS WS-BAD-ST.",
+            "    SELECT F-BAD ASSIGN TO \"b.txt\" ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS"
+                + " WS-BAD-ST.",
             "    SELECT F-EMPTY ASSIGN TO \"c.dat\".",
             "DATA DIVISION.",
             "FILE SECTION.",
@@ -1334,11 +1338,15 @@ class SemanticAnalyzerTest {
             "ENVIRONMENT DIVISION.",
             "INPUT-OUTPUT SECTION.",
             "FILE-CONTROL.",
-            "    SELECT SEQ-BAD ASSIGN TO \"s.dat\" ORGANIZATION IS SEQUENTIAL ACCESS MODE IS RANDOM.",
-            "    SELECT REL-BAD ASSIGN TO \"r.dat\" ORGANIZATION IS RELATIVE ACCESS MODE IS DYNAMIC RELATIVE KEY IS WS-SIGNED.",
-            "    SELECT REL-SCALED ASSIGN TO \"rs.dat\" ORGANIZATION IS RELATIVE RELATIVE KEY IS WS-SCALED.",
+            "    SELECT SEQ-BAD ASSIGN TO \"s.dat\" ORGANIZATION IS SEQUENTIAL ACCESS MODE IS"
+                + " RANDOM.",
+            "    SELECT REL-BAD ASSIGN TO \"r.dat\" ORGANIZATION IS RELATIVE ACCESS MODE IS DYNAMIC"
+                + " RELATIVE KEY IS WS-SIGNED.",
+            "    SELECT REL-SCALED ASSIGN TO \"rs.dat\" ORGANIZATION IS RELATIVE RELATIVE KEY IS"
+                + " WS-SCALED.",
             "    SELECT IDX-NOKEY ASSIGN TO \"i1.dat\" ORGANIZATION IS INDEXED.",
-            "    SELECT IDX-BADKEY ASSIGN TO \"i2.dat\" ORGANIZATION IS INDEXED ACCESS MODE IS RANDOM RECORD KEY IS WS-SIGNED.",
+            "    SELECT IDX-BADKEY ASSIGN TO \"i2.dat\" ORGANIZATION IS INDEXED ACCESS MODE IS"
+                + " RANDOM RECORD KEY IS WS-SIGNED.",
             "    SELECT VAR-BAD ASSIGN TO \"v.dat\" ORGANIZATION IS SEQUENTIAL.",
             "DATA DIVISION.",
             "FILE SECTION.",
@@ -2488,7 +2496,8 @@ class SemanticAnalyzerTest {
         java.nio.charset.StandardCharsets.UTF_8);
     java.nio.file.Files.writeString(
         capHelper,
-        "package Acme.lib; public class CapHelper { public static String ping() { return \"ok\"; } }\n",
+        "package Acme.lib; public class CapHelper { public static String ping() { return \"ok\"; }"
+            + " }\n",
         java.nio.charset.StandardCharsets.UTF_8);
     java.nio.file.Files.writeString(
         capLeak,
@@ -6578,5 +6587,468 @@ class SemanticAnalyzerTest {
             okBag),
         okBag);
     assertFalse(okBag.hasErrors(), () -> "Expected zero errors, got: " + okBag.errors());
+  }
+
+  @Test
+  void pass5OdoEnvelopeAndIndexedMinLengthChecks() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PASS5-ODO.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO F1.
+            SELECT F2 ASSIGN TO F2.
+            SELECT F3 ASSIGN TO F3.
+            SELECT F4 ASSIGN TO F4.
+            SELECT IDXO ASSIGN TO IDXO
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS K-LONG.
+            SELECT IDXO-OK ASSIGN TO IDXO-OK
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS DYNAMIC
+                RECORD KEY IS K-SHORT.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1.
+        01 R1-A.
+           05 K1 PIC X(2).
+           05 ARR1 PIC X(4) OCCURS 1 TO 5 DEPENDING ON CNT1.
+        01 R1-B.
+           05 FILLER PIC X(8).
+           05 CNT1 PIC 9(2).
+        FD F2.
+        01 R2-A.
+           05 A2-1 PIC X(4) OCCURS 0 TO 5 DEPENDING ON C2-1.
+           05 A2-2 PIC X(4) OCCURS 1 TO 3 DEPENDING ON C2-2.
+        01 R2-B.
+           05 FILLER PIC X(4).
+           05 C2-2 PIC 9(2).
+        FD F3.
+        01 R3-A.
+           05 HDR3 PIC X(2).
+           05 OUTER3 OCCURS 3.
+              10 P3 PIC X(2).
+              10 INNER3 PIC X(2) OCCURS 1 TO 3 DEPENDING ON C3.
+        01 R3-B.
+           05 FILLER PIC X(12).
+           05 C3 PIC 9(2).
+        FD F4.
+        01 R4-A.
+           05 HDR4 PIC X(2).
+           05 OUTER4 OCCURS 2.
+              10 INNER4 PIC X(2) OCCURS 1 TO 3 DEPENDING ON C4.
+        01 R4-B.
+           05 C4 PIC 9(2).
+        FD IDXO.
+        01 REC-ODO.
+           05 R-HDR PIC X(4).
+           05 R-ARR PIC X(2) OCCURS 1 TO 5 DEPENDING ON WS-N.
+        01 REC-FIXED.
+           05 K-LONG PIC X(10).
+           05 F-PAD PIC X(4).
+        FD IDXO-OK.
+        01 REC-ODO-OK.
+           05 OK-HDR PIC X(4).
+           05 OK-ARR PIC X(2) OCCURS 1 TO 5 DEPENDING ON WS-N.
+        01 REC-FIXED-OK.
+           05 K-SHORT PIC X(6).
+           05 OK-PAD PIC X(8).
+        WORKING-STORAGE SECTION.
+        01 C2-1 PIC 9 VALUE 2.
+        01 WS-N PIC 9 VALUE 2.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("pass5_odo.cbl", src, SourceFormat.FREE, bag), bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected parse errors: " + bag.errors());
+    SemanticAnalyzer.analyze(prog, bag);
+    assertTrue(
+        bag.errors().stream()
+            .anyMatch(d -> d.message().contains("CNT1") && d.message().contains("overlap")),
+        () -> "Expected occurrence 2..maxTimes overlap error for CNT1: " + bag.errors());
+    assertTrue(
+        bag.errors().stream()
+            .anyMatch(d -> d.message().contains("C2-2") && d.message().contains("overlap")),
+        () -> "Expected variably located lower offset overlap error for C2-2: " + bag.errors());
+    assertTrue(
+        bag.errors().stream()
+            .anyMatch(d -> d.message().contains("C3") && d.message().contains("overlap")),
+        () -> "Expected outer OCCURS repetition overlap error for C3: " + bag.errors());
+    assertTrue(
+        bag.errors().stream().noneMatch(d -> d.message().contains("C4")),
+        () -> "Expected no overlap error for non-overlapping C4: " + bag.errors());
+    assertTrue(
+        bag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("K-LONG")
+                    && d.message().contains("extends beyond shortest 01 record length (6)")),
+        () -> "Expected min01LenForKeys ODO error for K-LONG: " + bag.errors());
+    assertTrue(
+        bag.errors().stream().noneMatch(d -> d.message().contains("K-SHORT")),
+        () -> "Expected no key length error for K-SHORT: " + bag.errors());
+  }
+
+  @Test
+  void pass5CallByContentToByValueChecks() {
+    String callees =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CAL-BIN.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-B PIC S9(4) COMP.
+        PROCEDURE DIVISION USING BY VALUE LK-B.
+            GOBACK.
+        END PROGRAM CAL-BIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CAL-PD.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-P PIC S9(5)V99 COMP-3.
+        PROCEDURE DIVISION USING BY VALUE LK-P.
+            GOBACK.
+        END PROGRAM CAL-PD.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CAL-ST.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-ST PIC S9(4) SIGN TRAILING.
+        PROCEDURE DIVISION USING BY VALUE LK-ST.
+            GOBACK.
+        END PROGRAM CAL-ST.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CAL-TS.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-TS PIC S9(4) SIGN TRAILING SEPARATE.
+        PROCEDURE DIVISION USING BY VALUE LK-TS.
+            GOBACK.
+        END PROGRAM CAL-TS.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CAL-NUM.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC 9(4).
+        PROCEDURE DIVISION USING BY VALUE LK-N.
+            GOBACK.
+        END PROGRAM CAL-NUM.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CAL-B4.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-B4 PIC S9(9) COMP.
+        PROCEDURE DIVISION USING BY VALUE LK-B4.
+            GOBACK.
+        END PROGRAM CAL-B4.
+        """;
+
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALLER-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-BINARY PIC S9(4) BINARY VALUE 1.
+        01 WS-COMP4 PIC S9(4) COMP-4 VALUE 2.
+        01 WS-PACKED PIC S9(5)V99 PACKED-DECIMAL VALUE 3.50.
+        01 WS-DEF-SIGN PIC S9(4) VALUE -4.
+        PROCEDURE DIVISION.
+            CALL "CAL-BIN" USING BY CONTENT WS-BINARY.
+            CALL "CAL-BIN" USING BY CONTENT WS-COMP4.
+            CALL "CAL-PD" USING BY CONTENT WS-PACKED.
+            CALL "CAL-ST" USING BY CONTENT WS-DEF-SIGN.
+            STOP RUN.
+        END PROGRAM CALLER-OK.
+        """
+            + callees;
+    DiagnosticBag okBag = new DiagnosticBag();
+    CompilationUnit okUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("call_syn_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected parse errors: " + okBag.errors());
+    SemanticAnalyzer.analyzeCompilationUnit(okUnit, okBag, List.of(), "", null, 0);
+    assertFalse(okBag.hasErrors(), () -> "Expected USAGE synonyms to pass: " + okBag.errors());
+
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALLER-BAD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-LEAD PIC S9(4) SIGN LEADING VALUE -1.
+        01 WS-LEAD-SEP PIC S9(4) SIGN LEADING SEPARATE VALUE -2.
+        01 WS-ALPHA PIC X(4) VALUE "1234".
+        01 WS-NUM PIC 9(4) VALUE 1234.
+        01 WS-IDX USAGE INDEX.
+        PROCEDURE DIVISION.
+            CALL "CAL-ST" USING BY CONTENT WS-LEAD.
+            CALL "CAL-TS" USING BY CONTENT WS-LEAD-SEP.
+            CALL "CAL-NUM" USING BY CONTENT WS-ALPHA.
+            CALL "CAL-NUM" USING BY CONTENT "1234".
+            CALL "CAL-NUM" USING BY CONTENT WS-NUM(1:4).
+            CALL "CAL-B4" USING BY CONTENT WS-IDX.
+            CALL "CAL-NUM" USING BY CONTENT SPACES.
+            STOP RUN.
+        END PROGRAM CALLER-BAD.
+        """
+            + callees;
+    DiagnosticBag badBag = new DiagnosticBag();
+    CompilationUnit badUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "call_syn_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag);
+    assertFalse(badBag.hasErrors(), () -> "Unexpected parse errors: " + badBag.errors());
+    SemanticAnalyzer.analyzeCompilationUnit(badUnit, badBag, List.of(), "", null, 0);
+    assertEquals(
+        7,
+        badBag.errors().size(),
+        () -> "Expected 7 BY CONTENT->BY VALUE errors: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(d -> d.message().contains("CAL-ST") && d.message().contains("BY VALUE")),
+        () -> badBag.errors().toString());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(d -> d.message().contains("CAL-TS") && d.message().contains("BY VALUE")),
+        () -> badBag.errors().toString());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(d -> d.message().contains("WS-ALPHA") && d.message().contains("non-numeric")),
+        () -> badBag.errors().toString());
+    assertTrue(
+        badBag.errors().stream().anyMatch(d -> d.message().contains("non-numeric literal")),
+        () -> badBag.errors().toString());
+    assertTrue(
+        badBag.errors().stream().anyMatch(d -> d.message().contains("reference-modified")),
+        () -> badBag.errors().toString());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(d -> d.message().contains("WS-IDX") && d.message().contains("non-numeric")),
+        () -> badBag.errors().toString());
+  }
+
+  @Test
+  void pass5CancelWarningConformanceAndAlphabetOrdinals() {
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. TOP-C.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        SPECIAL-NAMES.
+            ALPHABET FULL-ORD IS 1 THRU 256.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 CNT PIC 9 VALUE 2.
+        01 WS-REC.
+           05 ODO-SUBJ PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT VALUE "AB".
+           05 ODO-GRP OCCURS 1 TO 3 DEPENDING ON CNT.
+              10 ODO-CHILD PIC X(2) VALUE "CD".
+           05 VAR-TBL OCCURS 2.
+              10 VAR-HDR PIC X(2) VALUE "EF".
+              10 VAR-IN PIC X OCCURS 1 TO 3 DEPENDING ON CNT.
+        PROCEDURE DIVISION.
+            CANCEL "LEAF-C".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MID-C.
+        PROCEDURE DIVISION.
+            CALL "LEAF-C".
+            EXIT PROGRAM.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LEAF-C.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM LEAF-C.
+        END PROGRAM MID-C.
+        END PROGRAM TOP-C.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    CompilationUnit okUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("pass5_warn.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected parse errors: " + okBag.errors());
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzeCompilationUnit(okUnit, okBag, List.of(), "", null, 0);
+    assertFalse(okBag.hasErrors(), () -> "Expected warnings only, got errors: " + okBag.errors());
+    AnalyzedProgram outer = analyzed.getFirst();
+    CancelStmt cancelStmt = assertInstanceOf(CancelStmt.class, outer.ast().statements().getFirst());
+    assertNull(outer.resolvedNestedCancel(cancelStmt));
+    assertTrue(
+        okBag.warnings().stream()
+            .anyMatch(d ->
+                d.message().contains("Nested program 'LEAF-C' is not visible")
+                    && d.message().contains("resolving as external CANCEL")),
+        () -> "Expected external CANCEL warning: " + okBag.warnings());
+    for (String itemName : List.of("ODO-SUBJ", "ODO-CHILD", "VAR-HDR")) {
+      assertTrue(
+          okBag.warnings().stream()
+              .anyMatch(
+                  d -> d.message().contains(itemName) && d.message().contains("CBLang extension")),
+          () -> "Expected ODO VALUE warning for " + itemName + ": " + okBag.warnings());
+    }
+
+    // Verify ResolvedDataItem equals/hashCode include Phase 4 fields without parent/child cycles.
+    ResolvedDataItem wsRec = outer.symbols().lookup("WS-REC").orElseThrow();
+    ResolvedDataItem odoSubj = outer.symbols().lookup("ODO-SUBJ").orElseThrow();
+    assertEquals(wsRec, wsRec);
+    assertEquals(odoSubj, odoSubj);
+    assertNotEquals(0, wsRec.hashCode() | 1);
+    assertNotEquals(0, odoSubj.hashCode() | 1);
+
+    PicClause picX = new PicClause("X(4)", DataCategory.ALPHANUMERIC, false, 4, 0, SPAN);
+    DataItem eqAst = new DataItem(1, "WS-EQ", picX, Usage.DISPLAY, null, SPAN);
+    ResolvedDataItem item1 =
+        new ResolvedDataItem(eqAst, JavaTypeKind.STRING, "wsEq", 0, 0, false, 4);
+    ResolvedDataItem item2 =
+        new ResolvedDataItem(eqAst, JavaTypeKind.STRING, "wsEq", 0, 0, false, 4);
+    assertEquals(item1, item2);
+    assertEquals(item1.hashCode(), item2.hashCode());
+    item2.setGlobal(true);
+    assertNotEquals(item1, item2);
+    item1.setGlobal(true);
+    assertEquals(item1, item2);
+    item2.setSection(DataSection.LINKAGE);
+    assertNotEquals(item1, item2);
+    item1.setSection(DataSection.LINKAGE);
+    assertEquals(item1, item2);
+    item2.setLayoutMetadata(
+        LengthExpr.constant(0), LengthExpr.constant(4), LengthExpr.constant(4), true);
+    assertNotEquals(item1, item2);
+    item1.setLayoutMetadata(
+        LengthExpr.constant(0), LengthExpr.constant(4), LengthExpr.constant(4), true);
+    assertEquals(item1, item2);
+    assertEquals(item1.hashCode(), item2.hashCode());
+
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PASS5-BAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        SPECIAL-NAMES.
+            ALPHABET BAD-ORD IS 0 ALSO 257.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 FILLER IS GLOBAL PIC X(4).
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        77 LK-IDX USAGE INDEX.
+        PROCEDURE DIVISION USING LK-A(1) RETURNING LK-IDX.
+            GOBACK.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    Program badProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("pass5_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag);
+    assertFalse(badBag.hasErrors(), () -> "Unexpected parse errors: " + badBag.errors());
+    SemanticAnalyzer.analyze(badProg, badBag);
+    assertTrue(
+        hasErrorContaining(badBag, "Ordinal 0 in ALPHABET 'BAD-ORD' must be between 1 and 256"),
+        () -> badBag.errors().toString());
+    assertTrue(
+        hasErrorContaining(badBag, "Ordinal 257 in ALPHABET 'BAD-ORD' must be between 1 and 256"),
+        () -> badBag.errors().toString());
+    assertTrue(
+        hasErrorContaining(badBag, "IS GLOBAL cannot be specified on FILLER"),
+        () -> badBag.errors().toString());
+    assertTrue(
+        hasErrorContaining(badBag, "must be a 01/77 LINKAGE SECTION data-name"),
+        () -> badBag.errors().toString());
+    assertTrue(
+        hasErrorContaining(
+            badBag, "PROCEDURE DIVISION RETURNING item 'LK-IDX' cannot have USAGE INDEX"),
+        () -> badBag.errors().toString());
+  }
+
+  @Test
+  void pass5InheritedGlobalObjectRefShadowing(@TempDir Path tempDir) throws Exception {
+    Path helperDir = Files.createDirectories(tempDir.resolve("helper-cp"));
+    dev.cblang.compiler.CompileResult compiled =
+        JavaSourceCompiler.compile(
+            List.of(
+                new dev.cblang.codegen.GeneratedJava(
+                    "",
+                    "Helper",
+                    """
+                    public class Helper {
+                      public static int val() { return 7; }
+                    }
+                    """)),
+            helperDir,
+            List.of());
+    assertTrue(compiled.success(), () -> compiled.diagnostics().toString());
+
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-GO.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS H-CLS IS "Helper".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 G-OBJ USAGE OBJECT REFERENCE H-CLS IS GLOBAL.
+        PROCEDURE DIVISION.
+            CALL "MID-GO".
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MID-GO.
+        PROCEDURE DIVISION.
+            SET G-OBJ TO NULL.
+            EXIT PROGRAM.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. HELPER.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM HELPER.
+        END PROGRAM MID-GO.
+        END PROGRAM OUTER-GO.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("global_obj_shadow.cbl", src, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Unexpected parse errors: " + bag.errors());
+    SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(helperDir), "", null, 0);
+    assertTrue(
+        bag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("Inherited GLOBAL USAGE OBJECT REFERENCE 'G-OBJ'")
+                    && d.message().contains("shadowed")),
+        () -> "Expected inherited GLOBAL OBJECT REFERENCE shadowing error: " + bag.errors());
   }
 }

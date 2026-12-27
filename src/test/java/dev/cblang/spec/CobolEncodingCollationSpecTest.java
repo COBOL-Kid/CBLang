@@ -529,6 +529,133 @@ class CobolEncodingCollationSpecTest {
     }
   }
 
+  @Test
+  void pass5ObjectComputerOptionalCollatingAndOrdinalHighLowAlphabet() throws Exception {
+    // 1. OBJECT-COMPUTER. IBM-Z PROGRAM SEQUENCE IS <alphabet> (omitting optional COLLATING).
+    String optCollatingSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OPT-COLL.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. IBM-Z PROGRAM SEQUENCE IS REV-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET REV-SEQ IS "Z" THRU "A".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X VALUE "A".
+        01 WS-Z PIC X VALUE "Z".
+        PROCEDURE DIVISION.
+            IF WS-Z < WS-A
+                DISPLAY "OPT-REV=YES"
+            ELSE
+                DISPLAY "OPT-REV=NO"
+            END-IF.
+            DISPLAY "MIN=" FUNCTION MIN(WS-A WS-Z).
+            STOP RUN.
+        """;
+    DiagnosticBag bag1 = new DiagnosticBag();
+    var gen1 =
+        CobolTestHarness.transpile(
+            optCollatingSrc,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            bag1);
+    assertTrue(bag1.errors().isEmpty(), () -> bag1.errors().toString());
+    Path outDir1 = Files.createTempDirectory(tempDir, "opt-coll-");
+    var compiled1 = JavaSourceCompiler.compile(gen1, outDir1);
+    assertTrue(compiled1.success(), () -> compiled1.diagnostics().toString());
+    for (CblEncoding enc :
+        new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(
+          List.of("OPT-REV=YES", "MIN=Z"),
+          runWithEncoding(outDir1, gen1.className(), enc),
+          enc.name());
+    }
+
+    // 2. Custom ALPHABET using HIGH-VALUE / LOW-VALUE and 1-based numeric ordinals (65 THRU 90).
+    // Ordinal 256 (HIGH-VALUE -> raw 0xFF) gets lowest weight 0, ordinals 65..90 (bytes 0x40..0x59)
+    // get weights 1..26, and ordinal 1 (LOW-VALUE -> raw 0x00) gets weight 27 — all ahead of
+    // unassigned bytes such as '0' (0x30 in ASCII, 0xF0 in EBCDIC).
+    String ordSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ORD-ALPHA.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. IBM-Z PROGRAM SEQUENCE IS ORD-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET ORD-SEQ IS HIGH-VALUE, 65 THRU 90, LOW-VALUE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RAW-FF PIC X VALUE HIGH-VALUE.
+        01 WS-RAW-00 PIC X VALUE LOW-VALUE.
+        01 WS-AT     PIC X VALUE "@".
+        01 WS-A      PIC X VALUE "A".
+        01 WS-Y      PIC X VALUE "Y".
+        01 WS-SP     PIC X VALUE SPACE.
+        01 WS-DIG    PIC X VALUE "0".
+        01 WS-Z      PIC X VALUE "Z".
+        PROCEDURE DIVISION.
+            IF WS-RAW-FF = LOW-VALUE
+                DISPLAY "FF=LO:Y"
+            ELSE
+                DISPLAY "FF=LO:N"
+            END-IF.
+            IF WS-RAW-FF < WS-RAW-00
+                DISPLAY "FF<00:Y"
+            ELSE
+                DISPLAY "FF<00:N"
+            END-IF.
+            IF WS-RAW-00 < WS-DIG
+                DISPLAY "00<DIG:Y"
+            ELSE
+                DISPLAY "00<DIG:N"
+            END-IF.
+            IF WS-AT < WS-RAW-00
+                DISPLAY "AT<00:Y"
+            ELSE
+                DISPLAY "AT<00:N"
+            END-IF.
+            IF WS-A < WS-Y AND WS-Y < WS-RAW-00 AND WS-RAW-00 < WS-Z
+                DISPLAY "ASCII-ORD:Y"
+            ELSE
+                DISPLAY "ASCII-ORD:N"
+            END-IF.
+            IF WS-SP < WS-RAW-00
+                DISPLAY "SP<00:Y"
+            ELSE
+                DISPLAY "SP<00:N"
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag bag2 = new DiagnosticBag();
+    var gen2 =
+        CobolTestHarness.transpile(
+            ordSrc,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            bag2);
+    assertTrue(bag2.errors().isEmpty(), () -> bag2.errors().toString());
+    Path outDir2 = Files.createTempDirectory(tempDir, "ord-alpha-");
+    var compiled2 = JavaSourceCompiler.compile(gen2, outDir2);
+    assertTrue(compiled2.success(), () -> compiled2.diagnostics().toString());
+
+    // Under ASCII: 0x40='@', 0x41='A', 0x59='Y' are in 65..90 (< 0x00), while ' '=0x20 and 'Z'=0x5A
+    // are unassigned (> 0x00).
+    assertEquals(
+        List.of("FF=LO:Y", "FF<00:Y", "00<DIG:Y", "AT<00:Y", "ASCII-ORD:Y", "SP<00:N"),
+        runWithEncoding(outDir2, gen2.className(), CblEncoding.ASCII));
+    // Under EBCDIC (IBM-037 / IBM-1047): 0x40=' ' is ordinal 65 (< 0x00), while '@'=0x7C, 'A'=0xC1,
+    // 'Y'=0xE8, '0'=0xF0 are unassigned (> 0x00).
+    for (CblEncoding enc : new CblEncoding[] {CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(
+          List.of("FF=LO:Y", "FF<00:Y", "00<DIG:Y", "AT<00:N", "ASCII-ORD:N", "SP<00:Y"),
+          runWithEncoding(outDir2, gen2.className(), enc),
+          enc.name());
+    }
+  }
+
   private static List<String> runWithEncoding(
       Path classesDir, String className, CblEncoding encoding) throws Exception {
     ByteArrayOutputStream baos = new ByteArrayOutputStream();

@@ -4,8 +4,12 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
 import dev.cblang.runtime.data.CblStopRun;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.StringReader;
+import java.lang.ref.SoftReference;
 import java.lang.reflect.Field;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -14,7 +18,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -22,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
@@ -1351,12 +1358,16 @@ class CblProgramRegistryTest {
             "TIER6-OK",
             ctx.programRegistry()
                 .call("TIER6-FALLBACK-PROBE", new CblArg[0], true, CblProgramRegistryTest.class));
-        // 4. Unresolved program reports the broken provider error as CblCallException.
+        // 4. Unresolved program names the missing program and attaches the broken provider error as
+        // suppressed.
         CblCallException missingEx =
             assertThrows(
                 CblCallException.class,
                 () -> ctx.programRegistry().call("NOWHERE-PROG", new CblArg[0], false));
-        assertInstanceOf(java.util.ServiceConfigurationError.class, missingEx.getCause());
+        assertTrue(missingEx.getMessage().contains("NOWHERE-PROG"), missingEx.getMessage());
+        assertEquals(1, missingEx.getSuppressed().length);
+        assertInstanceOf(CblCallException.class, missingEx.getSuppressed()[0]);
+        assertInstanceOf(ClassNotFoundException.class, missingEx.getSuppressed()[0].getCause());
       } finally {
         Thread.currentThread().setContextClassLoader(prev);
       }
@@ -1389,8 +1400,12 @@ class CblProgramRegistryTest {
           assertThrows(
               CblCallException.class,
               () -> ctx.programRegistry().call("NOWHERE-PROG", new CblArg[0], false));
-      assertInstanceOf(java.util.ServiceConfigurationError.class, ex.getCause());
-      assertInstanceOf(IOException.class, ex.getCause().getCause());
+      assertTrue(ex.getMessage().contains("NOWHERE-PROG"), ex.getMessage());
+      assertEquals(1, ex.getSuppressed().length);
+      assertInstanceOf(CblCallException.class, ex.getSuppressed()[0]);
+      assertTrue(
+          ex.getSuppressed()[0].getMessage().contains("corrupt classpath resource locator"),
+          ex.getSuppressed()[0].getMessage());
       assertEquals(1, getResourcesCalls.get());
 
       // Repeated lookup reuses the exhausted cursor without re-entering the broken locator.
@@ -1602,6 +1617,310 @@ class CblProgramRegistryTest {
       return Optional.empty();
     }
   }
+
+  public static class FlakyReinitProvider implements CblSubprogramProvider {
+    static final AtomicInteger ctorCalls = new AtomicInteger();
+    static final AtomicBoolean shouldFail = new AtomicBoolean(false);
+
+    public FlakyReinitProvider() {
+      ctorCalls.incrementAndGet();
+      if (shouldFail.get()) {
+        throw new IllegalStateException("reinit-boom");
+      }
+    }
+
+    @Override
+    public Optional<CblSubprogram> resolve(String canonicalProgramId, CblRuntimeContext context) {
+      return Optional.empty();
+    }
+  }
+
+  @Test
+  void multiAliasCancelAndExitMainEvictAllAliasesAndIsCachedMatchesCanonicalize() {
+    AtomicInteger closed = new AtomicInteger();
+    CblSubprogram shared =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "ALIAS-1";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return "OK";
+          }
+
+          @Override
+          public void closeFiles() {
+            closed.incrementAndGet();
+          }
+        };
+    CblRuntimeContext ctx =
+        CblRuntimeContext.builder()
+            .registerProgram("ALIAS-1", shared)
+            .registerProgram("ALIAS-2", shared)
+            .registerProgram("\u2000", shared)
+            .build();
+    CblProgramRegistry reg = ctx.programRegistry();
+
+    assertEquals("OK", reg.call("ALIAS-1", new CblArg[0], true));
+    assertEquals("OK", reg.call("ALIAS-2", new CblArg[0], true));
+    assertTrue(reg.isCached("ALIAS-1"));
+    assertTrue(reg.isCached("ALIAS-2"));
+
+    // Canceling ALIAS-1 evicts ALIAS-2 too so no alias points at the closed subprogram.
+    reg.cancel("ALIAS-1");
+    assertEquals(1, closed.get());
+    assertFalse(reg.isCached("ALIAS-1"));
+    assertFalse(reg.isCached("ALIAS-2"));
+    // Second cancel via former alias is a no-op and does not double-close.
+    reg.cancel("ALIAS-2");
+    assertEquals(1, closed.get());
+
+    // enterMain + existing alias + exitMain evicts all aliases of the evicted main instance.
+    assertEquals("OK", reg.call("ALIAS-2", new CblArg[0], true));
+    assertTrue(reg.isCached("ALIAS-2"));
+    boolean registered = reg.enterMain(shared);
+    assertTrue(registered);
+    assertTrue(reg.isCached("ALIAS-1"));
+    reg.exitMain(shared, registered);
+    assertFalse(reg.isCached("ALIAS-1"));
+    assertFalse(reg.isCached("ALIAS-2"));
+
+    // isCached matches canonicalize() trim rules (control chars <= ' ' are blank; U+2000 is not).
+    assertFalse(reg.isCached("\u0001"));
+    assertFalse(reg.isCached("\u2000"));
+    assertEquals("OK", reg.call("\u2000", new CblArg[0], true));
+    assertTrue(reg.isCached("\u2000"));
+    reg.cancel("\u2000");
+    assertFalse(reg.isCached("\u2000"));
+  }
+
+  @Test
+  void tier5RuntimeExceptionDirectServiceParsingAndClearedSoftRefReplacement(@TempDir Path tempDir)
+      throws Exception {
+    // 1. RuntimeException from ClassLoader.getResources wraps into CblCallException (suppressed on
+    // missing program) instead of escaping uncaught.
+    ClassLoader runtimeThrowingLoader =
+        new ClassLoader(getClass().getClassLoader()) {
+          @Override
+          public Enumeration<URL> getResources(String name) throws IOException {
+            if (ProviderDiscovery.SERVICE_RESOURCE.equals(name)) {
+              throw new IllegalStateException("locator-runtime-boom");
+            }
+            return super.getResources(name);
+          }
+        };
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    Thread.currentThread().setContextClassLoader(runtimeThrowingLoader);
+    try {
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      CblCallException ex =
+          assertThrows(
+              CblCallException.class,
+              () -> ctx.programRegistry().call("MISSING-RT-PROG", new CblArg[0], false));
+      assertTrue(ex.getMessage().contains("MISSING-RT-PROG"), ex.getMessage());
+      assertEquals(1, ex.getSuppressed().length);
+      assertInstanceOf(CblCallException.class, ex.getSuppressed()[0]);
+      assertTrue(
+          ex.getSuppressed()[0].getMessage().contains("locator-runtime-boom"),
+          ex.getSuppressed()[0].getMessage());
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    // 2. Direct META-INF/services parsing handles BOM, full/inline # comments, whitespace, and
+    // deduplication, storing only List<String> + String in WeakHashMap values (no ClassLoader pin).
+    Path svcDir = tempDir.resolve("direct-svc");
+    Files.createDirectories(svcDir.resolve("META-INF/services"));
+    Files.writeString(
+        svcDir.resolve(ProviderDiscovery.SERVICE_RESOURCE),
+        "\uFEFF# leading comment\n"
+            + "   "
+            + TestProvider.class.getName()
+            + " # inline comment\n\n"
+            + TestProvider.class.getName()
+            + "\n"
+            + "  "
+            + SecondGoodProvider.class.getName()
+            + "   \n",
+        StandardCharsets.UTF_8);
+    try (URLClassLoader svcLoader =
+        new URLClassLoader(new URL[] {svcDir.toUri().toURL()}, getClass().getClassLoader())) {
+      ProviderDiscovery discovery = new ProviderDiscovery();
+      ProviderDiscovery.CachedDescriptors desc = discovery.getOrDiscoverDescriptors(svcLoader);
+      assertNull(desc.discoveryErrorMessage());
+      assertEquals(
+          List.of(TestProvider.class.getName(), SecondGoodProvider.class.getName()),
+          desc.providerClassNames());
+      for (Object item : desc.providerClassNames()) {
+        assertInstanceOf(String.class, item);
+      }
+    }
+
+    // 3. When a cached SoftReference is GC-cleared and re-instantiation fails, the stale entry is
+    // replaced with a sanitized errorMessage String (never retaining foreign Throwable objects).
+    FlakyReinitProvider.ctorCalls.set(0);
+    FlakyReinitProvider.shouldFail.set(true);
+    ProviderDiscovery discovery = new ProviderDiscovery();
+    discovery.putCachedInstanceEntry(
+        FlakyReinitProvider.class,
+        new ProviderDiscovery.ProviderInstanceCacheEntry(new SoftReference<>(null), null));
+    assertThrows(
+        CblCallException.class,
+        () -> discovery.getOrCreateProviderInstance(FlakyReinitProvider.class));
+    assertEquals(1, FlakyReinitProvider.ctorCalls.get());
+    ProviderDiscovery.ProviderInstanceCacheEntry updated =
+        discovery.getCachedInstanceEntry(FlakyReinitProvider.class);
+    assertNotNull(updated);
+    assertNull(updated.instanceRef());
+    assertNotNull(updated.errorMessage());
+    assertTrue(updated.errorMessage().contains("reinit-boom"), updated.errorMessage());
+    // Subsequent call hits the cached errorMessage without re-invoking constructor.
+    assertThrows(
+        CblCallException.class,
+        () -> discovery.getOrCreateProviderInstance(FlakyReinitProvider.class));
+    assertEquals(1, FlakyReinitProvider.ctorCalls.get());
+  }
+
+  @Test
+  void programsIndexEscapingRoundTripChildPrecedenceAndTier4DeclaringLoader(@TempDir Path tempDir)
+      throws Exception {
+    // 1. CblProgramsIndex escaping, formatting, and parsing round-trip.
+    Map<String, String> original = new LinkedHashMap<>();
+    original.put("#PAYROLL", "com.example.Payroll");
+    original.put("A=B", "com.example.AB");
+    original.put("NORMAL-SUB", "com.example.NormalSub");
+    original.put("\\BACK", "com.example.Back");
+    original.put("\\#BOTH", "com.example.Both");
+    String formatted = CblProgramsIndex.format(original);
+    Map<String, String> reparsed =
+        CblProgramsIndex.parse(new BufferedReader(new StringReader(formatted)));
+    assertEquals(original, reparsed);
+    assertThrows(
+        IllegalArgumentException.class, () -> CblProgramsIndex.formatEntry("BAD\nID", "Foo"));
+
+    // 2. Child ClassLoader entries override parent entries while preserving JAR order within child.
+    Path parentDir = tempDir.resolve("idx-parent");
+    Path childDir1 = tempDir.resolve("idx-child-1");
+    Path childDir2 = tempDir.resolve("idx-child-2");
+    Files.createDirectories(parentDir.resolve("META-INF/cblang"));
+    Files.createDirectories(childDir1.resolve("META-INF/cblang"));
+    Files.createDirectories(childDir2.resolve("META-INF/cblang"));
+    Files.writeString(
+        parentDir.resolve(CblProgramsIndex.RESOURCE_PATH),
+        "SHARED=com.parent.Shared\nPARENT-ONLY=com.parent.Only\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        childDir1.resolve(CblProgramsIndex.RESOURCE_PATH),
+        "SHARED=com.child.First\nORDER=com.child.FirstOrder\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        childDir2.resolve(CblProgramsIndex.RESOURCE_PATH),
+        "SHARED=com.child.Second\nORDER=com.child.SecondOrder\n",
+        StandardCharsets.UTF_8);
+
+    try (URLClassLoader parentLoader =
+            new URLClassLoader(new URL[] {parentDir.toUri().toURL()}, null);
+        URLClassLoader childLoader =
+            new URLClassLoader(
+                new URL[] {childDir1.toUri().toURL(), childDir2.toUri().toURL()}, parentLoader)) {
+      Map<String, String> merged = CblProgramsIndex.loadFromClassLoader(childLoader);
+      assertEquals("com.child.First", merged.get("SHARED"));
+      assertEquals("com.child.FirstOrder", merged.get("ORDER"));
+      assertEquals("com.parent.Only", merged.get("PARENT-ONLY"));
+    }
+
+    // 3. Tier 4 prioritizes the ClassLoader that declared the matching index entry ahead of
+    // earlier candidate loaders (e.g., callerClass's loader).
+    Path declDir = tempDir.resolve("idx-declaring");
+    Files.createDirectories(declDir.resolve("META-INF/cblang"));
+    Path declIndex = declDir.resolve(CblProgramsIndex.RESOURCE_PATH);
+    String targetFqcn = MinimalProg.class.getName();
+    Files.writeString(declIndex, "DECL-PREF=" + targetFqcn + "\n", StandardCharsets.UTF_8);
+    AtomicBoolean declaringLoaderQueried = new AtomicBoolean(false);
+    ClassLoader declaringTccl =
+        new ClassLoader(getClass().getClassLoader()) {
+          @Override
+          public Enumeration<URL> getResources(String name) throws IOException {
+            if (CblProgramsIndex.RESOURCE_PATH.equals(name)) {
+              return Collections.enumeration(List.of(declIndex.toUri().toURL()));
+            }
+            return super.getResources(name);
+          }
+
+          @Override
+          protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (targetFqcn.equals(name)) {
+              declaringLoaderQueried.set(true);
+            }
+            return super.loadClass(name, resolve);
+          }
+        };
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    Thread.currentThread().setContextClassLoader(declaringTccl);
+    try {
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      assertEquals(
+          7L,
+          ctx.programRegistry()
+              .call("DECL-PREF", new CblArg[0], true, CblProgramRegistryTest.class));
+      assertTrue(declaringLoaderQueried.get());
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+  }
+
+  @Test
+  void abstractAndInterfaceClassesRejectedWithoutClinitAndBigNumberSubclassPrecision() {
+    // 1. Abstract class and interface are rejected in Tier 3 and Tier 6 without running <clinit>.
+    dev.cblang.runtime.config.CblangConfig cfg =
+        dev.cblang.runtime.config.CblangConfig.parse(
+            """
+            [runtime.programs]
+            ABS-PROG = "%s"
+            IFACE-PROG = "%s"
+            """
+                .formatted(
+                    AbstractClinitProg.class.getName(), InterfaceClinitProg.class.getName()));
+    CblRuntimeContext ctx = CblRuntimeContext.builder().config(cfg).build();
+    assertThrows(
+        CblCallException.class, () -> ctx.programRegistry().call("ABS-PROG", new CblArg[0], false));
+    assertThrows(
+        CblCallException.class,
+        () -> ctx.programRegistry().call("IFACE-PROG", new CblArg[0], false));
+    assertThrows(
+        CblCallException.class,
+        () ->
+            ctx.programRegistry()
+                .call("ABSTRACT-CLINIT-PROG", new CblArg[0], false, CblProgramRegistryTest.class));
+    assertThrows(
+        CblCallException.class,
+        () ->
+            ctx.programRegistry()
+                .call("INTERFACE-CLINIT-PROG", new CblArg[0], false, CblProgramRegistryTest.class));
+    assertFalse(AbstractClinitState.initialized);
+    assertFalse(InterfaceClinitState.initialized);
+
+    // 2. CblArg.snapshotNumber preserves full precision for BigDecimal and BigInteger subclasses.
+    String preciseDecimal = "123456789012345678901234567890.123456789";
+    String preciseInt = "987654321098765432109876543210987654321";
+    CustomBigDecimal bdSub = new CustomBigDecimal(preciseDecimal);
+    CustomBigInteger biSub = new CustomBigInteger(preciseInt);
+
+    Number snappedBd = CblArg.snapshotNumber(bdSub);
+    assertEquals(BigDecimal.class, snappedBd.getClass());
+    assertEquals(new BigDecimal(preciseDecimal), snappedBd);
+
+    Number snappedBi = CblArg.snapshotNumber(biSub);
+    assertEquals(BigInteger.class, snappedBi.getClass());
+    assertEquals(new BigInteger(preciseInt), snappedBi);
+
+    CblArg.ContentValue cvBd = (CblArg.ContentValue) CblArg.byContentValue(bdSub);
+    assertEquals(new BigDecimal(preciseDecimal), cvBd.value());
+    CblArg.ContentValue cvBi = (CblArg.ContentValue) CblArg.byContentValue(biSub);
+    assertEquals(new BigInteger(preciseInt), cvBi.value());
+  }
 }
 
 final class UnrelatedTier6ProbeState {
@@ -1611,6 +1930,41 @@ final class UnrelatedTier6ProbeState {
 class UnrelatedTier6Probe {
   static {
     UnrelatedTier6ProbeState.initialized = true;
+  }
+}
+
+final class AbstractClinitState {
+  static volatile boolean initialized;
+}
+
+abstract class AbstractClinitProg implements CblSubprogram {
+  static {
+    AbstractClinitState.initialized = true;
+  }
+}
+
+final class InterfaceClinitState {
+  static volatile boolean initialized;
+
+  static boolean mark() {
+    initialized = true;
+    return true;
+  }
+}
+
+interface InterfaceClinitProg extends CblSubprogram {
+  boolean TRIGGER = InterfaceClinitState.mark();
+}
+
+final class CustomBigDecimal extends BigDecimal {
+  CustomBigDecimal(String val) {
+    super(val);
+  }
+}
+
+final class CustomBigInteger extends BigInteger {
+  CustomBigInteger(String val) {
+    super(val);
   }
 }
 

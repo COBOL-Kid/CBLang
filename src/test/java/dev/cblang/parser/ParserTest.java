@@ -3382,7 +3382,7 @@ class ParserTest {
     StringStmt innerCrossStr = assertInstanceOf(StringStmt.class, crossUnstr.onOverflow().get(0));
     assertTrue(innerCrossStr.notOnOverflow().isEmpty());
 
-    // 5. Undelimited nested STRING / UNSTRING / INVOKE binds NOT ON clause to nearest inner verb.
+    // 5. Undelimited nested STRING / UNSTRING / INVOKE defers outer NOT ON clause to outer verb.
     String undelimited =
         """
         IDENTIFICATION DIVISION.
@@ -3392,19 +3392,19 @@ class ParserTest {
                 ON OVERFLOW
                     STRING C DELIMITED BY SIZE INTO D
                 NOT ON OVERFLOW
-                    DISPLAY "INNER-STR"
+                    DISPLAY "OUTER-STR"
             END-STRING.
             UNSTRING X INTO Y
                 ON OVERFLOW
                     STRING P DELIMITED BY SIZE INTO Q
                 NOT ON OVERFLOW
-                    DISPLAY "INNER-CROSS"
+                    DISPLAY "OUTER-CROSS"
             END-UNSTRING.
             INVOKE OBJ "outer"
                 ON EXCEPTION
                     INVOKE OBJ "inner"
                 NOT ON EXCEPTION
-                    DISPLAY "INNER-EX"
+                    DISPLAY "OUTER-EX"
             END-INVOKE.
             STOP RUN.
         """;
@@ -3413,31 +3413,35 @@ class ParserTest {
     assertFalse(uBag.hasErrors(), () -> "Unexpected errors: " + uBag.errors());
     StringStmt uOuterStr = (StringStmt) uProg.statements().get(0);
     assertEquals(1, uOuterStr.onOverflow().size());
-    assertTrue(uOuterStr.notOnOverflow().isEmpty());
+    assertEquals(1, uOuterStr.notOnOverflow().size());
     StringStmt uInnerStr = (StringStmt) uOuterStr.onOverflow().get(0);
-    assertEquals(1, uInnerStr.notOnOverflow().size());
+    assertTrue(uInnerStr.notOnOverflow().isEmpty());
 
     UnstringStmt uOuterUnstr = (UnstringStmt) uProg.statements().get(1);
     assertEquals(1, uOuterUnstr.onOverflow().size());
-    assertTrue(uOuterUnstr.notOnOverflow().isEmpty());
+    assertEquals(1, uOuterUnstr.notOnOverflow().size());
     StringStmt uInnerCross = (StringStmt) uOuterUnstr.onOverflow().get(0);
-    assertEquals(1, uInnerCross.notOnOverflow().size());
+    assertTrue(uInnerCross.notOnOverflow().isEmpty());
 
     InvokeStmt uOuterInv = (InvokeStmt) uProg.statements().get(2);
     assertEquals(1, uOuterInv.onException().size());
-    assertTrue(uOuterInv.notOnException().isEmpty());
+    assertEquals(1, uOuterInv.notOnException().size());
     InvokeStmt uInnerInv = (InvokeStmt) uOuterInv.onException().get(0);
-    assertEquals(1, uInnerInv.notOnException().size());
+    assertTrue(uInnerInv.notOnException().isEmpty());
 
     // 6. Duplicate ON OVERFLOW / NOT ON OVERFLOW / ON EXCEPTION / NOT ON EXCEPTION clauses fail.
     for (String bad :
         List.of(
-            "STRING A DELIMITED BY SIZE INTO B ON OVERFLOW DISPLAY \"1\" ON OVERFLOW DISPLAY \"2\" END-STRING.",
-            "STRING A DELIMITED BY SIZE INTO B NOT ON OVERFLOW DISPLAY \"1\" NOT ON OVERFLOW DISPLAY \"2\" END-STRING.",
+            "STRING A DELIMITED BY SIZE INTO B ON OVERFLOW DISPLAY \"1\" ON OVERFLOW DISPLAY \"2\""
+                + " END-STRING.",
+            "STRING A DELIMITED BY SIZE INTO B NOT ON OVERFLOW DISPLAY \"1\" NOT ON OVERFLOW"
+                + " DISPLAY \"2\" END-STRING.",
             "UNSTRING X INTO Y ON OVERFLOW DISPLAY \"1\" ON OVERFLOW DISPLAY \"2\" END-UNSTRING.",
-            "UNSTRING X INTO Y NOT ON OVERFLOW DISPLAY \"1\" NOT ON OVERFLOW DISPLAY \"2\" END-UNSTRING.",
+            "UNSTRING X INTO Y NOT ON OVERFLOW DISPLAY \"1\" NOT ON OVERFLOW DISPLAY \"2\""
+                + " END-UNSTRING.",
             "INVOKE OBJ \"m\" ON EXCEPTION DISPLAY \"1\" ON EXCEPTION DISPLAY \"2\" END-INVOKE.",
-            "INVOKE OBJ \"m\" NOT ON EXCEPTION DISPLAY \"1\" NOT ON EXCEPTION DISPLAY \"2\" END-INVOKE.")) {
+            "INVOKE OBJ \"m\" NOT ON EXCEPTION DISPLAY \"1\" NOT ON EXCEPTION DISPLAY \"2\""
+                + " END-INVOKE.")) {
       DiagnosticBag dupBag = new DiagnosticBag();
       parseFree(
           "dup.cbl",
@@ -5284,5 +5288,448 @@ class ParserTest {
     assertTrue(
         bndBag.errors().size() >= 3,
         () -> "Expected at least 3 boundary errors, got: " + bndBag.errors());
+  }
+
+  @Test
+  void callUsingByValueSplitsAdjacentSignedArgsWhilePreservingBinarySubtraction() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALL-SIGNED.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC S9(4) VALUE 10.
+        PROCEDURE DIVISION.
+            CALL "SUB1" USING BY VALUE 10 -5.
+            CALL "SUB2" USING BY VALUE WS-A +5.
+            CALL "SUB3" USING BY VALUE -1 -2.
+            CALL "SUB4" USING BY VALUE 10 - 5.
+            CALL "SUB5" USING BY VALUE (10 - 5) -3.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog = parseFree("call_signed.cbl", src, bag);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    assertEquals(6, prog.statements().size());
+
+    CallStmt c1 = assertInstanceOf(CallStmt.class, prog.statements().get(0));
+    assertEquals(2, c1.usingArgs().size());
+    assertInstanceOf(OperandExpr.class, c1.usingArgs().get(0).valueExpr());
+    UnaryExpr c1Arg2 = assertInstanceOf(UnaryExpr.class, c1.usingArgs().get(1).valueExpr());
+    assertEquals(UnaryOp.MINUS, c1Arg2.op());
+
+    CallStmt c2 = assertInstanceOf(CallStmt.class, prog.statements().get(1));
+    assertEquals(2, c2.usingArgs().size());
+    assertInstanceOf(OperandExpr.class, c2.usingArgs().get(0).valueExpr());
+    UnaryExpr c2Arg2 = assertInstanceOf(UnaryExpr.class, c2.usingArgs().get(1).valueExpr());
+    assertEquals(UnaryOp.PLUS, c2Arg2.op());
+
+    CallStmt c3 = assertInstanceOf(CallStmt.class, prog.statements().get(2));
+    assertEquals(2, c3.usingArgs().size());
+    assertEquals(
+        UnaryOp.MINUS, assertInstanceOf(UnaryExpr.class, c3.usingArgs().get(0).valueExpr()).op());
+    assertEquals(
+        UnaryOp.MINUS, assertInstanceOf(UnaryExpr.class, c3.usingArgs().get(1).valueExpr()).op());
+
+    CallStmt c4 = assertInstanceOf(CallStmt.class, prog.statements().get(3));
+    assertEquals(1, c4.usingArgs().size());
+    BinaryExpr c4Arg = assertInstanceOf(BinaryExpr.class, c4.usingArgs().get(0).valueExpr());
+    assertEquals(BinaryOp.SUB, c4Arg.op());
+
+    CallStmt c5 = assertInstanceOf(CallStmt.class, prog.statements().get(4));
+    assertEquals(2, c5.usingArgs().size());
+    assertEquals(
+        BinaryOp.SUB, assertInstanceOf(BinaryExpr.class, c5.usingArgs().get(0).valueExpr()).op());
+    assertEquals(
+        UnaryOp.MINUS, assertInstanceOf(UnaryExpr.class, c5.usingArgs().get(1).valueExpr()).op());
+  }
+
+  @Test
+  void nestedHandlerClausesAttachDelimitedNotAndDeferUndelimitedToOuter() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NESTED-HANDLERS.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS JSTR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X(4) VALUE "ABCD".
+        01 WS-B PIC X(4).
+        01 WS-O USAGE OBJECT REFERENCE JSTR.
+        PROCEDURE DIVISION.
+            CALL "OUTER"
+                ON EXCEPTION
+                    CALL "INNER"
+                        NOT ON EXCEPTION DISPLAY "INNER-OK"
+                    END-CALL
+                NOT ON EXCEPTION
+                    DISPLAY "OUTER-OK"
+            END-CALL.
+            CALL "OUTER2"
+                ON EXCEPTION
+                    CALL "INNER2"
+                NOT ON EXCEPTION
+                    DISPLAY "OUTER2-OK"
+            END-CALL.
+            CALL "OVF1"
+                ON OVERFLOW
+                    STRING WS-A DELIMITED BY SIZE INTO WS-B
+                NOT ON OVERFLOW
+                    DISPLAY "OVF1-OK"
+            END-CALL.
+            CALL "OVF2"
+                ON OVERFLOW
+                    UNSTRING WS-A DELIMITED BY "," INTO WS-B
+                NOT ON OVERFLOW
+                    DISPLAY "OVF2-OK"
+            END-CALL.
+            CALL "EX1"
+                ON EXCEPTION
+                    INVOKE JSTR "valueOf" USING WS-A RETURNING WS-O
+                NOT ON EXCEPTION
+                    DISPLAY "EX1-OK"
+            END-CALL.
+            CALL "OVF3"
+                ON OVERFLOW
+                    STRING WS-A DELIMITED BY SIZE INTO WS-B
+                        NOT ON OVERFLOW DISPLAY "STR-OK"
+                    END-STRING
+                NOT ON OVERFLOW
+                    DISPLAY "OVF3-OK"
+            END-CALL.
+            CALL "L1"
+                ON EXCEPTION
+                    CALL "L2"
+                        ON EXCEPTION
+                            CALL "L3"
+                        NOT ON EXCEPTION DISPLAY "L2-OK"
+                    END-CALL
+                NOT ON EXCEPTION
+                    DISPLAY "L1-OK"
+            END-CALL.
+            STOP RUN.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    Program prog = parseFree("nested_handlers.cbl", src, bag);
+    assertFalse(bag.hasErrors(), () -> bag.errors().toString());
+    assertEquals(8, prog.statements().size());
+
+    // 1. Delimited inner CALL owns its NOT ON EXCEPTION; outer owns its NOT ON EXCEPTION.
+    CallStmt outer1 = assertInstanceOf(CallStmt.class, prog.statements().get(0));
+    assertEquals(1, outer1.onException().size());
+    assertEquals(1, outer1.notOnException().size());
+    CallStmt inner1 = assertInstanceOf(CallStmt.class, outer1.onException().getFirst());
+    assertTrue(inner1.onException().isEmpty());
+    assertEquals(1, inner1.notOnException().size());
+
+    // 2. Undelimited inner CALL does not steal outer CALL's NOT ON EXCEPTION.
+    CallStmt outer2 = assertInstanceOf(CallStmt.class, prog.statements().get(1));
+    assertEquals(1, outer2.onException().size());
+    assertEquals(1, outer2.notOnException().size());
+    CallStmt inner2 = assertInstanceOf(CallStmt.class, outer2.onException().getFirst());
+    assertTrue(inner2.onException().isEmpty());
+    assertTrue(inner2.notOnException().isEmpty());
+
+    // 3-5. Undelimited STRING, UNSTRING, and INVOKE do not steal outer CALL's NOT ON clause.
+    CallStmt ovf1 = assertInstanceOf(CallStmt.class, prog.statements().get(2));
+    assertEquals(1, ovf1.notOnException().size());
+    StringStmt str1 = assertInstanceOf(StringStmt.class, ovf1.onException().getFirst());
+    assertTrue(str1.notOnOverflow().isEmpty());
+
+    CallStmt ovf2 = assertInstanceOf(CallStmt.class, prog.statements().get(3));
+    assertEquals(1, ovf2.notOnException().size());
+    UnstringStmt unstr1 = assertInstanceOf(UnstringStmt.class, ovf2.onException().getFirst());
+    assertTrue(unstr1.notOnOverflow().isEmpty());
+
+    CallStmt ex1 = assertInstanceOf(CallStmt.class, prog.statements().get(4));
+    assertEquals(1, ex1.notOnException().size());
+    InvokeStmt inv1 = assertInstanceOf(InvokeStmt.class, ex1.onException().getFirst());
+    assertTrue(inv1.notOnException().isEmpty());
+
+    // 6. Delimited inner STRING owns its NOT ON OVERFLOW; outer CALL owns its NOT ON OVERFLOW.
+    CallStmt ovf3 = assertInstanceOf(CallStmt.class, prog.statements().get(5));
+    assertEquals(1, ovf3.notOnException().size());
+    StringStmt str3 = assertInstanceOf(StringStmt.class, ovf3.onException().getFirst());
+    assertEquals(1, str3.notOnOverflow().size());
+
+    // 7. 3-level nested CALL with undelimited L3 leaves L2's and L1's NOT ON clauses intact.
+    CallStmt l1 = assertInstanceOf(CallStmt.class, prog.statements().get(6));
+    assertEquals(1, l1.notOnException().size());
+    CallStmt l2 = assertInstanceOf(CallStmt.class, l1.onException().getFirst());
+    assertEquals(1, l2.notOnException().size());
+    CallStmt l3 = assertInstanceOf(CallStmt.class, l2.onException().getFirst());
+    assertTrue(l3.notOnException().isEmpty());
+  }
+
+  @Test
+  void objectComputerOptionalCollatingAndAlphabetRecoveryAndHighLowValues() {
+    String[] validObjectComputers = {
+      "HOST PROGRAM SEQUENCE IS REV-A.",
+      "COLLATING SEQUENCE REV-A.",
+      "SEQUENCE IS REV-A.",
+      "IBM-Z MEMORY SIZE 64000 CHARACTERS SEGMENT-LIMIT IS 20 SEQUENCE REV-A."
+    };
+    for (String ocClause : validObjectComputers) {
+      String src =
+          """
+          IDENTIFICATION DIVISION.
+          PROGRAM-ID. OC-OPT.
+          ENVIRONMENT DIVISION.
+          CONFIGURATION SECTION.
+          OBJECT-COMPUTER.
+              %s
+          SPECIAL-NAMES.
+              ALPHABET REV-A IS LOW-VALUE, "Z" THRU "A", HIGH-VALUES.
+          PROCEDURE DIVISION.
+              STOP RUN.
+          """
+              .formatted(ocClause);
+      DiagnosticBag bag = new DiagnosticBag();
+      Program prog = parseFree("oc_opt.cbl", src, bag);
+      assertFalse(bag.hasErrors(), () -> ocClause + " -> " + bag.errors());
+      assertEquals("REV-A", prog.specialNames().collatingSequence());
+      Alphabet alpha = prog.specialNames().alphabets().getFirst();
+      assertEquals(3, alpha.entries().size());
+      dev.cblang.ast.AlphabetEntry.LiteralItem low =
+          assertInstanceOf(dev.cblang.ast.AlphabetEntry.LiteralItem.class, alpha.entries().get(0));
+      assertEquals("1", low.value());
+      assertTrue(low.numericOrdinal());
+      dev.cblang.ast.AlphabetEntry.LiteralItem high =
+          assertInstanceOf(dev.cblang.ast.AlphabetEntry.LiteralItem.class, alpha.entries().get(2));
+      assertEquals("256", high.value());
+      assertTrue(high.numericOrdinal());
+    }
+
+    // Unexpected clause in OBJECT-COMPUTER emits a diagnostic.
+    DiagnosticBag badOcBag = new DiagnosticBag();
+    parseFree(
+        "bad_oc.cbl",
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-OC.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER.
+            HOST BOGUS-CLAUSE.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        badOcBag);
+    assertTrue(
+        hasErrorContaining(badOcBag, "Unexpected 'BOGUS-CLAUSE' in OBJECT-COMPUTER paragraph"),
+        () -> badOcBag.errors().toString());
+
+    // ALPHABET mixed THRU+ALSO and ALSO+THRU emit one error each with no cascading bogus entries.
+    DiagnosticBag mixBag = new DiagnosticBag();
+    Program mixProg =
+        parseFree(
+            "mix_alpha.cbl",
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. MIX-ALPHA.
+            ENVIRONMENT DIVISION.
+            CONFIGURATION SECTION.
+            SPECIAL-NAMES.
+                ALPHABET A1 IS "A" THRU "C" ALSO "D", "X"
+                ALPHABET A2 IS "A" ALSO "B" THRU "D", "Y".
+            PROCEDURE DIVISION.
+                STOP RUN.
+            """,
+            mixBag);
+    assertEquals(2, mixBag.errors().size(), () -> mixBag.errors().toString());
+    assertTrue(hasErrorContaining(mixBag, "ALSO cannot be combined with THRU"));
+    assertTrue(hasErrorContaining(mixBag, "THRU cannot be combined with ALSO"));
+    assertEquals(2, mixProg.specialNames().alphabets().size());
+    assertEquals(1, mixProg.specialNames().alphabets().get(0).entries().size());
+    assertEquals(1, mixProg.specialNames().alphabets().get(1).entries().size());
+
+    // Missing THRU operand emits a single diagnostic without duplicate or empty-alphabet errors.
+    for (String badAlpha : new String[] {"\"A\" THRU .", "\"A\" THRU BAD."}) {
+      DiagnosticBag missBag = new DiagnosticBag();
+      parseFree(
+          "miss_thru.cbl",
+          """
+          IDENTIFICATION DIVISION.
+          PROGRAM-ID. MISS-THRU.
+          ENVIRONMENT DIVISION.
+          CONFIGURATION SECTION.
+          SPECIAL-NAMES.
+              ALPHABET A-BAD IS %s
+          PROCEDURE DIVISION.
+              STOP RUN.
+          """
+              .formatted(badAlpha),
+          missBag);
+      assertEquals(1, missBag.errors().size(), () -> badAlpha + " -> " + missBag.errors());
+      assertTrue(hasErrorContaining(missBag, "Expected literal or ordinal after 'THRU'"));
+    }
+  }
+
+  @Test
+  void pass5RecoveryExternalClauseAreaBAndCallTargetGuards() {
+    // 1. Optional IS before EXTERNAL in data items and FD entries emits clear unsupported errors.
+    String extSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. EXT-TEST.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat".
+            SELECT F2 ASSIGN TO "f2.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F1 IS EXTERNAL.
+        01 R1 PIC X(4).
+        FD F2 EXTERNAL.
+        01 R2 PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 WS-A IS EXTERNAL PIC X(4).
+        01 IS EXTERNAL PIC X(4).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag extBag = new DiagnosticBag();
+    parseFree("ext_test.cbl", extSrc, extBag);
+    assertEquals(4, extBag.errors().size(), () -> extBag.errors().toString());
+    assertEquals(
+        2,
+        extBag.errors().stream()
+            .filter(d -> d.message().equals("Unsupported FD clause 'EXTERNAL'"))
+            .count(),
+        () -> extBag.errors().toString());
+    assertEquals(
+        2,
+        extBag.errors().stream()
+            .filter(d -> d.message().equals("Unsupported data clause 'EXTERNAL'"))
+            .count(),
+        () -> extBag.errors().toString());
+
+    // 2. PROCEDURE DIVISION USING stops cleanly before statement start without spurious param err.
+    DiagnosticBag usingStopBag = new DiagnosticBag();
+    Program usingStopProg =
+        parseFree(
+            "using_stop.cbl",
+            """
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. USING-STOP.
+            DATA DIVISION.
+            LINKAGE SECTION.
+            01 LK-A PIC X(4).
+            PROCEDURE DIVISION USING LK-A
+                DISPLAY "HI".
+                GOBACK.
+            """,
+            usingStopBag);
+    assertEquals(1, usingStopBag.errors().size(), () -> usingStopBag.errors().toString());
+    assertTrue(
+        hasErrorContaining(usingStopBag, "Expected '.' after PROCEDURE DIVISION header"),
+        () -> usingStopBag.errors().toString());
+    assertEquals(1, usingStopProg.usingParams().size());
+
+    // 3. Fixed-format PROCEDURE DIVISION USING / RETURNING in Area A emit Area B warnings.
+    String areaBProc =
+        String.join(
+            "\n",
+            areaA("IDENTIFICATION DIVISION."),
+            areaA("PROGRAM-ID. PROCB."),
+            areaA("DATA DIVISION."),
+            areaA("LINKAGE SECTION."),
+            areaA("01 LK-A PIC X(4)."),
+            areaA("01 LK-R PIC X(4)."),
+            areaA("PROCEDURE DIVISION"),
+            areaA("USING LK-A"),
+            areaA("RETURNING LK-R."),
+            areaB("GOBACK."));
+    DiagnosticBag areaBBag = new DiagnosticBag();
+    Parser.parse(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess("procb.cbl", areaBProc, SourceFormat.FIXED, areaBBag),
+            areaBBag),
+        areaBBag);
+    assertFalse(areaBBag.hasErrors(), () -> areaBBag.errors().toString());
+    assertTrue(
+        areaBBag.warnings().stream().anyMatch(d -> d.message().contains("'USING'")),
+        () -> areaBBag.warnings().toString());
+    assertTrue(
+        areaBBag.warnings().stream().anyMatch(d -> d.message().contains("'RETURNING'")),
+        () -> areaBBag.warnings().toString());
+
+    // 4. SELECT and REPOSITORY recovery stop at LOCAL-STORAGE / LINKAGE SECTION boundaries.
+    DiagnosticBag secRecBag = new DiagnosticBag();
+    parseFree(
+        "sec_rec.cbl",
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SEC-REC.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F1 ASSIGN TO "f1.dat"
+        LOCAL-STORAGE SECTION.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        secRecBag);
+    assertTrue(
+        hasErrorContaining(secRecBag, "Expected '.' after SELECT entry"),
+        () -> secRecBag.errors().toString());
+    assertTrue(
+        hasErrorContaining(secRecBag, "Unsupported section 'LOCAL-STORAGE SECTION'"),
+        () -> secRecBag.errors().toString());
+
+    DiagnosticBag repoRecBag = new DiagnosticBag();
+    parseFree(
+        "repo_rec.cbl",
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REPO-REC.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            BAD-TOKEN
+        LINKAGE SECTION.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """,
+        repoRecBag);
+    assertTrue(
+        hasErrorContaining(repoRecBag, "Unexpected 'BAD-TOKEN' in REPOSITORY paragraph"),
+        () -> repoRecBag.errors().toString());
+    assertTrue(
+        hasErrorContaining(repoRecBag, "Unsupported section 'LINKAGE SECTION'"),
+        () -> repoRecBag.errors().toString());
+
+    // 5. CALL rejects AT END / INVALID KEY / statement / ON SIZE ERROR as target names.
+    DiagnosticBag callGuardBag = new DiagnosticBag();
+    parseFree(
+        "call_guard.cbl",
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALL-GUARD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 9(2) VALUE 1.
+        PROCEDURE DIVISION.
+            ADD 1 TO WS-N
+                ON SIZE ERROR
+                    CALL
+                ON SIZE ERROR
+                    DISPLAY "DUP"
+            END-ADD.
+            CALL DISPLAY "X".
+            STOP RUN.
+        """,
+        callGuardBag);
+    assertTrue(
+        callGuardBag.errors().stream()
+                .filter(d ->
+                    d.message().contains("Expected program name literal or identifier after CALL"))
+                .count()
+            >= 2,
+        () -> callGuardBag.errors().toString());
   }
 }

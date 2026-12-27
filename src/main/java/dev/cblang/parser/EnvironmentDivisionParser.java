@@ -205,6 +205,20 @@ final class EnvironmentDivisionParser {
     }
   }
 
+  private boolean isObjectComputerSequenceStart() {
+    if (p.isIdentAt(0, "SEQUENCE")) {
+      return true;
+    }
+    if (p.isIdentAt(0, "COLLATING")) {
+      return p.isIdentAt(1, "SEQUENCE");
+    }
+    if (p.isIdentAt(0, "PROGRAM")) {
+      return p.isIdentAt(1, "SEQUENCE")
+          || (p.isIdentAt(1, "COLLATING") && p.isIdentAt(2, "SEQUENCE"));
+    }
+    return false;
+  }
+
   private ObjectComputerResult parseObjectComputerParagraph() {
     Token tok = p.peek();
     p.checkAreaA(tok);
@@ -219,22 +233,29 @@ final class EnvironmentDivisionParser {
     String collatingSequence = null;
     SourceSpan collatingSequenceSpan = null;
     boolean sawToken = false;
+    boolean seenComputerName = false;
+    boolean seenClause = false;
     boolean terminated = false;
     while (!p.at(TokenType.EOF)
         && !p.isDivisionOrEndProgramStart()
         && !p.at(TokenType.CONFIGURATION)
         && !p.at(TokenType.INPUT_OUTPUT)
-        && !p.at(TokenType.WORKING_STORAGE)
-        && !isConfigParagraphStart()
-        && !(p.at(TokenType.IDENT) && p.atOffset(1, TokenType.SECTION))) {
+        && !p.isDataSectionStart()
+        && !isConfigParagraphStart()) {
       sawToken = true;
       if (p.at(TokenType.PERIOD)) {
         p.advance();
         terminated = true;
         break;
       }
-      if (p.isIdentAt(0, "COLLATING") && p.isIdentAt(1, "SEQUENCE")) {
-        p.advance(); // COLLATING
+      if (isObjectComputerSequenceStart()) {
+        seenClause = true;
+        if (p.isIdentAt(0, "PROGRAM")) {
+          p.advance();
+        }
+        if (p.isIdentAt(0, "COLLATING")) {
+          p.advance();
+        }
         p.advance(); // SEQUENCE
         if (p.at(TokenType.IS)) {
           p.advance();
@@ -245,7 +266,7 @@ final class EnvironmentDivisionParser {
             || p.isDataSectionStart()) {
           p.diagnostics.error(
               p.peek().span(),
-              "Expected alphabet name after 'COLLATING SEQUENCE', found "
+              "Expected alphabet name after 'SEQUENCE' in OBJECT-COMPUTER, found "
                   + Parser.describeFound(p.peek()));
         } else {
           Token nameTok = p.advance();
@@ -257,9 +278,50 @@ final class EnvironmentDivisionParser {
             collatingSequenceSpan = nameTok.span();
           }
         }
-      } else {
-        // Skip optional computer-name, PROGRAM keyword, MEMORY, SEGMENT-LIMIT metadata.
+      } else if (p.isIdentAt(0, "MEMORY")
+          && (p.isIdentAt(1, "SIZE") || p.atOffset(1, TokenType.NUMBER))) {
+        seenClause = true;
+        p.advance(); // MEMORY
+        if (p.isIdentAt(0, "SIZE")) {
+          p.advance();
+        }
+        if (p.at(TokenType.NUMBER)) {
+          p.advance();
+        } else {
+          p.diagnostics.error(
+              p.peek().span(),
+              "Expected integer after 'MEMORY' in OBJECT-COMPUTER, found "
+                  + Parser.describeFound(p.peek()));
+        }
+        if (p.isIdentAt(0, "WORDS") || p.isIdentAt(0, "CHARACTERS") || p.isIdentAt(0, "MODULES")) {
+          p.advance();
+        } else {
+          p.diagnostics.error(
+              p.peek().span(),
+              "Expected WORDS, CHARACTERS, or MODULES in MEMORY clause, found "
+                  + Parser.describeFound(p.peek()));
+        }
+      } else if (p.isIdentAt(0, "SEGMENT-LIMIT")) {
+        seenClause = true;
+        p.advance(); // SEGMENT-LIMIT
+        p.match(TokenType.IS);
+        if (p.at(TokenType.NUMBER)) {
+          p.advance();
+        } else {
+          p.diagnostics.error(
+              p.peek().span(),
+              "Expected integer after 'SEGMENT-LIMIT' in OBJECT-COMPUTER, found "
+                  + Parser.describeFound(p.peek()));
+        }
+      } else if (!seenComputerName && !seenClause && p.at(TokenType.IDENT)) {
+        // Optional leading computer-name metadata (e.g. IBM-Z, HOST).
+        seenComputerName = true;
         p.advance();
+      } else {
+        Token bad = p.advance();
+        p.diagnostics.error(
+            bad.span(),
+            "Unexpected " + Parser.describeFound(bad) + " in OBJECT-COMPUTER paragraph");
       }
     }
     if (sawToken && !terminated) {
@@ -286,9 +348,8 @@ final class EnvironmentDivisionParser {
         && !p.isDivisionOrEndProgramStart()
         && !p.at(TokenType.CONFIGURATION)
         && !p.at(TokenType.INPUT_OUTPUT)
-        && !p.at(TokenType.WORKING_STORAGE)
-        && !isConfigParagraphStart()
-        && !(p.at(TokenType.IDENT) && p.atOffset(1, TokenType.SECTION))) {
+        && !p.isDataSectionStart()
+        && !isConfigParagraphStart()) {
       if (p.at(TokenType.PERIOD)) {
         p.advance();
         terminated = true;
@@ -314,8 +375,7 @@ final class EnvironmentDivisionParser {
             && !p.isDivisionOrEndProgramStart()
             && !p.at(TokenType.CONFIGURATION)
             && !p.at(TokenType.INPUT_OUTPUT)
-            && !p.at(TokenType.WORKING_STORAGE)
-            && !(p.at(TokenType.IDENT) && p.atOffset(1, TokenType.SECTION))) {
+            && !p.isDataSectionStart()) {
           p.advance();
         }
       }
@@ -324,6 +384,38 @@ final class EnvironmentDivisionParser {
       p.diagnostics.error(p.peek().span(), "Expected '.' terminating SPECIAL-NAMES paragraph");
     }
     return alphabets;
+  }
+
+  private boolean isAlphabetBoundary() {
+    return p.at(TokenType.EOF)
+        || p.at(TokenType.PERIOD)
+        || p.isIdentAt(0, "ALPHABET")
+        || isConfigParagraphStart()
+        || p.isDivisionOrEndProgramStart()
+        || p.at(TokenType.CONFIGURATION)
+        || p.at(TokenType.INPUT_OUTPUT)
+        || p.isDataSectionStart();
+  }
+
+  private void consumeBadAlphabetOperand() {
+    if (p.at(TokenType.ALSO) || p.at(TokenType.THROUGH) || p.at(TokenType.THRU)) {
+      consumeStrayAlphabetChain();
+    } else if (!isAlphabetBoundary()) {
+      p.advance();
+    }
+  }
+
+  private void consumeStrayAlphabetChain() {
+    while (p.at(TokenType.ALSO) || p.at(TokenType.THROUGH) || p.at(TokenType.THRU)) {
+      p.advance();
+      if (parseAlphabetLiteral() == null
+          && !isAlphabetBoundary()
+          && !p.at(TokenType.ALSO)
+          && !p.at(TokenType.THROUGH)
+          && !p.at(TokenType.THRU)) {
+        p.advance();
+      }
+    }
   }
 
   private Alphabet parseAlphabetClause() {
@@ -381,15 +473,9 @@ final class EnvironmentDivisionParser {
 
     List<AlphabetEntry> entries = new ArrayList<>();
     SourceSpan lastSpan = nameTok.span();
-    while (!p.at(TokenType.EOF)
-        && !p.at(TokenType.PERIOD)
-        && !p.isIdentAt(0, "ALPHABET")
-        && !isConfigParagraphStart()
-        && !p.isDivisionOrEndProgramStart()
-        && !p.at(TokenType.CONFIGURATION)
-        && !p.at(TokenType.INPUT_OUTPUT)
-        && !p.at(TokenType.WORKING_STORAGE)
-        && !(p.at(TokenType.IDENT) && p.atOffset(1, TokenType.SECTION))) {
+    boolean sawEntryAttempt = false;
+    while (!isAlphabetBoundary()) {
+      sawEntryAttempt = true;
       AlphabetEntry.LiteralItem first = parseAlphabetLiteral();
       if (first == null) {
         p.diagnostics.error(
@@ -412,18 +498,29 @@ final class EnvironmentDivisionParser {
                   + nameTok.lexeme()
                   + "', found "
                   + Parser.describeFound(p.peek()));
+          consumeBadAlphabetOperand();
           continue;
         }
         lastSpan = end.span();
-        if (p.at(TokenType.ALSO)) {
+        if (p.at(TokenType.ALSO) || p.at(TokenType.THROUGH) || p.at(TokenType.THRU)) {
+          boolean sawAlso = p.at(TokenType.ALSO);
           p.diagnostics.error(
               p.peek().span(),
-              "ALSO cannot be combined with THRU in ALPHABET '" + nameTok.lexeme() + "'");
+              sawAlso
+                  ? "ALSO cannot be combined with THRU in ALPHABET '" + nameTok.lexeme() + "'"
+                  : "Unexpected '"
+                      + p.peek().lexeme().toUpperCase(Locale.ROOT)
+                      + "' after THRU range in ALPHABET '"
+                      + nameTok.lexeme()
+                      + "'");
+          consumeStrayAlphabetChain();
+          continue;
         }
         entries.add(new AlphabetEntry.RangeItem(first, end, Parser.span(first.span(), end.span())));
       } else if (p.at(TokenType.ALSO)) {
         List<AlphabetEntry.LiteralItem> items = new ArrayList<>();
         items.add(first);
+        boolean alsoError = false;
         while (p.at(TokenType.ALSO)) {
           p.advance();
           AlphabetEntry.LiteralItem next = parseAlphabetLiteral();
@@ -434,26 +531,35 @@ final class EnvironmentDivisionParser {
                     + nameTok.lexeme()
                     + "', found "
                     + Parser.describeFound(p.peek()));
+            consumeBadAlphabetOperand();
+            alsoError = true;
             break;
           }
           items.add(next);
           lastSpan = next.span();
         }
-        if (items.size() >= 2) {
+        if (p.at(TokenType.THROUGH) || p.at(TokenType.THRU)) {
+          p.diagnostics.error(
+              p.peek().span(),
+              "THRU cannot be combined with ALSO in ALPHABET '" + nameTok.lexeme() + "'");
+          consumeStrayAlphabetChain();
+          alsoError = true;
+        }
+        if (!alsoError && items.size() >= 2) {
           entries.add(new AlphabetEntry.AlsoItem(items, Parser.span(first.span(), lastSpan)));
-        } else {
-          entries.add(first);
         }
       } else {
         entries.add(first);
       }
     }
     if (entries.isEmpty()) {
-      p.diagnostics.error(
-          nameTok.span(),
-          "Expected STANDARD-1, STANDARD-2, NATIVE, EBCDIC, or literal sequence in ALPHABET '"
-              + nameTok.lexeme()
-              + "'");
+      if (!sawEntryAttempt) {
+        p.diagnostics.error(
+            nameTok.span(),
+            "Expected STANDARD-1, STANDARD-2, NATIVE, EBCDIC, or literal sequence in ALPHABET '"
+                + nameTok.lexeme()
+                + "'");
+      }
       return null;
     }
     return new Alphabet(
@@ -485,6 +591,14 @@ final class EnvironmentDivisionParser {
       Token tok = p.advance();
       return new AlphabetEntry.LiteralItem("\"", false, tok.span());
     }
+    if (p.at(TokenType.LOW_VALUE) || p.at(TokenType.LOW_VALUES)) {
+      Token tok = p.advance();
+      return new AlphabetEntry.LiteralItem("1", true, tok.span());
+    }
+    if (p.at(TokenType.HIGH_VALUE) || p.at(TokenType.HIGH_VALUES)) {
+      Token tok = p.advance();
+      return new AlphabetEntry.LiteralItem("256", true, tok.span());
+    }
     return null;
   }
 
@@ -505,8 +619,7 @@ final class EnvironmentDivisionParser {
         && !isConfigParagraphStart()
         && !p.at(TokenType.CONFIGURATION)
         && !p.at(TokenType.INPUT_OUTPUT)
-        && !p.at(TokenType.WORKING_STORAGE)
-        && !(p.at(TokenType.IDENT) && p.atOffset(1, TokenType.SECTION))) {
+        && !p.isDataSectionStart()) {
       if (p.isIdentAt(0, "CLASS")) {
         hadPeriod = false;
         Token classTok = p.consumeAreaB();
@@ -524,6 +637,7 @@ final class EnvironmentDivisionParser {
               && !isConfigParagraphStart()
               && !p.at(TokenType.CONFIGURATION)
               && !p.at(TokenType.INPUT_OUTPUT)
+              && !p.isDataSectionStart()
               && !p.isIdentAt(0, "CLASS")) {
             p.advance();
           }
@@ -585,6 +699,7 @@ final class EnvironmentDivisionParser {
             && !isConfigParagraphStart()
             && !p.at(TokenType.CONFIGURATION)
             && !p.at(TokenType.INPUT_OUTPUT)
+            && !p.isDataSectionStart()
             && !p.isIdentAt(0, "CLASS"));
         if (p.match(TokenType.PERIOD)) {
           hadPeriod = true;
@@ -661,7 +776,7 @@ final class EnvironmentDivisionParser {
         && !p.isDivisionOrEndProgramStart()
         && !p.at(TokenType.CONFIGURATION)
         && !p.at(TokenType.INPUT_OUTPUT)
-        && !p.at(TokenType.WORKING_STORAGE)
+        && !p.isDataSectionStart()
         && !p.isIdentAt(0, "SELECT")) {
       int before = p.pos;
       if (p.isIdentAt(0, "ASSIGN")) {
@@ -909,7 +1024,7 @@ final class EnvironmentDivisionParser {
         && !p.isDivisionOrEndProgramStart()
         && !p.at(TokenType.CONFIGURATION)
         && !p.at(TokenType.INPUT_OUTPUT)
-        && !p.at(TokenType.WORKING_STORAGE)
+        && !p.isDataSectionStart()
         && !p.isIdentAt(0, "SELECT")) {
       if (p.at(TokenType.PERIOD)) {
         p.advance();

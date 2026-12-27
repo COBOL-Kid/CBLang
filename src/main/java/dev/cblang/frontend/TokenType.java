@@ -49,7 +49,7 @@ public enum TokenType {
   NULL,
   NULLS,
 
-  // Statements and clauses (73)
+  // Statements and clauses (77)
   WITH,
   NO,
   ADVANCING,

@@ -16,7 +16,7 @@ public final class CblCodec {
   }
 
   public static String getAlpha(byte[] buf, int off, int len, CblEncoding encoding) {
-    if (encoding == null || !encoding.isEbcdic()) {
+    if (encoding == null || encoding == CblEncoding.ASCII) {
       return getAlpha(buf, off, len);
     }
     return encoding.decodeAlpha(buf, off, len);
@@ -577,16 +577,25 @@ public final class CblCodec {
   }
 
   public static String zonedLongToAlpha(int digits, int signMode, long v) {
+    return zonedLongToAlpha(digits, signMode, v, CblEncoding.ASCII);
+  }
+
+  public static String zonedLongToAlpha(int digits, int signMode, long v, CblEncoding encoding) {
     int len = digits + (signMode == 3 || signMode == 4 ? 1 : 0);
     byte[] tmp = new byte[len];
-    putZonedLong(tmp, 0, digits, signMode, v);
+    putZonedLong(tmp, 0, digits, signMode, v, encoding);
     return getAlpha(tmp, 0, len);
   }
 
   public static String zonedDecToAlpha(int intD, int fracD, int signMode, BigDecimal v) {
+    return zonedDecToAlpha(intD, fracD, signMode, v, CblEncoding.ASCII);
+  }
+
+  public static String zonedDecToAlpha(
+      int intD, int fracD, int signMode, BigDecimal v, CblEncoding encoding) {
     int len = intD + fracD + (signMode == 3 || signMode == 4 ? 1 : 0);
     byte[] tmp = new byte[len];
-    putZonedDec(tmp, 0, intD, fracD, signMode, v);
+    putZonedDec(tmp, 0, intD, fracD, signMode, v, encoding);
     return getAlpha(tmp, 0, len);
   }
 
