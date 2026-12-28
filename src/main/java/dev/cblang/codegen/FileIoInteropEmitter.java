@@ -174,6 +174,10 @@ final class FileIoInteropEmitter {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
           String arrVar = em.nextTemp();
           if (trackerVar != null) {
+            String offVar = em.nextTemp();
+            em.line(
+                indent,
+                "int " + offVar + " = " + em.emitOffsetExpr(item, idRef.subscripts()) + ";");
             em.line(
                 indent,
                 "byte[] "
@@ -183,16 +187,19 @@ final class FileIoInteropEmitter {
                     + ".slice("
                     + em.bufExpr(item)
                     + ", "
-                    + em.emitOffsetExpr(item, idRef.subscripts())
+                    + offVar
                     + ", "
-                    + em.emitGroupEffectiveByteLengthExpr(item, true)
+                    + em.emitEffectiveByteLengthExpr(
+                        item, offVar, JavaCodeGenerator.Emitter.EffectiveLengthMode.RECEIVING)
                     + ");");
           } else {
             String offVar = em.nextTemp();
             em.line(
                 indent,
                 "int " + offVar + " = " + em.emitOffsetExpr(item, idRef.subscripts()) + ";");
-            String lenExpr = em.emitGroupEffectiveByteLengthExpr(item, true);
+            String lenExpr =
+                em.emitEffectiveByteLengthExpr(
+                    item, offVar, JavaCodeGenerator.Emitter.EffectiveLengthMode.RECEIVING);
             if (em.isDynamicOdoGroup(item)) {
               String lenVar = em.nextTemp();
               em.line(indent, "int " + lenVar + " = " + lenExpr + ";");
@@ -304,32 +311,36 @@ final class FileIoInteropEmitter {
         } else {
           retOffExpr = rawOff;
         }
-        String rawLen = em.emitGroupEffectiveByteLengthExpr(retTarget, true);
+        JavaCodeGenerator.Emitter.EffectiveLengthMode retLenMode =
+            retRef.hasRefMod()
+                ? JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL
+                : JavaCodeGenerator.Emitter.EffectiveLengthMode.RECEIVING;
+        String rawLen = em.emitEffectiveByteLengthExpr(retTarget, retOffExpr, retLenMode);
         if (em.isDynamicOdoGroup(retTarget)) {
           retLenExpr = em.nextTemp();
           em.line(indent, "int " + retLenExpr + " = " + rawLen + ";");
         } else {
           retLenExpr = rawLen;
         }
-        if (retRef.hasRefMod()) {
-          retRefModStartExpr = em.nextTemp();
+      }
+      if (retRef.hasRefMod()) {
+        retRefModStartExpr = em.nextTemp();
+        em.line(
+            indent,
+            "long "
+                + retRefModStartExpr
+                + " = "
+                + em.emitSubscriptLongExpr(retRef.refMod().start())
+                + ";");
+        if (retRef.refMod().length() != null) {
+          retRefModLenExpr = em.nextTemp();
           em.line(
               indent,
               "long "
-                  + retRefModStartExpr
+                  + retRefModLenExpr
                   + " = "
-                  + em.emitSubscriptLongExpr(retRef.refMod().start())
+                  + em.emitSubscriptLongExpr(retRef.refMod().length())
                   + ";");
-          if (retRef.refMod().length() != null) {
-            retRefModLenExpr = em.nextTemp();
-            em.line(
-                indent,
-                "long "
-                    + retRefModLenExpr
-                    + " = "
-                    + em.emitSubscriptLongExpr(retRef.refMod().length())
-                    + ";");
-          }
         }
       }
       String retVar = em.nextTemp();
@@ -367,12 +378,14 @@ final class FileIoInteropEmitter {
             IdentifierRef idRef = (IdentifierRef) op;
             ResolvedDataItem item = em.resolve(idRef);
             if (item.isBufferBacked()) {
+              String offExpr = em.emitOffsetExpr(item, idRef.subscripts());
               yield "CblInterop.sliceBytes("
                   + em.bufExpr(item)
                   + ", "
-                  + em.emitOffsetExpr(item, idRef.subscripts())
+                  + offExpr
                   + ", "
-                  + em.emitGroupEffectiveByteLengthExpr(item, false)
+                  + em.emitEffectiveByteLengthExpr(
+                      item, offExpr, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL)
                   + ")";
             }
             yield "CblInterop.stringToBytes(" + em.emitRead(idRef) + ", " + em.encodingExpr() + ")";
@@ -512,9 +525,9 @@ final class FileIoInteropEmitter {
         return;
       }
       if (targetRef.hasRefMod()) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
+        String lenArg = retRefModLenExpr != null ? ", " + retRefModLenExpr : "";
         if (target.isBufferBacked()) {
-          em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
-          String lenArg = retRefModLenExpr != null ? ", " + retRefModLenExpr : "";
           em.line(
               indent,
               "CblStringOps.refModSet("
@@ -532,7 +545,18 @@ final class FileIoInteropEmitter {
                   + em.encodingExpr()
                   + ");");
         } else {
-          em.line(indent, em.emitWriteStmt(targetRef, strExpr));
+          String field = em.plainFieldExpr(target);
+          em.line(
+              indent,
+              field
+                  + " = CblStringOps.refModSet("
+                  + field
+                  + ", "
+                  + retRefModStartExpr
+                  + lenArg
+                  + ", "
+                  + strExpr
+                  + ");");
         }
       } else if (target.isGroup() && target.isBufferBacked()) {
         em.line(
@@ -645,44 +669,8 @@ final class FileIoInteropEmitter {
       return;
     }
     if (target.javaType() == JavaTypeKind.LONG) {
-      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-      if (target.isComp5()) {
-        em.line(
-            indent,
-            em.emitWriteStmtAtOffset(
-                target,
-                offExpr,
-                "CblData.fixComp5Long("
-                    + longExpr
-                    + ", "
-                    + target.comp5ByteWidth()
-                    + ", "
-                    + target.signed()
-                    + ")"));
-      } else if (target.scalingPositions() > 0) {
-        em.line(
-            indent,
-            em.emitWriteStmtAtOffset(
-                target,
-                offExpr,
-                "CblData.fixScaledLong("
-                    + longExpr
-                    + ", "
-                    + target.storageDigits()
-                    + ", "
-                    + target.scalingPositions()
-                    + ", "
-                    + target.signed()
-                    + ")"));
-      } else {
-        long mod = CodegenHelpers.pow10Long(target.integerDigits());
-        em.line(
-            indent,
-            em.emitWriteStmtAtOffset(
-                target,
-                offExpr,
-                "CblData.fixLong(" + longExpr + ", " + mod + "L, " + target.signed() + ")"));
-      }
+      em.line(
+          indent, em.emitWriteStmtAtOffset(target, offExpr, em.emitFitLongExpr(target, longExpr)));
     } else if (target.javaType() == JavaTypeKind.FLOAT) {
       em.line(indent, em.emitWriteStmtAtOffset(target, offExpr, "((float) (" + longExpr + "))"));
     } else if (target.javaType() == JavaTypeKind.DOUBLE) {
@@ -825,44 +813,7 @@ final class FileIoInteropEmitter {
   private void emitWriteLongToDataItem(ResolvedDataItem item, String longExpr, int indent) {
     String offExpr = item.isBufferBacked() ? em.emitOffsetExpr(item, List.of()) : null;
     if (item.javaType() == JavaTypeKind.LONG) {
-      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-      if (item.isComp5()) {
-        em.line(
-            indent,
-            em.emitWriteStmtAtOffset(
-                item,
-                offExpr,
-                "CblData.fixComp5Long("
-                    + longExpr
-                    + ", "
-                    + item.comp5ByteWidth()
-                    + ", "
-                    + item.signed()
-                    + ")"));
-      } else if (item.scalingPositions() > 0) {
-        em.line(
-            indent,
-            em.emitWriteStmtAtOffset(
-                item,
-                offExpr,
-                "CblData.fixScaledLong("
-                    + longExpr
-                    + ", "
-                    + item.storageDigits()
-                    + ", "
-                    + item.scalingPositions()
-                    + ", "
-                    + item.signed()
-                    + ")"));
-      } else {
-        long mod = CodegenHelpers.pow10Long(item.integerDigits());
-        em.line(
-            indent,
-            em.emitWriteStmtAtOffset(
-                item,
-                offExpr,
-                "CblData.fixLong(" + longExpr + ", " + mod + "L, " + item.signed() + ")"));
-      }
+      em.line(indent, em.emitWriteStmtAtOffset(item, offExpr, em.emitFitLongExpr(item, longExpr)));
     } else {
       em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
@@ -1060,7 +1011,9 @@ final class FileIoInteropEmitter {
       readLenExpr =
           "Math.min(" + maxReadLen + ", Math.max(0, " + em.fileExpr(file) + ".lastReadLength()))";
     } else if (singleRecord && em.isDynamicOdoGroup(firstRec)) {
-      readLenExpr = em.emitGroupEffectiveByteLengthExpr(firstRec, false);
+      readLenExpr =
+          em.emitEffectiveByteLengthExpr(
+              firstRec, "0", JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
     }
     String alphaExpr =
         "CblCodec.getAlpha(" + fdBuf + ", 0, " + readLenExpr + ", " + em.encodingExpr() + ")";
@@ -1128,7 +1081,8 @@ final class FileIoInteropEmitter {
   private String emitWriteRecordLengthExpr(ResolvedFile file, ResolvedDataItem rec) {
     ResolvedDataItem dep = file.varyingDependingOn();
     if (dep == null) {
-      return em.emitGroupEffectiveByteLengthExpr(rec, false);
+      return em.emitEffectiveByteLengthExpr(
+          rec, "0", JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
     }
     if (dep.javaType() == JavaTypeKind.BIG_DECIMAL) {
       em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);

@@ -2,18 +2,23 @@ package dev.cblang.runtime.io;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
 import java.lang.ref.WeakReference;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.WeakHashMap;
+import java.util.function.Consumer;
 
 /**
  * High-level COBOL file handle used by generated programs. Resolves DD-name/path targets via {@link
  * CblRuntimeContext} and dispatches I/O through the active {@link CblFileBackend} SPI provider.
  */
 public final class CblFile {
+  private static final int MAX_SERVICE_ERRORS = 1_000;
+  private static final CblFileBackend DEFAULT_LOCAL_BACKEND = new LocalFileBackend();
   private static final Object CACHE_LOCK = new Object();
   private static Map<String, CblFileBackend> ownLoaderBackends;
   // Store WeakReference<Class<...>> so values never hold a strong reference back to the ClassLoader
@@ -79,18 +84,30 @@ public final class CblFile {
 
   private static CblFileBackend lookupOwnLoaderBackend(ClassLoader ownLoader, String lowerName) {
     synchronized (CACHE_LOCK) {
-      if (ownLoaderBackends == null) {
-        Map<String, CblFileBackend> map = new LinkedHashMap<>();
-        for (CblFileBackend candidate : ServiceLoader.load(CblFileBackend.class, ownLoader)) {
-          String cname = candidate.name();
-          if (cname != null) {
-            map.putIfAbsent(cname.toLowerCase(Locale.ROOT), candidate);
-          }
-        }
-        ownLoaderBackends = map;
+      if (ownLoaderBackends != null) {
+        return ownLoaderBackends.get(lowerName);
       }
-      return ownLoaderBackends.get(lowerName);
     }
+    Map<String, CblFileBackend> map = new LinkedHashMap<>();
+    boolean complete =
+        discoverBackends(
+            ownLoader,
+            candidate -> {
+              String cname = candidate.name();
+              if (cname != null) {
+                map.putIfAbsent(cname.toLowerCase(Locale.ROOT), candidate);
+              }
+            });
+    map.putIfAbsent(LocalFileBackend.NAME, DEFAULT_LOCAL_BACKEND);
+    if (complete) {
+      synchronized (CACHE_LOCK) {
+        if (ownLoaderBackends == null) {
+          ownLoaderBackends = map;
+        }
+        return ownLoaderBackends.get(lowerName);
+      }
+    }
+    return map.get(lowerName);
   }
 
   private static CblFileBackend lookupTcclBackend(ClassLoader loader, String lowerName) {
@@ -115,31 +132,80 @@ public final class CblFile {
     }
 
     Map<String, WeakReference<Class<? extends CblFileBackend>>> discovered = new LinkedHashMap<>();
-    CblFileBackend matched = null;
-    boolean complete = true;
-    try {
-      for (CblFileBackend candidate : ServiceLoader.load(CblFileBackend.class, loader)) {
-        String cname = candidate.name();
-        if (cname != null) {
-          String norm = cname.toLowerCase(Locale.ROOT);
-          if (!discovered.containsKey(norm)) {
-            CblFileBackend singleton = cacheBackendInstance(candidate);
-            discovered.put(norm, new WeakReference<>(candidate.getClass()));
-            if (matched == null && norm.equals(lowerName)) {
-              matched = singleton;
-            }
-          }
-        }
-      }
-    } catch (java.util.ServiceConfigurationError ignored) {
-      complete = false;
-    }
+    CblFileBackend[] matched = new CblFileBackend[1];
+    boolean complete =
+        discoverBackends(
+            loader,
+            candidate -> {
+              String cname = candidate.name();
+              if (cname != null) {
+                String norm = cname.toLowerCase(Locale.ROOT);
+                if (!discovered.containsKey(norm)) {
+                  CblFileBackend singleton = cacheBackendInstance(candidate);
+                  discovered.put(norm, new WeakReference<>(candidate.getClass()));
+                  if (matched[0] == null && norm.equals(lowerName)) {
+                    matched[0] = singleton;
+                  }
+                }
+              }
+            });
     if (complete) {
       synchronized (CACHE_LOCK) {
         TCCL_BACKEND_CLASSES.put(loader, discovered);
       }
     }
-    return matched;
+    return matched[0];
+  }
+
+  static boolean discoverBackends(ClassLoader loader, Consumer<CblFileBackend> consumer) {
+    boolean complete = true;
+    Iterator<CblFileBackend> it;
+    try {
+      it = ServiceLoader.load(CblFileBackend.class, loader).iterator();
+    } catch (ServiceConfigurationError | LinkageError | RuntimeException ignored) {
+      return false;
+    }
+    int consecutiveErrors = 0;
+    String lastError = null;
+    while (true) {
+      boolean hasNext;
+      try {
+        hasNext = it.hasNext();
+      } catch (ServiceConfigurationError | LinkageError | RuntimeException e) {
+        complete = false;
+        String msg = e.getClass().getName() + ":" + e.getMessage();
+        if (++consecutiveErrors > MAX_SERVICE_ERRORS || msg.equals(lastError)) {
+          break;
+        }
+        lastError = msg;
+        continue;
+      }
+      if (!hasNext) {
+        break;
+      }
+      CblFileBackend candidate;
+      try {
+        candidate = it.next();
+      } catch (ServiceConfigurationError | LinkageError | RuntimeException e) {
+        complete = false;
+        String msg = e.getClass().getName() + ":" + e.getMessage();
+        if (++consecutiveErrors > MAX_SERVICE_ERRORS || msg.equals(lastError)) {
+          break;
+        }
+        lastError = msg;
+        continue;
+      }
+      consecutiveErrors = 0;
+      lastError = null;
+      if (candidate != null) {
+        try {
+          consumer.accept(candidate);
+        } catch (ServiceConfigurationError | LinkageError | RuntimeException ignored) {
+          complete = false;
+        }
+      }
+    }
+    return complete;
   }
 
   private static CblFileBackend cacheBackendInstance(CblFileBackend candidate) {
@@ -279,10 +345,17 @@ public final class CblFile {
   }
 
   public String writeSequentialRelative(int writeLen, long maxKey) {
-    // Only OUTPUT advances a sequential write key. Otherwise let the handle report the mode error.
-    if (openMode == CblOpenMode.OUTPUT && lastRelativeKey() >= maxKey) {
-      sequentialReadAuthorized = false;
-      return "24";
+    // Only OUTPUT and EXTEND advance a sequential write key. Otherwise let the handle report the
+    // mode error.
+    if (openMode == CblOpenMode.OUTPUT || openMode == CblOpenMode.EXTEND) {
+      boolean exceedsMaxKey =
+          handle instanceof LocalRelativeHandle rel
+              ? rel.nextSequentialWriteSlot() > maxKey
+              : lastRelativeKey() >= maxKey;
+      if (exceedsMaxKey) {
+        sequentialReadAuthorized = false;
+        return "24";
+      }
     }
     return write(writeLen);
   }
@@ -398,32 +471,13 @@ public final class CblFile {
     if (handle == null) {
       return "47";
     }
-    CblFileSpec.KeySpec ks = resolveIndexedKey(keyName);
+    CblFileSpec.KeySpec ks = spec.resolveKey(keyName);
     String status =
         (ks != null && keyPrefixLength == ks.byteLength())
             ? handle.startIndexed(buf, keyName, op)
             : handle.startIndexed(buf, keyName, keyPrefixLength, op);
     sequentialReadAuthorized = false;
     return status;
-  }
-
-  private CblFileSpec.KeySpec resolveIndexedKey(String keyName) {
-    if (spec.primaryKey() == null) {
-      return null;
-    }
-    if (keyName == null || keyName.isBlank()) {
-      return spec.primaryKey();
-    }
-    String upper = keyName.trim().toUpperCase(Locale.ROOT);
-    if (upper.equals(spec.primaryKey().name().trim().toUpperCase(Locale.ROOT))) {
-      return spec.primaryKey();
-    }
-    for (CblFileSpec.KeySpec alt : spec.alternateKeys()) {
-      if (upper.equals(alt.name().trim().toUpperCase(Locale.ROOT))) {
-        return alt;
-      }
-    }
-    return null;
   }
 
   public int lastReadLength() {

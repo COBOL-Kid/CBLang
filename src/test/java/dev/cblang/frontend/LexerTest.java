@@ -1465,5 +1465,47 @@ class LexerTest {
         types(retToks));
     assertEquals("RETURNING", retToks.get(11).lexeme());
     assertEquals("LK-R", retToks.get(12).lexeme());
+
+    String multiLineUsingSrc =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SUB-ML-USING.",
+            "AUTHOR. Alice.",
+            "PROCEDURE DIVISION",
+            "    USING LK-A.",
+            "    GOBACK.");
+    DiagnosticBag mlUsingBag = new DiagnosticBag();
+    PreprocessedSource mlUsingPre =
+        SourcePreprocessor.preprocess(
+            "sub_ml_using.cbl", multiLineUsingSrc, SourceFormat.FREE, mlUsingBag);
+    List<Token> mlUsingToks = Lexer.tokenize(mlUsingPre, mlUsingBag);
+    assertFalse(mlUsingBag.hasErrors(), () -> "Errors: " + mlUsingBag.all());
+    assertEquals(TokenType.PROCEDURE, mlUsingToks.get(9).type());
+    assertEquals(TokenType.DIVISION, mlUsingToks.get(10).type());
+    assertEquals("USING", mlUsingToks.get(11).lexeme());
+    assertEquals("LK-A", mlUsingToks.get(12).lexeme());
+
+    String multiLineRetSrc =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SUB-ML-RET.",
+            "REMARKS. Notes with ' unmatched quote",
+            "PROCEDURE DIVISION",
+            "    *> comment between DIVISION and RETURNING",
+            "",
+            "    RETURNING LK-R.",
+            "    GOBACK.");
+    DiagnosticBag mlRetBag = new DiagnosticBag();
+    PreprocessedSource mlRetPre =
+        SourcePreprocessor.preprocess(
+            "sub_ml_ret.cbl", multiLineRetSrc, SourceFormat.FREE, mlRetBag);
+    List<Token> mlRetToks = Lexer.tokenize(mlRetPre, mlRetBag);
+    assertFalse(mlRetBag.hasErrors(), () -> "Errors: " + mlRetBag.all());
+    assertEquals(TokenType.PROCEDURE, mlRetToks.get(9).type());
+    assertEquals(TokenType.DIVISION, mlRetToks.get(10).type());
+    assertEquals("RETURNING", mlRetToks.get(11).lexeme());
+    assertEquals("LK-R", mlRetToks.get(12).lexeme());
   }
 }

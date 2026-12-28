@@ -16,6 +16,7 @@ import dev.cblang.ast.ArithmeticTarget;
 import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.BinaryOp;
 import dev.cblang.ast.CallStmt;
+import dev.cblang.ast.CancelStmt;
 import dev.cblang.ast.ClassCondition;
 import dev.cblang.ast.CloseStmt;
 import dev.cblang.ast.ComparisonCondition;
@@ -292,11 +293,14 @@ class ParserTest {
     assertTrue(hasErrorContaining(missingProgIdBag, "PROGRAM-ID"));
     assertEquals(1, missingProgId.statements().size());
 
-    DiagnosticBag missingProcBag = new DiagnosticBag();
-    parseCobol(
-        fixedLines(areaA("IDENTIFICATION DIVISION."), areaA("PROGRAM-ID. NO-PROC.")),
-        missingProcBag);
-    assertTrue(hasErrorContaining(missingProcBag, "PROCEDURE DIVISION"));
+    DiagnosticBag noProcBag = new DiagnosticBag();
+    Program noProc =
+        parseCobol(
+            fixedLines(areaA("IDENTIFICATION DIVISION."), areaA("PROGRAM-ID. NO-PROC.")),
+            noProcBag);
+    assertFalse(noProcBag.hasErrors(), () -> "Errors: " + noProcBag.errors());
+    assertEquals("NO-PROC", noProc.programId());
+    assertTrue(noProc.statements().isEmpty());
 
     // Out-of-order & duplicate divisions, duplicate PROGRAM-ID, invalid name, missing '.'
     DiagnosticBag orderBag = new DiagnosticBag();
@@ -2961,7 +2965,7 @@ class ParserTest {
                 01 WS-X PIC X.
                 END PROGRAM WRONG.
                 """,
-                "Missing required PROCEDURE DIVISION"),
+                "END PROGRAM name 'WRONG' does not match PROGRAM-ID 'P'"),
             List.of(
                 """
                 IDENTIFICATION DIVISION. PROGRAM-ID. P.
@@ -3536,9 +3540,6 @@ class ParserTest {
         """;
     DiagnosticBag beforeProcBag = new DiagnosticBag();
     parseFree("p2_before_proc.cbl", beforeProc, beforeProcBag);
-    assertTrue(
-        hasErrorContaining(beforeProcBag, "END PROGRAM must appear after"),
-        () -> "Errors: " + beforeProcBag.errors());
     assertTrue(
         hasErrorContaining(beforeProcBag, "ENVIRONMENT DIVISION cannot appear after END PROGRAM"),
         () -> "Errors: " + beforeProcBag.errors());
@@ -5253,11 +5254,9 @@ class ParserTest {
                     "batch_noproc.cbl", batchSrc, SourceFormat.FREE, batchBag),
                 batchBag),
             batchBag);
-    // DATA-ONLY lacks a PROCEDURE DIVISION (reported cleanly), and END PROGRAM still terminates it
-    // so SECOND-PROG parses cleanly as a separate program in the compilation unit.
-    assertTrue(
-        hasErrorContaining(batchBag, "Missing required PROCEDURE DIVISION"),
-        () -> batchBag.errors().toString());
+    // DATA-ONLY omits PROCEDURE DIVISION cleanly per IBM 6.4, and END PROGRAM terminates it so
+    // SECOND-PROG parses as a separate program in the compilation unit.
+    assertFalse(batchBag.hasErrors(), () -> batchBag.errors().toString());
     assertEquals(2, unit.programs().size());
     assertEquals("DATA-ONLY", unit.programs().get(0).programId());
     assertEquals("SECOND-PROG", unit.programs().get(1).programId());
@@ -5495,12 +5494,12 @@ class ParserTest {
       assertEquals(3, alpha.entries().size());
       dev.cblang.ast.AlphabetEntry.LiteralItem low =
           assertInstanceOf(dev.cblang.ast.AlphabetEntry.LiteralItem.class, alpha.entries().get(0));
-      assertEquals("1", low.value());
-      assertTrue(low.numericOrdinal());
+      assertFalse(low.numericOrdinal());
+      assertTrue(low.isLowValue());
       dev.cblang.ast.AlphabetEntry.LiteralItem high =
           assertInstanceOf(dev.cblang.ast.AlphabetEntry.LiteralItem.class, alpha.entries().get(2));
-      assertEquals("256", high.value());
-      assertTrue(high.numericOrdinal());
+      assertFalse(high.numericOrdinal());
+      assertTrue(high.isHighValue());
     }
 
     // Unexpected clause in OBJECT-COMPUTER emits a diagnostic.
@@ -5731,5 +5730,123 @@ class ParserTest {
                 .count()
             >= 2,
         () -> callGuardBag.errors().toString());
+  }
+
+  @Test
+  void ibm64ProgramIdSeparatorPeriodMultiTargetCancelAndOptionalProcedureDivision() {
+    // 1. PROGRAM-ID. <name>. IS {INITIAL|COMMON|RECURSIVE} [PROGRAM].
+    String progIdSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-P. IS INITIAL PROGRAM.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHILD-1. COMMON INITIAL PROGRAM.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM CHILD-1.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHILD-2. IS RECURSIVE.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM CHILD-2.
+        END PROGRAM OUTER-P.
+        """;
+    DiagnosticBag pidBag = new DiagnosticBag();
+    CompilationUnit pidUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("pid_dot.cbl", progIdSrc, SourceFormat.FREE, pidBag),
+                pidBag),
+            pidBag);
+    assertFalse(pidBag.hasErrors(), () -> "Errors: " + pidBag.errors());
+    Program outer = pidUnit.programs().getFirst();
+    assertTrue(outer.attributes().initial());
+    assertEquals(2, outer.nestedPrograms().size());
+    assertTrue(outer.nestedPrograms().get(0).attributes().common());
+    assertTrue(outer.nestedPrograms().get(0).attributes().initial());
+    assertTrue(outer.nestedPrograms().get(1).attributes().recursive());
+
+    // 2. Multi-target CANCEL with spaces/commas/semicolons and clean boundary stops.
+    String cancelSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MULTI-CANCEL.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A PIC X(8).
+        01 WS-B PIC X(8).
+        01 WS-FLAG PIC 9 VALUE 1.
+        PROCEDURE DIVISION.
+            CANCEL "SUB1" "SUB2" WS-A.
+            IF WS-FLAG = 1
+                CANCEL "SUB3", WS-A; WS-B
+            ELSE
+                CANCEL "SUB4"
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag cancelBag = new DiagnosticBag();
+    Program cancelProg = parseFree("multi_cancel.cbl", cancelSrc, cancelBag);
+    assertFalse(cancelBag.hasErrors(), () -> "Errors: " + cancelBag.errors());
+    CancelStmt firstCancel = assertInstanceOf(CancelStmt.class, cancelProg.statements().get(0));
+    assertEquals(3, firstCancel.targets().size());
+    IfStmt ifStmt = assertInstanceOf(IfStmt.class, cancelProg.statements().get(1));
+    CancelStmt thenCancel = assertInstanceOf(CancelStmt.class, ifStmt.thenBranch().getFirst());
+    assertEquals(3, thenCancel.targets().size());
+    CancelStmt elseCancel = assertInstanceOf(CancelStmt.class, ifStmt.elseBranch().getFirst());
+    assertEquals(1, elseCancel.targets().size());
+
+    // 3. Optional PROCEDURE DIVISION on outer data-only container and nested child,
+    //    and rejection of PROCEDURE DIVISION appearing after a nested program.
+    String dataContainerSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DATA-OUTER.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-G PIC X(4) IS GLOBAL.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DATA-INNER.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-L PIC X(4).
+        END PROGRAM DATA-INNER.
+        END PROGRAM DATA-OUTER.
+        """;
+    DiagnosticBag dcBag = new DiagnosticBag();
+    CompilationUnit dcUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "data_container.cbl", dataContainerSrc, SourceFormat.FREE, dcBag),
+                dcBag),
+            dcBag);
+    assertFalse(dcBag.hasErrors(), () -> "Errors: " + dcBag.errors());
+    assertEquals(1, dcUnit.programs().size());
+    assertEquals(1, dcUnit.programs().getFirst().nestedPrograms().size());
+
+    String procAfterNestedSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-ORDER.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CHILD.
+        END PROGRAM CHILD.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        END PROGRAM BAD-ORDER.
+        """;
+    DiagnosticBag badOrderBag = new DiagnosticBag();
+    Parser.parseCompilationUnit(
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "proc_after_nested.cbl", procAfterNestedSrc, SourceFormat.FREE, badOrderBag),
+            badOrderBag),
+        badOrderBag);
+    assertTrue(
+        hasErrorContaining(badOrderBag, "PROCEDURE DIVISION cannot appear after a nested program"),
+        () -> "Errors: " + badOrderBag.errors());
   }
 }

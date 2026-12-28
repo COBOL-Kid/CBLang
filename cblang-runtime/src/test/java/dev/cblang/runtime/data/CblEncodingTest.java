@@ -137,4 +137,21 @@ class CblEncodingTest {
       assertArrayEquals(sentinel, buf);
     }
   }
+
+  @Test
+  void decodeAlphaValidatesBoundsEvenWhenLengthIsZero() {
+    for (CblEncoding enc : new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_1047}) {
+      byte[] buf = new byte[] {0x40, 0x40, 0x40, 0x40};
+      assertThrows(NullPointerException.class, () -> enc.decodeAlpha(null, 0, 0));
+      assertThrows(NullPointerException.class, () -> enc.decodeAlpha(null, 0, 2));
+      assertThrows(IndexOutOfBoundsException.class, () -> enc.decodeAlpha(buf, -1, 0));
+      assertThrows(IndexOutOfBoundsException.class, () -> enc.decodeAlpha(buf, buf.length + 1, 0));
+      assertThrows(IndexOutOfBoundsException.class, () -> enc.decodeAlpha(buf, 0, -1));
+      assertThrows(IndexOutOfBoundsException.class, () -> enc.decodeAlpha(buf, 2, 3));
+      assertThrows(
+          IndexOutOfBoundsException.class, () -> enc.decodeAlpha(buf, Integer.MAX_VALUE, 1));
+      assertEquals("", enc.decodeAlpha(buf, 0, 0));
+      assertEquals("", enc.decodeAlpha(buf, buf.length, 0));
+    }
+  }
 }

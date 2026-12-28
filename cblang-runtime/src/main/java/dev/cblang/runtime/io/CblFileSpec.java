@@ -84,6 +84,26 @@ public record CblFileSpec(
     return maxRecordLength > 0 && minRecordLength >= 0 && maxRecordLength >= minRecordLength;
   }
 
+  /**
+   * Resolves an indexed key descriptor by trimmed, case-insensitive name, defaulting to {@link
+   * #primaryKey()} when {@code keyName} is {@code null} or blank.
+   */
+  public KeySpec resolveKey(String keyName) {
+    if (keyName == null || keyName.isBlank()) {
+      return primaryKey;
+    }
+    String upper = keyName.trim().toUpperCase(Locale.ROOT);
+    if (primaryKey != null && upper.equals(primaryKey.name().trim().toUpperCase(Locale.ROOT))) {
+      return primaryKey;
+    }
+    for (KeySpec alt : alternateKeys) {
+      if (upper.equals(alt.name().trim().toUpperCase(Locale.ROOT))) {
+        return alt;
+      }
+    }
+    return null;
+  }
+
   public static CblFileSpec of(boolean lineSequential, int recordLength) {
     return lineSequential ? lineSequential(recordLength) : sequential(recordLength);
   }

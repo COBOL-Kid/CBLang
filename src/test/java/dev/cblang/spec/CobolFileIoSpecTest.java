@@ -431,4 +431,107 @@ class CobolFileIoSpecTest {
                 RunOptions.defaults().withFileBindings(Map.of("VFILE", varFile.toString())))
             .normalizedStdout());
   }
+
+  @Test
+  void indexedSequentialOpenOutputEqualKeyStatus21AndRelativeOpenExtend() throws Exception {
+    Path idxFile = tempDir.resolve("seq_idx.cbli");
+    Path relFile = tempDir.resolve("ext_rel.cblr");
+    Path missRelFile = tempDir.resolve("miss_rel.cblr");
+    String cobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. IDX21-RELEXT.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+           SELECT IX ASSIGN TO IFILE
+              ORGANIZATION IS INDEXED
+              ACCESS MODE IS SEQUENTIAL
+              RECORD KEY IS IX-K
+              FILE STATUS IS WS-ST.
+           SELECT RF ASSIGN TO RFILE
+              ORGANIZATION IS RELATIVE
+              ACCESS MODE IS SEQUENTIAL
+              RELATIVE KEY IS WS-RK
+              FILE STATUS IS WS-ST.
+           SELECT MF ASSIGN TO MFILE
+              ORGANIZATION IS RELATIVE
+              ACCESS MODE IS SEQUENTIAL
+              FILE STATUS IS WS-ST.
+        DATA DIVISION.
+        FILE SECTION.
+        FD IX.
+        01 IX-REC.
+           05 IX-K PIC X(3).
+           05 IX-V PIC X(4).
+        FD RF.
+        01 RREC PIC X(4).
+        FD MF.
+        01 MREC PIC X(4).
+        WORKING-STORAGE SECTION.
+        01 WS-ST PIC XX VALUE SPACES.
+        01 WS-RK PIC 9(4) VALUE 0.
+        PROCEDURE DIVISION.
+           OPEN OUTPUT IX.
+           MOVE "A01ONE " TO IX-REC.
+           WRITE IX-REC INVALID KEY DISPLAY "BAD-W1" NOT INVALID KEY DISPLAY "IW1=" WS-ST END-WRITE.
+           MOVE "A01DUP " TO IX-REC.
+           WRITE IX-REC INVALID KEY DISPLAY "IEQ=" WS-ST NOT INVALID KEY DISPLAY "BAD-EQ" END-WRITE.
+           MOVE "A02TWO " TO IX-REC.
+           WRITE IX-REC INVALID KEY DISPLAY "BAD-W2" NOT INVALID KEY DISPLAY "IW2=" WS-ST END-WRITE.
+           CLOSE IX.
+
+           OPEN EXTEND MF.
+           DISPLAY "MEXT=" WS-ST.
+
+           OPEN OUTPUT RF.
+           MOVE "REC1" TO RREC.
+           WRITE RREC.
+           DISPLAY "RW1=" WS-ST ":" WS-RK.
+           MOVE "REC2" TO RREC.
+           WRITE RREC.
+           DISPLAY "RW2=" WS-ST ":" WS-RK.
+           CLOSE RF.
+
+           OPEN EXTEND RF.
+           DISPLAY "REXT-OPEN=" WS-ST.
+           MOVE "REC3" TO RREC.
+           WRITE RREC.
+           DISPLAY "RW3=" WS-ST ":" WS-RK.
+           CLOSE RF.
+
+           OPEN INPUT RF.
+           READ RF END-READ.
+           DISPLAY "RR1=" WS-RK ":" RREC.
+           READ RF END-READ.
+           DISPLAY "RR2=" WS-RK ":" RREC.
+           READ RF END-READ.
+           DISPLAY "RR3=" WS-RK ":" RREC.
+           CLOSE RF.
+           STOP RUN.
+        """;
+    String expected =
+        """
+        IW1=00
+        IEQ=21
+        IW2=00
+        MEXT=35
+        RW1=00:0001
+        RW2=00:0002
+        REXT-OPEN=00
+        RW3=00:0003
+        RR1=0001:REC1
+        RR2=0002:REC2
+        RR3=0003:REC3
+        """;
+    Map<String, String> bindings =
+        Map.of(
+            "IFILE", idxFile.toString(),
+            "RFILE", relFile.toString(),
+            "MFILE", missRelFile.toString());
+    assertEquals(
+        expected,
+        runFree(cobol, tempDir, RunOptions.defaults().withFileBindings(bindings))
+            .normalizedStdout());
+  }
 }

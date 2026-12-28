@@ -2601,6 +2601,9 @@ final class MoveArithmeticEmitter {
               dst, dstOff, "CblData.fixAlphaRight(" + srcStr + ", " + dst.length() + ")"));
     } else if (dst.isBufferBacked()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+      String lenExpr =
+          em.emitEffectiveByteLengthExpr(
+              dst, dstOff, JavaCodeGenerator.Emitter.EffectiveLengthMode.RECEIVING);
       if (rawBytes) {
         em.line(
             indent,
@@ -2609,7 +2612,7 @@ final class MoveArithmeticEmitter {
                 + ", "
                 + dstOff
                 + ", "
-                + em.emitGroupEffectiveByteLengthExpr(dst, true)
+                + lenExpr
                 + ", "
                 + srcStr
                 + ", "
@@ -2623,7 +2626,7 @@ final class MoveArithmeticEmitter {
                 + ", "
                 + dstOff
                 + ", "
-                + em.emitGroupEffectiveByteLengthExpr(dst, true)
+                + lenExpr
                 + ", "
                 + srcStr
                 + ", "
@@ -3171,44 +3174,12 @@ final class MoveArithmeticEmitter {
         }
       }
       case LONG -> {
-        if (target.isComp5()) {
-          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          em.line(
-              indent,
-              em.emitWriteStmt(
-                  targetRef,
-                  "CblData.fixComp5Long("
-                      + callExpr
-                      + ", "
-                      + target.comp5ByteWidth()
-                      + ", "
-                      + target.signed()
-                      + ")"));
-        } else if (target.scalingPositions() > 0) {
-          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          em.line(
-              indent,
-              em.emitWriteStmt(
-                  targetRef,
-                  "CblData.fixScaledLong("
-                      + callExpr
-                      + ", "
-                      + target.storageDigits()
-                      + ", "
-                      + target.scalingPositions()
-                      + ", "
-                      + target.signed()
-                      + ")"));
-        } else if (conceptualWidth <= target.integerDigits()) {
+        if (!target.isComp5()
+            && target.scalingPositions() <= 0
+            && conceptualWidth <= target.integerDigits()) {
           em.line(indent, em.emitWriteStmt(targetRef, callExpr));
         } else {
-          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-          long mod = CodegenHelpers.pow10Long(target.integerDigits());
-          em.line(
-              indent,
-              em.emitWriteStmt(
-                  targetRef,
-                  "CblData.fixLong(" + callExpr + ", " + mod + "L, " + target.signed() + ")"));
+          em.line(indent, em.emitWriteStmt(targetRef, em.emitFitLongExpr(target, callExpr)));
         }
       }
       case BIG_DECIMAL -> {
@@ -3287,41 +3258,7 @@ final class MoveArithmeticEmitter {
             if (item.isUsageIndex()) {
               em.line(indent, em.emitWriteStmt(target, "(int) (" + srcLong + ")"));
             } else if (item.javaType() == JavaTypeKind.LONG) {
-              em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-              if (item.isComp5()) {
-                em.line(
-                    indent,
-                    em.emitWriteStmt(
-                        target,
-                        "CblData.fixComp5Long("
-                            + srcLong
-                            + ", "
-                            + item.comp5ByteWidth()
-                            + ", "
-                            + item.signed()
-                            + ")"));
-              } else if (item.scalingPositions() > 0) {
-                em.line(
-                    indent,
-                    em.emitWriteStmt(
-                        target,
-                        "CblData.fixScaledLong("
-                            + srcLong
-                            + ", "
-                            + item.storageDigits()
-                            + ", "
-                            + item.scalingPositions()
-                            + ", "
-                            + item.signed()
-                            + ")"));
-              } else {
-                long mod = CodegenHelpers.pow10Long(item.integerDigits());
-                em.line(
-                    indent,
-                    em.emitWriteStmt(
-                        target,
-                        "CblData.fixLong(" + srcLong + ", " + mod + "L, " + item.signed() + ")"));
-              }
+              em.line(indent, em.emitWriteStmt(target, em.emitFitLongExpr(item, srcLong)));
             } else {
               em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
               assignFromBigDecimal(

@@ -401,6 +401,21 @@ public final class ResolvedDataItem {
     return totalLengthExpr != null ? totalLengthExpr : LengthExpr.constant(byteLength);
   }
 
+  /** Declared COBOL minimum byte length of a single element (uses {@code OCCURS minTimes}). */
+  public int minElementByteLength() {
+    return elementLengthExpr().minBytes();
+  }
+
+  /** Declared COBOL minimum total byte length including this item's own {@code OCCURS}. */
+  public int minTotalByteLength() {
+    return totalLengthExpr().minBytes();
+  }
+
+  /** Minimum possible runtime element byte length under Decision #10's {@code 0L} ODO clamp. */
+  public int minPossibleElementByteLength() {
+    return elementLengthExpr().minRuntimeBytes();
+  }
+
   public boolean isVariablyLocated() {
     return variablyLocated;
   }

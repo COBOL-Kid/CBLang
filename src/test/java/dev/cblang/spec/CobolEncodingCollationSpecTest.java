@@ -656,6 +656,173 @@ class CobolEncodingCollationSpecTest {
     }
   }
 
+  @Test
+  void alphabetLowHighValueThruAndAlsoAndMixedOrdinalRejection() throws Exception {
+    // 1. LOW-VALUE THRU "Z": bytes 0x00..native('Z') come before unlisted characters.
+    String loThruSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LO-THRU-ALPHA.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. IBM-Z PROGRAM COLLATING SEQUENCE IS LO-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET LO-SEQ IS LOW-VALUE THRU "Z".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RAW-00 PIC X VALUE LOW-VALUE.
+        01 WS-A      PIC X VALUE "A".
+        01 WS-Z      PIC X VALUE "Z".
+        01 WS-LOW-A  PIC X VALUE "a".
+        01 WS-ZERO   PIC X VALUE "0".
+        PROCEDURE DIVISION.
+            IF WS-RAW-00 < WS-A AND WS-A < WS-Z
+                DISPLAY "LO-A-Z:Y"
+            ELSE
+                DISPLAY "LO-A-Z:N"
+            END-IF.
+            IF WS-Z < WS-LOW-A
+                DISPLAY "Z<a:Y"
+            ELSE
+                DISPLAY "Z<a:N"
+            END-IF.
+            IF WS-Z < WS-ZERO
+                DISPLAY "Z<0:Y"
+            ELSE
+                DISPLAY "Z<0:N"
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag loBag = new DiagnosticBag();
+    var loGen =
+        CobolTestHarness.transpile(
+            loThruSrc,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            loBag);
+    assertTrue(loBag.errors().isEmpty(), () -> loBag.errors().toString());
+    Path loDir = Files.createTempDirectory(tempDir, "lo-thru-");
+    var loComp = JavaSourceCompiler.compile(loGen, loDir);
+    assertTrue(loComp.success(), () -> loComp.diagnostics().toString());
+    // ASCII: '0'(0x30) < 'Z'(0x5A) < 'a'(0x61); EBCDIC: 'a'(0x81) < 'Z'(0xE9) < '0'(0xF0).
+    assertEquals(
+        List.of("LO-A-Z:Y", "Z<a:Y", "Z<0:N"),
+        runWithEncoding(loDir, loGen.className(), CblEncoding.ASCII));
+    for (CblEncoding enc : new CblEncoding[] {CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(
+          List.of("LO-A-Z:Y", "Z<a:N", "Z<0:Y"),
+          runWithEncoding(loDir, loGen.className(), enc),
+          enc.name());
+    }
+
+    // 2. "A" THRU HIGH-VALUE: 'A'..0xFF precede SPACE in all 3 encodings, and 'A' is LOW-VALUE.
+    String hiThruSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. HI-THRU-ALPHA.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. IBM-Z PROGRAM COLLATING SEQUENCE IS HI-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET HI-SEQ IS "A" THRU HIGH-VALUE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A  PIC X VALUE "A".
+        01 WS-Z  PIC X VALUE "Z".
+        01 WS-SP PIC X VALUE SPACE.
+        PROCEDURE DIVISION.
+            IF WS-A = LOW-VALUE AND WS-A < WS-Z AND WS-Z < WS-SP
+                DISPLAY "HI-THRU:Y"
+            ELSE
+                DISPLAY "HI-THRU:N"
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag hiBag = new DiagnosticBag();
+    var hiGen =
+        CobolTestHarness.transpile(
+            hiThruSrc,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            hiBag);
+    assertTrue(hiBag.errors().isEmpty(), () -> hiBag.errors().toString());
+    Path hiDir = Files.createTempDirectory(tempDir, "hi-thru-");
+    var hiComp = JavaSourceCompiler.compile(hiGen, hiDir);
+    assertTrue(hiComp.success(), () -> hiComp.diagnostics().toString());
+    for (CblEncoding enc :
+        new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(
+          List.of("HI-THRU:Y"), runWithEncoding(hiDir, hiGen.className(), enc), enc.name());
+    }
+
+    // 3. LOW-VALUE ALSO SPACE and "A" ALSO HIGH-VALUE share equal weights across encodings.
+    String alsoSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LO-ALSO-ALPHA.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. IBM-Z PROGRAM COLLATING SEQUENCE IS ALSO-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET ALSO-SEQ IS LOW-VALUE ALSO SPACE, "A" ALSO HIGH-VALUE.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-RAW-00 PIC X VALUE LOW-VALUE.
+        01 WS-RAW-FF PIC X VALUE HIGH-VALUE.
+        01 WS-SP     PIC X VALUE SPACE.
+        01 WS-A      PIC X VALUE "A".
+        PROCEDURE DIVISION.
+            IF WS-RAW-00 = WS-SP AND WS-A = WS-RAW-FF AND WS-SP < WS-A
+                DISPLAY "ALSO:Y"
+            ELSE
+                DISPLAY "ALSO:N"
+            END-IF.
+            STOP RUN.
+        """;
+    DiagnosticBag alsoBag = new DiagnosticBag();
+    var alsoGen =
+        CobolTestHarness.transpile(
+            alsoSrc,
+            CobolTestHarness.RunOptions.defaults()
+                .withFormat(dev.cblang.frontend.SourceFormat.FREE),
+            alsoBag);
+    assertTrue(alsoBag.errors().isEmpty(), () -> alsoBag.errors().toString());
+    Path alsoDir = Files.createTempDirectory(tempDir, "lo-also-");
+    var alsoComp = JavaSourceCompiler.compile(alsoGen, alsoDir);
+    assertTrue(alsoComp.success(), () -> alsoComp.diagnostics().toString());
+    for (CblEncoding enc :
+        new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
+      assertEquals(
+          List.of("ALSO:Y"), runWithEncoding(alsoDir, alsoGen.className(), enc), enc.name());
+    }
+
+    // 4. Mixing figurative LOW-VALUE with numeric ordinal in THRU must be rejected.
+    String badMixSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-MIX-ALPHA.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. IBM-Z PROGRAM COLLATING SEQUENCE IS BAD-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET BAD-SEQ IS LOW-VALUE THRU 10.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    var badPp =
+        dev.cblang.frontend.SourcePreprocessor.preprocess(
+            "bad-mix.cbl", badMixSrc, dev.cblang.frontend.SourceFormat.FREE, badBag);
+    var badProg =
+        dev.cblang.parser.Parser.parse(dev.cblang.frontend.Lexer.tokenize(badPp, badBag), badBag);
+    dev.cblang.semantic.SemanticAnalyzer.analyze(badProg, badBag);
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("THRU endpoints in ALPHABET 'BAD-SEQ' must both be literals")),
+        () -> "Expected THRU literal/ordinal mixing error for BAD-SEQ, got: " + badBag.all());
+  }
+
   private static List<String> runWithEncoding(
       Path classesDir, String className, CblEncoding encoding) throws Exception {
     ByteArrayOutputStream baos = new ByteArrayOutputStream();

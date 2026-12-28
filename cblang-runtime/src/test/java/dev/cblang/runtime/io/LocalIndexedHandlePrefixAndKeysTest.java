@@ -433,6 +433,56 @@ final class LocalIndexedHandlePrefixAndKeysTest {
     assertEquals("00", seq.close());
   }
 
+  @Test
+  void sequentialOutputEqualPrimaryKeyReturnsStatus21PerIbm64() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(CblEncoding.ASCII).build();
+    CblFileSpec seqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            8,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of());
+    CblFileSpec dynSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            8,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of());
+
+    Path seqPath = tempDir.resolve("seq-out-21.cbli");
+    byte[] rec = new byte[8];
+    CblFile seqOut = new CblFile(ctx, seqSpec, rec);
+    assertEquals("00", seqOut.open(CblOpenMode.OUTPUT, seqPath.toString(), false));
+    CblCodec.putAlpha(rec, 0, 8, "0010REC1");
+    assertEquals("00", seqOut.write(8));
+    // Equal or lower prime key in ACCESS MODE IS SEQUENTIAL returns "21" (sequence error).
+    CblCodec.putAlpha(rec, 0, 8, "0010DUP!");
+    assertEquals("21", seqOut.write(8));
+    CblCodec.putAlpha(rec, 0, 8, "0005LOW!");
+    assertEquals("21", seqOut.write(8));
+    CblCodec.putAlpha(rec, 0, 8, "0020REC2");
+    assertEquals("00", seqOut.write(8));
+    assertEquals("00", seqOut.close());
+
+    // DYNAMIC OPEN OUTPUT still returns "22" (duplicate key) for an equal prime key.
+    Path dynPath = tempDir.resolve("dyn-out-22.cbli");
+    CblFile dynOut = new CblFile(ctx, dynSpec, rec);
+    assertEquals("00", dynOut.open(CblOpenMode.OUTPUT, dynPath.toString(), false));
+    CblCodec.putAlpha(rec, 0, 8, "0010REC1");
+    assertEquals("00", dynOut.write(8));
+    CblCodec.putAlpha(rec, 0, 8, "0010DUP!");
+    assertEquals("22", dynOut.write(8));
+    assertEquals("00", dynOut.close());
+  }
+
   public static final class LegacyStartBackend implements CblFileBackend {
     static final String NAME = "legacy-start-test";
 

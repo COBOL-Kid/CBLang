@@ -1658,19 +1658,26 @@ final class ControlFlowFileIoParser {
 
   Statement parseCancelStmt() {
     Token startTok = p.consumeAreaB();
-    Operand target;
-    if (p.at(TokenType.STRING)) {
-      Token tok = p.advance();
-      target = new StringLiteral(tok.lexeme(), tok.span());
-    } else if (p.at(TokenType.IDENT)
-        && !p.isDeferredKeywordAtCurrentPos(true, false, true)
-        && !p.isExceptionStart()
-        && !p.isOverflowStart()
-        && !p.isAtEndStart()
-        && !p.isInvalidKeyStart()
-        && !p.isStatementStart()) {
-      target = p.exprParser.parseIdentifierRef();
-    } else {
+    boolean stopOnSizeError = p.activeSizeErrorDepth > 0;
+    List<Operand> targets = new ArrayList<>();
+    while (true) {
+      if (p.at(TokenType.STRING)) {
+        Token tok = p.advance();
+        targets.add(new StringLiteral(tok.lexeme(), tok.span()));
+      } else if (p.at(TokenType.IDENT)
+          && !p.isDeferredKeywordAtCurrentPos(true, stopOnSizeError, true)
+          && !p.isExceptionStart()
+          && !p.isOverflowStart()
+          && !p.isAtEndStart()
+          && !p.isInvalidKeyStart()
+          && !p.isStatementStart()
+          && !p.isDivisionOrEndProgramStart()) {
+        targets.add(p.exprParser.parseIdentifierRef());
+      } else {
+        break;
+      }
+    }
+    if (targets.isEmpty()) {
       p.diagnostics.error(
           p.peek().span(),
           "Expected program name literal or identifier after CANCEL, found "
@@ -1678,7 +1685,7 @@ final class ControlFlowFileIoParser {
       p.synchronizeToStatementOrPeriod();
       return null;
     }
-    return new CancelStmt(target, Parser.span(startTok.span(), p.lastConsumed().span()));
+    return new CancelStmt(targets, Parser.span(startTok.span(), p.lastConsumed().span()));
   }
 
   Statement parseCallStmt() {

@@ -2,12 +2,19 @@ package dev.cblang.runtime.data;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.Locale;
+import java.util.Objects;
 
 /** Byte-array record buffer codecs for COBOL DISPLAY, zoned, COMP-3, BINARY, and COMP-1/COMP-2. */
 public final class CblCodec {
   private CblCodec() {}
 
   public static String getAlpha(byte[] buf, int off, int len) {
+    Objects.requireNonNull(buf, "buf must not be null");
+    Objects.checkFromIndexSize(off, len, buf.length);
+    if (len == 0) {
+      return "";
+    }
     char[] cs = new char[len];
     for (int i = 0; i < len; i++) {
       cs[i] = (char) (buf[off + i] & 0xFF);
@@ -35,7 +42,20 @@ public final class CblCodec {
    * buf} without character transcoding, padding any remaining bytes with {@code padByte}.
    */
   public static void putRawAlpha(byte[] buf, int off, int len, String raw, byte padByte) {
+    Objects.requireNonNull(buf, "buf must not be null");
+    Objects.requireNonNull(raw, "raw must not be null");
+    Objects.checkFromIndexSize(off, len, buf.length);
     int n = Math.min(raw.length(), len);
+    for (int i = 0; i < n; i++) {
+      char c = raw.charAt(i);
+      if (c > 0xFF) {
+        throw new IllegalArgumentException(
+            String.format(
+                Locale.ROOT,
+                "Character U+%04X is not representable as a single raw byte",
+                (int) c));
+      }
+    }
     for (int i = 0; i < n; i++) {
       buf[off + i] = (byte) raw.charAt(i);
     }
@@ -478,7 +498,22 @@ public final class CblCodec {
     }
   }
 
+  private static boolean isValidZonedSlice(byte[] buf, int off, int digits, int signMode) {
+    if (buf == null || digits <= 0) {
+      return false;
+    }
+    int extra = (signMode == 3 || signMode == 4) ? 1 : 0;
+    if (digits > Integer.MAX_VALUE - extra) {
+      return false;
+    }
+    int byteLen = digits + extra;
+    return byteLen > 0 && off >= 0 && off <= buf.length - byteLen;
+  }
+
   public static boolean isZonedNumeric(byte[] buf, int off, int digits, int signMode) {
+    if (!isValidZonedSlice(buf, off, digits, signMode)) {
+      return false;
+    }
     int digitOff = (signMode == 4) ? off + 1 : off;
     if (signMode == 3) {
       byte s = buf[off + digits];
@@ -515,6 +550,9 @@ public final class CblCodec {
       byte[] buf, int off, int digits, int signMode, CblEncoding encoding) {
     if (encoding == null || !encoding.isEbcdic()) {
       return isZonedNumeric(buf, off, digits, signMode);
+    }
+    if (!isValidZonedSlice(buf, off, digits, signMode)) {
+      return false;
     }
     int digitOff = (signMode == 4) ? off + 1 : off;
     if (signMode == 3) {
@@ -553,13 +591,15 @@ public final class CblCodec {
   }
 
   public static boolean isValidComp3(byte[] buf, int off, int digits, boolean signed) {
+    if (digits <= 0) {
+      return false;
+    }
     int byteLen = (digits / 2) + 1;
-    if (buf == null || off < 0 || off + byteLen > buf.length) {
+    if (buf == null || off < 0 || off > buf.length - byteLen) {
       return false;
     }
-    if (digits % 2 == 0 && ((buf[off] >>> 4) & 0x0F) != 0) {
-      return false;
-    }
+    // IBM Enterprise COBOL 6.4 (NUMPROC(NOPFD)): ignore the unused leftmost high nibble on
+    // even-digit COMP-3; unsigned COMP-3 requires sign nibble 0xF, signed accepts 0xA..0xF.
     int totalNibbles = byteLen * 2 - 1;
     int startNibble = totalNibbles - digits;
     for (int n = startNibble; n < totalNibbles; n++) {
@@ -570,10 +610,7 @@ public final class CblCodec {
       }
     }
     int signNibble = buf[off + byteLen - 1] & 0x0F;
-    if (signNibble < 0x0A) {
-      return false;
-    }
-    return signed || (signNibble != 0x0B && signNibble != 0x0D);
+    return signed ? signNibble >= 0x0A : signNibble == 0x0F;
   }
 
   public static String zonedLongToAlpha(int digits, int signMode, long v) {

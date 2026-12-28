@@ -260,4 +260,91 @@ class CblCodecTest {
         CblCodec.zonedDecToAlpha(2, 2, 3, new BigDecimal("-12.34"), CblEncoding.IBM_037);
     assertEquals("\u00F1\u00F2\u00F3\u00F4\u0060", rawNegSeparate);
   }
+
+  @Test
+  void getAlphaAndPutRawAlphaValidateBoundsAndLatin1Atomically() {
+    byte[] sentinel = new byte[] {10, 20, 30, 40};
+    byte[] buf = sentinel.clone();
+
+    assertThrows(NullPointerException.class, () -> CblCodec.getAlpha(null, 0, 0));
+    assertThrows(IndexOutOfBoundsException.class, () -> CblCodec.getAlpha(buf, -1, 0));
+    assertThrows(IndexOutOfBoundsException.class, () -> CblCodec.getAlpha(buf, buf.length + 1, 0));
+    assertThrows(IndexOutOfBoundsException.class, () -> CblCodec.getAlpha(buf, 0, -1));
+    assertThrows(IndexOutOfBoundsException.class, () -> CblCodec.getAlpha(buf, 2, 3));
+    assertThrows(
+        IndexOutOfBoundsException.class, () -> CblCodec.getAlpha(buf, Integer.MAX_VALUE, 1));
+    assertEquals("", CblCodec.getAlpha(buf, buf.length, 0));
+
+    assertThrows(NullPointerException.class, () -> CblCodec.putRawAlpha(null, 0, 0, "A", (byte) 0));
+    assertThrows(
+        NullPointerException.class, () -> CblCodec.putRawAlpha(buf, 0, 0, null, (byte) 0x20));
+    org.junit.jupiter.api.Assertions.assertArrayEquals(sentinel, buf);
+    assertThrows(
+        IndexOutOfBoundsException.class, () -> CblCodec.putRawAlpha(buf, -1, 1, "A", (byte) 0x20));
+    assertThrows(
+        IndexOutOfBoundsException.class, () -> CblCodec.putRawAlpha(buf, 3, 2, "AB", (byte) 0x20));
+    assertThrows(
+        IndexOutOfBoundsException.class,
+        () -> CblCodec.putRawAlpha(buf, Integer.MAX_VALUE, 1, "A", (byte) 0x20));
+    org.junit.jupiter.api.Assertions.assertArrayEquals(sentinel, buf);
+
+    // Non-Latin-1 character must fail atomically before mutating any byte of buf.
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CblCodec.putRawAlpha(buf, 0, 4, "A\u20AC", (byte) 0x20));
+    org.junit.jupiter.api.Assertions.assertArrayEquals(sentinel, buf);
+
+    // Valid empty slice at end of buffer leaves buf untouched.
+    CblCodec.putRawAlpha(buf, buf.length, 0, "AB", (byte) 0x20);
+    org.junit.jupiter.api.Assertions.assertArrayEquals(sentinel, buf);
+  }
+
+  @Test
+  void isZonedNumericReturnsFalseOnNullOrOutOfBoundsSlicesAndComp3MatchesIbm64() {
+    byte[] asciiBuf = new byte[] {'1', '2', '3', '+'};
+    byte[] ebcdicBuf = new byte[] {(byte) 0xF1, (byte) 0xF2, (byte) 0xF3, 0x4E};
+
+    for (CblEncoding enc : new CblEncoding[] {null, CblEncoding.ASCII, CblEncoding.IBM_1047}) {
+      byte[] src = (enc != null && enc.isEbcdic()) ? ebcdicBuf : asciiBuf;
+      org.junit.jupiter.api.Assertions.assertTrue(CblCodec.isZonedNumeric(src, 0, 3, 0, enc));
+      org.junit.jupiter.api.Assertions.assertTrue(CblCodec.isZonedNumeric(src, 0, 3, 3, enc));
+      org.junit.jupiter.api.Assertions.assertFalse(CblCodec.isZonedNumeric(null, 0, 3, 0, enc));
+      org.junit.jupiter.api.Assertions.assertFalse(CblCodec.isZonedNumeric(src, -1, 2, 0, enc));
+      org.junit.jupiter.api.Assertions.assertFalse(CblCodec.isZonedNumeric(src, 0, 0, 0, enc));
+      org.junit.jupiter.api.Assertions.assertFalse(CblCodec.isZonedNumeric(src, 0, 0, 3, enc));
+      org.junit.jupiter.api.Assertions.assertFalse(CblCodec.isZonedNumeric(src, 2, 3, 0, enc));
+      org.junit.jupiter.api.Assertions.assertFalse(CblCodec.isZonedNumeric(src, 1, 3, 3, enc));
+      org.junit.jupiter.api.Assertions.assertFalse(
+          CblCodec.isZonedNumeric(src, Integer.MAX_VALUE, 1, 0, enc));
+    }
+
+    // IBM Enterprise COBOL 6.4 NUMPROC(NOPFD) COMP-3 IS NUMERIC rules:
+    // - Unsigned accepts ONLY 0x0F sign nibble (not 0xA/0xC/0xE or negative 0xB/0xD).
+    // - Signed accepts 0x0A..0x0F.
+    // - Unused leftmost high nibble on even-digit COMP-3 is ignored (even non-zero or 0xA..0xF).
+    for (int sign = 0x00; sign <= 0x0F; sign++) {
+      byte[] oddPacked = new byte[] {0x12, (byte) (0x30 | sign)};
+      boolean expectSigned = sign >= 0x0A;
+      boolean expectUnsigned = sign == 0x0F;
+      assertEquals(expectSigned, CblCodec.isValidComp3(oddPacked, 0, 3, true));
+      assertEquals(expectUnsigned, CblCodec.isValidComp3(oddPacked, 0, 3, false));
+    }
+
+    // Even-digit COMP-3 (4 digits -> 3 bytes): leftmost high nibble is unused and ignored.
+    org.junit.jupiter.api.Assertions.assertTrue(
+        CblCodec.isValidComp3(new byte[] {(byte) 0xF1, 0x23, 0x4C}, 0, 4, true));
+    org.junit.jupiter.api.Assertions.assertTrue(
+        CblCodec.isValidComp3(new byte[] {(byte) 0xA1, 0x23, 0x4F}, 0, 4, false));
+    org.junit.jupiter.api.Assertions.assertFalse(
+        CblCodec.isValidComp3(new byte[] {(byte) 0xA1, 0x23, 0x4C}, 0, 4, false));
+    // Invalid digit nibble (0xA) in an active digit position is still rejected.
+    org.junit.jupiter.api.Assertions.assertFalse(
+        CblCodec.isValidComp3(new byte[] {0x0A, 0x23, 0x4F}, 0, 4, false));
+    // Null, OOB, zero-digit, and overflow guards return false.
+    org.junit.jupiter.api.Assertions.assertFalse(CblCodec.isValidComp3(null, 0, 3, true));
+    org.junit.jupiter.api.Assertions.assertFalse(
+        CblCodec.isValidComp3(new byte[] {0x12, 0x3F}, 0, 0, false));
+    org.junit.jupiter.api.Assertions.assertFalse(
+        CblCodec.isValidComp3(new byte[] {0x12, 0x3F}, Integer.MAX_VALUE, 3, false));
+  }
 }

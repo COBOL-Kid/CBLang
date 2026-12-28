@@ -12,6 +12,15 @@ public sealed interface LengthExpr {
   /** Maximum static byte length (matches allocated buffer capacity). */
   int maxBytes();
 
+  /** Declared COBOL minimum byte length (uses {@code OCCURS minTimes}). */
+  int minBytes();
+
+  /**
+   * Minimum possible runtime byte length under Decision #10's {@code 0L} lower-bound clamp for
+   * variable {@code OCCURS DEPENDING ON} dimensions.
+   */
+  int minRuntimeBytes();
+
   record Constant(int bytes) implements LengthExpr {
     public Constant {
       if (bytes < 0) {
@@ -26,6 +35,16 @@ public sealed interface LengthExpr {
 
     @Override
     public int maxBytes() {
+      return bytes;
+    }
+
+    @Override
+    public int minBytes() {
+      return bytes;
+    }
+
+    @Override
+    public int minRuntimeBytes() {
       return bytes;
     }
   }
@@ -45,6 +64,16 @@ public sealed interface LengthExpr {
     public int maxBytes() {
       return left.maxBytes() + right.maxBytes();
     }
+
+    @Override
+    public int minBytes() {
+      return left.minBytes() + right.minBytes();
+    }
+
+    @Override
+    public int minRuntimeBytes() {
+      return left.minRuntimeBytes() + right.minRuntimeBytes();
+    }
   }
 
   record Max(LengthExpr left, LengthExpr right) implements LengthExpr {
@@ -62,6 +91,16 @@ public sealed interface LengthExpr {
     public int maxBytes() {
       return Math.max(left.maxBytes(), right.maxBytes());
     }
+
+    @Override
+    public int minBytes() {
+      return Math.max(left.minBytes(), right.minBytes());
+    }
+
+    @Override
+    public int minRuntimeBytes() {
+      return Math.max(left.minRuntimeBytes(), right.minRuntimeBytes());
+    }
   }
 
   record Occurs(OccursDimension dimension, LengthExpr elementLength) implements LengthExpr {
@@ -78,6 +117,16 @@ public sealed interface LengthExpr {
     @Override
     public int maxBytes() {
       return dimension.maxTimes() * elementLength.maxBytes();
+    }
+
+    @Override
+    public int minBytes() {
+      return dimension.minTimes() * elementLength.minBytes();
+    }
+
+    @Override
+    public int minRuntimeBytes() {
+      return dimension.isVariable() ? 0 : dimension.minTimes() * elementLength.minRuntimeBytes();
     }
   }
 

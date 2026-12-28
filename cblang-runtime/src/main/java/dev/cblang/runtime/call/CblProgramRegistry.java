@@ -477,21 +477,24 @@ public final class CblProgramRegistry {
     String simpleName = toPascalCaseClassName(canonicalKey);
     String pkg = callerClass != null ? callerClass.getPackageName() : "";
     String fallbackFqcn = pkg.isEmpty() ? simpleName : pkg + "." + simpleName;
-    Class<?> fallbackClass = ReflectiveSubprogramAdapter.tryLoadClass(fallbackFqcn, loaders, false);
-    if (fallbackClass != null) {
-      if (!ReflectiveSubprogramAdapter.isCallableProgramClass(fallbackClass)) {
-        CblCallException nonCallable =
-            new CblCallException(
-                "Program class '"
-                    + fallbackClass.getName()
-                    + "' does not implement CblSubprogram or public run()");
-        if (firstProviderLoadError != null) {
-          nonCallable.addSuppressed(firstProviderLoadError);
+    try {
+      Class<?> fallbackClass =
+          ReflectiveSubprogramAdapter.tryLoadClass(fallbackFqcn, loaders, false);
+      if (fallbackClass != null) {
+        if (!ReflectiveSubprogramAdapter.isCallableProgramClass(fallbackClass)) {
+          throw new CblCallException(
+              "Program class '"
+                  + fallbackClass.getName()
+                  + "' does not implement CblSubprogram or public run()");
         }
-        throw nonCallable;
+        return ReflectiveSubprogramAdapter.instantiateFromClass(
+            canonicalKey, fallbackClass, context, activeReflective);
       }
-      return ReflectiveSubprogramAdapter.instantiateFromClass(
-          canonicalKey, fallbackClass, context, activeReflective);
+    } catch (CblCallException e) {
+      if (firstProviderLoadError != null && firstProviderLoadError != e) {
+        e.addSuppressed(firstProviderLoadError);
+      }
+      throw e;
     }
 
     CblCallException notFound = new CblCallException("Program '" + canonicalKey + "' not found");

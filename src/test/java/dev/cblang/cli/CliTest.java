@@ -443,6 +443,8 @@ class CliTest {
             """
                    IDENTIFICATION DIVISION.
                    PROGRAM-ID. ERR-PARSE.
+                   PROCEDURE DIVISION.
+                       MOVE TO.
             """);
     Path semErr =
         writeCobol(

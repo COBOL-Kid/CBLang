@@ -3411,6 +3411,322 @@ class CobolSubprogramSpecTest {
     }
   }
 
+  @Test
+  void pass6CallSignatureValidatorRejectsNonNumericFunctionAndIndexByContentToByValue() {
+    String nonNumFnSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-BAD-FN-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-X PIC X(4) VALUE "abcd".
+        PROCEDURE DIVISION.
+            CALL "P6-VAL-NUM" USING BY CONTENT FUNCTION UPPER-CASE(WS-X).
+            STOP RUN.
+        END PROGRAM P6-BAD-FN-MAIN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-VAL-NUM.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC S9(4) COMP-5.
+        PROCEDURE DIVISION USING BY VALUE LK-N.
+            GOBACK.
+        END PROGRAM P6-VAL-NUM.
+        """;
+    DiagnosticBag fnBag = new DiagnosticBag();
+    var fnUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("fn.cbl", nonNumFnSrc, SourceFormat.FREE, fnBag),
+                fnBag),
+            fnBag);
+    assertFalse(fnBag.hasErrors(), () -> fnBag.all().toString());
+    SemanticAnalyzer.analyzeCompilationUnit(fnUnit, fnBag, List.of(), "", null, 0);
+    assertTrue(
+        fnBag.hasErrors(),
+        () -> "Expected CallSignatureValidator error for non-numeric FunctionCall BY CONTENT");
+
+    String idxContentSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-BAD-IDX-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-NUM PIC 9(4) VALUE 1.
+        PROCEDURE DIVISION.
+            CALL "P6-VAL-IDX" USING BY CONTENT WS-NUM.
+            STOP RUN.
+        END PROGRAM P6-BAD-IDX-MAIN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-VAL-IDX.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-IDX USAGE INDEX.
+        PROCEDURE DIVISION USING BY VALUE LK-IDX.
+            GOBACK.
+        END PROGRAM P6-VAL-IDX.
+        """;
+    DiagnosticBag idxBag = new DiagnosticBag();
+    var idxUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("idx.cbl", idxContentSrc, SourceFormat.FREE, idxBag),
+                idxBag),
+            idxBag);
+    assertFalse(idxBag.hasErrors(), () -> idxBag.all().toString());
+    SemanticAnalyzer.analyzeCompilationUnit(idxUnit, idxBag, List.of(), "", null, 0);
+    assertTrue(
+        idxBag.hasErrors(),
+        () ->
+            "Expected CallSignatureValidator error for non-index BY CONTENT -> USAGE INDEX VALUE");
+  }
+
+  @Test
+  void pass6Cobol64ProgramIdMultiCancelDupNestedDisplayCallOptionalProcAndNumericEditedReturning()
+      throws Exception {
+    String mainSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-C64-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-I1     PIC 9(2) VALUE 0.
+        01 WS-I2     PIC 9(2) VALUE 0.
+        01 WS-A1     PIC 9(2) VALUE 0.
+        01 WS-A2     PIC 9(2) VALUE 0.
+        01 WS-A3     PIC 9(2) VALUE 0.
+        01 WS-B1     PIC 9(2) VALUE 0.
+        01 WS-B2     PIC 9(2) VALUE 0.
+        01 WS-B3     PIC 9(2) VALUE 0.
+        01 WS-DYN-ID PIC 9(4) VALUE 42.
+        01 WS-GRP-ID-REC.
+           05 WS-GRP-ID PIC 9(4) VALUE 42.
+        01 WS-D1     PIC 9(2) VALUE 0.
+        01 WS-D2     PIC 9(2) VALUE 0.
+        01 WS-D3     PIC 9(2) VALUE 0.
+        01 WS-ED-INT PIC ZZZ9 VALUE ZERO.
+        01 WS-ED-DEC PIC ZZZ9.99 VALUE ZERO.
+        PROCEDURE DIVISION.
+            CALL "P6-INIT-DOT" USING BY REFERENCE WS-I1.
+            CALL "P6-INIT-DOT" USING BY REFERENCE WS-I2.
+            DISPLAY "INIT=" WS-I1 "|" WS-I2.
+
+            CALL "P6-ST-A" USING BY REFERENCE WS-A1.
+            CALL "P6-ST-A" USING BY REFERENCE WS-A2.
+            CALL "P6-ST-B" USING BY REFERENCE WS-B1.
+            CALL "P6-ST-B" USING BY REFERENCE WS-B2.
+            CANCEL "P6-ST-A" "P6-ST-B".
+            CALL "P6-ST-A" USING BY REFERENCE WS-A3.
+            CALL "P6-ST-B" USING BY REFERENCE WS-B3.
+            DISPLAY "MCAN=" WS-A1 WS-A2 WS-A3 "|" WS-B1 WS-B2 WS-B3.
+
+            CALL WS-DYN-ID USING BY REFERENCE WS-D1.
+            CALL WS-GRP-ID USING BY REFERENCE WS-D2.
+            CANCEL WS-DYN-ID.
+            CALL WS-DYN-ID USING BY REFERENCE WS-D3.
+            DISPLAY "DISP=" WS-D1 "|" WS-D2 "|" WS-D3.
+
+            CALL "P6-DUP-OUTER".
+
+            CALL "P6-RC-RET" RETURNING WS-ED-INT.
+            DISPLAY "ED-INT=[" WS-ED-INT "]".
+            CALL "P6-JAVA-DEC" RETURNING WS-ED-DEC.
+            DISPLAY "ED-DEC=[" WS-ED-DEC "]".
+            STOP RUN.
+        """;
+    String initDotSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-INIT-DOT. IS INITIAL.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-C PIC 9(2) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT PIC 9(2).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-C.
+            MOVE WS-C TO LK-OUT.
+            GOBACK.
+        """;
+    String stASrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-ST-A.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-C PIC 9(2) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT PIC 9(2).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-C.
+            MOVE WS-C TO LK-OUT.
+            GOBACK.
+        """;
+    String stBSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-ST-B.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-C PIC 9(2) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT PIC 9(2).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-C.
+            MOVE WS-C TO LK-OUT.
+            GOBACK.
+        """;
+    String num0042Src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. "0042".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-C PIC 9(2) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-OUT PIC 9(2).
+        PROCEDURE DIVISION USING LK-OUT.
+            ADD 1 TO WS-C.
+            MOVE WS-C TO LK-OUT.
+            GOBACK.
+        """;
+    String rcRetSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-RC-RET.
+        PROCEDURE DIVISION.
+            MOVE 42 TO RETURN-CODE.
+            GOBACK.
+        """;
+    String dupOuterSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-DUP-OUTER.
+        PROCEDURE DIVISION.
+            CALL "P6-BR-A".
+            CALL "P6-BR-B".
+            CALL "P6-DATA-ONLY".
+            DISPLAY "DATA-ONLY=OK".
+            GOBACK.
+
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. P6-BR-A.
+            PROCEDURE DIVISION.
+                CALL "P6-HELPER".
+                GOBACK.
+                IDENTIFICATION DIVISION.
+                PROGRAM-ID. P6-HELPER.
+                PROCEDURE DIVISION.
+                    DISPLAY "HELPER=A".
+                    GOBACK.
+                END PROGRAM P6-HELPER.
+            END PROGRAM P6-BR-A.
+
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. P6-BR-B.
+            PROCEDURE DIVISION.
+                CALL "P6-HELPER".
+                GOBACK.
+                IDENTIFICATION DIVISION.
+                PROGRAM-ID. P6-HELPER.
+                PROCEDURE DIVISION.
+                    DISPLAY "HELPER=B".
+                    GOBACK.
+                END PROGRAM P6-HELPER.
+            END PROGRAM P6-BR-B.
+
+            IDENTIFICATION DIVISION.
+            PROGRAM-ID. P6-DATA-ONLY.
+            DATA DIVISION.
+            WORKING-STORAGE SECTION.
+            01 WS-UNUSED PIC X(4) VALUE "DATA".
+            END PROGRAM P6-DATA-ONLY.
+        END PROGRAM P6-DUP-OUTER.
+        """;
+
+    List<GeneratedJava> generated =
+        List.of(
+            generateUnit("main.cbl", mainSrc),
+            generateUnit("initdot.cbl", initDotSrc),
+            generateUnit("sta.cbl", stASrc),
+            generateUnit("stb.cbl", stBSrc),
+            generateUnit("n0042.cbl", num0042Src),
+            generateUnit("rcret.cbl", rcRetSrc),
+            generateUnit("dupouter.cbl", dupOuterSrc));
+    Path classesDir = compileWithXlintAllWerror(generated);
+    Path metaDir = classesDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    String indexText =
+        "P6-C64-MAIN="
+            + generated.get(0).fqcn()
+            + "\nP6-INIT-DOT="
+            + generated.get(1).fqcn()
+            + "\nP6-ST-A="
+            + generated.get(2).fqcn()
+            + "\nP6-ST-B="
+            + generated.get(3).fqcn()
+            + "\n0042="
+            + generated.get(4).fqcn()
+            + "\nP6-RC-RET="
+            + generated.get(5).fqcn()
+            + "\nP6-DUP-OUTER="
+            + generated.get(6).fqcn()
+            + "\n";
+    Files.writeString(metaDir.resolve("programs"), indexText, StandardCharsets.UTF_8);
+
+    String expected =
+        """
+        INIT=01|01
+        MCAN=010201|010201
+        DISP=01|02|01
+        HELPER=A
+        HELPER=B
+        DATA-ONLY=OK
+        ED-INT=[  42]
+        ED-DEC=[  12.34]
+        """;
+
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      try (PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+          URLClassLoader cl =
+              new URLClassLoader(
+                  new URL[] {classesDir.toUri().toURL()}, getClass().getClassLoader())) {
+        ClassLoader prev = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(cl);
+        try {
+          CblRuntimeContext ctx =
+              CblRuntimeContext.builder()
+                  .encoding(enc)
+                  .console(new CblConsole(InputStream.nullInputStream(), ps, ps))
+                  .registerProgram(
+                      "P6-JAVA-DEC",
+                      new CblSubprogram() {
+                        @Override
+                        public String programId() {
+                          return "P6-JAVA-DEC";
+                        }
+
+                        @Override
+                        public Object invoke(CblArg[] args, boolean hasReturning) {
+                          return new java.math.BigDecimal("12.34");
+                        }
+                      })
+                  .build();
+          Object main =
+              cl.loadClass(generated.get(0).fqcn())
+                  .getConstructor(CblRuntimeContext.class)
+                  .newInstance(ctx);
+          main.getClass().getMethod("run").invoke(main);
+        } finally {
+          Thread.currentThread().setContextClassLoader(prev);
+        }
+      }
+      assertEquals(
+          expected, baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"), enc.name());
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));
@@ -3462,14 +3778,15 @@ class CobolSubprogramSpecTest {
 
   private static GeneratedJava generateUnit(String fileName, String source) {
     DiagnosticBag bag = new DiagnosticBag();
-    AnalyzedProgram analyzed =
-        SemanticAnalyzer.analyze(
-            Parser.parse(
-                Lexer.tokenize(
-                    SourcePreprocessor.preprocess(fileName, source, SourceFormat.FREE, bag), bag),
-                bag),
+    var unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(fileName, source, SourceFormat.FREE, bag), bag),
             bag);
     assertFalse(bag.hasErrors(), () -> fileName + ": " + bag.all());
-    return JavaCodeGenerator.generate(analyzed);
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertFalse(bag.hasErrors(), () -> fileName + ": " + bag.all());
+    return JavaCodeGenerator.generate(analyzed.getFirst());
   }
 }

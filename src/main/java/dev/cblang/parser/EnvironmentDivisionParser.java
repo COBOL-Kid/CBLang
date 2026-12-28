@@ -593,11 +593,13 @@ final class EnvironmentDivisionParser {
     }
     if (p.at(TokenType.LOW_VALUE) || p.at(TokenType.LOW_VALUES)) {
       Token tok = p.advance();
-      return new AlphabetEntry.LiteralItem("1", true, tok.span());
+      return new AlphabetEntry.LiteralItem(
+          "\u0000", false, AlphabetEntry.FigurativeKind.LOW_VALUE, tok.span());
     }
     if (p.at(TokenType.HIGH_VALUE) || p.at(TokenType.HIGH_VALUES)) {
       Token tok = p.advance();
-      return new AlphabetEntry.LiteralItem("256", true, tok.span());
+      return new AlphabetEntry.LiteralItem(
+          "\u00FF", false, AlphabetEntry.FigurativeKind.HIGH_VALUE, tok.span());
     }
     return null;
   }

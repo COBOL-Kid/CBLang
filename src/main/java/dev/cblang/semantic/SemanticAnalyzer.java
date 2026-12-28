@@ -2,7 +2,6 @@ package dev.cblang.semantic;
 
 import dev.cblang.ast.Alphabet;
 import dev.cblang.ast.CallStmt;
-import dev.cblang.ast.CancelStmt;
 import dev.cblang.ast.CompilationUnit;
 import dev.cblang.ast.Expr;
 import dev.cblang.ast.FileControlEntry;
@@ -10,6 +9,7 @@ import dev.cblang.ast.FileDescription;
 import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.InvokeStmt;
+import dev.cblang.ast.Operand;
 import dev.cblang.ast.Paragraph;
 import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.ProcedureSection;
@@ -139,7 +139,7 @@ public final class SemanticAnalyzer {
   final Map<CallStmt, AnalyzedProgram.ResolvedNestedCall> resolvedNestedCalls =
       new IdentityHashMap<>();
 
-  final Map<CancelStmt, AnalyzedProgram.ResolvedNestedCall> resolvedNestedCancels =
+  final Map<Operand, AnalyzedProgram.ResolvedNestedCall> resolvedNestedCancels =
       new IdentityHashMap<>();
 
   final List<CallStmt> recordedCalls = new ArrayList<>();
@@ -284,18 +284,16 @@ public final class SemanticAnalyzer {
       List<AnalyzedProgram> analyzedTopLevel = new ArrayList<>(topLevelPrograms.size());
       Map<Program, List<CallStmt>> callsByProgram = new IdentityHashMap<>();
       Map<String, AnalyzedProgram> topByIdKey = new LinkedHashMap<>();
-      List<Map<String, AnalyzedProgram>> nestedMaps = new ArrayList<>(topLevelPrograms.size());
 
       for (int i = 0; i < topLevelPrograms.size(); i++) {
         Program prog = topLevelPrograms.get(i);
         Set<String> unitNestedKeys = new HashSet<>();
-        Map<String, Program> seenUnitIds = new LinkedHashMap<>();
+        Map<String, Program> rootAncestors = new LinkedHashMap<>();
         if (!prog.programId().isBlank()) {
-          seenUnitIds.put(NamingUtil.canonicalCobolKey(prog.programId().trim()), prog);
+          rootAncestors.put(NamingUtil.canonicalCobolKey(prog.programId().trim()), prog);
         }
-        collectNestedProgramIds(prog.nestedPrograms(), seenUnitIds, unitNestedKeys, diagnostics);
+        validateNestedProgramIds(prog, rootAncestors, Map.of(), unitNestedKeys, diagnostics);
 
-        Map<String, AnalyzedProgram> nestedByKeyPerRoot = new LinkedHashMap<>();
         AnalyzedProgram analyzed =
             analyzeProgramTree(
                 prog,
@@ -304,10 +302,8 @@ public final class SemanticAnalyzer {
                 resolverSupplier,
                 diagnostics,
                 effectivePackage,
-                callsByProgram,
-                nestedByKeyPerRoot);
+                callsByProgram);
         analyzedTopLevel.add(analyzed);
-        nestedMaps.add(nestedByKeyPerRoot);
         if (!prog.programId().isBlank()) {
           topByIdKey.putIfAbsent(NamingUtil.canonicalCobolKey(prog.programId().trim()), analyzed);
         }
@@ -315,14 +311,9 @@ public final class SemanticAnalyzer {
 
       // Cross-program static CALL signature validation (lexical nested first, then batch
       // top-level).
-      for (int i = 0; i < analyzedTopLevel.size(); i++) {
+      for (AnalyzedProgram analyzed : analyzedTopLevel) {
         CallSignatureValidator.validateStaticCallsRecursive(
-            analyzedTopLevel.get(i),
-            nestedMaps.get(i),
-            Set.of(),
-            topByIdKey,
-            callsByProgram,
-            diagnostics);
+            analyzed, Map.of(), Set.of(), topByIdKey, callsByProgram, diagnostics);
       }
 
       return List.copyOf(analyzedTopLevel);
@@ -335,27 +326,71 @@ public final class SemanticAnalyzer {
     }
   }
 
-  private static void collectNestedProgramIds(
-      List<Program> children,
-      Map<String, Program> seenIds,
+  private static void validateNestedProgramIds(
+      Program parent,
+      Map<String, Program> enclosingAncestors,
+      Map<String, Program> inheritedCommon,
       Set<String> unitNestedKeys,
       DiagnosticBag diagnostics) {
-    for (Program child : children) {
-      if (!child.programId().isBlank()) {
-        String key = NamingUtil.canonicalCobolKey(child.programId().trim());
-        unitNestedKeys.add(key);
-        Program prev = seenIds.putIfAbsent(key, child);
-        if (prev != null) {
-          diagnostics.error(
-              child.programIdSpan(),
-              "Duplicate nested PROGRAM-ID '"
-                  + child.programId()
-                  + "' conflicts with program '"
-                  + prev.programId()
-                  + "'");
+    Map<String, Program> directSiblings = new LinkedHashMap<>();
+    Map<String, Program> directCommons = new LinkedHashMap<>();
+    for (Program child : parent.nestedPrograms()) {
+      if (child.programId().isBlank()) {
+        continue;
+      }
+      String key = NamingUtil.canonicalCobolKey(child.programId().trim());
+      unitNestedKeys.add(key);
+      Program ancestor = enclosingAncestors.get(key);
+      if (ancestor != null) {
+        diagnostics.error(
+            child.programIdSpan(),
+            "Duplicate nested PROGRAM-ID '"
+                + child.programId()
+                + "' conflicts with enclosing program '"
+                + ancestor.programId()
+                + "'");
+        continue;
+      }
+      Program prevSibling = directSiblings.putIfAbsent(key, child);
+      if (prevSibling != null) {
+        diagnostics.error(
+            child.programIdSpan(),
+            "Duplicate nested PROGRAM-ID '"
+                + child.programId()
+                + "' conflicts with sibling program '"
+                + prevSibling.programId()
+                + "'");
+        continue;
+      }
+      Program visibleCommon = inheritedCommon.get(key);
+      if (visibleCommon != null) {
+        diagnostics.error(
+            child.programIdSpan(),
+            "Duplicate nested PROGRAM-ID '"
+                + child.programId()
+                + "' conflicts with COMMON program '"
+                + visibleCommon.programId()
+                + "'");
+      }
+      if (child.attributes().common()) {
+        directCommons.put(key, child);
+      }
+    }
+    for (Program child : parent.nestedPrograms()) {
+      String childKey =
+          child.programId().isBlank() ? "" : NamingUtil.canonicalCobolKey(child.programId().trim());
+      Map<String, Program> childAncestors = new LinkedHashMap<>(enclosingAncestors);
+      if (!childKey.isEmpty()) {
+        childAncestors.putIfAbsent(childKey, child);
+      }
+      Map<String, Program> childInheritedCommon = new LinkedHashMap<>(inheritedCommon);
+      for (Map.Entry<String, Program> entry : directCommons.entrySet()) {
+        if (!entry.getKey().equals(childKey)) {
+          childInheritedCommon.put(entry.getKey(), entry.getValue());
         }
       }
-      collectNestedProgramIds(child.nestedPrograms(), seenIds, unitNestedKeys, diagnostics);
+      validateNestedProgramIds(
+          child, childAncestors, childInheritedCommon, unitNestedKeys, diagnostics);
     }
   }
 
@@ -384,8 +419,7 @@ public final class SemanticAnalyzer {
       Supplier<ClasspathResolver> resolverSupplier,
       DiagnosticBag diagnostics,
       String effectivePackage,
-      Map<Program, List<CallStmt>> callsByProgram,
-      Map<String, AnalyzedProgram> nestedByKey) {
+      Map<Program, List<CallStmt>> callsByProgram) {
     if (program.programId().isBlank()) {
       diagnostics.error(program.programIdSpan(), "PROGRAM-ID must not be blank");
     }
@@ -927,12 +961,8 @@ public final class SemanticAnalyzer {
               resolverSupplier,
               diagnostics,
               effectivePackage,
-              callsByProgram,
-              nestedByKey);
+              callsByProgram);
       analyzedNested.add(analyzedChild);
-      if (!childKey.isEmpty()) {
-        nestedByKey.putIfAbsent(childKey, analyzedChild);
-      }
     }
 
     return new AnalyzedProgram(

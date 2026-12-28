@@ -1481,7 +1481,7 @@ class SemanticAnalyzerTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"'', 12, 9", "'', 8, 8", "FROM 10 TO 13 CHARACTERS, 12, 10"})
+  @CsvSource({"'', 12, 9", "'', 8, 8", "FROM 8 TO 13 CHARACTERS, 12, 8"})
   void recordVaryingMinimumUsesTheShortestOfFixedAndNestedOdoRecords(
       String bounds, int fixedLength, int minimum) {
     String source =
@@ -7050,5 +7050,435 @@ class SemanticAnalyzerTest {
                 d.message().contains("Inherited GLOBAL USAGE OBJECT REFERENCE 'G-OBJ'")
                     && d.message().contains("shadowed")),
         () -> "Expected inherited GLOBAL OBJECT REFERENCE shadowing error: " + bag.errors());
+  }
+
+  @Test
+  void alphabetLowHighValueAllowsAlphanumericThruAlsoAndRejectsOrdinalMixing() {
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALPHA-LH-OK.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. HOST PROGRAM COLLATING SEQUENCE IS A-LOW-Z.
+        SPECIAL-NAMES.
+            ALPHABET A-LOW-Z IS LOW-VALUE THRU "Z"
+            ALPHABET A-A-HIGH IS "A" THRU HIGH-VALUE
+            ALPHABET A-LOW-HIGH IS LOW-VALUE THRU HIGH-VALUE
+            ALPHABET A-ALSO-L IS LOW-VALUE ALSO SPACE
+            ALPHABET A-ALSO-H IS "Z" ALSO HIGH-VALUES.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    AnalyzedProgram okProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "alpha_lh_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                    okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected errors: " + okBag.errors());
+    assertNotNull(okProg.resolvedCollatingAlphabet());
+    // Verify AlphabetValidator.buildCollation handles all 3 encodings cleanly.
+    for (dev.cblang.runtime.data.CblEncoding enc :
+        new dev.cblang.runtime.data.CblEncoding[] {
+          dev.cblang.runtime.data.CblEncoding.ASCII,
+          dev.cblang.runtime.data.CblEncoding.IBM_037,
+          dev.cblang.runtime.data.CblEncoding.IBM_1047
+        }) {
+      for (dev.cblang.ast.Alphabet alpha : okProg.ast().specialNames().alphabets()) {
+        assertNotNull(AlphabetValidator.buildCollation(alpha, enc));
+      }
+    }
+
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALPHA-LH-BAD.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        SPECIAL-NAMES.
+            ALPHABET MIX-THRU IS LOW-VALUE THRU 10
+            ALPHABET MIX-ALSO IS HIGH-VALUE ALSO 200
+            ALPHABET DUP-LOW IS LOW-VALUE, LOW-VALUES.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "alpha_lh_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag),
+        badBag);
+    assertTrue(
+        hasErrorContaining(badBag, "THRU endpoints in ALPHABET 'MIX-THRU' must both be literals"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "ALSO entries in ALPHABET 'MIX-ALSO' cannot mix"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "Duplicate LOW-VALUE in ALPHABET 'DUP-LOW'"),
+        () -> "Errors: " + badBag.errors());
+  }
+
+  @Test
+  void callSignatureValidatorChecksFunctionCallsAndUsageIndexForByContentToByValue() {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. CALLER-BV.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-STR PIC X(4) VALUE "1234".
+        01 WS-DISP PIC 9(4) VALUE 1234.
+        01 WS-BIN PIC S9(9) COMP VALUE 5.
+        01 WS-IDX USAGE INDEX.
+        01 WS-TBL-GRP.
+           05 WS-ROW PIC X(2) OCCURS 3 TIMES INDEXED BY T-IDX.
+        PROCEDURE DIVISION.
+            SET T-IDX TO 1.
+            SET WS-IDX TO T-IDX.
+            CALL "NUM-SUB" USING BY CONTENT FUNCTION TRIM(WS-STR).
+            CALL "NUM-SUB" USING BY CONTENT FUNCTION UPPER-CASE(WS-STR).
+            CALL "NUM-SUB" USING BY CONTENT FUNCTION MAX("A", "B").
+            CALL "NUM-SUB" USING BY CONTENT FUNCTION CURRENT-DATE(1:4).
+            CALL "NUM-SUB" USING BY CONTENT FUNCTION LENGTH(WS-STR).
+            CALL "NUM-SUB" USING BY CONTENT FUNCTION MAX(1, 2).
+            CALL "IDX-SUB" USING BY CONTENT "ABCD".
+            CALL "IDX-SUB" USING BY CONTENT WS-DISP.
+            CALL "IDX-SUB" USING BY CONTENT WS-BIN.
+            CALL "IDX-SUB" USING BY CONTENT FUNCTION TRIM(WS-STR).
+            CALL "IDX-SUB" USING BY CONTENT WS-IDX.
+            CALL "IDX-SUB" USING BY CONTENT T-IDX.
+            CALL "IDX-SUB" USING BY CONTENT 2.
+            CALL "IDX-SUB" USING BY CONTENT FUNCTION LENGTH(WS-STR).
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. NUM-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-N PIC S9(9) COMP.
+        PROCEDURE DIVISION USING BY VALUE LK-N.
+            EXIT PROGRAM.
+        END PROGRAM NUM-SUB.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. IDX-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-IDX USAGE INDEX.
+        PROCEDURE DIVISION USING BY VALUE LK-IDX.
+            EXIT PROGRAM.
+        END PROGRAM IDX-SUB.
+        END PROGRAM CALLER-BV.
+        """;
+    DiagnosticBag bag = new DiagnosticBag();
+    CompilationUnit unit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("call_bv_fn_idx.cbl", src, SourceFormat.FREE, bag),
+                bag),
+            bag);
+    assertFalse(bag.hasErrors(), () -> "Parse errors: " + bag.errors());
+    SemanticAnalyzer.analyzeCompilationUnit(unit, bag, List.of(), "", null, 0);
+    assertEquals(8, bag.errors().size(), () -> "Expected exactly 8 errors: " + bag.errors());
+    assertTrue(hasErrorContaining(bag, "non-numeric FUNCTION 'TRIM'"), () -> "" + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "non-numeric FUNCTION 'UPPER-CASE'"), () -> "" + bag.errors());
+    assertTrue(hasErrorContaining(bag, "non-numeric FUNCTION 'MAX'"), () -> "" + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "non-numeric FUNCTION 'CURRENT-DATE'"), () -> "" + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "incompatible with USAGE INDEX BY VALUE parameter 'LK-IDX'"),
+        () -> "" + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "passed BY CONTENT ('WS-DISP') is incompatible with USAGE INDEX"),
+        () -> "" + bag.errors());
+    assertTrue(
+        hasErrorContaining(bag, "passed BY CONTENT ('WS-BIN') is incompatible with USAGE INDEX"),
+        () -> "" + bag.errors());
+  }
+
+  @Test
+  void recordVaryingOdoMinBoundAndRelativeOpenExtendSemantics() {
+    String badOdoMinSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. VARY-ODO-MIN.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-VAR ASSIGN TO "v.dat" ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-VAR RECORD IS VARYING IN SIZE FROM 10 TO 50.
+        01 VAR-REC.
+           05 VR-K PIC X(4).
+           05 VR-N PIC 99.
+           05 VR-D OCCURS 0 TO 22 DEPENDING ON VR-N PIC X(2).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag odoBag = new DiagnosticBag();
+    AnalyzedProgram odoProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "vary_odo_min.cbl", badOdoMinSrc, SourceFormat.FREE, odoBag),
+                    odoBag),
+                odoBag),
+            odoBag);
+    assertTrue(
+        hasErrorContaining(
+            odoBag,
+            "Level 01 record 'VAR-REC' minimum length (6) falls outside RECORD IS VARYING bounds"
+                + " [10, 50]"),
+        () -> "Errors: " + odoBag.errors());
+
+    // Verify ResolvedDataItem consolidated min-length helpers (declared minTimes vs 0-clamp).
+    String minLenSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MIN-LEN-HELPERS.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT PIC 9(2) VALUE 2.
+        01 WS-GRP.
+           05 WS-HDR PIC X(4).
+           05 WS-ITEM OCCURS 2 TO 5 DEPENDING ON WS-CNT PIC X(3).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag minBag = new DiagnosticBag();
+    AnalyzedProgram minProg =
+        SemanticAnalyzer.analyze(
+            Parser.parse(
+                Lexer.tokenize(
+                    SourcePreprocessor.preprocess(
+                        "min_len.cbl", minLenSrc, SourceFormat.FREE, minBag),
+                    minBag),
+                minBag),
+            minBag);
+    assertFalse(minBag.hasErrors(), () -> "Errors: " + minBag.errors());
+    SymbolTable.ResolutionResult.Found grpFound =
+        assertInstanceOf(
+            SymbolTable.ResolutionResult.Found.class,
+            minProg.symbols().resolve("WS-GRP", List.of()));
+    ResolvedDataItem grp = ((ResolvedRef.DataItemRef) grpFound.ref()).item();
+    assertEquals(19, grp.byteLength());
+    assertEquals(10, grp.minElementByteLength());
+    assertEquals(4, grp.minPossibleElementByteLength());
+    assertNotNull(odoProg);
+
+    // OPEN EXTEND on RELATIVE: accepted for SEQUENTIAL, rejected for RANDOM and DYNAMIC.
+    String relExtendSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. REL-EXTEND.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT REL-SEQ ASSIGN TO "r1.dat"
+                ORGANIZATION IS RELATIVE ACCESS MODE IS SEQUENTIAL.
+            SELECT REL-RND ASSIGN TO "r2.dat"
+                ORGANIZATION IS RELATIVE ACCESS MODE IS RANDOM RELATIVE KEY IS WS-K.
+            SELECT REL-DYN ASSIGN TO "r3.dat"
+                ORGANIZATION IS RELATIVE ACCESS MODE IS DYNAMIC RELATIVE KEY IS WS-K.
+        DATA DIVISION.
+        FILE SECTION.
+        FD REL-SEQ.
+        01 RS-REC PIC X(8).
+        FD REL-RND.
+        01 RR-REC PIC X(8).
+        FD REL-DYN.
+        01 RD-REC PIC X(8).
+        WORKING-STORAGE SECTION.
+        01 WS-K PIC 9(4) VALUE 1.
+        PROCEDURE DIVISION.
+            OPEN EXTEND REL-SEQ.
+            OPEN EXTEND REL-RND.
+            OPEN EXTEND REL-DYN.
+            CLOSE REL-SEQ REL-RND REL-DYN.
+            STOP RUN.
+        """;
+    DiagnosticBag relBag = new DiagnosticBag();
+    SemanticAnalyzer.analyze(
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess(
+                    "rel_extend.cbl", relExtendSrc, SourceFormat.FREE, relBag),
+                relBag),
+            relBag),
+        relBag);
+    assertEquals(2, relBag.errors().size(), () -> "Errors: " + relBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            relBag,
+            "OPEN EXTEND is not supported for RELATIVE file 'REL-RND' with ACCESS MODE RANDOM"),
+        () -> "Errors: " + relBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            relBag,
+            "OPEN EXTEND is not supported for RELATIVE file 'REL-DYN' with ACCESS MODE DYNAMIC"),
+        () -> "Errors: " + relBag.errors());
+  }
+
+  @Test
+  void ibm64MultiTargetCancelDisplayNumericTargetOptionalProcDivAndScopedNestedProgramIds() {
+    // 1. Multi-target CANCEL, USAGE DISPLAY numeric dynamic CALL/CANCEL, optional PROCEDURE
+    //    DIVISION on nested program, and non-overlapping duplicate nested PROGRAM-IDs with
+    //    distinct USING signatures across separate parent subtrees.
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OUTER-64. IS INITIAL PROGRAM.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-DISP-TARGET PIC 9(4) VALUE 1001.
+        01 WS-A PIC 9(4) VALUE 1.
+        01 WS-B PIC 9(4) VALUE 2.
+        PROCEDURE DIVISION.
+            CALL WS-DISP-TARGET.
+            CALL "SUB-A".
+            CALL "SUB-B".
+            CALL "DATA-ONLY-CHILD".
+            CANCEL "SUB-A", "SUB-B"; WS-DISP-TARGET.
+            STOP RUN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-A.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 A-X PIC 9(4) VALUE 1.
+        PROCEDURE DIVISION.
+            CALL "HELPER" USING A-X.
+            EXIT PROGRAM.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. HELPER.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-ONE PIC 9(4).
+        PROCEDURE DIVISION USING LK-ONE.
+            EXIT PROGRAM.
+        END PROGRAM HELPER.
+        END PROGRAM SUB-A.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB-B.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 B-X PIC 9(4) VALUE 1.
+        01 B-Y PIC 9(4) VALUE 2.
+        PROCEDURE DIVISION.
+            CALL "HELPER" USING B-X B-Y.
+            EXIT PROGRAM.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. HELPER.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-1 PIC 9(4).
+        01 LK-2 PIC 9(4).
+        PROCEDURE DIVISION USING LK-1 LK-2.
+            EXIT PROGRAM.
+        END PROGRAM HELPER.
+        END PROGRAM SUB-B.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DATA-ONLY-CHILD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-D PIC X(4) VALUE "DATA".
+        END PROGRAM DATA-ONLY-CHILD.
+        END PROGRAM OUTER-64.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    CompilationUnit okUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("ibm64_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> "Parse errors: " + okBag.errors());
+    List<AnalyzedProgram> analyzed =
+        SemanticAnalyzer.analyzeCompilationUnit(okUnit, okBag, List.of(), "", null, 0);
+    assertFalse(okBag.hasErrors(), () -> "Semantic errors: " + okBag.errors());
+    AnalyzedProgram outer = analyzed.getFirst();
+    CancelStmt cancel =
+        outer.ast().statements().stream()
+            .filter(CancelStmt.class::isInstance)
+            .map(CancelStmt.class::cast)
+            .findFirst()
+            .orElseThrow();
+    assertEquals(3, cancel.targets().size());
+    assertEquals("SUB-A", outer.resolvedNestedCancel(cancel.targets().get(0)).targetProgramId());
+    assertEquals("SUB-B", outer.resolvedNestedCancel(cancel.targets().get(1)).targetProgramId());
+    assertNull(outer.resolvedNestedCancel(cancel.targets().get(2)));
+
+    // 2. Reject COMP dynamic CALL/CANCEL target, invalid nested PROGRAM-ID collisions (sibling,
+    //    enclosing ancestor, visible COMMON), and wrong arity against B's own HELPER.
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-64.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-COMP PIC S9(4) COMP VALUE 1.
+        PROCEDURE DIVISION.
+            CALL WS-COMP.
+            CANCEL "A" WS-COMP.
+            STOP RUN.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. A.
+        PROCEDURE DIVISION.
+            CALL "BAD-64".
+            EXIT PROGRAM.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-64.
+        END PROGRAM BAD-64.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SHARED.
+        END PROGRAM SHARED.
+        END PROGRAM A.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. A.
+        END PROGRAM A.
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SHARED IS COMMON.
+        END PROGRAM SHARED.
+        END PROGRAM BAD-64.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    CompilationUnit badUnit =
+        Parser.parseCompilationUnit(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("ibm64_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag);
+    assertFalse(badBag.hasErrors(), () -> "Parse errors: " + badBag.errors());
+    SemanticAnalyzer.analyzeCompilationUnit(badUnit, badBag, List.of(), "", null, 0);
+    assertTrue(
+        hasErrorContaining(badBag, "CALL target identifier 'WS-COMP' must be alphanumeric"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(badBag, "CANCEL target identifier 'WS-COMP' must be alphanumeric"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            badBag, "Duplicate nested PROGRAM-ID 'BAD-64' conflicts with enclosing program"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            badBag, "Duplicate nested PROGRAM-ID 'A' conflicts with sibling program"),
+        () -> "Errors: " + badBag.errors());
+    assertTrue(
+        hasErrorContaining(
+            badBag, "Duplicate nested PROGRAM-ID 'SHARED' conflicts with COMMON program"),
+        () -> "Errors: " + badBag.errors());
   }
 }

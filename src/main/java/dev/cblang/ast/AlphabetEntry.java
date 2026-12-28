@@ -8,12 +8,36 @@ import java.util.Objects;
 public sealed interface AlphabetEntry {
   SourceSpan span();
 
-  /** Single string literal (may be multi-char standalone) or 1-based numeric ordinal literal. */
-  record LiteralItem(String value, boolean numericOrdinal, SourceSpan span)
+  /** Figurative constant marker for {@code LOW-VALUE(S)} / {@code HIGH-VALUE(S)} entries. */
+  enum FigurativeKind {
+    NONE,
+    LOW_VALUE,
+    HIGH_VALUE
+  }
+
+  /**
+   * Single string literal (may be multi-char standalone), 1-based numeric ordinal literal, or
+   * {@code LOW-VALUE(S)} / {@code HIGH-VALUE(S)} figurative literal.
+   */
+  record LiteralItem(
+      String value, boolean numericOrdinal, FigurativeKind figurativeKind, SourceSpan span)
       implements AlphabetEntry {
     public LiteralItem {
       Objects.requireNonNull(value, "value");
+      Objects.requireNonNull(figurativeKind, "figurativeKind");
       Objects.requireNonNull(span, "span");
+    }
+
+    public LiteralItem(String value, boolean numericOrdinal, SourceSpan span) {
+      this(value, numericOrdinal, FigurativeKind.NONE, span);
+    }
+
+    public boolean isLowValue() {
+      return figurativeKind == FigurativeKind.LOW_VALUE;
+    }
+
+    public boolean isHighValue() {
+      return figurativeKind == FigurativeKind.HIGH_VALUE;
     }
   }
 

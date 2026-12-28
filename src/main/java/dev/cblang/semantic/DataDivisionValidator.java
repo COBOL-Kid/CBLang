@@ -1,7 +1,6 @@
 package dev.cblang.semantic;
 
 import dev.cblang.ast.Alphabet;
-import dev.cblang.ast.AlphabetEntry;
 import dev.cblang.ast.AlternateKeySpec;
 import dev.cblang.ast.CallArg;
 import dev.cblang.ast.CallArgMode;
@@ -1573,7 +1572,7 @@ final class DataDivisionValidator {
 
       int min01LenForKeys = fdLayout.buffer().byteLength();
       for (ResolvedDataItem rec : fdLayout.records()) {
-        min01LenForKeys = Math.min(min01LenForKeys, minElementByteLength(rec));
+        min01LenForKeys = Math.min(min01LenForKeys, rec.minElementByteLength());
       }
 
       // RECORD KEY validation.
@@ -1698,7 +1697,7 @@ final class DataDivisionValidator {
             minLen = varying.minLength();
           } else {
             for (ResolvedDataItem rec : fdLayout.records()) {
-              minLen = Math.min(minLen, rec.byteLength() - unusedOdoByteLength(rec));
+              minLen = Math.min(minLen, rec.minElementByteLength());
             }
           }
           int maxKeyEnd = 0;
@@ -1799,14 +1798,20 @@ final class DataDivisionValidator {
             }
           } else if (boundsValid) {
             for (ResolvedDataItem rec : fdLayout.records()) {
-              int recLen = rec.byteLength();
-              if (recLen < minLen || recLen > maxLen) {
+              int recMinLen = rec.minElementByteLength();
+              int recMaxLen = rec.byteLength();
+              if (recMinLen < minLen || recMaxLen > maxLen) {
+                int badLen = recMinLen < minLen ? recMinLen : recMaxLen;
+                String lenLabel =
+                    (recMinLen < minLen && recMinLen != recMaxLen) ? "minimum length" : "length";
                 sem.diagnostics.error(
                     rec.ast().span(),
                     "Level 01 record '"
                         + rec.cobolName()
-                        + "' length ("
-                        + recLen
+                        + "' "
+                        + lenLabel
+                        + " ("
+                        + badLen
                         + ") falls outside RECORD IS VARYING bounds ["
                         + minLen
                         + ", "
@@ -1893,38 +1898,6 @@ final class DataDivisionValidator {
             instanceof
             SymbolTable.ResolutionResult.Found(ResolvedRef.DataItemRef(ResolvedDataItem item))
         && item.isGroup();
-  }
-
-  private static int unusedOdoByteLength(ResolvedDataItem item) {
-    return Math.max(0, item.byteLength() - minElementByteLength(item));
-  }
-
-  private static int minElementByteLength(ResolvedDataItem item) {
-    if (!item.isGroup()) {
-      return item.byteLength();
-    }
-    int total = 0;
-    int clusterMin = 0;
-    boolean hasBase = false;
-    for (ResolvedDataItem child : item.children()) {
-      if (child.isRedefines()) {
-        // REDEFINES targets cannot contain ODOs; preserve the widest fixed overlay in the cluster.
-        clusterMin = Math.max(clusterMin, minTotalByteLength(child));
-      } else {
-        if (hasBase) {
-          total += clusterMin;
-        }
-        clusterMin = minTotalByteLength(child);
-        hasBase = true;
-      }
-    }
-    return hasBase ? total + clusterMin : 0;
-  }
-
-  private static int minTotalByteLength(ResolvedDataItem item) {
-    int elemMin = minElementByteLength(item);
-    OccursDimension dim = item.ownDimension();
-    return dim != null ? elemMin * dim.minTimes() : elemMin;
   }
 
   static boolean canHoldRecordLength(ResolvedDataItem item, long maxLength) {
@@ -2337,10 +2310,10 @@ final class DataDivisionValidator {
             new CblEncoding[] {CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047}) {
           CblCollation col;
           try {
-            col = buildCollation(collatingAlphabet, enc);
+            col = AlphabetValidator.buildCollation(collatingAlphabet, enc);
           } catch (IllegalArgumentException ignored) {
             // Invalid custom alphabet diagnostics are reported in
-            // SemanticAnalyzer.validateCustomAlphabet; check remaining valid encodings.
+            // AlphabetValidator.validateCustomAlphabet; check remaining valid encodings.
             continue;
           }
           validEncodings++;
@@ -2368,48 +2341,6 @@ final class DataDivisionValidator {
                 ? collation.lowValueString(baseWidth)
                 : stringLiteralValue(high, baseWidth, justifiedRight));
     return lowStr != null && highStr != null && collation.compare(lowStr, highStr) > 0;
-  }
-
-  static CblCollation buildCollation(Alphabet alpha, CblEncoding encoding) {
-    List<CblCollation.Entry> entries = new ArrayList<>();
-    for (AlphabetEntry entry : alpha.entries()) {
-      if (entry instanceof AlphabetEntry.LiteralItem lit) {
-        appendCollationLiteral(lit, entries);
-      } else if (entry instanceof AlphabetEntry.RangeItem range) {
-        if (range.start().numericOrdinal()) {
-          entries.add(
-              new CblCollation.OrdinalRange(
-                  Integer.parseInt(range.start().value()), Integer.parseInt(range.end().value())));
-        } else {
-          String startVal = range.start().value();
-          String endVal = range.end().value();
-          if (startVal.length() != 1 || endVal.length() != 1) {
-            throw new IllegalArgumentException(
-                "ALPHABET THRU range endpoints must be single-character literals");
-          }
-          entries.add(new CblCollation.CharRange(startVal.charAt(0), endVal.charAt(0)));
-        }
-      } else if (entry instanceof AlphabetEntry.AlsoItem also) {
-        List<CblCollation.Entry> members = new ArrayList<>();
-        for (AlphabetEntry.LiteralItem m : also.items()) {
-          appendCollationLiteral(m, members);
-        }
-        entries.add(new CblCollation.Also(members));
-      }
-    }
-    return CblCollation.custom(encoding, entries);
-  }
-
-  private static void appendCollationLiteral(
-      AlphabetEntry.LiteralItem lit, List<CblCollation.Entry> out) {
-    if (lit.numericOrdinal()) {
-      out.add(new CblCollation.SingleOrdinal(Integer.parseInt(lit.value())));
-      return;
-    }
-    String val = lit.value();
-    for (int i = 0; i < val.length(); i++) {
-      out.add(new CblCollation.SingleChar(val.charAt(i)));
-    }
   }
 
   private static BigDecimal numericLiteralValue(Literal lit) {

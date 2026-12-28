@@ -116,6 +116,8 @@ public final class CblEncoding {
   }
 
   public String decodeAlpha(byte[] buf, int off, int len) {
+    Objects.requireNonNull(buf, "buf must not be null");
+    Objects.checkFromIndexSize(off, len, buf.length);
     if (len == 0) {
       return "";
     }

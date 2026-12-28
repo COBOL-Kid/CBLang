@@ -67,6 +67,21 @@ final class LocalRelativeHandle implements CblFileHandle {
     return dataLen / slotStride;
   }
 
+  void initExtendNextSlot() throws IOException {
+    long highestOccupied = 0L;
+    for (long s = slotCount(); s >= 1L; s--) {
+      if (isSlotOccupied(s)) {
+        highestOccupied = s;
+        break;
+      }
+    }
+    nextWriteSlot = highestOccupied + 1L;
+  }
+
+  long nextSequentialWriteSlot() {
+    return nextWriteSlot;
+  }
+
   private boolean isSlotOccupied(long slot) throws IOException {
     if (slot <= 0L || slot > slotCount()) {
       return false;
@@ -223,7 +238,7 @@ final class LocalRelativeHandle implements CblFileHandle {
   @Override
   public String write(byte[] buf, int writeLen, int beforeAdv, int afterAdv) {
     lastReadSlot = -1L;
-    if (mode != CblOpenMode.OUTPUT) {
+    if (mode != CblOpenMode.OUTPUT && mode != CblOpenMode.EXTEND) {
       return "48";
     }
     if (buf == null || !LocalFileBackend.isValidRecordLength(spec, writeLen, buf.length)) {

@@ -489,7 +489,7 @@ final class SubprogramEmitter {
         emitBindUsingParam(usingParams.get(i), i, targetPrefix, deferredOdoChecks);
       }
       if (retItem != null) {
-        emitBindReturningParam(retItem, usingCount, targetPrefix, deferredOdoChecks);
+        emitBindReturningParam(retItem, usingCount, targetPrefix);
       }
       if (em.isRecursive) {
         em.line(3, "this._cblFrame.set(_frame);");
@@ -594,7 +594,14 @@ final class SubprogramEmitter {
       em.line(indent, "if (" + guard + ") {");
       em.line(
           indent + 1,
-          "int " + actVar + " = " + em.emitGroupEffectiveByteLengthExpr(check.item(), false) + ";");
+          "int "
+              + actVar
+              + " = "
+              + em.emitEffectiveByteLengthExpr(
+                  check.item(),
+                  null,
+                  JavaCodeGenerator.Emitter.EffectiveLengthMode.UNCLAMPED_ACTUAL)
+              + ";");
       em.line(indent + 1, "if (" + check.bufName() + "Len < " + actVar + ") {");
       em.line(
           indent + 2,
@@ -691,7 +698,7 @@ final class SubprogramEmitter {
       em.line(3, "} else if (" + argVar + " instanceof CblArg.Reference _r" + index + ") {");
       em.line(4, "CblSlice _s" + index + " = _r" + index + ".slice();");
       if (hasOdo) {
-        int refMinLen = JavaCodeGenerator.Emitter.minPossibleLength(item.elementLengthExpr());
+        int refMinLen = item.minPossibleElementByteLength();
         em.line(4, "_s" + index + ".requireMinLength(" + refMinLen + ", \"" + pName + "\");");
         deferredOdoChecks.add(new DeferredOdoCheck(item, bufName, pName));
       } else {
@@ -704,7 +711,7 @@ final class SubprogramEmitter {
       em.line(4, "CblSlice _s" + index + " = _c" + index + ".slice();");
       if (hasOdo) {
         em.useImport(JavaCodeGenerator.IMPORT_ARRAYS);
-        int contentMinLen = JavaCodeGenerator.Emitter.minPossibleLength(item.elementLengthExpr());
+        int contentMinLen = item.minPossibleElementByteLength();
         em.line(4, "_s" + index + ".requireMinLength(" + contentMinLen + ", \"" + pName + "\");");
         em.line(4, "if (_s" + index + ".length() < " + bufCap + ") {");
         em.line(5, "byte[] _pad" + index + " = new byte[" + bufCap + "];");
@@ -807,8 +814,7 @@ final class SubprogramEmitter {
       em.line(3, "Arrays.fill(" + copyVar + ", _cblCtx.encoding().spaceByte());");
       em.line(3, "if (" + argVar + " instanceof CblArg.Content _c" + index + ") {");
       em.line(4, "CblSlice _s" + index + " = _c" + index + ".slice();");
-      int contentMinLen =
-          hasOdo ? JavaCodeGenerator.Emitter.minPossibleLength(item.elementLengthExpr()) : minLen;
+      int contentMinLen = hasOdo ? item.minPossibleElementByteLength() : minLen;
       em.line(4, "_s" + index + ".requireMinLength(" + contentMinLen + ", \"" + pName + "\");");
       em.line(
           4,
@@ -987,28 +993,7 @@ final class SubprogramEmitter {
               yield em.moveArithEmitter.fitFromBigDecimal(
                   item, "BigDecimal.valueOf(" + rawExpr + ")", false, false);
             }
-            if (item.isComp5()) {
-              yield "CblData.fixComp5Long("
-                  + rawExpr
-                  + ", "
-                  + item.comp5ByteWidth()
-                  + ", "
-                  + item.signed()
-                  + ")";
-            }
-            if (item.scalingPositions() > 0) {
-              yield "CblData.fixScaledLong("
-                  + rawExpr
-                  + ", "
-                  + item.storageDigits()
-                  + ", "
-                  + item.scalingPositions()
-                  + ", "
-                  + item.signed()
-                  + ")";
-            }
-            long mod = CodegenHelpers.pow10Long(item.integerDigits());
-            yield "CblData.fixLong(" + rawExpr + ", " + mod + "L, " + item.signed() + ")";
+            yield em.emitFitLongExpr(item, rawExpr);
           }
           default -> throw new IllegalArgumentException("Unexpected numeric kind: " + kind);
         };
@@ -1050,10 +1035,7 @@ final class SubprogramEmitter {
   }
 
   private void emitBindReturningParam(
-      ResolvedDataItem retItem,
-      int retArgIdx,
-      String targetPrefix,
-      List<DeferredOdoCheck> deferredOdoChecks) {
+      ResolvedDataItem retItem, int retArgIdx, String targetPrefix) {
     if (retItem.isObjectRef()) {
       em.line(3, targetPrefix + retItem.javaFieldName() + " = null;");
       return;
@@ -1074,12 +1056,11 @@ final class SubprogramEmitter {
             + "] instanceof CblArg.Reference _retRef) {");
     em.line(4, "CblSlice _retSlice = _retRef.slice();");
     if (hasOdo) {
-      int retMinLen = JavaCodeGenerator.Emitter.minPossibleLength(retItem.elementLengthExpr());
+      int retMinLen = retItem.minPossibleElementByteLength();
       em.line(4, "_retSlice.requireMinLength(" + retMinLen + ", \"" + pName + "\");");
       em.line(4, bufName + " = _retSlice.buf();");
       em.line(4, bufName + "Off = _retSlice.offset();");
       em.line(4, bufName + "Len = Math.min(_retSlice.length(), " + minLen + ");");
-      deferredOdoChecks.add(new DeferredOdoCheck(retItem, bufName, pName));
     } else {
       em.line(4, "_retSlice.requireMinLength(" + minLen + ", \"" + pName + "\");");
       em.line(4, bufName + " = _retSlice.buf();");
@@ -1096,18 +1077,19 @@ final class SubprogramEmitter {
   }
 
   void emitCancel(CancelStmt stmt, int indent) {
-    AnalyzedProgram.ResolvedNestedCall nested = em.program.resolvedNestedCancel(stmt);
-    if (nested != null) {
-      em.line(
-          indent,
-          em.ownerPrefix(nested.ancestorHops())
-              + "_cblCancelNested_"
-              + nested.cacheFieldBase()
-              + "();");
-      return;
+    for (Operand target : stmt.targets()) {
+      AnalyzedProgram.ResolvedNestedCall nested = em.program.resolvedNestedCancel(target);
+      if (nested != null) {
+        em.line(
+            indent,
+            em.ownerPrefix(nested.ancestorHops())
+                + "_cblCancelNested_"
+                + nested.cacheFieldBase()
+                + "();");
+      } else {
+        em.line(indent, "_cblCtx.programRegistry().cancel(" + emitProgramTargetExpr(target) + ");");
+      }
     }
-    em.line(
-        indent, "_cblCtx.programRegistry().cancel(" + emitProgramTargetExpr(stmt.target()) + ");");
   }
 
   boolean emitCall(CallStmt stmt, int indent) {
@@ -1211,13 +1193,7 @@ final class SubprogramEmitter {
               argExprs.add("CblArg.objectRef(" + holderVar + ")");
             }
           } else if (ref.hasRefMod()) {
-            SliceExprs slice =
-                emitBufferRefModSlice(
-                    ref,
-                    em.bufExpr(item),
-                    em.emitOffsetExpr(item, ref.subscripts()),
-                    em.emitGroupEffectiveByteLengthExpr(item, true),
-                    indent);
+            SliceExprs slice = emitBufferRefModSlice(ref, item, indent);
             argExprs.add(
                 "CblArg.byReference("
                     + slice.bufExpr()
@@ -1229,7 +1205,17 @@ final class SubprogramEmitter {
           } else {
             String buf = em.bufExpr(item);
             String off = em.emitOffsetExpr(item, ref.subscripts());
-            String len = emitReferenceSliceLengthExpr(item);
+            if (item.isLinkage() && (!ref.subscripts().isEmpty() || item.isVariablyLocated())) {
+              String bufVar = em.nextTemp();
+              String offVar = em.nextTemp();
+              em.line(indent, "byte[] " + bufVar + " = " + buf + ";");
+              em.line(indent, "int " + offVar + " = " + off + ";");
+              buf = bufVar;
+              off = offVar;
+            }
+            String len =
+                em.emitEffectiveByteLengthExpr(
+                    item, off, JavaCodeGenerator.Emitter.EffectiveLengthMode.REFERENCE_SLICE);
             argExprs.add("CblArg.byReference(" + buf + ", " + off + ", " + len + ")");
           }
         }
@@ -1241,12 +1227,8 @@ final class SubprogramEmitter {
             } else {
               ResolvedDataItem item = em.resolve(ref);
               if (item.isBufferBacked()) {
-                String buf = em.bufExpr(item);
-                String off = em.emitOffsetExpr(item, ref.subscripts());
                 if (ref.hasRefMod()) {
-                  SliceExprs slice =
-                      emitBufferRefModSlice(
-                          ref, buf, off, em.emitGroupEffectiveByteLengthExpr(item, false), indent);
+                  SliceExprs slice = emitBufferRefModSlice(ref, item, indent);
                   argExprs.add(
                       "CblArg.byContent("
                           + slice.bufExpr()
@@ -1256,7 +1238,20 @@ final class SubprogramEmitter {
                           + slice.lenExpr()
                           + ")");
                 } else {
-                  String len = em.emitGroupEffectiveByteLengthExpr(item, false);
+                  String buf = em.bufExpr(item);
+                  String off = em.emitOffsetExpr(item, ref.subscripts());
+                  if (item.isLinkage()
+                      && (!ref.subscripts().isEmpty() || item.isVariablyLocated())) {
+                    String bufVar = em.nextTemp();
+                    String offVar = em.nextTemp();
+                    em.line(indent, "byte[] " + bufVar + " = " + buf + ";");
+                    em.line(indent, "int " + offVar + " = " + off + ";");
+                    buf = bufVar;
+                    off = offVar;
+                  }
+                  String len =
+                      em.emitEffectiveByteLengthExpr(
+                          item, off, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
                   argExprs.add("CblArg.byContent(" + buf + ", " + off + ", " + len + ")");
                 }
               } else if (item.isNumeric() || item.isUsageIndex()) {
@@ -1375,7 +1370,16 @@ final class SubprogramEmitter {
         em.line(
             indent,
             "int " + retOffVar + " = " + em.emitOffsetExpr(retItem, retRef.subscripts()) + ";");
-        em.line(indent, "int " + retLenVar + " = " + emitReferenceSliceLengthExpr(retItem) + ";");
+        em.line(
+            indent,
+            "int "
+                + retLenVar
+                + " = "
+                + em.emitEffectiveByteLengthExpr(
+                    retItem,
+                    retOffVar,
+                    JavaCodeGenerator.Emitter.EffectiveLengthMode.REFERENCE_SLICE)
+                + ";");
         // Stage RETURNING into a temporary buffer so caller storage stays unchanged on ON
         // EXCEPTION.
         String retStageVar = em.nextTemp();
@@ -1473,11 +1477,82 @@ final class SubprogramEmitter {
     }
   }
 
-  private String emitReferenceSliceLengthExpr(ResolvedDataItem item) {
-    return JavaCodeGenerator.Emitter.hasFollowingNonsubordinateSibling(item)
-            && em.isDynamicOdoGroup(item)
-        ? em.emitGroupEffectiveByteLengthExpr(item, false)
-        : String.valueOf(item.byteLength());
+  private void emitNumberDispatchToNumericEdited(
+      ResolvedDataItem item, String offExpr, String numExpr, int indent) {
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_ARG);
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_EDIT);
+    em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+    em.useImport(JavaCodeGenerator.IMPORT_BIG_INTEGER);
+    String snapVar = em.nextTemp();
+    String bdVar = em.nextTemp();
+    String biVar = em.nextTemp();
+    String edVar = em.nextTemp();
+    String maskLit = CodegenHelpers.escapeJavaString(item.effectiveEditMask());
+    String bwz = Boolean.toString(item.isBlankWhenZero());
+    em.line(indent, "java.lang.Number " + snapVar + " = CblArg.snapshotNumber(" + numExpr + ");");
+    em.line(indent, "String " + edVar + ";");
+    em.line(indent, "if (" + snapVar + " instanceof BigDecimal " + bdVar + ") {");
+    em.line(
+        indent + 1,
+        edVar + " = CblEdit.formatNumericEdited(" + bdVar + ", " + maskLit + ", " + bwz + ");");
+    em.line(indent, "} else if (" + snapVar + " instanceof BigInteger " + biVar + ") {");
+    em.line(
+        indent + 1,
+        edVar
+            + " = CblEdit.formatNumericEdited(new BigDecimal("
+            + biVar
+            + "), "
+            + maskLit
+            + ", "
+            + bwz
+            + ");");
+    em.line(
+        indent,
+        "} else if ("
+            + snapVar
+            + " instanceof Long || "
+            + snapVar
+            + " instanceof Integer || "
+            + snapVar
+            + " instanceof Short || "
+            + snapVar
+            + " instanceof Byte) {");
+    em.line(
+        indent + 1,
+        edVar
+            + " = CblEdit.formatNumericEdited("
+            + snapVar
+            + ".longValue(), "
+            + maskLit
+            + ", "
+            + bwz
+            + ");");
+    em.line(indent, "} else if (" + snapVar + " instanceof Float) {");
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+    em.line(
+        indent + 1,
+        edVar
+            + " = CblEdit.formatNumericEdited(CblData.floatToDec("
+            + snapVar
+            + ".floatValue()), "
+            + maskLit
+            + ", "
+            + bwz
+            + ");");
+    em.line(indent, "} else {");
+    em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+    em.line(
+        indent + 1,
+        edVar
+            + " = CblEdit.formatNumericEdited(CblData.doubleToDec("
+            + snapVar
+            + ".doubleValue()), "
+            + maskLit
+            + ", "
+            + bwz
+            + ");");
+    em.line(indent, "}");
+    em.line(indent, em.emitWriteStmtAtOffset(item, offExpr, edVar));
   }
 
   private void emitCallResultAssign(
@@ -1587,6 +1662,18 @@ final class SubprogramEmitter {
               em.emitWriteStmtAtOffset(
                   retItem, "0", em.emitBufferReadExpr(retItem, retBufVar, "0")));
         }
+      } else if (retItem.isNumericEdited()) {
+        String nVar = "_rn" + retVar;
+        em.line(indent, "} else if (" + retVar + " instanceof java.lang.Number " + nVar + ") {");
+        emitNumberDispatchToNumericEdited(retItem, retOffVar, nVar, indent + 1);
+        String strVar = "_rst" + retVar;
+        em.line(indent, "} else if (" + retVar + " instanceof String " + strVar + ") {");
+        String valExpr = strVar;
+        if (!retItem.isBufferBacked()) {
+          em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
+          valExpr = "CblData.fixAlpha(" + strVar + ", " + retItem.length() + ")";
+        }
+        em.line(indent + 1, em.emitWriteStmtAtOffset(retItem, retOffVar, valExpr));
       } else if (retItem.isString()) {
         String strVar = "_rst" + retVar;
         em.line(indent, "} else if (" + retVar + " instanceof String " + strVar + ") {");
@@ -1613,6 +1700,17 @@ final class SubprogramEmitter {
   }
 
   private record SliceExprs(String bufExpr, String offExpr, String lenExpr) {}
+
+  private SliceExprs emitBufferRefModSlice(IdentifierRef ref, ResolvedDataItem item, int indent) {
+    String bufVar = em.nextTemp();
+    String offVar = em.nextTemp();
+    em.line(indent, "byte[] " + bufVar + " = " + em.bufExpr(item) + ";");
+    em.line(indent, "int " + offVar + " = " + em.emitOffsetExpr(item, ref.subscripts()) + ";");
+    String totalLenExpr =
+        em.emitEffectiveByteLengthExpr(
+            item, offVar, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
+    return emitBufferRefModSlice(ref, bufVar, offVar, totalLenExpr, indent);
+  }
 
   private SliceExprs emitBufferRefModSlice(
       IdentifierRef ref, String baseBuf, String baseOff, String totalLenExpr, int indent) {
@@ -1718,7 +1816,7 @@ final class SubprogramEmitter {
           sLit.value().trim().toUpperCase(java.util.Locale.ROOT));
     }
     if (target instanceof IdentifierRef ref) {
-      return em.stringTableEmitter.emitStringOperand(ref) + ".trim()";
+      return em.stringTableEmitter.emitStringStmtOperand(ref) + ".trim()";
     }
     return em.fileIoEmitter.emitOperandAsString(target) + ".trim()";
   }

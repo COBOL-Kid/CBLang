@@ -756,4 +756,86 @@ class SubprogramE2eTest {
         "DEF=0001|0002|0001\nINIT=0001|0001\nFACT=000120\nSPI=ECHO:OK   \n",
         runRes.normalizedStdout());
   }
+
+  @Test
+  void alphabetCollatingOmittedAndCallOnExceptionEndToEnd() throws Exception {
+    Path workDir = Files.createDirectory(tempDir.resolve("alpha-omit-ex"));
+    Path cblFile = workDir.resolve("alpha_omit_ex.cbl");
+    Files.writeString(
+        cblFile,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALPHA-OMIT-MAIN.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        OBJECT-COMPUTER. IBM-Z PROGRAM COLLATING SEQUENCE IS REV-SEQ.
+        SPECIAL-NAMES.
+            ALPHABET REV-SEQ IS "Z" THRU "A".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A   PIC X VALUE "A".
+        01 WS-Z   PIC X VALUE "Z".
+        01 WS-VAL PIC X(4) VALUE "DATA".
+        PROCEDURE DIVISION.
+            IF WS-Z < WS-A
+                DISPLAY "COLL=REV"
+            ELSE
+                DISPLAY "COLL=STD"
+            END-IF.
+
+            CALL "OPT-SUB" USING BY REFERENCE OMITTED BY REFERENCE WS-VAL.
+            CALL "OPT-SUB" USING BY REFERENCE WS-VAL BY REFERENCE OMITTED.
+
+            CALL "MISSING-SUB"
+                ON EXCEPTION
+                    DISPLAY "EX=CAUGHT"
+                NOT ON EXCEPTION
+                    DISPLAY "EX=BAD"
+            END-CALL.
+            CALL "OPT-SUB" USING BY REFERENCE WS-VAL BY REFERENCE WS-VAL
+                ON EXCEPTION
+                    DISPLAY "OK=BAD"
+                NOT ON EXCEPTION
+                    DISPLAY "OK=CALLED"
+            END-CALL.
+            STOP RUN.
+        END PROGRAM ALPHA-OMIT-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. OPT-SUB.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-A PIC X(4).
+        01 LK-B PIC X(4).
+        PROCEDURE DIVISION USING LK-A LK-B.
+            IF LK-A IS OMITTED AND LK-B NOT OMITTED
+                DISPLAY "OPT1=" LK-B
+            ELSE
+                IF LK-A IS NOT OMITTED AND LK-B OMITTED
+                    DISPLAY "OPT2=" LK-A
+                ELSE
+                    DISPLAY "BOTH=" LK-A ":" LK-B
+                END-IF
+            END-IF.
+            GOBACK.
+        END PROGRAM OPT-SUB.
+        """,
+        StandardCharsets.UTF_8);
+
+    String expected =
+        """
+        COLL=REV
+        OPT1=DATA
+        OPT2=DATA
+        EX=CAUGHT
+        BOTH=DATA:DATA
+        OK=CALLED
+        """;
+    for (String enc : List.of("ascii", "ibm-1047")) {
+      ProcessResult res =
+          runRawCli(workDir, "run", "--free", "--encoding", enc, cblFile.toString());
+      assertEquals(0, res.exitCode(), () -> "run (" + enc + ") stderr: " + res.stderr());
+      assertEquals(expected, res.normalizedStdout(), "encoding=" + enc);
+    }
+  }
 }

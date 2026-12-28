@@ -1622,7 +1622,7 @@ final class ComplexOdoSpecTest {
             CblLinkageException.class,
             () ->
                 retSub.invoke(
-                    new CblArg[] {CblArg.byReference(new CblSlice(undersized, 0, 3))}, true),
+                    new CblArg[] {CblArg.byReference(new CblSlice(new byte[0], 0, 0))}, true),
             enc.name());
 
         // FILLER level-88 helpers (elementary + flattened group).
@@ -1658,6 +1658,293 @@ final class ComplexOdoSpecTest {
         hostCls.getMethod("setLhN", long.class).invoke(host, 0L);
         assertEquals("ZERO", tailCls.getMethod("getLhtCode").invoke(tail), enc.name());
         assertEquals("Z0", innerCls.getMethod("getLhtIn").invoke(inner), enc.name());
+      }
+    }
+  }
+
+  @Test
+  void clusterAOdoLinkageSiblingRefModAndViewSliceMatrix() throws Exception {
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-CLUSA-MAIN.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT IN-FILE ASSIGN TO INFILE
+                ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD IN-FILE.
+        01 IN-REC PIC X(10).
+        WORKING-STORAGE SECTION.
+        01 WS-REC.
+           05 WS-HDR PIC X(2) VALUE "HD".
+           05 WS-SUB.
+              10 WS-N PIC 9 VALUE 2.
+              10 WS-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON WS-N.
+           05 WS-SIB PIC X(4) VALUE "KEEP".
+        01 WS-RET-REC.
+           05 WS-RH PIC X(2) VALUE "RH".
+           05 WS-RSUB.
+              10 WS-RN PIC 9 VALUE 2.
+              10 WS-RT PIC X(2) OCCURS 0 TO 4 DEPENDING ON WS-RN.
+           05 WS-RSIB PIC X(4) VALUE "SAFE".
+        01 WS-RM.
+           05 WS-RM-N PIC 9 VALUE 4.
+           05 WS-RM-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON WS-RM-N.
+        01 WS-UN-SRC PIC X(10) VALUE "RSUVWXYZ".
+        PROCEDURE DIVISION.
+            OPEN OUTPUT IN-FILE.
+            MOVE "2GGHHWWWWW" TO IN-REC.
+            WRITE IN-REC.
+            CLOSE IN-FILE.
+
+            MOVE "11" TO WS-RT(1).
+            MOVE "22" TO WS-RT(2).
+            MOVE "SAFE" TO WS-RSIB.
+            CALL "P6-RET-FULL" RETURNING WS-RSUB.
+            DISPLAY "RET=" WS-RN "|" WS-RT(1) WS-RT(2) "|" WS-RSIB.
+
+            MOVE "00" TO WS-T(1).
+            MOVE "00" TO WS-T(2).
+            MOVE "KEEP" TO WS-SIB.
+            CALL "P6-REF-OPS" USING BY REFERENCE WS-SUB BY VALUE 1.
+            DISPLAY "M1=" WS-N "|" WS-T(1) WS-T(2) "|" WS-SIB.
+            CALL "P6-REF-OPS" USING BY REFERENCE WS-SUB BY VALUE 2.
+            DISPLAY "M2=" WS-N "|" WS-T(1) WS-T(2) "|" WS-SIB.
+            CALL "P6-REF-OPS" USING BY REFERENCE WS-SUB BY VALUE 3.
+            DISPLAY "M3=" WS-N "|" WS-T(1) WS-T(2) "|" WS-SIB.
+            CALL "P6-REF-OPS" USING BY REFERENCE WS-SUB BY VALUE 4.
+            DISPLAY "M4=" WS-N "|" WS-T(1) WS-T(2) "|" WS-SIB.
+            CALL "P6-REF-OPS" USING BY REFERENCE WS-SUB BY VALUE 5.
+            DISPLAY "M5=" WS-N "|" WS-T(1) WS-T(2) "|" WS-SIB.
+            CALL "P6-REF-OPS" USING BY REFERENCE WS-SUB BY VALUE 6.
+            DISPLAY "M6=" WS-N "|" WS-T(1) WS-T(2) "|" WS-SIB.
+
+            MOVE 4 TO WS-RM-N.
+            MOVE "AA" TO WS-RM-T(1).
+            MOVE "BB" TO WS-RM-T(2).
+            MOVE "33" TO WS-RM-T(3).
+            MOVE "44" TO WS-RM-T(4).
+            MOVE 2 TO WS-RM-N.
+            MOVE "XY" TO WS-RM(3:).
+            DISPLAY "RM-MV=" WS-RM(1:5).
+            MOVE "AA" TO WS-RM-T(1).
+            MOVE "BB" TO WS-RM-T(2).
+            STRING "PQ" DELIMITED BY SIZE INTO WS-RM(4:).
+            DISPLAY "RM-ST=" WS-RM(1:5).
+            UNSTRING WS-UN-SRC DELIMITED BY "," INTO WS-RM(4:).
+            DISPLAY "RM-UN=" WS-RM(1:5).
+            CALL "P6-RM-WIDE" USING BY REFERENCE WS-RM(2:)
+                ON EXCEPTION DISPLAY "RM-SLICE=4"
+                NOT ON EXCEPTION DISPLAY "RM-SLICE=BAD"
+            END-CALL.
+            MOVE 4 TO WS-RM-N.
+            DISPLAY "RM-TAIL=" WS-RM-T(3) WS-RM-T(4).
+            STOP RUN.
+        END PROGRAM P6-CLUSA-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-RET-FULL.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OUT.
+           05 LK-ON PIC 9.
+           05 LK-OT PIC X(2) OCCURS 0 TO 4 DEPENDING ON LK-ON.
+        PROCEDURE DIVISION RETURNING LK-OUT.
+            MOVE "2ZZZZZZZZZZZZZZ" TO LK-OUT.
+            GOBACK.
+        END PROGRAM P6-RET-FULL.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-REF-OPS.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT SUB-IN ASSIGN TO INFILE
+                ORGANIZATION IS SEQUENTIAL.
+        DATA DIVISION.
+        FILE SECTION.
+        FD SUB-IN.
+        01 SUB-REC PIC X(10).
+        WORKING-STORAGE SECTION.
+        01 WS-SUB-UN PIC X(16) VALUE "2EEFFYYYY,MORE".
+        LINKAGE SECTION.
+        01 LK-GRP.
+           88 LK-COND VALUE "2IIJJQQQQ".
+           05 LK-N PIC 9.
+           05 LK-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON LK-N.
+        01 LK-MODE PIC 9.
+        PROCEDURE DIVISION USING BY REFERENCE LK-GRP BY VALUE LK-MODE.
+            EVALUATE LK-MODE
+                WHEN 1
+                    MOVE "2AABBXXXXXXXX" TO LK-GRP
+                WHEN 2
+                    STRING "2CCDDZZZZ" DELIMITED BY SIZE INTO LK-GRP
+                WHEN 3
+                    UNSTRING WS-SUB-UN DELIMITED BY "," INTO LK-GRP
+                WHEN 4
+                    OPEN INPUT SUB-IN
+                    READ SUB-IN INTO LK-GRP END-READ
+                    CLOSE SUB-IN
+                WHEN 5
+                    SET LK-COND TO TRUE
+                WHEN 6
+                    CALL "P6-HOP2" USING BY REFERENCE LK-GRP
+            END-EVALUATE.
+            GOBACK.
+        END PROGRAM P6-REF-OPS.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-HOP2.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-G2.
+           05 LK-N2 PIC 9.
+           05 LK-T2 PIC X(2) OCCURS 0 TO 4 DEPENDING ON LK-N2.
+        PROCEDURE DIVISION USING BY REFERENCE LK-G2.
+            MOVE "2KKLLVVVVVV" TO LK-G2.
+            GOBACK.
+        END PROGRAM P6-HOP2.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-RM-WIDE.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-W PIC X(8).
+        PROCEDURE DIVISION USING BY REFERENCE LK-W.
+            GOBACK.
+        END PROGRAM P6-RM-WIDE.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-RM-OOB.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-G.
+           05 WS-GN PIC 9 VALUE 2.
+           05 WS-GT PIC X(2) OCCURS 0 TO 4 DEPENDING ON WS-GN.
+        PROCEDURE DIVISION.
+            MOVE "Z" TO WS-G(6:1).
+            STOP RUN.
+        END PROGRAM P6-RM-OOB.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-STALE-RET.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OUT.
+           05 LK-ON PIC 9.
+           05 LK-OT PIC X(2) OCCURS 0 TO 4 DEPENDING ON LK-ON.
+        PROCEDURE DIVISION RETURNING LK-OUT.
+            MOVE 2 TO LK-ON.
+            MOVE "P1" TO LK-OT(1).
+            MOVE "Q2" TO LK-OT(2).
+            GOBACK.
+        END PROGRAM P6-STALE-RET.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P6-VIEW-HOST.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-EXT-CNT PIC 9.
+        01 LK-HOST.
+           05 LH-HDR PIC X(2).
+           05 LH-SUB.
+              10 LHS-N PIC 9.
+              10 LHS-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON LHS-N.
+           05 LH-SIB PIC X(4).
+           05 LH-EXT-SUB.
+              10 LHE-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON LK-EXT-CNT.
+        PROCEDURE DIVISION USING LK-EXT-CNT LK-HOST.
+            GOBACK.
+        END PROGRAM P6-VIEW-HOST.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected =
+        """
+        RET=2|ZZZZ|SAFE
+        M1=2|AABB|KEEP
+        M2=2|CCDD|KEEP
+        M3=2|EEFF|KEEP
+        M4=2|GGHH|KEEP
+        M5=2|IIJJ|KEEP
+        M6=2|KKLL|KEEP
+        RM-MV=2AXY\s
+        RM-ST=2AAPQ
+        RM-UN=2AARS
+        RM-SLICE=4
+        RM-TAIL=3344
+        """;
+
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      Path inFile = tempDir.resolve("clusa-in-" + enc.name() + ".dat");
+      assertEquals(
+          expected,
+          runClass(outDir, "P6ClusaMain", enc, Map.of("INFILE", inFile.toString())),
+          enc.name());
+
+      try (URLClassLoader cl =
+          new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+        CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(enc).build();
+        CblSubprogram refOps =
+            (CblSubprogram)
+                cl.loadClass("P6RefOps").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        CblSubprogram staleRet =
+            (CblSubprogram)
+                cl.loadClass("P6StaleRet").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+
+        // Tight RecordView sub-view slice (5 bytes) passed to callee full-group MOVE: clamped, no
+        // OOB, sibling preserved.
+        Class<?> hostCls = cl.loadClass("P6ViewHost$LkHostView");
+        Object host = hostCls.getConstructor(CblEncoding.class).newInstance(enc);
+        Object subView = hostCls.getMethod("getLhSub").invoke(host);
+        Class<?> subViewCls = subView.getClass();
+        subViewCls.getMethod("setLhsN", long.class).invoke(subView, 2L);
+        hostCls.getMethod("setLhSib", String.class).invoke(host, "TAIL");
+        CblSlice tightSlice = (CblSlice) subViewCls.getMethod("slice").invoke(subView);
+        assertEquals(5, tightSlice.length(), enc.name());
+        refOps.invoke(new CblArg[] {CblArg.byReference(tightSlice), CblArg.byValue(1L)}, false);
+        assertEquals(
+            "AA", subViewCls.getMethod("getLhsT", int.class).invoke(subView, 1), enc.name());
+        assertEquals(
+            "BB", subViewCls.getMethod("getLhsT", int.class).invoke(subView, 2), enc.name());
+        assertEquals("TAIL", hostCls.getMethod("getLhSib").invoke(host), enc.name());
+
+        // Subordinate RecordView driven by external ODO: slice() throws UnsupportedOperation.
+        Object extSub = hostCls.getMethod("getLhExtSub").invoke(host);
+        InvocationTargetException extEx =
+            assertThrows(
+                InvocationTargetException.class,
+                () -> extSub.getClass().getMethod("slice").invoke(extSub),
+                enc.name());
+        assertTrue(extEx.getCause() instanceof UnsupportedOperationException, enc.name());
+
+        // CALL RETURNING ODO with stale pre-call counter byte ('9' -> would need 19 bytes)
+        // succeeds on a 5-byte slice, while 0-byte slice (< minPossibleLength 1) throws.
+        byte[] staleBuf = new byte[5];
+        enc.encodeAlpha("9XXXX", staleBuf, 0, 5);
+        Object retObj =
+            staleRet.invoke(new CblArg[] {CblArg.byReference(new CblSlice(staleBuf, 0, 5))}, true);
+        assertTrue(retObj instanceof CblSlice, enc.name());
+        assertEquals("2P1Q2", enc.decodeAlpha(staleBuf, 0, 5), enc.name());
+        assertThrows(
+            CblLinkageException.class,
+            () ->
+                staleRet.invoke(
+                    new CblArg[] {CblArg.byReference(new CblSlice(new byte[0], 0, 0))}, true),
+            enc.name());
+
+        // Receiving ref-mod past current actual ODO length (6 > active 5, though <= max 9) throws.
+        Object oobProg =
+            cl.loadClass("P6RmOob").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        InvocationTargetException oobEx =
+            assertThrows(
+                InvocationTargetException.class,
+                () -> oobProg.getClass().getMethod("run").invoke(oobProg),
+                enc.name());
+        assertTrue(oobEx.getCause() instanceof IndexOutOfBoundsException, enc.name());
       }
     }
   }

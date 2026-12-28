@@ -52,15 +52,17 @@ final class StringTableEmitter {
     };
   }
 
-  private String emitStringStmtOperand(Operand op) {
+  String emitStringStmtOperand(Operand op) {
     if (op instanceof IdentifierRef ref) {
       ResolvedDataItem item = em.resolve(ref);
       if (!ref.hasRefMod() && item.isNumeric() && item.effectiveUsage() == Usage.DISPLAY) {
         if (item.isBufferBacked()) {
+          String offExpr = em.emitOffsetExpr(item, ref.subscripts());
           return em.emitBufferAlphaReadExpr(
               em.bufExpr(item),
-              em.emitOffsetExpr(item, ref.subscripts()),
-              Integer.toString(item.byteLength()));
+              offExpr,
+              em.emitEffectiveByteLengthExpr(
+                  item, offExpr, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL));
         }
         return em.moveArithEmitter.emitPlainNumericRawAlpha(item, em.emitRead(ref));
       }
@@ -202,9 +204,17 @@ final class StringTableEmitter {
     String offset = snapshotOffset(item, ref, indent);
     String width = null;
     if (em.isDynamicOdoGroup(item)) {
-      width = snapshot("int", em.emitGroupEffectiveByteLengthExpr(item, true), indent);
+      JavaCodeGenerator.Emitter.EffectiveLengthMode mode =
+          ref.hasRefMod()
+              ? JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL
+              : JavaCodeGenerator.Emitter.EffectiveLengthMode.RECEIVING;
+      width = snapshot("int", em.emitEffectiveByteLengthExpr(item, offset, mode), indent);
     } else if (ref.hasRefMod()) {
-      width = Integer.toString(item.storageByteLength());
+      width =
+          item.isBufferBacked()
+              ? em.emitEffectiveByteLengthExpr(
+                  item, offset, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL)
+              : Integer.toString(item.storageByteLength());
     }
     String start = null;
     String length = null;
@@ -365,44 +375,7 @@ final class StringTableEmitter {
   private void emitWriteLongToItem(
       ResolvedDataItem item, String offset, String longExpr, int indent) {
     if (item.javaType() == JavaTypeKind.LONG) {
-      em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
-      if (item.isComp5()) {
-        em.line(
-            indent,
-            em.emitWriteStmtAtOffset(
-                item,
-                offset,
-                "CblData.fixComp5Long("
-                    + longExpr
-                    + ", "
-                    + item.comp5ByteWidth()
-                    + ", "
-                    + item.signed()
-                    + ")"));
-      } else if (item.scalingPositions() > 0) {
-        em.line(
-            indent,
-            em.emitWriteStmtAtOffset(
-                item,
-                offset,
-                "CblData.fixScaledLong("
-                    + longExpr
-                    + ", "
-                    + item.storageDigits()
-                    + ", "
-                    + item.scalingPositions()
-                    + ", "
-                    + item.signed()
-                    + ")"));
-      } else {
-        long mod = CodegenHelpers.pow10Long(item.integerDigits());
-        em.line(
-            indent,
-            em.emitWriteStmtAtOffset(
-                item,
-                offset,
-                "CblData.fixLong(" + longExpr + ", " + mod + "L, " + item.signed() + ")"));
-      }
+      em.line(indent, em.emitWriteStmtAtOffset(item, offset, em.emitFitLongExpr(item, longExpr)));
     } else {
       em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
       emitAssignDecimal(item, offset, "BigDecimal.valueOf(" + longExpr + ")", indent);
@@ -506,7 +479,9 @@ final class StringTableEmitter {
     boolean dynamicGroup = em.isDynamicOdoGroup(targetItem);
     String widthExpr = null;
     if (dynamicGroup || (targetRef.hasRefMod() && targetItem.isBufferBacked())) {
-      widthExpr = em.emitGroupEffectiveByteLengthExpr(targetItem, false);
+      widthExpr =
+          em.emitEffectiveByteLengthExpr(
+              targetItem, offExpr, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
       if (mutating && dynamicGroup) {
         // A tally may change the ODO counter before write-back.
         String widthVar = em.nextTemp();

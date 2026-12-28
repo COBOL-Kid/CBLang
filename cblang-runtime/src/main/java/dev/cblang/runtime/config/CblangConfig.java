@@ -677,21 +677,23 @@ public record CblangConfig(
     return true;
   }
 
+  static void putTrimmedCaseInsensitive(Map<String, String> map, String key, String value) {
+    String norm = key == null ? null : key.trim();
+    // Evict prior case-variants so exact-first lookups in CopybookResolver and CblRuntimeContext
+    // always see the latest binding/override rather than a shadowed base key.
+    map.keySet()
+        .removeIf(existing ->
+            norm == null
+                ? existing == null
+                : (existing != null && existing.trim().equalsIgnoreCase(norm)));
+    map.put(norm, value);
+  }
+
   private static Map<String, String> mergeMapCaseInsensitive(
       Map<String, String> base, Map<String, String> overlay) {
     Map<String, String> merged = new LinkedHashMap<>(base);
     for (Map.Entry<String, String> entry : overlay.entrySet()) {
-      String rawKey = entry.getKey();
-      String key = rawKey == null ? null : rawKey.trim();
-      // Evict prior case-variants so exact-first lookups in CopybookResolver and CblRuntimeContext
-      // always see the profile override rather than a shadowed base key.
-      merged
-          .keySet()
-          .removeIf(existing ->
-              key == null
-                  ? existing == null
-                  : (existing != null && existing.trim().equalsIgnoreCase(key)));
-      merged.put(key, entry.getValue());
+      putTrimmedCaseInsensitive(merged, entry.getKey(), entry.getValue());
     }
     return merged;
   }

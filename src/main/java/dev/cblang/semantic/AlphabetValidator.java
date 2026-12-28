@@ -4,6 +4,7 @@ import dev.cblang.ast.Alphabet;
 import dev.cblang.ast.AlphabetEntry;
 import dev.cblang.ast.SpecialNames;
 import dev.cblang.diagnostic.DiagnosticBag;
+import dev.cblang.runtime.data.CblCollation;
 import dev.cblang.runtime.data.CblEncoding;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -98,34 +99,12 @@ final class AlphabetValidator {
             }
           }
         } else {
-          if (start.value().length() != 1) {
-            diagnostics.error(
-                start.span(),
-                "THRU start literal in ALPHABET '" + alpha.name() + "' must be a single character");
-          } else if (end.value().length() != 1) {
-            diagnostics.error(
-                end.span(),
-                "THRU end literal in ALPHABET '" + alpha.name() + "' must be a single character");
-          } else {
-            char sc = start.value().charAt(0);
-            char ec = end.value().charAt(0);
-            if (sc > 0xFF || ec > 0xFF) {
-              diagnostics.error(
-                  range.span(),
-                  "THRU literals in ALPHABET '"
-                      + alpha.name()
-                      + "' must be single-byte Latin-1 characters");
-            } else {
-              if (!seenChars.add(sc)) {
-                diagnostics.error(
-                    start.span(),
-                    "Duplicate character '" + sc + "' in ALPHABET '" + alpha.name() + "'");
-              }
-              if (ec != sc && !seenChars.add(ec)) {
-                diagnostics.error(
-                    end.span(),
-                    "Duplicate character '" + ec + "' in ALPHABET '" + alpha.name() + "'");
-              }
+          boolean startValid = validateRangeLiteralEndpoint(alpha.name(), start, true, diagnostics);
+          boolean endValid = validateRangeLiteralEndpoint(alpha.name(), end, false, diagnostics);
+          if (startValid && endValid) {
+            recordRangeEndpoint(alpha.name(), start, seenChars, seenOrdinals, diagnostics);
+            if (!sameRangeEndpoint(start, end)) {
+              recordRangeEndpoint(alpha.name(), end, seenChars, seenOrdinals, diagnostics);
             }
           }
         }
@@ -152,7 +131,7 @@ final class AlphabetValidator {
       String firstFailure = null;
       for (CblEncoding encoding : encodings) {
         try {
-          DataDivisionValidator.buildCollation(alpha, encoding);
+          buildCollation(alpha, encoding);
         } catch (IllegalArgumentException ex) {
           failedEncodings.add(encoding.name());
           if (firstFailure == null) {
@@ -176,6 +155,67 @@ final class AlphabetValidator {
     }
   }
 
+  private static boolean validateRangeLiteralEndpoint(
+      String alphaName,
+      AlphabetEntry.LiteralItem item,
+      boolean isStart,
+      DiagnosticBag diagnostics) {
+    if (item.isLowValue() || item.isHighValue()) {
+      return true;
+    }
+    if (item.value().length() != 1) {
+      diagnostics.error(
+          item.span(),
+          "THRU "
+              + (isStart ? "start" : "end")
+              + " literal in ALPHABET '"
+              + alphaName
+              + "' must be a single character");
+      return false;
+    }
+    if (item.value().charAt(0) > 0xFF) {
+      diagnostics.error(
+          item.span(),
+          "THRU literals in ALPHABET '" + alphaName + "' must be single-byte Latin-1 characters");
+      return false;
+    }
+    return true;
+  }
+
+  private static boolean sameRangeEndpoint(
+      AlphabetEntry.LiteralItem a, AlphabetEntry.LiteralItem b) {
+    if (a.figurativeKind() != AlphabetEntry.FigurativeKind.NONE
+        || b.figurativeKind() != AlphabetEntry.FigurativeKind.NONE) {
+      return a.figurativeKind() == b.figurativeKind();
+    }
+    return a.value().charAt(0) == b.value().charAt(0);
+  }
+
+  private static void recordRangeEndpoint(
+      String alphaName,
+      AlphabetEntry.LiteralItem item,
+      Set<Character> seenChars,
+      Set<Integer> seenOrdinals,
+      DiagnosticBag diagnostics) {
+    if (item.isLowValue()) {
+      if (!seenOrdinals.add(1)) {
+        diagnostics.error(item.span(), "Duplicate LOW-VALUE in ALPHABET '" + alphaName + "'");
+      }
+      return;
+    }
+    if (item.isHighValue()) {
+      if (!seenOrdinals.add(256)) {
+        diagnostics.error(item.span(), "Duplicate HIGH-VALUE in ALPHABET '" + alphaName + "'");
+      }
+      return;
+    }
+    char c = item.value().charAt(0);
+    if (!seenChars.add(c)) {
+      diagnostics.error(
+          item.span(), "Duplicate character '" + c + "' in ALPHABET '" + alphaName + "'");
+    }
+  }
+
   private static void validateAlphabetLiteral(
       String alphaName,
       AlphabetEntry.LiteralItem lit,
@@ -183,6 +223,18 @@ final class AlphabetValidator {
       Set<Character> seenChars,
       Set<Integer> seenOrdinals,
       DiagnosticBag diagnostics) {
+    if (lit.isLowValue()) {
+      if (!seenOrdinals.add(1)) {
+        diagnostics.error(lit.span(), "Duplicate LOW-VALUE in ALPHABET '" + alphaName + "'");
+      }
+      return;
+    }
+    if (lit.isHighValue()) {
+      if (!seenOrdinals.add(256)) {
+        diagnostics.error(lit.span(), "Duplicate HIGH-VALUE in ALPHABET '" + alphaName + "'");
+      }
+      return;
+    }
     if (lit.numericOrdinal()) {
       int ord = parseAlphabetOrdinal(alphaName, lit, diagnostics);
       if (ord >= 1 && !seenOrdinals.add(ord)) {
@@ -241,6 +293,66 @@ final class AlphabetValidator {
               + alphaName
               + "' must be an integer between 1 and 256");
       return -1;
+    }
+  }
+
+  static CblCollation buildCollation(Alphabet alpha, CblEncoding encoding) {
+    List<CblCollation.Entry> entries = new ArrayList<>();
+    for (AlphabetEntry entry : alpha.entries()) {
+      if (entry instanceof AlphabetEntry.LiteralItem lit) {
+        appendCollationLiteral(lit, entries);
+      } else if (entry instanceof AlphabetEntry.RangeItem range) {
+        if (range.start().numericOrdinal()) {
+          entries.add(
+              new CblCollation.OrdinalRange(
+                  Integer.parseInt(range.start().value()), Integer.parseInt(range.end().value())));
+        } else {
+          char startChar = resolveCollationChar(range.start(), encoding);
+          char endChar = resolveCollationChar(range.end(), encoding);
+          entries.add(new CblCollation.CharRange(startChar, endChar));
+        }
+      } else if (entry instanceof AlphabetEntry.AlsoItem also) {
+        List<CblCollation.Entry> members = new ArrayList<>();
+        for (AlphabetEntry.LiteralItem m : also.items()) {
+          appendCollationLiteral(m, members);
+        }
+        entries.add(new CblCollation.Also(members));
+      }
+    }
+    return CblCollation.custom(encoding, entries);
+  }
+
+  private static char resolveCollationChar(AlphabetEntry.LiteralItem lit, CblEncoding encoding) {
+    if (lit.isLowValue()) {
+      return encoding.decodeByte((byte) 0);
+    }
+    if (lit.isHighValue()) {
+      return encoding.decodeByte((byte) 0xFF);
+    }
+    if (lit.value().length() != 1) {
+      throw new IllegalArgumentException(
+          "ALPHABET THRU range endpoints must be single-character literals");
+    }
+    return lit.value().charAt(0);
+  }
+
+  private static void appendCollationLiteral(
+      AlphabetEntry.LiteralItem lit, List<CblCollation.Entry> out) {
+    if (lit.isLowValue()) {
+      out.add(new CblCollation.SingleOrdinal(1));
+      return;
+    }
+    if (lit.isHighValue()) {
+      out.add(new CblCollation.SingleOrdinal(256));
+      return;
+    }
+    if (lit.numericOrdinal()) {
+      out.add(new CblCollation.SingleOrdinal(Integer.parseInt(lit.value())));
+      return;
+    }
+    String val = lit.value();
+    for (int i = 0; i < val.length(); i++) {
+      out.add(new CblCollation.SingleChar(val.charAt(i)));
     }
   }
 }

@@ -240,10 +240,9 @@ public final class Parser {
           checkAreaA(endTok);
           if (seenEndProgram) {
             diagnostics.error(endTok.span(), "Duplicate END PROGRAM header");
-          } else if (!seenIdentification || !seenProcedure) {
+          } else if (!seenIdentification) {
             diagnostics.error(
-                endTok.span(),
-                "END PROGRAM must appear after IDENTIFICATION and PROCEDURE divisions");
+                endTok.span(), "END PROGRAM must appear after IDENTIFICATION DIVISION");
           }
           if (endId == null) {
             diagnostics.error(
@@ -274,7 +273,7 @@ public final class Parser {
           continue;
         }
         if (at(TokenType.IDENTIFICATION) || isIdDivisionStart()) {
-          if (allowMultiAndNested && seenIdentification && seenProcedure) {
+          if (allowMultiAndNested && seenIdentification && !seenEndProgram) {
             if (!enterNesting(peek())) {
               while (!at(TokenType.EOF)) {
                 advance();
@@ -285,6 +284,7 @@ public final class Parser {
             if (!programId.isEmpty()) {
               childEnclosing.add(programId.toUpperCase(Locale.ROOT));
             }
+            maxDivisionOrder = 4;
             try {
               nestedPrograms.add(parseProgram(true, true, childEnclosing));
             } finally {
@@ -356,6 +356,9 @@ public final class Parser {
             if (seenEndProgram) {
               diagnostics.error(
                   peek().span(), "PROCEDURE DIVISION cannot appear after END PROGRAM");
+            } else if (!nestedPrograms.isEmpty()) {
+              diagnostics.error(
+                  peek().span(), "PROCEDURE DIVISION cannot appear after a nested program");
             }
             boolean duplicate = seenProcedure;
             if (duplicate) {
@@ -411,14 +414,8 @@ public final class Parser {
 
       if (tokens.get(startPos).type() == TokenType.EOF) {
         diagnostics.error(tokens.get(startPos).span(), "Expected IDENTIFICATION DIVISION");
-      } else {
-        if (!seenIdentification && !reportedMissingIdentification) {
-          diagnostics.error(
-              tokens.get(startPos).span(), "Missing required IDENTIFICATION DIVISION");
-        }
-        if (!seenProcedure) {
-          diagnostics.error(peek().span(), "Missing required PROCEDURE DIVISION");
-        }
+      } else if (!seenIdentification && !reportedMissingIdentification) {
+        diagnostics.error(tokens.get(startPos).span(), "Missing required IDENTIFICATION DIVISION");
       }
 
       SourceSpan resolvedProgramIdSpan =
@@ -671,12 +668,10 @@ public final class Parser {
     boolean isInitial = false;
     boolean isRecursive = false;
     boolean isCommon = false;
-    if (parsedName
-        && (at(TokenType.IS)
-            || isIdentAt(0, "INITIAL")
-            || isIdentAt(0, "RECURSIVE")
-            || isIdentAt(0, "COMMON")
-            || isIdentAt(0, "PROGRAM"))) {
+    if (parsedName && at(TokenType.PERIOD) && isProgramIdAttrStartAt(1)) {
+      advance(); // optional separator '.' between program-name and IS/attribute clause
+    }
+    if (parsedName && isProgramIdAttrStartAt(0)) {
       Token isTok = at(TokenType.IS) ? advance() : null;
       Token programTok = null;
       while (!at(TokenType.EOF) && !at(TokenType.PERIOD) && !isDivisionOrEndProgramStart()) {
@@ -730,6 +725,14 @@ public final class Parser {
       diagnostics.error(peek().span(), "Expected '.' after PROGRAM-ID entry");
     }
     seenProgramId = true;
+  }
+
+  private boolean isProgramIdAttrStartAt(int offset) {
+    return atOffset(offset, TokenType.IS)
+        || isIdentAt(offset, "INITIAL")
+        || isIdentAt(offset, "RECURSIVE")
+        || isIdentAt(offset, "COMMON")
+        || isIdentAt(offset, "PROGRAM");
   }
 
   void parseSectionHeaderTail(String sectionName) {

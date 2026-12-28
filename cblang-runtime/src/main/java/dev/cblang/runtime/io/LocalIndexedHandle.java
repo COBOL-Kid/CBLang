@@ -77,11 +77,9 @@ final class LocalIndexedHandle implements CblFileHandle {
   private final CblEncoding encoding;
   private Path path;
   private final CblFileSpec.KeySpec primarySpec;
-  private final String primaryNameUpper;
   private final List<CblFileSpec.KeySpec> altSpecsOrdered;
   private final List<String> altNamesOrdered;
   private final int maxKeyEnd;
-  private final Map<String, CblFileSpec.KeySpec> altKeySpecs = new LinkedHashMap<>();
   private final Map<String, TreeMap<ByteKey, List<AltEntry>>> altIndexes = new LinkedHashMap<>();
   private final TreeMap<ByteKey, Integer> primaryIndex = new TreeMap<>();
   private final Map<Integer, byte[]> records = new HashMap<>();
@@ -116,7 +114,6 @@ final class LocalIndexedHandle implements CblFileHandle {
     this.encoding = encoding == null ? CblEncoding.ASCII : encoding;
     this.path = path;
     this.primarySpec = spec.primaryKey();
-    this.primaryNameUpper = primarySpec.name().trim().toUpperCase(Locale.ROOT);
     List<CblFileSpec.KeySpec> orderedSpecs = new ArrayList<>();
     List<String> orderedNames = new ArrayList<>();
     int computedMaxKeyEnd = primarySpec.endOffset();
@@ -124,7 +121,6 @@ final class LocalIndexedHandle implements CblFileHandle {
       String key = alt.name().trim().toUpperCase(Locale.ROOT);
       orderedSpecs.add(alt);
       orderedNames.add(key);
-      altKeySpecs.put(key, alt);
       altIndexes.put(key, new TreeMap<>());
       computedMaxKeyEnd = Math.max(computedMaxKeyEnd, alt.endOffset());
     }
@@ -821,17 +817,6 @@ final class LocalIndexedHandle implements CblFileHandle {
     }
   }
 
-  private String normalizeKeyName(String keyName) {
-    if (keyName == null || keyName.isBlank()) {
-      return null;
-    }
-    String upper = keyName.trim().toUpperCase(Locale.ROOT);
-    if (upper.equals(primaryNameUpper)) {
-      return null;
-    }
-    return upper;
-  }
-
   private String copyRecordToBuf(int id, byte[] buf, boolean hasDuplicateAhead) {
     byte[] rec = records.get(id);
     int toCopy = Math.min(rec.length, buf.length);
@@ -1050,8 +1035,16 @@ final class LocalIndexedHandle implements CblFileHandle {
       return "30";
     }
 
-    String normalized = normalizeKeyName(keyName);
-    if (normalized == null) {
+    CblFileSpec.KeySpec ks = spec.resolveKey(keyName);
+    if (ks == null) {
+      pendingCurrent = false;
+      positionedBeforeStart = false;
+      lastReadRecordId = -1;
+      atEof = true;
+      currentKey = null;
+      return "30";
+    }
+    if (ks == primarySpec) {
       if (buf.length < primarySpec.endOffset()) {
         lastReadRecordId = -1;
         return "30";
@@ -1074,9 +1067,9 @@ final class LocalIndexedHandle implements CblFileHandle {
       return copyRecordToBuf(id, buf, false);
     }
 
-    CblFileSpec.KeySpec ks = altKeySpecs.get(normalized);
+    String normalized = ks.name().trim().toUpperCase(Locale.ROOT);
     TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(normalized);
-    if (ks == null || idx == null) {
+    if (idx == null) {
       pendingCurrent = false;
       positionedBeforeStart = false;
       lastReadRecordId = -1;
@@ -1142,9 +1135,7 @@ final class LocalIndexedHandle implements CblFileHandle {
     ByteKey pk = extractKey(rec, primarySpec);
     if (spec.accessMode() == CblFileSpec.AccessMode.SEQUENTIAL
         && lastWrittenPrimaryKey != null
-        && (mode == CblOpenMode.EXTEND
-            ? pk.compareTo(lastWrittenPrimaryKey) <= 0
-            : pk.compareTo(lastWrittenPrimaryKey) < 0)) {
+        && pk.compareTo(lastWrittenPrimaryKey) <= 0) {
       return "21";
     }
     if (primaryIndex.containsKey(pk)) {
@@ -1396,12 +1387,11 @@ final class LocalIndexedHandle implements CblFileHandle {
     if (buf == null || op == null) {
       return "30";
     }
-    String normalized = normalizeKeyName(keyName);
-
-    if (normalized == null) {
-      if (buf.length < primarySpec.endOffset()) {
-        return "30";
-      }
+    CblFileSpec.KeySpec ks = spec.resolveKey(keyName);
+    if (ks == null || buf.length < ks.endOffset()) {
+      return "30";
+    }
+    if (ks == primarySpec) {
       ByteKey target = extractKey(buf, primarySpec);
       Map.Entry<ByteKey, Integer> found =
           switch (op) {
@@ -1427,9 +1417,9 @@ final class LocalIndexedHandle implements CblFileHandle {
       return "00";
     }
 
-    CblFileSpec.KeySpec ks = altKeySpecs.get(normalized);
+    String normalized = ks.name().trim().toUpperCase(Locale.ROOT);
     TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(normalized);
-    if (ks == null || idx == null || buf.length < ks.endOffset()) {
+    if (idx == null) {
       return "30";
     }
     ByteKey target = extractKey(buf, ks);
@@ -1498,8 +1488,7 @@ final class LocalIndexedHandle implements CblFileHandle {
       invalidateScanCursor();
       return "30";
     }
-    String normalized = normalizeKeyName(keyName);
-    CblFileSpec.KeySpec ks = normalized == null ? primarySpec : altKeySpecs.get(normalized);
+    CblFileSpec.KeySpec ks = spec.resolveKey(keyName);
     if (ks == null || buf.length < ks.endOffset()) {
       invalidateScanCursor();
       return "30";
@@ -1513,7 +1502,7 @@ final class LocalIndexedHandle implements CblFileHandle {
     }
     invalidateScanCursor();
 
-    if (normalized == null) {
+    if (ks == primarySpec) {
       Map.Entry<ByteKey, Integer> found =
           findPrefixEntry(primaryIndex, buf, primarySpec, keyPrefixLength, op);
       if (found == null) {
@@ -1529,6 +1518,7 @@ final class LocalIndexedHandle implements CblFileHandle {
       return "00";
     }
 
+    String normalized = ks.name().trim().toUpperCase(Locale.ROOT);
     TreeMap<ByteKey, List<AltEntry>> idx = altIndexes.get(normalized);
     if (idx == null) {
       return "30";

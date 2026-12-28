@@ -1403,7 +1403,11 @@ final class ControlFlowExprEmitter {
       ResolvedRef resolved = em.resolveRef(ref);
       if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
         if (em.isDynamicOdoGroup(item)) {
-          return "((long) (" + em.emitGroupEffectiveByteLengthExpr(item, false) + "))";
+          String offExpr = em.emitOffsetExpr(item, ref.subscripts());
+          return "((long) ("
+              + em.emitEffectiveByteLengthExpr(
+                  item, offExpr, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL)
+              + "))";
         }
         return item.storageByteLength() + "L";
       }

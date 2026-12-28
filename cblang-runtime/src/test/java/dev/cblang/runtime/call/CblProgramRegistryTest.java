@@ -1921,6 +1921,261 @@ class CblProgramRegistryTest {
     CblArg.ContentValue cvBi = (CblArg.ContentValue) CblArg.byContentValue(biSub);
     assertEquals(new BigInteger(preciseInt), cvBi.value());
   }
+
+  @Test
+  void pass6CallHardeningIndexErrorsSiblingProvidersNoCtorClinitAndSingleReturnCode(
+      @TempDir Path tempDir) throws Exception {
+    // 1. CblProgramsIndex catches RuntimeException & LinkageError so Tier 4 failures do not escape
+    // resolve() or abort Tier 6 fallback.
+    for (Throwable failure :
+        new Throwable[] {
+          new IllegalStateException("index-rt-boom"), new LinkageError("index-link-boom")
+        }) {
+      ClassLoader brokenIndexLoader =
+          new ClassLoader(getClass().getClassLoader()) {
+            @Override
+            public Enumeration<URL> getResources(String name) throws IOException {
+              if (CblProgramsIndex.RESOURCE_PATH.equals(name)) {
+                if (failure instanceof RuntimeException re) {
+                  throw re;
+                }
+                throw (LinkageError) failure;
+              }
+              return super.getResources(name);
+            }
+          };
+      CblProgramsIndex.LoadResult status =
+          CblProgramsIndex.loadFromClassLoaderWithStatus(brokenIndexLoader);
+      assertFalse(status.complete());
+      assertTrue(status.entries().isEmpty());
+
+      ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(brokenIndexLoader);
+      try {
+        CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+        assertEquals(
+            "TIER6-OK",
+            ctx.programRegistry()
+                .call("TIER6-FALLBACK-PROBE", new CblArg[0], true, CblProgramRegistryTest.class));
+      } finally {
+        Thread.currentThread().setContextClassLoader(prevTccl);
+      }
+    }
+
+    // 2. ProviderDiscovery deduplicates by Class<?> identity so distinct sibling/child-first
+    // providers with the same binary class name are both queried.
+    var compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+    assertNotNull(compiler);
+    Path sib1 = Files.createDirectory(tempDir.resolve("sib1"));
+    Path sib2 = Files.createDirectory(tempDir.resolve("sib2"));
+    compileSiblingProvider(compiler, sib1, false);
+    compileSiblingProvider(compiler, sib2, true);
+    try (URLClassLoader loader1 = childFirstProviderLoader(sib1, getClass().getClassLoader());
+        URLClassLoader loader2 = childFirstProviderLoader(sib2, getClass().getClassLoader())) {
+      ProviderDiscovery discovery = new ProviderDiscovery();
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      ProviderDiscovery.Resolution res =
+          discovery.resolve("SIBLING-SUB", ctx, List.of(loader1, loader2));
+      assertNotNull(res.subprogram());
+      assertEquals("FROM-SECOND-SIBLING", res.subprogram().invoke(new CblArg[0], true));
+    }
+
+    // 3. ReflectiveSubprogramAdapter verifies public constructor before <clinit>, wraps
+    // RuntimeException in tryLoadClass, attaches firstProviderLoadError on Tier 6 failures,
+    // and invokes getReturnCode() only once per invoke() when hasReturning == true.
+    NoPublicCtorClinitState.initialized = false;
+    CblRuntimeContext noCtorCtx = CblRuntimeContext.builder().build();
+    assertThrows(
+        CblCallException.class,
+        () ->
+            noCtorCtx
+                .programRegistry()
+                .call(
+                    "NO-PUBLIC-CTOR-CLINIT-PROG",
+                    new CblArg[0],
+                    false,
+                    CblProgramRegistryTest.class));
+    assertFalse(NoPublicCtorClinitState.initialized);
+
+    // Tier 5 broken provider error is attached via addSuppressed on Tier 6 tryLoadClass AND
+    // instantiateFromClass CblCallException failures.
+    Path brokenSvcDir = tempDir.resolve("tier6-suppressed-svc");
+    Files.createDirectories(brokenSvcDir.resolve("META-INF/services"));
+    Files.writeString(
+        brokenSvcDir.resolve(ProviderDiscovery.SERVICE_RESOURCE),
+        "no.such.MissingTier5Provider\n",
+        StandardCharsets.UTF_8);
+    String rtBoomFqcn = CblProgramRegistryTest.class.getPackageName() + ".Tier6RuntimeLoadBoom";
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try (URLClassLoader svcBase =
+        new URLClassLoader(new URL[] {brokenSvcDir.toUri().toURL()}, getClass().getClassLoader())) {
+      ClassLoader rtThrowingLoader =
+          new ClassLoader(svcBase) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve)
+                throws ClassNotFoundException {
+              if (rtBoomFqcn.equals(name)) {
+                throw new IllegalStateException("loadClass-rt-boom");
+              }
+              return super.loadClass(name, resolve);
+            }
+          };
+      Thread.currentThread().setContextClassLoader(rtThrowingLoader);
+      CblRuntimeContext suppCtx = CblRuntimeContext.builder().build();
+
+      // Tier 6 instantiateFromClass failure attaches Tier 5 suppressed error.
+      CblCallException instEx =
+          assertThrows(
+              CblCallException.class,
+              () ->
+                  suppCtx
+                      .programRegistry()
+                      .call(
+                          "NO-PUBLIC-CTOR-CLINIT-PROG",
+                          new CblArg[0],
+                          false,
+                          CblProgramRegistryTest.class));
+      assertEquals(1, instEx.getSuppressed().length);
+      assertInstanceOf(CblCallException.class, instEx.getSuppressed()[0]);
+
+      // Tier 6 tryLoadClass RuntimeException wraps into CblCallException + attaches suppressed.
+      CblCallException loadEx =
+          assertThrows(
+              CblCallException.class,
+              () ->
+                  suppCtx
+                      .programRegistry()
+                      .call(
+                          "TIER6-RUNTIME-LOAD-BOOM",
+                          new CblArg[0],
+                          false,
+                          CblProgramRegistryTest.class));
+      assertInstanceOf(IllegalStateException.class, loadEx.getCause());
+      assertEquals(1, loadEx.getSuppressed().length);
+      assertInstanceOf(CblCallException.class, loadEx.getSuppressed()[0]);
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    // Single getReturnCode() invocation when hasReturning == true (normal return and EXIT PROGRAM).
+    SingleReadReturnCodeProg.rcCalls.set(0);
+    SingleReadReturnCodeProg.throwExit = false;
+    CblRuntimeContext rcCtx =
+        CblRuntimeContext.builder()
+            .config(
+                dev.cblang.runtime.config.CblangConfig.parse(
+                    "[runtime.programs]\nSINGLE-RC = \""
+                        + SingleReadReturnCodeProg.class.getName()
+                        + "\"\n"))
+            .build();
+    assertEquals(11L, rcCtx.programRegistry().call("SINGLE-RC", new CblArg[0], true));
+    assertEquals(1, SingleReadReturnCodeProg.rcCalls.get());
+
+    SingleReadReturnCodeProg.throwExit = true;
+    assertEquals(12L, rcCtx.programRegistry().call("SINGLE-RC", new CblArg[0], true));
+    assertEquals(2, SingleReadReturnCodeProg.rcCalls.get());
+  }
+
+  private static void compileSiblingProvider(
+      javax.tools.JavaCompiler compiler, Path dir, boolean resolvesTarget) throws IOException {
+    String body =
+        resolvesTarget
+            ? """
+            if ("SIBLING-SUB".equals(id)) {
+              return Optional.of(new CblSubprogram() {
+                @Override public String programId() { return "SIBLING-SUB"; }
+                @Override public Object invoke(CblArg[] args, boolean hasReturning) {
+                  return "FROM-SECOND-SIBLING";
+                }
+              });
+            }
+            return Optional.empty();
+            """
+            : "return Optional.empty();";
+    Path src = dir.resolve("SiblingSameNameProvider.java");
+    Files.writeString(
+        src,
+        """
+        import dev.cblang.runtime.call.CblArg;
+        import dev.cblang.runtime.call.CblSubprogram;
+        import dev.cblang.runtime.call.CblSubprogramProvider;
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import java.util.Optional;
+        public final class SiblingSameNameProvider implements CblSubprogramProvider {
+          @Override
+          public Optional<CblSubprogram> resolve(String id, CblRuntimeContext ctx) {
+            %s
+          }
+        }
+        """
+            .formatted(body),
+        StandardCharsets.UTF_8);
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "-cp",
+            System.getProperty("java.class.path"),
+            "-d",
+            dir.toString(),
+            src.toString());
+    assertEquals(0, rc);
+    Path svc = dir.resolve(ProviderDiscovery.SERVICE_RESOURCE);
+    Files.createDirectories(svc.getParent());
+    Files.writeString(svc, "SiblingSameNameProvider\n", StandardCharsets.UTF_8);
+  }
+
+  private static URLClassLoader childFirstProviderLoader(Path dir, ClassLoader parent)
+      throws IOException {
+    return new URLClassLoader(new URL[] {dir.toUri().toURL()}, parent) {
+      @Override
+      protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if ("SiblingSameNameProvider".equals(name)) {
+          Class<?> c = findLoadedClass(name);
+          if (c == null) {
+            c = findClass(name);
+          }
+          if (resolve) {
+            resolveClass(c);
+          }
+          return c;
+        }
+        return super.loadClass(name, resolve);
+      }
+    };
+  }
+}
+
+final class NoPublicCtorClinitState {
+  static volatile boolean initialized;
+}
+
+class NoPublicCtorClinitProg {
+  static {
+    NoPublicCtorClinitState.initialized = true;
+  }
+
+  private NoPublicCtorClinitProg() {}
+
+  public void run() {}
+}
+
+class SingleReadReturnCodeProg {
+  static final AtomicInteger rcCalls = new AtomicInteger();
+  static volatile boolean throwExit;
+
+  public SingleReadReturnCodeProg() {}
+
+  public void run() {
+    if (throwExit) {
+      throw CblExitProgram.INSTANCE;
+    }
+  }
+
+  public int getReturnCode() {
+    return 10 + rcCalls.incrementAndGet();
+  }
 }
 
 final class UnrelatedTier6ProbeState {
@@ -1980,6 +2235,8 @@ class FailingClinitProg {
       throw new RuntimeException("clinit-boom");
     }
   }
+
+  public FailingClinitProg() {}
 
   public void run() {}
 }

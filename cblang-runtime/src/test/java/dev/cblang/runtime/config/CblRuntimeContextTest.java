@@ -1425,4 +1425,37 @@ class CblRuntimeContextTest {
     assertEquals("local", ctx.fileBackend());
     assertEquals(dev.cblang.runtime.data.CblEncoding.IBM_1047, ctx.encoding());
   }
+
+  @Test
+  void builderBlankFileBackendPreservesConfigBackendAndNormalizesMapKeys() {
+    CblangConfig cfg =
+        CblangConfig.parse(
+            """
+            [runtime]
+            file-backend = "jzos"
+            [runtime.files]
+            INFILE = "cfg/in.dat"
+            [profile.qa.runtime.files]
+            infile = "qa/in.dat"
+            """);
+
+    CblRuntimeContext preserved =
+        CblRuntimeContext.builder().config(cfg).fileBackend("   ").build();
+    assertEquals("jzos", preserved.fileBackend());
+
+    CblRuntimeContext overridden =
+        CblRuntimeContext.builder().config(cfg).fileBackend(" custom ").build();
+    assertEquals("custom", overridden.fileBackend());
+
+    CblRuntimeContext profileCtx =
+        CblRuntimeContext.builder()
+            .config(cfg.withProfile("qa"))
+            .bindFile("  INFILE ", "first.dat")
+            .bindFile("infile", "second.dat")
+            .build();
+    assertEquals("qa/in.dat", profileCtx.configFiles().get("infile"));
+    assertEquals(1, profileCtx.configFiles().size());
+    assertEquals("second.dat", profileCtx.resolveFileTarget("INFILE", true));
+    assertEquals(1, profileCtx.fileBindings().size());
+  }
 }

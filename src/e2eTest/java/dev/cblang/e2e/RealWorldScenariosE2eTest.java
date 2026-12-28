@@ -993,4 +993,99 @@ class RealWorldScenariosE2eTest {
     assertEquals(0, cliRun.exitCode(), () -> "cblang run failed:\n" + cliRun.stderr());
     assertEquals(expected, cliRun.normalizedStdout(), "cblang run --encoding ibm-1047");
   }
+
+  @Test
+  void indexedOpenExtendWithRecordIsVaryingScenarioEndToEnd(@TempDir Path tmp) throws Exception {
+    Path cblFile = tmp.resolve("IDXEXTVAR.cbl");
+    Path idxFile = tmp.resolve("idxextvar.cbli");
+    Files.writeString(
+        cblFile,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. IDX-EXT-VAR.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT VAR-IDX ASSIGN TO VIDXDAT
+                ORGANIZATION IS INDEXED
+                ACCESS MODE IS SEQUENTIAL
+                RECORD KEY IS VI-KEY
+                FILE STATUS IS WS-ST.
+        DATA DIVISION.
+        FILE SECTION.
+        FD VAR-IDX
+            RECORD IS VARYING IN SIZE FROM 4 TO 12 DEPENDING ON WS-RLEN.
+        01 VI-REC.
+           05 VI-KEY PIC X(3).
+           05 VI-PAY PIC X(9).
+        WORKING-STORAGE SECTION.
+        01 WS-ST   PIC XX VALUE SPACES.
+        01 WS-RLEN PIC 9(2) VALUE 0.
+        PROCEDURE DIVISION.
+            OPEN OUTPUT VAR-IDX.
+            MOVE "K01AB" TO VI-REC.
+            MOVE 5 TO WS-RLEN.
+            WRITE VI-REC.
+            MOVE "K02CDEFG" TO VI-REC.
+            MOVE 8 TO WS-RLEN.
+            WRITE VI-REC.
+            CLOSE VAR-IDX.
+
+            OPEN EXTEND VAR-IDX.
+            DISPLAY "EXT-OPEN=" WS-ST.
+            MOVE "K03HIJKLMNO" TO VI-REC.
+            MOVE 11 TO WS-RLEN.
+            WRITE VI-REC.
+            DISPLAY "EXT-WR=" WS-ST.
+            CLOSE VAR-IDX.
+
+            OPEN INPUT VAR-IDX.
+            READ VAR-IDX END-READ.
+            DISPLAY "R1=" WS-ST ":" WS-RLEN ":" VI-KEY ":" VI-PAY(1:2).
+            READ VAR-IDX END-READ.
+            DISPLAY "R2=" WS-ST ":" WS-RLEN ":" VI-KEY ":" VI-PAY(1:5).
+            READ VAR-IDX END-READ.
+            DISPLAY "R3=" WS-ST ":" WS-RLEN ":" VI-KEY ":" VI-PAY(1:8).
+            CLOSE VAR-IDX.
+            STOP RUN.
+        """,
+        StandardCharsets.UTF_8);
+
+    Path jarPath = tmp.resolve("idxextvar.jar");
+    ProcessResult build =
+        runRawCli(
+            tmp,
+            "build",
+            "--free",
+            cblFile.toString(),
+            "--jar",
+            jarPath.toString(),
+            "--copy-runtime");
+    assertEquals(0, build.exitCode(), () -> "build failed:\n" + build.stderr());
+
+    String expected =
+        """
+        EXT-OPEN=00
+        EXT-WR=00
+        R1=00:05:K01:AB
+        R2=00:08:K02:CDEFG
+        R3=00:11:K03:HIJKLMNO
+        """;
+    for (String enc : List.of("ascii", "ibm-1047")) {
+      Files.deleteIfExists(idxFile);
+      ProcessResult run =
+          exec(
+              List.of(
+                  resolveJdkTool("java").toString(),
+                  "-Dcblang.encoding=" + enc,
+                  "-jar",
+                  jarPath.toString()),
+              tmp,
+              Map.of("DD_VIDXDAT", idxFile.toAbsolutePath().toString()),
+              true,
+              DEFAULT_TIMEOUT);
+      assertEquals(0, run.exitCode(), () -> "run (" + enc + ") failed:\n" + run.stderr());
+      assertEquals(expected, run.normalizedStdout(), "encoding=" + enc);
+    }
+  }
 }

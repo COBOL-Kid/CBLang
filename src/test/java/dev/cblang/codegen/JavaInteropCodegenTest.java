@@ -2319,4 +2319,126 @@ class JavaInteropCodegenTest {
     assertEquals(0, typedNullOtherRr.exitCode(), typedNullOtherRr.stderr());
     assertEquals("42\n", typedNullOtherRr.stdout().replace("\r\n", "\n"));
   }
+
+  @Test
+  void invokeReturningRejectsRefModAndSnapshotsDynamicTargetBoundsBeforeByReferenceMutation(
+      @TempDir Path tempDir) throws Exception {
+    Path cpDir = Files.createDirectory(tempDir.resolve("plain-rm-cp"));
+    Path pkgDir = cpDir.resolve("rm");
+    Files.createDirectories(pkgDir);
+    Path javaFile = pkgDir.resolve("Mutator.java");
+    Files.writeString(
+        javaFile,
+        """
+        package rm;
+
+        public final class Mutator {
+          public static String mutatePosAndReturn(byte[] ctl) {
+            // Mutate WS-POS (1-byte ASCII digit) from '2' to '3' and WS-N from '2' to '1'.
+            ctl[0] = (byte) '3';
+            ctl[1] = (byte) '1';
+            return "XY";
+          }
+
+          public static String mutateOdoAndReturn(byte[] ctl) {
+            ctl[1] = (byte) '1';
+            return "P1Q2R3";
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertNotNull(compiler);
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "--release",
+            Integer.toString(JavaSourceCompiler.TARGET_RELEASE),
+            "-d",
+            cpDir.toString(),
+            javaFile.toString());
+    assertEquals(0, rc);
+
+    // 1. IBM Enterprise COBOL 6.4 forbids reference modification on INVOKE RETURNING targets.
+    String badRefModCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. BAD-RM-RET.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS MUTATOR IS "rm.Mutator".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-PLAIN PIC X(6) VALUE "ABCDEF".
+        01 WS-CTL.
+           05 WS-POS PIC 9 VALUE 2.
+           05 WS-LEN PIC 9 VALUE 2.
+        PROCEDURE DIVISION.
+            INVOKE MUTATOR "mutatePosAndReturn"
+                USING BY REFERENCE WS-CTL
+                RETURNING WS-PLAIN(WS-POS:WS-LEN).
+            STOP RUN.
+        """;
+    List<Path> extraCp = List.of(cpDir);
+    DiagnosticBag badDiag = new DiagnosticBag();
+    analyzeFree(badRefModCobol, extraCp, badDiag);
+    assertTrue(
+        badDiag.errors().stream()
+            .anyMatch(d ->
+                d.message().contains("INVOKE RETURNING target cannot use reference modification")),
+        () -> "Expected INVOKE RETURNING ref-mod error, got: " + badDiag.all());
+
+    // 2. Dynamic subscripted and ODO INVOKE RETURNING targets snapshot pre-call offset/length
+    // before BY REFERENCE copy-back mutates the index or ODO counter.
+    String snapCobol =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SNAP-RET.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS MUTATOR IS "rm.Mutator".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CTL.
+           05 WS-POS PIC 9 VALUE 2.
+           05 WS-N   PIC 9 VALUE 2.
+        01 WS-SLOTS.
+           05 WS-SLOT PIC X(2) OCCURS 3 TIMES VALUE "--".
+        01 WS-ODO-REC.
+           05 WS-ODO-GRP.
+              10 WS-ITEM PIC X(2) OCCURS 1 TO 3 DEPENDING ON WS-N.
+           05 WS-SIB PIC X(4) VALUE "KEEP".
+        PROCEDURE DIVISION.
+            INVOKE MUTATOR "mutatePosAndReturn"
+                USING BY REFERENCE WS-CTL
+                RETURNING WS-SLOT(WS-POS).
+            DISPLAY "S=" WS-SLOT(1) "|" WS-SLOT(2) "|" WS-SLOT(3) "|CTL=" WS-POS WS-N.
+            MOVE 2 TO WS-N.
+            MOVE "AA" TO WS-ITEM(1).
+            MOVE "BB" TO WS-ITEM(2).
+            INVOKE MUTATOR "mutateOdoAndReturn"
+                USING BY REFERENCE WS-CTL
+                RETURNING WS-ODO-GRP.
+            MOVE 2 TO WS-N.
+            DISPLAY "O=" WS-ITEM(1) "|" WS-ITEM(2) "|" WS-SIB.
+            STOP RUN.
+        """;
+    DiagnosticBag diag = new DiagnosticBag();
+    AnalyzedProgram analyzed = analyzeFree(snapCobol, extraCp, diag);
+    assertFalse(diag.hasErrors(), () -> "Unexpected errors: " + diag.all());
+    GeneratedJava gen = JavaCodeGenerator.generate(analyzed);
+    Path clsDir = Files.createDirectory(tempDir.resolve("plain-rm-cls"));
+    compileStrictXlint(gen, clsDir, extraCp);
+    RunResult rr =
+        ProgramRunner.runCapturing(
+            clsDir,
+            gen.fqcn(),
+            new ProgramRunner.RunOptions(List.of(cpDir), java.util.Map.of(), List.of()));
+    assertEquals(0, rr.exitCode(), rr.stderr());
+    assertEquals("S=--|XY|--|CTL=31\nO=P1|Q2|KEEP\n", rr.stdout().replace("\r\n", "\n"));
+  }
 }

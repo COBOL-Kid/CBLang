@@ -669,18 +669,16 @@ final class FileInteropAnalyzer {
       if (file != null
           && entry.mode() == OpenMode.EXTEND
           && (file.organization() == FileOrganization.RELATIVE
-              || (file.organization() == FileOrganization.INDEXED
-                  && file.accessMode() != FileAccessMode.SEQUENTIAL))) {
+              || file.organization() == FileOrganization.INDEXED)
+          && file.accessMode() != FileAccessMode.SEQUENTIAL) {
         sem.diagnostics.error(
             entry.span(),
             "OPEN EXTEND is not supported for "
                 + file.organization().name()
                 + " file '"
                 + file.cobolName()
-                + "'"
-                + (file.organization() == FileOrganization.INDEXED
-                    ? " with ACCESS MODE " + file.accessMode().name()
-                    : ""));
+                + "' with ACCESS MODE "
+                + file.accessMode().name());
       }
     }
   }

@@ -4149,9 +4149,30 @@ class JavaCodeGeneratorTest {
 
   @Test
   void stringUsesReceiverLengthForRefmodButEffectiveLengthForSender() throws Exception {
-    String src =
+    // IBM Enterprise COBOL 6.4: receiving reference modification on an ODO group evaluates bounds
+    // against current actual length (not max length). With CNT=2 (actual length 3: "2AB"),
+    // GR(2:) covers positions 2..3 (length 2) and leaves hidden bytes 4..5 ("CD") untouched.
+    String okSrc =
         programWithWs(
-            "STRING-ODO-REFMOD",
+            "STRING-ODO-REFMOD-OK",
+            fixedLines(
+                areaA("01 GR."),
+                areaA("   05 CNT PIC 9 VALUE 1."),
+                areaA("   05 ITEMS PIC X OCCURS 1 TO 4 DEPENDING ON CNT.")),
+            fixedLines(
+                areaB("MOVE \"2ABCD\" TO GR"),
+                areaB("STRING \"XY\" DELIMITED BY SIZE INTO GR(2:)"),
+                areaB("    ON OVERFLOW DISPLAY \"overflow\""),
+                areaB("END-STRING"),
+                areaB("MOVE 4 TO CNT"),
+                areaB("DISPLAY \"[\" GR \"]\""),
+                areaB("STOP RUN.")));
+    assertEquals("[4XYCD]\n", compileAndRun(transpile(okSrc)));
+
+    // With CNT=1 (actual length 2), GR(3:3) exceeds current actual length and must throw OOB.
+    String oobSrc =
+        programWithWs(
+            "STRING-ODO-REFMOD-OOB",
             fixedLines(
                 areaA("01 GR."),
                 areaA("   05 CNT PIC 9 VALUE 1."),
@@ -4161,10 +4182,11 @@ class JavaCodeGeneratorTest {
                 areaB("STRING GR DELIMITED BY SIZE INTO GR(3:3)"),
                 areaB("    ON OVERFLOW DISPLAY \"overflow\""),
                 areaB("END-STRING"),
-                areaB("MOVE 4 TO CNT"),
-                areaB("DISPLAY \"[\" GR \"]\""),
                 areaB("STOP RUN.")));
-    assertEquals("[4A1AD]\n", compileAndRun(transpile(src)));
+    GeneratedJava oobGen = transpile(oobSrc);
+    InvocationTargetException ex =
+        assertThrows(InvocationTargetException.class, () -> compileAndRun(oobGen));
+    assertInstanceOf(IndexOutOfBoundsException.class, ex.getCause());
   }
 
   @Test
@@ -6819,7 +6841,7 @@ class JavaCodeGeneratorTest {
           CblLinkageException.class,
           () ->
               retSub.invoke(
-                  new CblArg[] {CblArg.byReference(new CblSlice(undersized, 0, 3))}, true));
+                  new CblArg[] {CblArg.byReference(new CblSlice(new byte[0], 0, 0))}, true));
     }
   }
 

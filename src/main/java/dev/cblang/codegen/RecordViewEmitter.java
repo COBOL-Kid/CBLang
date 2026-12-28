@@ -241,19 +241,39 @@ final class RecordViewEmitter {
     out.append(i2).append("return this._buf;\n");
     out.append(i1).append("}\n\n");
 
-    String sliceLenExpr =
-        (!isRoot
-                && group.hasVariableElementLength()
-                && findExternalOdo(group.elementLengthExpr(), rootGroup) == null)
-            ? emitViewLengthExpr(group.elementLengthExpr(), rootGroup)
-            : String.valueOf(allocBytes);
+    OccursDimension sliceExtOdo =
+        (!isRoot && group.hasVariableElementLength())
+            ? findExternalOdo(group.elementLengthExpr(), rootGroup)
+            : null;
     out.append(i1).append("public CblSlice slice() {\n");
-    out.append(i2)
-        .append("return new CblSlice(this._buf, ")
-        .append(selfOffExpr)
-        .append(", ")
-        .append(sliceLenExpr)
-        .append(");\n");
+    if (sliceExtOdo != null) {
+      String extName =
+          sliceExtOdo.dependingOnItem() != null
+              ? sliceExtOdo.dependingOnItem().cobolName()
+              : sliceExtOdo.dependingOnRef().name();
+      out.append(i2)
+          .append("throw new java.lang.UnsupportedOperationException(")
+          .append(
+              CodegenHelpers.escapeJavaString(
+                  "Dynamic length for '"
+                      + group.cobolName()
+                      + "' requires external DEPENDING ON item '"
+                      + extName
+                      + "' unavailable in standalone view "
+                      + viewName))
+          .append(");\n");
+    } else {
+      String sliceLenExpr =
+          (!isRoot && group.hasVariableElementLength())
+              ? emitViewLengthExpr(group.elementLengthExpr(), rootGroup)
+              : String.valueOf(allocBytes);
+      out.append(i2)
+          .append("return new CblSlice(this._buf, ")
+          .append(selfOffExpr)
+          .append(", ")
+          .append(sliceLenExpr)
+          .append(");\n");
+    }
     out.append(i1).append("}\n");
 
     Set<String> usedMembers =

@@ -53,7 +53,7 @@ public final class CblProgramsIndex {
     if (loader == null) {
       return new LoadResult(Map.of(), true);
     }
-    boolean ioFailed = false;
+    boolean loadFailed = false;
     List<URL> orderedUrls = new ArrayList<>();
     Set<String> seenUrlKeys = new HashSet<>();
     try {
@@ -66,8 +66,8 @@ public final class CblProgramsIndex {
           }
         }
       }
-    } catch (IOException ignored) {
-      ioFailed = true;
+    } catch (IOException | RuntimeException | LinkageError ignored) {
+      loadFailed = true;
     }
 
     if (orderedUrls.size() > 1) {
@@ -75,27 +75,25 @@ public final class CblProgramsIndex {
       // parent URLs (count 1), grandparent URLs (count 2), etc., while TimSort preserves original
       // JAR order among URLs from the same loader.
       Map<String, Integer> ancestorCounts = new HashMap<>();
-      ClassLoader ancestor = loader.getParent();
-      Set<ClassLoader> visitedLoaders = Collections.newSetFromMap(new IdentityHashMap<>());
-      visitedLoaders.add(loader);
-      while (ancestor != null && visitedLoaders.add(ancestor)) {
-        Enumeration<URL> ancestorUrls;
-        try {
-          ancestorUrls = ancestor.getResources(RESOURCE_PATH);
-        } catch (IOException ignored) {
-          ioFailed = true;
-          break;
-        }
-        if (ancestorUrls != null) {
-          Set<String> seenInAncestor = new HashSet<>();
-          while (ancestorUrls.hasMoreElements()) {
-            URL u = ancestorUrls.nextElement();
-            if (u != null && seenInAncestor.add(u.toExternalForm())) {
-              ancestorCounts.merge(u.toExternalForm(), 1, Integer::sum);
+      try {
+        ClassLoader ancestor = loader.getParent();
+        Set<ClassLoader> visitedLoaders = Collections.newSetFromMap(new IdentityHashMap<>());
+        visitedLoaders.add(loader);
+        while (ancestor != null && visitedLoaders.add(ancestor)) {
+          Enumeration<URL> ancestorUrls = ancestor.getResources(RESOURCE_PATH);
+          if (ancestorUrls != null) {
+            Set<String> seenInAncestor = new HashSet<>();
+            while (ancestorUrls.hasMoreElements()) {
+              URL u = ancestorUrls.nextElement();
+              if (u != null && seenInAncestor.add(u.toExternalForm())) {
+                ancestorCounts.merge(u.toExternalForm(), 1, Integer::sum);
+              }
             }
           }
+          ancestor = ancestor.getParent();
         }
-        ancestor = ancestor.getParent();
+      } catch (IOException | RuntimeException | LinkageError ignored) {
+        loadFailed = true;
       }
       orderedUrls.sort(
           Comparator.comparingInt(u -> ancestorCounts.getOrDefault(u.toExternalForm(), 0)));
@@ -111,12 +109,12 @@ public final class CblProgramsIndex {
                 new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
           parseInto(reader, map);
         }
-      } catch (IOException ignored) {
-        ioFailed = true;
+      } catch (IOException | RuntimeException | LinkageError ignored) {
+        loadFailed = true;
         // Skip unreadable resource URL and avoid permanently caching a partial index.
       }
     }
-    return new LoadResult(Collections.unmodifiableMap(map), !ioFailed);
+    return new LoadResult(Collections.unmodifiableMap(map), !loadFailed);
   }
 
   /** Parses a {@value #RESOURCE_PATH} file on disk into an unmodifiable map (first entry wins). */

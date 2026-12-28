@@ -62,6 +62,7 @@ import dev.cblang.ast.SubtractStmt;
 import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.UnaryOp;
 import dev.cblang.ast.UnstringStmt;
+import dev.cblang.ast.Usage;
 import dev.cblang.ast.WriteStmt;
 import dev.cblang.diagnostic.SourceSpan;
 import java.math.RoundingMode;
@@ -3410,35 +3411,37 @@ final class ProcedureStatementAnalyzer {
 
   private void analyzeCancel(CancelStmt stmt) {
     sem.hasCalls = true;
-    validateProgramTarget(stmt.target(), "CANCEL");
-    if (stmt.target() instanceof StringLiteral strLit && !strLit.value().isBlank()) {
-      String targetName = strLit.value().trim();
-      String targetKey = NamingUtil.canonicalCobolKey(targetName);
-      String selfKey = NamingUtil.canonicalCobolKey(sem.currentProgramId.trim());
-      if (sem.enclosingAncestorKeys.contains(targetKey)) {
-        sem.diagnostics.error(
-            strLit.span(),
-            "Nested program '"
-                + sem.currentProgramId
-                + "' cannot CANCEL enclosing program '"
-                + targetName
-                + "'");
-      } else if (targetKey.equals(selfKey) && !sem.enclosingAncestorKeys.isEmpty()) {
-        sem.diagnostics.error(
-            strLit.span(), "Nested program '" + sem.currentProgramId + "' cannot CANCEL itself");
-      } else {
-        AnalyzedProgram.ResolvedNestedCall visible = sem.visibleNestedTargets.get(targetKey);
-        if (visible != null) {
-          sem.resolvedNestedCancels.put(stmt, visible);
-        } else if (sem.allNestedKeysInUnit.contains(targetKey)) {
-          sem.diagnostics.warning(
+    String selfKey = NamingUtil.canonicalCobolKey(sem.currentProgramId.trim());
+    for (Operand target : stmt.targets()) {
+      validateProgramTarget(target, "CANCEL");
+      if (target instanceof StringLiteral strLit && !strLit.value().isBlank()) {
+        String targetName = strLit.value().trim();
+        String targetKey = NamingUtil.canonicalCobolKey(targetName);
+        if (sem.enclosingAncestorKeys.contains(targetKey)) {
+          sem.diagnostics.error(
               strLit.span(),
               "Nested program '"
-                  + targetName
-                  + "' is not visible from '"
                   + sem.currentProgramId
-                  + "' (must be a direct child or an enclosing IS COMMON sibling); resolving as"
-                  + " external CANCEL");
+                  + "' cannot CANCEL enclosing program '"
+                  + targetName
+                  + "'");
+        } else if (targetKey.equals(selfKey) && !sem.enclosingAncestorKeys.isEmpty()) {
+          sem.diagnostics.error(
+              strLit.span(), "Nested program '" + sem.currentProgramId + "' cannot CANCEL itself");
+        } else {
+          AnalyzedProgram.ResolvedNestedCall visible = sem.visibleNestedTargets.get(targetKey);
+          if (visible != null) {
+            sem.resolvedNestedCancels.put(target, visible);
+          } else if (sem.allNestedKeysInUnit.contains(targetKey)) {
+            sem.diagnostics.warning(
+                strLit.span(),
+                "Nested program '"
+                    + targetName
+                    + "' is not visible from '"
+                    + sem.currentProgramId
+                    + "' (must be a direct child or an enclosing IS COMMON sibling); resolving as"
+                    + " external CANCEL");
+          }
         }
       }
     }
@@ -3454,12 +3457,21 @@ final class ProcedureStatementAnalyzer {
       }
     } else if (target instanceof IdentifierRef ref) {
       SemanticAnalyzer.ExprKind kind = analyzeOperand(ref);
+      boolean isDisplayNumeric =
+          kind == SemanticAnalyzer.ExprKind.NUMERIC
+              && sem.resolvedRefs.get(ref) instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)
+              && item.effectiveUsage() == Usage.DISPLAY
+              && item.isNumeric();
       if (kind != SemanticAnalyzer.ExprKind.UNKNOWN
           && kind != SemanticAnalyzer.ExprKind.ALPHANUMERIC
-          && kind != SemanticAnalyzer.ExprKind.ALPHABETIC) {
+          && kind != SemanticAnalyzer.ExprKind.ALPHABETIC
+          && !isDisplayNumeric) {
         sem.diagnostics.error(
             ref.span(),
-            verb + " target identifier '" + ref.name() + "' must be alphanumeric or a group item");
+            verb
+                + " target identifier '"
+                + ref.name()
+                + "' must be alphanumeric, alphabetic, a group item, or USAGE DISPLAY numeric");
       }
     } else {
       sem.diagnostics.error(

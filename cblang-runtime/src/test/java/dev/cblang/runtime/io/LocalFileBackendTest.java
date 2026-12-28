@@ -4218,4 +4218,256 @@ class LocalFileBackendTest {
     assertArrayEquals(new byte[] {(byte) 0xF1, 0x40, 0x40, 0x40, 0x40, 0x40}, idxBuf);
     assertEquals("00", idxIn.close());
   }
+
+  @Test
+  void resolveKeyAndResilientSpiDiscoverySkipBrokenProviders() throws Exception {
+    // 1. CblFileSpec.resolveKey trimmed case-insensitive lookup.
+    CblFileSpec.KeySpec pk = new CblFileSpec.KeySpec("REC-ID", 0, 4, false);
+    CblFileSpec.KeySpec alt = new CblFileSpec.KeySpec("REC-DEPT", 4, 2, true);
+    CblFileSpec idxSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            10,
+            0,
+            0,
+            pk,
+            List.of(alt));
+    assertSame(pk, idxSpec.resolveKey(null));
+    assertSame(pk, idxSpec.resolveKey("   "));
+    assertSame(pk, idxSpec.resolveKey(" rec-id "));
+    assertSame(alt, idxSpec.resolveKey("  Rec-Dept\t"));
+    org.junit.jupiter.api.Assertions.assertNull(idxSpec.resolveKey("NO-SUCH-KEY"));
+    org.junit.jupiter.api.Assertions.assertNull(CblFileSpec.sequential(10).resolveKey(null));
+    org.junit.jupiter.api.Assertions.assertNull(CblFileSpec.sequential(10).resolveKey("REC-ID"));
+
+    // 2. Broken ServiceLoader entries (missing class and throwing ctor) do not break "local" or
+    // subsequent valid providers in either TCCL or own-loader discovery.
+    Path spiDir = Files.createDirectory(tempDir.resolve("resilient-spi"));
+    Path brokenSrc = spiDir.resolve("ThrowingCtorBackend.java");
+    Path goodSrc = spiDir.resolve("GoodAfterBrokenBackend.java");
+    Files.writeString(
+        brokenSrc,
+        """
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import dev.cblang.runtime.io.CblFileBackend;
+        import dev.cblang.runtime.io.CblFileSpec;
+        import dev.cblang.runtime.io.CblOpenMode;
+        public final class ThrowingCtorBackend implements CblFileBackend {
+          public ThrowingCtorBackend() {
+            throw new IllegalStateException("broken-backend-ctor");
+          }
+          @Override public String name() { return "broken"; }
+          @Override public OpenResult open(
+              CblFileSpec s, CblOpenMode m, String t, CblRuntimeContext c) {
+            return OpenResult.error("30");
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        goodSrc,
+        """
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import dev.cblang.runtime.io.CblFileBackend;
+        import dev.cblang.runtime.io.CblFileSpec;
+        import dev.cblang.runtime.io.CblOpenMode;
+        public final class GoodAfterBrokenBackend implements CblFileBackend {
+          @Override public String name() { return "good-after-broken"; }
+          @Override public OpenResult open(
+              CblFileSpec s, CblOpenMode m, String t, CblRuntimeContext c) {
+            return OpenResult.error("30");
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    var compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+    org.junit.jupiter.api.Assertions.assertNotNull(compiler);
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "-cp",
+            System.getProperty("java.class.path"),
+            "-d",
+            spiDir.toString(),
+            brokenSrc.toString(),
+            goodSrc.toString());
+    assertEquals(0, rc);
+    Path svcFile = spiDir.resolve("META-INF/services/dev.cblang.runtime.io.CblFileBackend");
+    Files.createDirectories(svcFile.getParent());
+    Files.writeString(
+        svcFile,
+        "no.such.MissingBackend\nThrowingCtorBackend\nGoodAfterBrokenBackend\n",
+        StandardCharsets.UTF_8);
+
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {spiDir.toUri().toURL()}, CblFile.class.getClassLoader())) {
+      Thread.currentThread().setContextClassLoader(loader);
+      assertEquals("local", CblFile.resolveBackend("local").name());
+      CblFileBackend good = CblFile.resolveBackend("good-after-broken");
+      assertEquals("good-after-broken", good.name());
+      assertSame(good, CblFile.resolveBackend("good-after-broken"));
+
+      List<String> discovered = new ArrayList<>();
+      assertFalse(CblFile.discoverBackends(loader, b -> discovered.add(b.name())));
+      assertTrue(discovered.contains("local"));
+      assertTrue(discovered.contains("good-after-broken"));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+
+    // 3. ClassLoader.getResources throwing IOException terminates cleanly without breaking "local".
+    ClassLoader failingLoader =
+        new ClassLoader(CblFile.class.getClassLoader()) {
+          @Override
+          public java.util.Enumeration<URL> getResources(String name) throws IOException {
+            if (("META-INF/services/" + CblFileBackend.class.getName()).equals(name)) {
+              throw new IOException("corrupt-spi-jar");
+            }
+            return super.getResources(name);
+          }
+        };
+    Thread.currentThread().setContextClassLoader(failingLoader);
+    try {
+      assertEquals("local", CblFile.resolveBackend("local").name());
+      assertFalse(CblFile.discoverBackends(failingLoader, b -> {}));
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+  }
+
+  @Test
+  void relativeOpenExtendAppendsAfterHighestOccupiedSlotPerIbm64() {
+    CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+    Path relPath = tempDir.resolve("rel-extend.rrds");
+
+    CblFileSpec seqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            8,
+            0,
+            0,
+            null,
+            List.of());
+    CblFileSpec optSeqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            true,
+            8,
+            0,
+            0,
+            null,
+            List.of());
+    CblFileSpec dynSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            8,
+            0,
+            0,
+            null,
+            List.of());
+    CblFileSpec randSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.RANDOM,
+            false,
+            8,
+            0,
+            0,
+            null,
+            List.of());
+
+    byte[] buf = new byte[8];
+    // Missing non-OPTIONAL returns "35" without creating file.
+    assertEquals(
+        "35", new CblFile(ctx, seqSpec, buf).open(CblOpenMode.EXTEND, relPath.toString(), false));
+    assertFalse(Files.exists(relPath));
+
+    // RANDOM and DYNAMIC reject OPEN EXTEND with "30".
+    assertEquals(
+        "30", new CblFile(ctx, dynSpec, buf).open(CblOpenMode.EXTEND, relPath.toString(), false));
+    assertEquals(
+        "30", new CblFile(ctx, randSpec, buf).open(CblOpenMode.EXTEND, relPath.toString(), false));
+
+    // OPTIONAL missing creates file, returns "05", and appends at slot 1.
+    CblFile opt = new CblFile(ctx, optSeqSpec, buf);
+    assertEquals("05", opt.open(CblOpenMode.EXTEND, relPath.toString(), false));
+    CblCodec.putAlpha(buf, 0, 8, "SLOT0001");
+    assertEquals("00", opt.write(8));
+    assertEquals(1L, opt.lastRelativeKey());
+    assertEquals("00", opt.close());
+
+    // Populate slots 2 and 3, then delete slot 3 so highest occupied slot is 2.
+    CblFile io = new CblFile(ctx, dynSpec, buf);
+    assertEquals("00", io.open(CblOpenMode.IO, relPath.toString(), false));
+    CblCodec.putAlpha(buf, 0, 8, "SLOT0002");
+    assertEquals("00", io.writeRelative(8, 2L));
+    CblCodec.putAlpha(buf, 0, 8, "TEMP0003");
+    assertEquals("00", io.writeRelative(8, 3L));
+    assertEquals("00", io.deleteRelative(3L));
+    assertEquals("00", io.close());
+
+    // Reopen EXTEND: appends at slot 3 (highest occupied 2 + 1), checks maxKey, blocks non-write.
+    CblFile ext = new CblFile(ctx, seqSpec, buf);
+    assertEquals("00", ext.open(CblOpenMode.EXTEND, relPath.toString(), false));
+    assertEquals("47", ext.read());
+    assertEquals("48", ext.writeRelative(8, 10L));
+    assertEquals("49", ext.rewrite());
+    assertEquals("49", ext.delete());
+    // Next slot is 3 -> maxKey=2 must return "24" without writing.
+    CblCodec.putAlpha(buf, 0, 8, "OVERFLOW");
+    assertEquals("24", ext.writeSequentialRelative(8, 2L));
+    CblCodec.putAlpha(buf, 0, 8, "EXT00003");
+    assertEquals("00", ext.writeSequentialRelative(8, 4L));
+    assertEquals(3L, ext.lastRelativeKey());
+    CblCodec.putAlpha(buf, 0, 8, "EXT00004");
+    assertEquals("00", ext.writeSequentialRelative(8, 4L));
+    assertEquals(4L, ext.lastRelativeKey());
+    // Next slot is 5 > maxKey=4 -> "24".
+    assertEquals("24", ext.writeSequentialRelative(8, 4L));
+    assertEquals("00", ext.close());
+
+    // Layout mismatch returns "39".
+    CblFileSpec mismatchSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.RELATIVE,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            false,
+            12,
+            0,
+            0,
+            null,
+            List.of());
+    assertEquals(
+        "39",
+        new CblFile(ctx, mismatchSpec, new byte[12])
+            .open(CblOpenMode.EXTEND, relPath.toString(), false));
+
+    // Verify all 4 slots sequentially.
+    CblFile reader = new CblFile(ctx, seqSpec, buf);
+    assertEquals("00", reader.open(CblOpenMode.INPUT, relPath.toString(), false));
+    assertEquals("00", reader.read());
+    assertEquals(1L, reader.lastRelativeKey());
+    assertEquals("SLOT0001", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", reader.read());
+    assertEquals(2L, reader.lastRelativeKey());
+    assertEquals("SLOT0002", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", reader.read());
+    assertEquals(3L, reader.lastRelativeKey());
+    assertEquals("EXT00003", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("00", reader.read());
+    assertEquals(4L, reader.lastRelativeKey());
+    assertEquals("EXT00004", CblCodec.getAlpha(buf, 0, 8));
+    assertEquals("10", reader.read());
+    assertEquals("00", reader.close());
+  }
 }

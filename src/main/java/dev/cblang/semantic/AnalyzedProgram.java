@@ -7,6 +7,7 @@ import dev.cblang.ast.Expr;
 import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.IdentifierRef;
 import dev.cblang.ast.InvokeStmt;
+import dev.cblang.ast.Operand;
 import dev.cblang.ast.ProcedureRef;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.SearchStmt;
@@ -43,7 +44,7 @@ public record AnalyzedProgram(
     boolean hasExitProgram,
     List<AnalyzedProgram> nestedPrograms,
     Map<CallStmt, ResolvedNestedCall> resolvedNestedCalls,
-    Map<CancelStmt, ResolvedNestedCall> resolvedNestedCancels,
+    Map<Operand, ResolvedNestedCall> resolvedNestedCancels,
     String enclosingClassName,
     int nestingDepth) {
 
@@ -166,7 +167,7 @@ public record AnalyzedProgram(
     if (resolvedNestedCancels == null || resolvedNestedCancels.isEmpty()) {
       resolvedNestedCancels = Map.of();
     } else {
-      IdentityHashMap<CancelStmt, ResolvedNestedCall> ncCopy =
+      IdentityHashMap<Operand, ResolvedNestedCall> ncCopy =
           new IdentityHashMap<>(resolvedNestedCancels);
       resolvedNestedCancels = Collections.unmodifiableMap(ncCopy);
     }
@@ -184,8 +185,15 @@ public record AnalyzedProgram(
     return resolvedNestedCalls.get(stmt);
   }
 
+  public ResolvedNestedCall resolvedNestedCancel(Operand target) {
+    return resolvedNestedCancels.get(target);
+  }
+
   public ResolvedNestedCall resolvedNestedCancel(CancelStmt stmt) {
-    return resolvedNestedCancels.get(stmt);
+    if (stmt == null || stmt.targets().isEmpty()) {
+      return null;
+    }
+    return resolvedNestedCancels.get(stmt.targets().getFirst());
   }
 
   public List<ResolvedDataItem> linkageRootGroups() {

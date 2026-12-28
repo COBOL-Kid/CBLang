@@ -13,8 +13,10 @@ import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -55,7 +57,7 @@ final class ProviderDiscovery {
   }
 
   Resolution resolve(String canonicalKey, CblRuntimeContext context, List<ClassLoader> loaders) {
-    Set<String> seenProviderTypes = new HashSet<>();
+    Set<Class<?>> seenProviderTypes = Collections.newSetFromMap(new IdentityHashMap<>());
     CblCallException firstProviderLoadError = null;
     for (ClassLoader loader : loaders) {
       CachedDescriptors descriptors = getOrDiscoverDescriptors(loader);
@@ -63,9 +65,6 @@ final class ProviderDiscovery {
         firstProviderLoadError = new CblCallException(descriptors.discoveryErrorMessage());
       }
       for (String className : descriptors.providerClassNames()) {
-        if (seenProviderTypes.contains(className)) {
-          continue;
-        }
         Class<?> raw;
         try {
           raw = Class.forName(className, false, loader);
@@ -82,6 +81,9 @@ final class ProviderDiscovery {
           }
           continue;
         }
+        if (!seenProviderTypes.add(raw)) {
+          continue;
+        }
         if (!CblSubprogramProvider.class.isAssignableFrom(raw)
             || raw.isInterface()
             || Modifier.isAbstract(raw.getModifiers())) {
@@ -90,9 +92,6 @@ final class ProviderDiscovery {
                 new CblCallException(
                     "Class '" + raw.getName() + "' is not a concrete CblSubprogramProvider");
           }
-          continue;
-        }
-        if (!seenProviderTypes.add(raw.getName())) {
           continue;
         }
         CblSubprogramProvider provider;

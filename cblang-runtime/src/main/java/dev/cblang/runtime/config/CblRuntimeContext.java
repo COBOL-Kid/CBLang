@@ -835,7 +835,7 @@ public final class CblRuntimeContext {
     private Builder() {}
 
     public Builder fileBackend(String fileBackend) {
-      this.fileBackend = fileBackend;
+      this.fileBackend = trimToNull(fileBackend);
       return this;
     }
 
@@ -847,7 +847,7 @@ public final class CblRuntimeContext {
     public Builder bindFile(String name, String target) {
       Objects.requireNonNull(name, "name");
       Objects.requireNonNull(target, "target");
-      putCaseInsensitive(this.fileBindings, name, target);
+      CblangConfig.putTrimmedCaseInsensitive(this.fileBindings, name, target);
       return this;
     }
 
@@ -897,23 +897,15 @@ public final class CblRuntimeContext {
           this.configEncoding = CblEncoding.of(enc);
         }
         for (Map.Entry<String, String> entry : config.runtime().files().entrySet()) {
-          putCaseInsensitive(this.configFiles, entry.getKey(), entry.getValue());
+          CblangConfig.putTrimmedCaseInsensitive(
+              this.configFiles, entry.getKey(), entry.getValue());
         }
         for (Map.Entry<String, String> entry : config.runtime().programs().entrySet()) {
-          putCaseInsensitive(this.configPrograms, entry.getKey(), entry.getValue());
+          CblangConfig.putTrimmedCaseInsensitive(
+              this.configPrograms, entry.getKey(), entry.getValue());
         }
       }
       return this;
-    }
-
-    private static void putCaseInsensitive(Map<String, String> map, String key, String value) {
-      String norm = key == null ? null : key.trim();
-      map.keySet()
-          .removeIf(existing ->
-              norm == null
-                  ? existing == null
-                  : (existing != null && existing.trim().equalsIgnoreCase(norm)));
-      map.put(norm, value);
     }
 
     public Builder commandLineArgs(List<String> args) {

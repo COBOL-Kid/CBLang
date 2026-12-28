@@ -816,8 +816,8 @@ public final class Lexer {
       boolean isProcDivClause =
           upper.equals("PROCEDURE")
               && divEnd > 0
-              && (nextFreeWordEndOnLine(divEnd, "USING") > 0
-                  || nextFreeWordEndOnLine(divEnd, "RETURNING") > 0);
+              && (nextFreeWordEndAcrossLines(divEnd, "USING") > 0
+                  || nextFreeWordEndAcrossLines(divEnd, "RETURNING") > 0);
       if ((upper.equals("PROGRAM-ID") && hasFreePeriodAfter(pos))
           || (divEnd > 0 && hasFreePeriodAfter(divEnd))
           || isProcDivClause
@@ -828,6 +828,34 @@ public final class Lexer {
       }
       atLineStart = false;
     }
+  }
+
+  private int nextFreeWordEndAcrossLines(int idx, String expectedUpper) {
+    int scan = idx;
+    while (scan < length && source.isFreeFormatAt(scan)) {
+      char c = source.charAt(scan);
+      if (isWhitespace(c)) {
+        scan++;
+      } else if (c == '*' && scan + 1 < length && source.charAt(scan + 1) == '>') {
+        scan += 2;
+        while (scan < length && source.charAt(scan) != '\n' && source.charAt(scan) != '\r') {
+          scan++;
+        }
+      } else {
+        break;
+      }
+    }
+    if (scan == idx
+        || scan >= length
+        || !source.isFreeFormatAt(scan)
+        || !isAsciiLetter(source.charAt(scan))) {
+      return -1;
+    }
+    int wordStart = scan;
+    while (scan < length && source.isFreeFormatAt(scan) && isWordChar(source.charAt(scan))) {
+      scan++;
+    }
+    return source.substring(wordStart, scan).equalsIgnoreCase(expectedUpper) ? scan : -1;
   }
 
   private int nextFreeWordEndOnLine(int idx, String expectedUpper) {

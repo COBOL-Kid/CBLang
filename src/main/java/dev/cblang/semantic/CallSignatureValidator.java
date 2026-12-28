@@ -1,19 +1,27 @@
 package dev.cblang.semantic;
 
+import dev.cblang.ast.BinaryExpr;
 import dev.cblang.ast.CallArg;
 import dev.cblang.ast.CallArgMode;
 import dev.cblang.ast.CallStmt;
+import dev.cblang.ast.Expr;
 import dev.cblang.ast.FigurativeKind;
 import dev.cblang.ast.FigurativeLiteral;
+import dev.cblang.ast.FunctionCall;
 import dev.cblang.ast.IdentifierRef;
+import dev.cblang.ast.NumericLiteral;
 import dev.cblang.ast.Operand;
+import dev.cblang.ast.OperandExpr;
 import dev.cblang.ast.Program;
 import dev.cblang.ast.StringLiteral;
+import dev.cblang.ast.UnaryExpr;
 import dev.cblang.ast.Usage;
 import dev.cblang.ast.UsingParam;
 import dev.cblang.diagnostic.DiagnosticBag;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -22,11 +30,24 @@ final class CallSignatureValidator {
 
   static void validateStaticCallsRecursive(
       AnalyzedProgram prog,
-      Map<String, AnalyzedProgram> nestedByKey,
+      Map<String, AnalyzedProgram> inheritedCommon,
       Set<String> enclosingKeys,
       Map<String, AnalyzedProgram> topByIdKey,
       Map<Program, List<CallStmt>> callsByProgram,
       DiagnosticBag diagnostics) {
+    Map<String, AnalyzedProgram> directChildrenByKey = new LinkedHashMap<>();
+    for (AnalyzedProgram child : prog.nestedPrograms()) {
+      if (!child.ast().programId().isBlank()) {
+        String childKey = NamingUtil.canonicalCobolKey(child.ast().programId().trim());
+        directChildrenByKey.putIfAbsent(childKey, child);
+      }
+    }
+    Map<String, AnalyzedProgram> visibleNested = new LinkedHashMap<>(inheritedCommon);
+    visibleNested.putAll(directChildrenByKey);
+    if (prog.isNested() && !prog.ast().programId().isBlank()) {
+      visibleNested.putIfAbsent(NamingUtil.canonicalCobolKey(prog.ast().programId().trim()), prog);
+    }
+
     List<CallStmt> calls = callsByProgram.getOrDefault(prog.ast(), List.of());
     for (CallStmt call : calls) {
       if (!(call.target() instanceof StringLiteral strLit)) {
@@ -36,7 +57,7 @@ final class CallSignatureValidator {
       AnalyzedProgram targetProg;
       AnalyzedProgram.ResolvedNestedCall nestedCall = prog.resolvedNestedCall(call);
       if (nestedCall != null) {
-        targetProg = nestedByKey.get(targetKey);
+        targetProg = visibleNested.get(targetKey);
       } else if (enclosingKeys.contains(targetKey)) {
         // Enclosing ancestor CALL was already diagnosed as an error in ProcedureStatementAnalyzer.
         continue;
@@ -54,8 +75,23 @@ final class CallSignatureValidator {
         childEnclosing.add(NamingUtil.canonicalCobolKey(prog.ast().programId().trim()));
       }
       for (AnalyzedProgram child : prog.nestedPrograms()) {
+        String childKey =
+            child.ast().programId().isBlank()
+                ? ""
+                : NamingUtil.canonicalCobolKey(child.ast().programId().trim());
+        Map<String, AnalyzedProgram> childInherited = new LinkedHashMap<>();
+        for (Map.Entry<String, AnalyzedProgram> entry : inheritedCommon.entrySet()) {
+          if (!entry.getKey().equals(childKey)) {
+            childInherited.put(entry.getKey(), entry.getValue());
+          }
+        }
+        for (Map.Entry<String, AnalyzedProgram> entry : directChildrenByKey.entrySet()) {
+          if (entry.getValue().ast().attributes().common() && !entry.getKey().equals(childKey)) {
+            childInherited.put(entry.getKey(), entry.getValue());
+          }
+        }
         validateStaticCallsRecursive(
-            child, nestedByKey, childEnclosing, topByIdKey, callsByProgram, diagnostics);
+            child, childInherited, childEnclosing, topByIdKey, callsByProgram, diagnostics);
       }
     }
   }
@@ -149,7 +185,7 @@ final class CallSignatureValidator {
       }
       if (arg.mode() == CallArgMode.CONTENT
           && param.mode() == UsingParam.ParamMode.VALUE
-          && param.item().isNumeric()
+          && (param.item().isNumeric() || param.item().isUsageIndex())
           && !param.item().isGroup()) {
         validateByContentToNumericByValue(caller, arg, i, targetName, param, diagnostics);
       }
@@ -201,6 +237,8 @@ final class CallSignatureValidator {
       String targetName,
       AnalyzedProgram.ResolvedUsingParam param,
       DiagnosticBag diagnostics) {
+    boolean paramIsIndex = param.item().isUsageIndex();
+    String paramKindLabel = paramIsIndex ? "USAGE INDEX" : "numeric";
     Operand value = arg.value();
     if (value instanceof IdentifierRef argRef) {
       if (argRef.hasRefMod()) {
@@ -210,10 +248,13 @@ final class CallSignatureValidator {
                 + targetName
                 + "' argument "
                 + (argIndex + 1)
-                + " passed BY CONTENT is reference-modified and incompatible with numeric BY VALUE"
-                + " parameter '"
+                + " passed BY CONTENT is reference-modified and incompatible with "
+                + paramKindLabel
+                + " BY VALUE parameter '"
                 + param.item().cobolName()
-                + "'; use BY VALUE or a matching numeric item");
+                + "'; use BY VALUE or a matching "
+                + paramKindLabel
+                + " item");
         return;
       }
       ResolvedRef resolved = caller.resolve(argRef);
@@ -221,6 +262,22 @@ final class CallSignatureValidator {
         return;
       }
       if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem argItem)) {
+        if (paramIsIndex) {
+          if (!argItem.isUsageIndex()) {
+            diagnostics.error(
+                arg.span(),
+                "CALL '"
+                    + targetName
+                    + "' argument "
+                    + (argIndex + 1)
+                    + " passed BY CONTENT ('"
+                    + argItem.cobolName()
+                    + "') is incompatible with USAGE INDEX BY VALUE parameter '"
+                    + param.item().cobolName()
+                    + "'; use BY VALUE or a USAGE INDEX item");
+          }
+          return;
+        }
         if (argItem.isUsageIndex() || !argItem.isNumeric() || argItem.isGroup()) {
           diagnostics.error(
               arg.span(),
@@ -255,6 +312,25 @@ final class CallSignatureValidator {
       }
       return;
     }
+    if (value instanceof FunctionCall fn) {
+      Boolean numericFn = isNumericFunctionCall(caller, fn);
+      if (Boolean.FALSE.equals(numericFn)) {
+        diagnostics.error(
+            arg.span(),
+            "CALL '"
+                + targetName
+                + "' argument "
+                + (argIndex + 1)
+                + " passed BY CONTENT is non-numeric FUNCTION '"
+                + fn.name()
+                + "' and incompatible with "
+                + paramKindLabel
+                + " BY VALUE parameter '"
+                + param.item().cobolName()
+                + "'; use BY VALUE or a numeric expression");
+      }
+      return;
+    }
     if (value instanceof StringLiteral
         || (value instanceof FigurativeLiteral fig && fig.kind() != FigurativeKind.ZERO)) {
       diagnostics.error(
@@ -263,11 +339,65 @@ final class CallSignatureValidator {
               + targetName
               + "' argument "
               + (argIndex + 1)
-              + " passed BY CONTENT is a non-numeric literal and incompatible with numeric BY VALUE"
-              + " parameter '"
+              + " passed BY CONTENT is a non-numeric literal and incompatible with "
+              + paramKindLabel
+              + " BY VALUE parameter '"
               + param.item().cobolName()
               + "'; use BY VALUE or a numeric literal");
     }
+  }
+
+  /** Returns {@code true} if numeric, {@code false} if non-numeric, or {@code null} if unknown. */
+  private static Boolean isNumericFunctionCall(AnalyzedProgram caller, FunctionCall fn) {
+    if (fn.hasRefMod()) {
+      return Boolean.FALSE;
+    }
+    String name = fn.name().toUpperCase(Locale.ROOT);
+    return switch (name) {
+      case "LENGTH", "NUMVAL", "NUMVAL-C", "INTEGER", "MOD" -> Boolean.TRUE;
+      case "TRIM", "UPPER-CASE", "LOWER-CASE", "REVERSE", "CURRENT-DATE" -> Boolean.FALSE;
+      case "MAX", "MIN" -> {
+        if (fn.arguments().isEmpty()) {
+          yield null;
+        }
+        yield isNumericExpr(caller, fn.arguments().getFirst());
+      }
+      default -> null;
+    };
+  }
+
+  private static Boolean isNumericExpr(AnalyzedProgram caller, Expr expr) {
+    if (expr instanceof BinaryExpr || expr instanceof UnaryExpr) {
+      return Boolean.TRUE;
+    }
+    if (expr instanceof OperandExpr(Operand op, var ignoredSpan)) {
+      if (op instanceof NumericLiteral) {
+        return Boolean.TRUE;
+      }
+      if (op instanceof StringLiteral) {
+        return Boolean.FALSE;
+      }
+      if (op instanceof FigurativeLiteral fig) {
+        return fig.kind() == FigurativeKind.ZERO ? Boolean.TRUE : Boolean.FALSE;
+      }
+      if (op instanceof FunctionCall fn) {
+        return isNumericFunctionCall(caller, fn);
+      }
+      if (op instanceof IdentifierRef ref) {
+        if (ref.hasRefMod()) {
+          return Boolean.FALSE;
+        }
+        ResolvedRef resolved = caller.resolve(ref);
+        if (resolved instanceof ResolvedRef.IndexNameRef) {
+          return Boolean.TRUE;
+        }
+        if (resolved instanceof ResolvedRef.DataItemRef(ResolvedDataItem item)) {
+          return item.isNumeric() ? Boolean.TRUE : Boolean.FALSE;
+        }
+        return null;
+      }
+    }
+    return null;
   }
 
   private static Usage canonicalNumericUsage(Usage usage) {

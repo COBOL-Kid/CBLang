@@ -45,7 +45,10 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
       throw new CblCallException(
           "Program class '" + cls.getName() + "' does not implement CblSubprogram or public run()",
           e);
-    } catch (LinkageError e) {
+    } catch (LinkageError | RuntimeException e) {
+      if (e instanceof CblCallException ce) {
+        throw ce;
+      }
       throw new CblCallException("Failed to inspect program class '" + cls.getName() + "'", e);
     }
     Method rc = null;
@@ -53,7 +56,10 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
       rc = cls.getMethod("getReturnCode");
     } catch (NoSuchMethodException ignored) {
       // Optional on hand-written classes.
-    } catch (LinkageError e) {
+    } catch (LinkageError | RuntimeException e) {
+      if (e instanceof CblCallException ce) {
+        throw ce;
+      }
       throw new CblCallException("Failed to inspect program class '" + cls.getName() + "'", e);
     }
     this.getReturnCodeMethod = rc;
@@ -67,7 +73,10 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
         }
       } catch (NoSuchMethodException ignored) {
         // Minimal programs without files have no _cblCloseAll().
-      } catch (LinkageError e) {
+      } catch (LinkageError | RuntimeException e) {
+        if (e instanceof CblCallException ce) {
+          throw ce;
+        }
         throw new CblCallException("Failed to inspect program class '" + cls.getName() + "'", e);
       }
     }
@@ -98,7 +107,10 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
         return Class.forName(fqcn, initialize, loader);
       } catch (ClassNotFoundException ignored) {
         // Try next loader.
-      } catch (LinkageError e) {
+      } catch (LinkageError | RuntimeException e) {
+        if (e instanceof CblCallException ce) {
+          throw ce;
+        }
         throw new CblCallException("Failed to load program class '" + fqcn + "'", e);
       }
     }
@@ -117,7 +129,10 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
       return !Modifier.isStatic(runMethod.getModifiers());
     } catch (NoSuchMethodException e) {
       return false;
-    } catch (LinkageError e) {
+    } catch (LinkageError | RuntimeException e) {
+      if (e instanceof CblCallException ce) {
+        throw ce;
+      }
       throw new CblCallException("Failed to inspect program class '" + cls.getName() + "'", e);
     }
   }
@@ -127,23 +142,15 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
       Class<?> cls,
       CblRuntimeContext context,
       ThreadLocal<IdentityHashMap<Object, Integer>> activeReflective) {
-    // Initialize the concrete callable class before reflecting constructors so <clinit> failures
-    // surface consistently as LinkageError-backed CblCallExceptions.
-    try {
-      Class.forName(cls.getName(), true, cls.getClassLoader());
-    } catch (ClassNotFoundException ignored) {
-      // Already loaded; constructor invocation below will also initialize if needed.
-    } catch (LinkageError e) {
-      throw new CblCallException("Failed to load program class '" + cls.getName() + "'", e);
-    }
-
-    Object instance;
     Constructor<?> ctxCtor = null;
     try {
       ctxCtor = cls.getConstructor(CblRuntimeContext.class);
     } catch (NoSuchMethodException ignored) {
       // Fall back to public no-arg constructor below.
-    } catch (LinkageError e) {
+    } catch (LinkageError | RuntimeException e) {
+      if (e instanceof CblCallException ce) {
+        throw ce;
+      }
       throw new CblCallException(
           "Failed to inspect constructors of program '"
               + canonicalKey
@@ -152,17 +159,8 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
               + ")",
           e);
     }
-    if (ctxCtor != null) {
-      try {
-        instance = ctxCtor.newInstance(context);
-      } catch (InvocationTargetException e) {
-        throw unwrapConstructorException(canonicalKey, cls, e);
-      } catch (ReflectiveOperationException | LinkageError e) {
-        throw new CblCallException(
-            "Failed to construct program '" + canonicalKey + "' (" + cls.getName() + ")", e);
-      }
-    } else {
-      Constructor<?> noArg;
+    Constructor<?> noArg = null;
+    if (ctxCtor == null) {
       try {
         noArg = cls.getConstructor();
       } catch (NoSuchMethodException e) {
@@ -171,7 +169,10 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
                 + cls.getName()
                 + "' has no public (CblRuntimeContext) or no-arg constructor",
             e);
-      } catch (LinkageError e) {
+      } catch (LinkageError | RuntimeException e) {
+        if (e instanceof CblCallException ce) {
+          throw ce;
+        }
         throw new CblCallException(
             "Failed to inspect constructors of program '"
                 + canonicalKey
@@ -180,14 +181,32 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
                 + ")",
             e);
       }
-      try {
-        instance = noArg.newInstance();
-      } catch (InvocationTargetException e) {
-        throw unwrapConstructorException(canonicalKey, cls, e);
-      } catch (ReflectiveOperationException | LinkageError e) {
-        throw new CblCallException(
-            "Failed to construct program '" + canonicalKey + "' (" + cls.getName() + ")", e);
+    }
+
+    // Initialize only after verifying a callable constructor exists so unrelated same-package
+    // classes/enums never execute <clinit>, while <clinit> failures still surface consistently.
+    try {
+      Class.forName(cls.getName(), true, cls.getClassLoader());
+    } catch (ClassNotFoundException ignored) {
+      // Already loaded; constructor invocation below will also initialize if needed.
+    } catch (LinkageError | RuntimeException e) {
+      if (e instanceof CblCallException ce) {
+        throw ce;
       }
+      throw new CblCallException("Failed to load program class '" + cls.getName() + "'", e);
+    }
+
+    Object instance;
+    try {
+      instance = ctxCtor != null ? ctxCtor.newInstance(context) : noArg.newInstance();
+    } catch (InvocationTargetException e) {
+      throw unwrapConstructorException(canonicalKey, cls, e);
+    } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+      if (e instanceof CblCallException ce) {
+        throw ce;
+      }
+      throw new CblCallException(
+          "Failed to construct program '" + canonicalKey + "' (" + cls.getName() + ")", e);
     }
 
     if (instance instanceof CblSubprogram sub) {
@@ -233,11 +252,10 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
     } catch (InvocationTargetException e) {
       Throwable cause = e.getCause();
       if (cause instanceof CblExitProgram) {
-        syncReturnCodeToContext();
-        return hasReturning ? readReturnCode() : null;
+        return syncAndReadReturnCode(hasReturning);
       }
       if (cause instanceof CblStopRun stop) {
-        syncReturnCodeToContext();
+        syncAndReadReturnCode(false);
         throw stop;
       }
       if (cause instanceof RuntimeException re) {
@@ -260,18 +278,18 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
         activeMap.put(target, remaining);
       }
     }
-    syncReturnCodeToContext();
-    return hasReturning ? readReturnCode() : null;
+    return syncAndReadReturnCode(hasReturning);
   }
 
-  private void syncReturnCodeToContext() {
+  private Object syncAndReadReturnCode(boolean hasReturning) {
     if (getReturnCodeMethod == null) {
-      return;
+      return hasReturning ? 0L : null;
     }
     Object rc = readReturnCode();
     if (rc instanceof Number n) {
       context.setReturnCode(n.intValue());
     }
+    return hasReturning ? rc : null;
   }
 
   private Object readReturnCode() {

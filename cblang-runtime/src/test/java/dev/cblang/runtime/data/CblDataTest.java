@@ -202,12 +202,15 @@ class CblDataTest {
     assertThrows(ArithmeticException.class, () -> CblData.fixComp5Long(Long.MIN_VALUE, 8, false));
     assertEquals(0L, CblData.fixComp5Long(Long.MIN_VALUE, 4, false));
 
-    // CblCodec.isValidComp3 checks digit nibbles, leading zero nibble for even digits, and sign.
+    // CblCodec.isValidComp3 follows IBM 6.4 NUMPROC(NOPFD): ignores unused even-digit high nibble
+    // and requires 0x0F for unsigned COMP-3 while accepting 0x0A..0x0F for signed.
     byte[] validPacked = new byte[3];
     CblCodec.putComp3Long(validPacked, 0, 4, true, -1234L);
     assertTrue(CblCodec.isValidComp3(validPacked, 0, 4, true));
     assertFalse(CblCodec.isValidComp3(validPacked, 0, 4, false));
-    assertFalse(CblCodec.isValidComp3(new byte[] {0x12, 0x34, 0x5C}, 0, 4, true));
+    assertTrue(CblCodec.isValidComp3(new byte[] {0x12, 0x34, 0x5C}, 0, 4, true));
+    assertFalse(CblCodec.isValidComp3(new byte[] {0x12, 0x34, 0x5C}, 0, 4, false));
+    assertTrue(CblCodec.isValidComp3(new byte[] {0x12, 0x34, 0x5F}, 0, 4, false));
     assertFalse(CblCodec.isValidComp3(new byte[] {0x0A, 0x34, 0x5C}, 0, 4, true));
   }
 

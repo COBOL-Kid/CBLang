@@ -1,7 +1,5 @@
 package dev.cblang.runtime.io;
 
-import java.util.Locale;
-
 /** Stub handle returned for {@code OPEN INPUT} of a missing {@code SELECT OPTIONAL} file. */
 final class OptionalEmptyHandle implements CblFileHandle {
   private final CblFileSpec spec;
@@ -9,23 +7,6 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   OptionalEmptyHandle(CblFileSpec spec) {
     this.spec = spec;
-  }
-
-  private CblFileSpec.KeySpec resolveIndexedKey(String keyName) {
-    if (keyName == null || keyName.isBlank()) {
-      return spec.primaryKey();
-    }
-    String upper = keyName.trim().toUpperCase(Locale.ROOT);
-    if (spec.primaryKey() != null
-        && upper.equals(spec.primaryKey().name().trim().toUpperCase(Locale.ROOT))) {
-      return spec.primaryKey();
-    }
-    for (CblFileSpec.KeySpec alt : spec.alternateKeys()) {
-      if (upper.equals(alt.name().trim().toUpperCase(Locale.ROOT))) {
-        return alt;
-      }
-    }
-    return null;
   }
 
   @Override
@@ -60,7 +41,7 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   @Override
   public String readByKey(byte[] buf, String keyName) {
-    CblFileSpec.KeySpec ks = resolveIndexedKey(keyName);
+    CblFileSpec.KeySpec ks = spec.resolveKey(keyName);
     if (spec.organization() != CblFileSpec.Organization.INDEXED
         || buf == null
         || ks == null
@@ -124,7 +105,7 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   @Override
   public String startIndexed(byte[] buf, String keyName, CblStartOp op) {
-    CblFileSpec.KeySpec ks = resolveIndexedKey(keyName);
+    CblFileSpec.KeySpec ks = spec.resolveKey(keyName);
     if (spec.organization() != CblFileSpec.Organization.INDEXED
         || spec.accessMode() == CblFileSpec.AccessMode.RANDOM
         || buf == null
@@ -139,7 +120,7 @@ final class OptionalEmptyHandle implements CblFileHandle {
 
   @Override
   public String startIndexed(byte[] buf, String keyName, int keyPrefixLength, CblStartOp op) {
-    CblFileSpec.KeySpec ks = resolveIndexedKey(keyName);
+    CblFileSpec.KeySpec ks = spec.resolveKey(keyName);
     if (spec.organization() != CblFileSpec.Organization.INDEXED
         || spec.accessMode() == CblFileSpec.AccessMode.RANDOM
         || buf == null

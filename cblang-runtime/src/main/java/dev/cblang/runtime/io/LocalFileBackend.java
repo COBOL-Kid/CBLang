@@ -194,7 +194,7 @@ public final class LocalFileBackend implements CblFileBackend {
 
   private OpenResult openRelative(
       CblFileSpec spec, CblOpenMode openMode, String resolvedTarget, CblEncoding encoding) {
-    if (openMode == CblOpenMode.EXTEND) {
+    if (openMode == CblOpenMode.EXTEND && spec.accessMode() != CblFileSpec.AccessMode.SEQUENTIAL) {
       return OpenResult.error("30");
     }
     RandomAccessFile raf = null;
@@ -234,7 +234,7 @@ public final class LocalFileBackend implements CblFileBackend {
           raf.setLength(0L);
           writeRelativeHeader(raf, slotRecLen, flags);
         }
-        case IO -> {
+        case IO, EXTEND -> {
           if (!existed) {
             if (!spec.optional()) {
               return OpenResult.error("35");
@@ -264,9 +264,12 @@ public final class LocalFileBackend implements CblFileBackend {
           return OpenResult.error("30");
         }
       }
-      return OpenResult.ok(
-          okStatus,
-          new LocalRelativeHandle(spec, openMode, raf, slotRecLen, enforceMinLength, encoding));
+      LocalRelativeHandle handle =
+          new LocalRelativeHandle(spec, openMode, raf, slotRecLen, enforceMinLength, encoding);
+      if (openMode == CblOpenMode.EXTEND) {
+        handle.initExtendNextSlot();
+      }
+      return OpenResult.ok(okStatus, handle);
     } catch (IOException | IllegalArgumentException e) {
       closeSilently(null, null, raf);
       return OpenResult.error("30");
