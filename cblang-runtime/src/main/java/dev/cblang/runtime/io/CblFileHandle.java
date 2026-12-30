@@ -77,4 +77,8 @@ public interface CblFileHandle {
   default long lastRelativeKey() {
     return -1L;
   }
+
+  default long nextSequentialWriteSlot() {
+    return -1L;
+  }
 }

@@ -15,6 +15,7 @@ import dev.cblang.frontend.SourcePreprocessor;
 import dev.cblang.frontend.Token;
 import dev.cblang.parser.Parser;
 import dev.cblang.runtime.call.CblArg;
+import dev.cblang.runtime.call.CblCallException;
 import dev.cblang.runtime.call.CblLinkageException;
 import dev.cblang.runtime.call.CblObjectRef;
 import dev.cblang.runtime.call.CblSlice;
@@ -390,7 +391,7 @@ class CobolSubprogramSpecTest {
   }
 
   @Test
-  void omittedAccessThrowsLinkageExceptionCaughtByOnException() throws Exception {
+  void omittedAccessInsideCalleePropagatesLinkageExceptionPastOnException() {
     String main =
         """
         IDENTIFICATION DIVISION.
@@ -416,8 +417,13 @@ class CobolSubprogramSpecTest {
             MOVE "NOPE" TO LK-BAD.
             EXIT PROGRAM.
         """;
-    String out = compileAndRun("MAIN-OMIT", Map.of("main", main, "sub", sub), CblEncoding.ASCII);
-    assertEquals("CAUGHT\n", out);
+    InvocationTargetException ite =
+        assertThrows(
+            InvocationTargetException.class,
+            () ->
+                compileAndRun("MAIN-OMIT", Map.of("main", main, "sub", sub), CblEncoding.ASCII));
+    CblLinkageException ex = assertInstanceOf(CblLinkageException.class, ite.getCause());
+    assertTrue(ex.isPostEntry());
   }
 
   @Test
@@ -892,14 +898,15 @@ class CobolSubprogramSpecTest {
         "ENTER\nCAUGHT-REC\n",
         compileAndRun("DEF-MAIN", Map.of("main", selfRec), CblEncoding.ASCII));
 
-    // 2. Callee cannot CANCEL active minimal DEFAULT main.
+    // 2. Callee cannot CANCEL active minimal DEFAULT main; post-entry CblCallException
+    //    propagates out past caller's ON EXCEPTION.
     String mainCancel =
         """
         IDENTIFICATION DIVISION.
         PROGRAM-ID. CAN-MAIN.
         PROCEDURE DIVISION.
             CALL "TRY-CAN"
-                ON EXCEPTION DISPLAY "CANCEL-BLOCKED"
+                ON EXCEPTION DISPLAY "CANCEL-BLOCKED-BAD"
             END-CALL.
             STOP RUN.
         """;
@@ -912,9 +919,16 @@ class CobolSubprogramSpecTest {
             DISPLAY "CANCEL-OK-BAD".
             EXIT PROGRAM.
         """;
-    assertEquals(
-        "CANCEL-BLOCKED\n",
-        compileAndRun("CAN-MAIN", Map.of("main", mainCancel, "tryCan", tryCan), CblEncoding.ASCII));
+    InvocationTargetException cancelIte =
+        assertThrows(
+            InvocationTargetException.class,
+            () ->
+                compileAndRun(
+                    "CAN-MAIN",
+                    Map.of("main", mainCancel, "tryCan", tryCan),
+                    CblEncoding.ASCII));
+    CblCallException cancelEx = assertInstanceOf(CblCallException.class, cancelIte.getCause());
+    assertTrue(cancelEx.isPostEntry());
 
     // 3. IS RECURSIVE LINKAGE SECTION table INDEXED BY index is isolated per _Frame.
     String recMain =
@@ -2279,12 +2293,6 @@ class CobolSubprogramSpecTest {
             END-CALL.
 
             INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-S.
-            CALL "ALIAS-OBJ-THROW" USING BY REFERENCE WS-S BY REFERENCE OMITTED RETURNING WS-S
-                ON EXCEPTION DISPLAY "TH-EX=" WS-S
-                NOT ON EXCEPTION DISPLAY "TH-NOEX-BAD"
-            END-CALL.
-
-            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-S.
             CALL "NO-SUCH-ALIAS-SUB" USING BY REFERENCE WS-S RETURNING WS-S
                 ON EXCEPTION DISPLAY "MISS-EX=" WS-S
                 NOT ON EXCEPTION DISPLAY "MISS-NOEX-BAD"
@@ -2302,6 +2310,32 @@ class CobolSubprogramSpecTest {
             STOP RUN.
         """;
 
+    String throwDrv =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ALIAS-THROW-DRV.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-S OBJECT REFERENCE J-STRING.
+        LINKAGE SECTION.
+        01 LK-MODE PIC 9.
+        PROCEDURE DIVISION USING BY VALUE LK-MODE.
+            IF LK-MODE = 1
+                INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-S
+                CALL "ALIAS-OBJ-THROW" USING BY REFERENCE WS-S BY REFERENCE OMITTED RETURNING WS-S
+                    ON EXCEPTION DISPLAY "TH-EX-BAD=" WS-S
+                    NOT ON EXCEPTION DISPLAY "TH-NOEX-BAD"
+                END-CALL
+            ELSE
+                DISPLAY "TH-AFTER=" WS-S
+            END-IF.
+            GOBACK.
+        """;
+
     List<GeneratedJava> units =
         List.of(
             generateUnit("aliasKeep.cbl", aliasKeep),
@@ -2310,7 +2344,8 @@ class CobolSubprogramSpecTest {
             generateUnit("aliasThrow.cbl", aliasThrow),
             generateUnit("picRetObjRef.cbl", picRetObjRef),
             generateUnit("recCaller.cbl", recCaller),
-            generateUnit("caller.cbl", caller));
+            generateUnit("caller.cbl", caller),
+            generateUnit("throwDrv.cbl", throwDrv));
 
     // Verify zero redundant casts (e.g. (java.lang.Object)) or other warnings under -Xlint:all
     // -Werror.
@@ -2325,7 +2360,8 @@ class CobolSubprogramSpecTest {
                 "ALIAS-OBJ-THROW=AliasObjThrow",
                 "PIC-RET-OBJREF=PicRetObjref",
                 "REC-ALIAS-CALLER=RecAliasCaller",
-                "MAIN-ALIAS-OBJ=MainAliasObj")
+                "MAIN-ALIAS-OBJ=MainAliasObj",
+                "ALIAS-THROW-DRV=AliasThrowDrv")
             + "\n";
     Path metaDir = classesDir.resolve("META-INF/cblang");
     Files.createDirectories(metaDir);
@@ -2344,6 +2380,14 @@ class CobolSubprogramSpecTest {
       Class<?> cls = loader.loadClass("MainAliasObj");
       Object instance = cls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
       cls.getMethod("run").invoke(instance);
+
+      CblSubprogram drv = newSubprogram(loader, "AliasThrowDrv", ctx);
+      CblLinkageException ex =
+          assertThrows(
+              CblLinkageException.class,
+              () -> drv.invoke(new CblArg[] {CblArg.byValue(1L)}, false));
+      assertTrue(ex.isPostEntry());
+      drv.invoke(new CblArg[] {CblArg.byValue(2L)}, false);
     }
 
     assertEquals(
@@ -2353,14 +2397,14 @@ class CobolSubprogramSpecTest {
                 "MUT=RETURNED|OTHER-NEW",
                 "NULL=OK",
                 "OK-NOEX=RETURNED",
-                "TH-EX=PARTIAL",
                 "MISS-EX=ORIG",
                 "OBJ=RETURNED",
                 "UNT=RETURNED",
                 "REC-S=RETURNED",
                 "REC-O=RETURNED",
                 "REC-U=RETURNED",
-                "REC-PIC=PIC-OK  |OBJ-UPD")
+                "REC-PIC=PIC-OK  |OBJ-UPD",
+                "TH-AFTER=PARTIAL")
             + "\n",
         baos.toString(StandardCharsets.UTF_8));
   }
@@ -2466,13 +2510,6 @@ class CobolSubprogramSpecTest {
             ELSE
                 DISPLAY "LS-NULL=BAD:" LS-A
             END-IF.
-
-            INVOKE J-STRING "NEW" USING "LS-ORIG" RETURNING LS-A.
-            CALL "DUP-THROW-ONE"
-                USING BY REFERENCE LS-A BY REFERENCE LS-A BY REFERENCE OMITTED
-                ON EXCEPTION DISPLAY "LS-EX=" LS-A
-                NOT ON EXCEPTION DISPLAY "LS-NOEX-BAD"
-            END-CALL.
             EXIT PROGRAM.
         """;
     String lkByValCaller =
@@ -2497,13 +2534,49 @@ class CobolSubprogramSpecTest {
             ELSE
                 DISPLAY "LV-NULL=BAD:" LK-VAL
             END-IF.
-
-            CALL "DUP-THROW-ONE"
-                USING BY REFERENCE LK-VAL BY REFERENCE LK-VAL BY REFERENCE OMITTED
-                ON EXCEPTION DISPLAY "LV-EX=" LK-VAL
-                NOT ON EXCEPTION DISPLAY "LV-NOEX-BAD"
-            END-CALL.
             EXIT PROGRAM.
+        """;
+    String dupThrowDrv =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. DUP-THROW-DRV IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STRING IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-A OBJECT REFERENCE J-STRING.
+        LOCAL-STORAGE SECTION.
+        01 LS-A OBJECT REFERENCE J-STRING.
+        LINKAGE SECTION.
+        01 LK-MODE PIC 9.
+        01 LK-VAL OBJECT REFERENCE J-STRING.
+        PROCEDURE DIVISION USING BY VALUE LK-MODE BY VALUE LK-VAL.
+            IF LK-MODE = 1
+                INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-A
+                CALL "DUP-THROW-ONE"
+                    USING BY REFERENCE WS-A BY REFERENCE WS-A BY REFERENCE OMITTED
+                    ON EXCEPTION DISPLAY "WS-EX-BAD=" WS-A
+                    NOT ON EXCEPTION DISPLAY "WS-NOEX-BAD"
+                END-CALL
+            ELSE IF LK-MODE = 2
+                DISPLAY "WS-AFTER=" WS-A
+            ELSE IF LK-MODE = 3
+                INVOKE J-STRING "NEW" USING "LS-ORIG" RETURNING LS-A
+                CALL "DUP-THROW-ONE"
+                    USING BY REFERENCE LS-A BY REFERENCE LS-A BY REFERENCE OMITTED
+                    ON EXCEPTION DISPLAY "LS-EX-BAD=" LS-A
+                    NOT ON EXCEPTION DISPLAY "LS-NOEX-BAD"
+                END-CALL
+            ELSE
+                CALL "DUP-THROW-ONE"
+                    USING BY REFERENCE LK-VAL BY REFERENCE LK-VAL BY REFERENCE OMITTED
+                    ON EXCEPTION DISPLAY "LV-EX-BAD=" LK-VAL
+                    NOT ON EXCEPTION DISPLAY "LV-NOEX-BAD"
+                END-CALL
+            END-IF.
+            GOBACK.
         """;
     String mainCaller =
         """
@@ -2531,13 +2604,6 @@ class CobolSubprogramSpecTest {
             END-IF.
 
             INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-A.
-            CALL "DUP-THROW-ONE"
-                USING BY REFERENCE WS-A BY REFERENCE WS-A BY REFERENCE OMITTED
-                ON EXCEPTION DISPLAY "WS-EX=" WS-A
-                NOT ON EXCEPTION DISPLAY "WS-NOEX-BAD"
-            END-CALL.
-
-            INVOKE J-STRING "NEW" USING "ORIG" RETURNING WS-A.
             CALL "DUP-RET-ONE" USING BY REFERENCE WS-A BY REFERENCE WS-A RETURNING WS-A.
             DISPLAY "WS-RET=" WS-A.
 
@@ -2556,12 +2622,13 @@ class CobolSubprogramSpecTest {
             generateUnit("dupRet.cbl", dupRet),
             generateUnit("recDupLs.cbl", recLsCaller),
             generateUnit("dupLkByVal.cbl", lkByValCaller),
+            generateUnit("dupThrowDrv.cbl", dupThrowDrv),
             mainUnit);
 
     // Every duplicate BY REFERENCE call in MainDupObj allocates only one CblObjectRef holder.
     String mainJava = mainUnit.sourceCode();
     int holderAllocs = mainJava.split("new CblObjectRef<>\\(", -1).length - 1;
-    assertEquals(5, holderAllocs, () -> "Expected 1 holder per CALL, got:\n" + mainJava);
+    assertEquals(4, holderAllocs, () -> "Expected 1 holder per CALL, got:\n" + mainJava);
 
     Path classesDir = compileWithXlintAllWerror(units);
     String index =
@@ -2573,6 +2640,7 @@ class CobolSubprogramSpecTest {
                 "DUP-RET-ONE=DupRetOne",
                 "REC-DUP-LS=RecDupLs",
                 "DUP-LK-BYVAL=DupLkByval",
+                "DUP-THROW-DRV=DupThrowDrv",
                 "MAIN-DUP-OBJ=MainDupObj")
             + "\n";
     Path metaDir = classesDir.resolve("META-INF/cblang");
@@ -2603,19 +2671,17 @@ class CobolSubprogramSpecTest {
                 "WS-MUT=FROM-1",
                 "LK2=NULL",
                 "WS-NULL=NULL",
-                "WS-EX=PARTIAL-1",
                 "LK2-RET=FROM-1",
                 "WS-RET=RET-OK",
                 "LK2=FROM-1",
                 "LS-MUT=FROM-1",
                 "LK2=NULL",
                 "LS-NULL=NULL",
-                "LS-EX=PARTIAL-1",
                 "LK2=FROM-1",
                 "LV-MUT=FROM-1",
                 "LK2=NULL",
                 "LV-NULL=NULL",
-                "LV-EX=PARTIAL-1")
+                "WS-AFTER=PARTIAL-1")
             + "\n";
 
     URL[] urls =
@@ -2636,6 +2702,25 @@ class CobolSubprogramSpecTest {
                 .build();
         Object instance = cls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
         cls.getMethod("run").invoke(instance);
+
+        CblSubprogram drv = newSubprogram(loader, "DupThrowDrv", ctx);
+        CblLinkageException wsEx =
+            assertThrows(
+                CblLinkageException.class,
+                () -> drv.invoke(new CblArg[] {CblArg.byValue(1L), CblArg.byValue("X")}, false));
+        assertTrue(wsEx.isPostEntry(), "encoding=" + enc);
+        drv.invoke(new CblArg[] {CblArg.byValue(2L), CblArg.byValue("X")}, false);
+        CblLinkageException lsEx =
+            assertThrows(
+                CblLinkageException.class,
+                () -> drv.invoke(new CblArg[] {CblArg.byValue(3L), CblArg.byValue("X")}, false));
+        assertTrue(lsEx.isPostEntry(), "encoding=" + enc);
+        CblLinkageException lvEx =
+            assertThrows(
+                CblLinkageException.class,
+                () -> drv.invoke(new CblArg[] {CblArg.byValue(4L), CblArg.byValue("LV")}, false));
+        assertTrue(lvEx.isPostEntry(), "encoding=" + enc);
+
         assertEquals(expected, baos.toString(StandardCharsets.UTF_8), "encoding=" + enc);
         assertEquals(
             List.of(true, true, true), sameHolderChecks, "same holder identity for " + enc);
@@ -3290,7 +3375,7 @@ class CobolSubprogramSpecTest {
             END-CALL.
 
             MOVE "SAFE!!" TO WS-STAGE.
-            CALL "P5-STAGE-BOOM" RETURNING WS-STAGE
+            CALL "P5-STAGE-SHORT" RETURNING WS-STAGE
                 ON EXCEPTION
                     DISPLAY "STAGE-EX=" WS-STAGE
                 NOT ON EXCEPTION
@@ -3321,6 +3406,17 @@ class CobolSubprogramSpecTest {
         PROCEDURE DIVISION.
             GOBACK.
         """;
+    String stageShortSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-STAGE-SHORT.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OUT PIC X(10).
+        PROCEDURE DIVISION RETURNING LK-OUT.
+            MOVE "DIRTY!!!!!" TO LK-OUT.
+            GOBACK.
+        """;
     String stageBoomSrc =
         """
         IDENTIFICATION DIVISION.
@@ -3331,6 +3427,27 @@ class CobolSubprogramSpecTest {
         PROCEDURE DIVISION RETURNING LK-OUT.
             MOVE "DIRTY!" TO LK-OUT.
             CALL "P5-MISSING-CALLEE".
+            GOBACK.
+        """;
+    String stageBoomDrvSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P5-STAGE-DRV.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-STAGE PIC X(6) VALUE "SAFE!!".
+        LINKAGE SECTION.
+        01 LK-MODE PIC 9.
+        PROCEDURE DIVISION USING BY VALUE LK-MODE.
+            IF LK-MODE = 1
+                MOVE "SAFE!!" TO WS-STAGE
+                CALL "P5-STAGE-BOOM" RETURNING WS-STAGE
+                    ON EXCEPTION DISPLAY "STAGE-BOOM-EX-BAD=" WS-STAGE
+                    NOT ON EXCEPTION DISPLAY "STAGE-BOOM-OK-BAD=" WS-STAGE
+                END-CALL
+            ELSE
+                DISPLAY "STAGE-AFTER=" WS-STAGE
+            END-IF.
             GOBACK.
         """;
     String recExSrc =
@@ -3382,7 +3499,7 @@ class CobolSubprogramSpecTest {
                       "main", mainSrc,
                       "addsgn", addSgnSrc,
                       "ok", okSrc,
-                      "stageboom", stageBoomSrc,
+                      "stageshort", stageShortSrc,
                       "recex", recExSrc),
                   enc)
               .replace("\r\n", "\n");
@@ -3409,6 +3526,43 @@ class CobolSubprogramSpecTest {
           lines[13].startsWith("D2-POST=") && lines[13].contains("OUTER-BAD"),
           () -> enc.name() + ": " + lines[13]);
     }
+
+    // Verify unguarded inner CALL inside P5-STAGE-BOOM propagates post-entry CblCallException
+    // past outer ON EXCEPTION while keeping staged WS-STAGE untouched ("SAFE!!").
+    Path stageClassesDir =
+        compileWithXlintAllWerror(
+            List.of(
+                generateUnit("stageBoom.cbl", stageBoomSrc),
+                generateUnit("stageBoomDrv.cbl", stageBoomDrvSrc)));
+    Path stageMeta = stageClassesDir.resolve("META-INF/cblang");
+    Files.createDirectories(stageMeta);
+    Files.writeString(
+        stageMeta.resolve("programs"),
+        "P5-STAGE-BOOM=P5StageBoom\nP5-STAGE-DRV=P5StageDrv\n",
+        StandardCharsets.UTF_8);
+    ByteArrayOutputStream stageOut = new ByteArrayOutputStream();
+    PrintStream stagePs = new PrintStream(stageOut, true, StandardCharsets.UTF_8);
+    CblRuntimeContext stageCtx =
+        CblRuntimeContext.builder()
+            .encoding(CblEncoding.ASCII)
+            .console(new CblConsole(InputStream.nullInputStream(), stagePs, stagePs))
+            .build();
+    URL[] stageUrls =
+        new URL[] {
+          stageClassesDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()
+        };
+    try (URLClassLoader loader =
+        new URLClassLoader(stageUrls, CblRuntimeContext.class.getClassLoader())) {
+      CblSubprogram drv = newSubprogram(loader, "P5StageDrv", stageCtx);
+      CblCallException ex =
+          assertThrows(
+              CblCallException.class,
+              () -> drv.invoke(new CblArg[] {CblArg.byValue(1L)}, false));
+      assertTrue(ex.isPostEntry());
+      drv.invoke(new CblArg[] {CblArg.byValue(2L)}, false);
+    }
+    assertEquals(
+        "STAGE-AFTER=SAFE!!\n", stageOut.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
   }
 
   @Test
@@ -3724,6 +3878,344 @@ class CobolSubprogramSpecTest {
       }
       assertEquals(
           expected, baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"), enc.name());
+    }
+  }
+
+  @Test
+  void pass7LinkageOffLenAndObjRefFieldCollisionRegressions() throws Exception {
+    // F-01: LINKAGE items named LK-REC, LK-REC-LEN, LK-REC-OFF must not collide with
+    // companion _off/_len slice fields in either non-recursive or IS RECURSIVE programs.
+    // F-02: LINKAGE items named LK-OBJ-REF and LK-OBJ (OBJECT REFERENCE) must not collide
+    // with CblObjectRef holder fields in either non-recursive or IS RECURSIVE programs.
+    String nonRecSub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-COL-SUB.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REC PIC X(10).
+        01 LK-REC-LEN PIC S9(9) COMP-5.
+        01 LK-REC-OFF PIC S9(9) COMP-5.
+        01 LK-OBJ-REF PIC X(4).
+        01 LK-OBJ USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION USING LK-REC LK-REC-LEN LK-REC-OFF LK-OBJ-REF LK-OBJ.
+            MOVE "UPDATED-NR" TO LK-REC.
+            ADD 10 TO LK-REC-LEN.
+            ADD 20 TO LK-REC-OFF.
+            MOVE "NR-R" TO LK-OBJ-REF.
+            INVOKE J-STR "NEW" USING "OBJ-NR" RETURNING LK-OBJ.
+            GOBACK.
+        """;
+    String recSub =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-COL-REC IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-REC PIC X(10).
+        01 LK-REC-LEN PIC S9(9) COMP-5.
+        01 LK-REC-OFF PIC S9(9) COMP-5.
+        01 LK-OBJ-REF PIC X(4).
+        01 LK-OBJ USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION USING LK-REC LK-REC-LEN LK-REC-OFF LK-OBJ-REF LK-OBJ.
+            MOVE "UPDATED-RC" TO LK-REC.
+            ADD 100 TO LK-REC-LEN.
+            ADD 200 TO LK-REC-OFF.
+            MOVE "RC-R" TO LK-OBJ-REF.
+            INVOKE J-STR "NEW" USING "OBJ-RC" RETURNING LK-OBJ.
+            GOBACK.
+        """;
+    String mainSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-COL-MAIN.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REC PIC X(10) VALUE "INIT      ".
+        01 WS-LEN PIC S9(9) COMP-5 VALUE 1.
+        01 WS-OFF PIC S9(9) COMP-5 VALUE 2.
+        01 WS-OREF PIC X(4) VALUE "INIT".
+        01 WS-OBJ USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION.
+            INVOKE J-STR "NEW" USING "START" RETURNING WS-OBJ.
+            CALL "P7-COL-SUB" USING WS-REC WS-LEN WS-OFF WS-OREF WS-OBJ.
+            DISPLAY "NR=" WS-REC "|" WS-LEN "|" WS-OFF "|" WS-OREF "|" WS-OBJ.
+            CALL "P7-COL-REC" USING WS-REC WS-LEN WS-OFF WS-OREF WS-OBJ.
+            DISPLAY "RC=" WS-REC "|" WS-LEN "|" WS-OFF "|" WS-OREF "|" WS-OBJ.
+            STOP RUN.
+        """;
+
+    GeneratedJava nrUnit = generateUnit("p7ColSub.cbl", nonRecSub);
+    GeneratedJava rcUnit = generateUnit("p7ColRec.cbl", recSub);
+    GeneratedJava mainUnit = generateUnit("p7ColMain.cbl", mainSrc);
+    assertTrue(nrUnit.sourceCode().contains("_buf_lkRec_off"));
+    assertTrue(nrUnit.sourceCode().contains("_buf_lkRec_len"));
+    assertTrue(nrUnit.sourceCode().contains("_cblRef_lkObj"));
+    assertTrue(rcUnit.sourceCode().contains("_buf_lkRec_off"));
+    assertTrue(rcUnit.sourceCode().contains("_buf_lkRec_len"));
+    assertTrue(rcUnit.sourceCode().contains("_cblRef_lkObj"));
+
+    Path classesDir = compileWithXlintAllWerror(List.of(nrUnit, rcUnit, mainUnit));
+    Path metaDir = classesDir.resolve("META-INF/cblang");
+    Files.createDirectories(metaDir);
+    Files.writeString(
+        metaDir.resolve("programs"),
+        "P7-COL-SUB=P7ColSub\nP7-COL-REC=P7ColRec\nP7-COL-MAIN=P7ColMain\n",
+        StandardCharsets.UTF_8);
+
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+    CblRuntimeContext ctx =
+        CblRuntimeContext.builder()
+            .encoding(CblEncoding.ASCII)
+            .console(new CblConsole(InputStream.nullInputStream(), ps, ps))
+            .build();
+    URL[] urls =
+        new URL[] {classesDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()};
+    try (URLClassLoader cl = new URLClassLoader(urls, CblRuntimeContext.class.getClassLoader())) {
+      Object inst =
+          cl.loadClass("P7ColMain").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+      inst.getClass().getMethod("run").invoke(inst);
+    }
+    assertEquals(
+        "NR=UPDATED-NR|000000011|000000022|NR-R|OBJ-NR\n"
+            + "RC=UPDATED-RC|000000111|000000222|RC-R|OBJ-RC\n",
+        baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
+  }
+
+  @Test
+  void pass7OnExceptionPostEntryIsolationAndNoDeadControlFlowImport() throws Exception {
+    // F-04 & F-21: Unguarded transitive CALL "NO-SUCH" inside an entered callee must NOT be
+    // swallowed by outer CALL ... ON EXCEPTION or ON OVERFLOW, and CALL ... ON EXCEPTION must
+    // not pull in an unused CblControlFlowSignal import.
+    String outerExSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-OUTER-EX.
+        PROCEDURE DIVISION.
+            CALL "P7-MID-TRANS"
+                ON EXCEPTION DISPLAY "OUTER-EX-SWALLOWED-BAD"
+                NOT ON EXCEPTION DISPLAY "OUTER-NOT-EX-BAD"
+            END-CALL.
+            STOP RUN.
+        """;
+    String outerOvfSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-OUTER-OVF.
+        PROCEDURE DIVISION.
+            CALL "P7-MID-TRANS"
+                ON OVERFLOW DISPLAY "OUTER-OVF-SWALLOWED-BAD"
+            END-CALL.
+            STOP RUN.
+        """;
+    String midSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-MID-TRANS.
+        PROCEDURE DIVISION.
+            CALL "NO-SUCH".
+            GOBACK.
+        """;
+
+    GeneratedJava outerExUnit = generateUnit("p7OuterEx.cbl", outerExSrc);
+    GeneratedJava outerOvfUnit = generateUnit("p7OuterOvf.cbl", outerOvfSrc);
+    GeneratedJava midUnit = generateUnit("p7MidTrans.cbl", midSrc);
+    assertFalse(
+        outerExUnit.sourceCode().contains("CblControlFlowSignal"),
+        () -> "Unexpected CblControlFlowSignal in:\n" + outerExUnit.sourceCode());
+    assertFalse(
+        outerOvfUnit.sourceCode().contains("CblControlFlowSignal"),
+        () -> "Unexpected CblControlFlowSignal in:\n" + outerOvfUnit.sourceCode());
+    compileWithXlintAllWerror(List.of(outerExUnit, outerOvfUnit, midUnit));
+
+    InvocationTargetException exIte =
+        assertThrows(
+            InvocationTargetException.class,
+            () ->
+                compileAndRun(
+                    "P7-OUTER-EX",
+                    Map.of("outer", outerExSrc, "mid", midSrc),
+                    CblEncoding.ASCII));
+    CblCallException callEx = assertInstanceOf(CblCallException.class, exIte.getCause());
+    assertTrue(callEx.isPostEntry());
+
+    InvocationTargetException ovfIte =
+        assertThrows(
+            InvocationTargetException.class,
+            () ->
+                compileAndRun(
+                    "P7-OUTER-OVF",
+                    Map.of("outer", outerOvfSrc, "mid", midSrc),
+                    CblEncoding.ASCII));
+    CblCallException ovfEx = assertInstanceOf(CblCallException.class, ovfIte.getCause());
+    assertTrue(ovfEx.isPostEntry());
+  }
+
+  @Test
+  void pass7ByReferenceOmittedForwardingAndReturningMismatchRegressions() throws Exception {
+    // F-11: MAIN -> MID(OMITTED) -> LEAF(BY REFERENCE LK-OPT) succeeds for both buffer-backed
+    // and OBJECT REFERENCE 01/77 LINKAGE roots, while BY CONTENT forwarding still throws.
+    String mainSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-FWD-MAIN.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-BUF PIC X(4) VALUE "LIVE".
+        01 WS-OBJ USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION.
+            CALL "P7-FWD-MID" USING BY REFERENCE OMITTED BY REFERENCE OMITTED.
+            INVOKE J-STR "NEW" USING "HELO" RETURNING WS-OBJ.
+            CALL "P7-FWD-MID" USING BY REFERENCE WS-BUF BY REFERENCE WS-OBJ.
+            DISPLAY "AFTER=" WS-BUF "|" WS-OBJ.
+            STOP RUN.
+        """;
+    String midSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-FWD-MID.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OPT PIC X(4).
+        01 LK-OBJ USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION USING BY REFERENCE LK-OPT BY REFERENCE LK-OBJ.
+            CALL "P7-FWD-LEAF" USING BY REFERENCE LK-OPT BY REFERENCE LK-OBJ.
+            GOBACK.
+        """;
+    String leafSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-FWD-LEAF.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-STR IS "java.lang.String".
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OPT PIC X(4).
+        01 LK-OBJ USAGE OBJECT REFERENCE J-STR.
+        PROCEDURE DIVISION USING BY REFERENCE LK-OPT BY REFERENCE LK-OBJ.
+            IF LK-OPT IS OMITTED
+                DISPLAY "BUF=OMITTED"
+            ELSE
+                DISPLAY "BUF=" LK-OPT
+                MOVE "DONE" TO LK-OPT
+            END-IF.
+            IF LK-OBJ IS OMITTED
+                DISPLAY "OBJ=OMITTED"
+            ELSE
+                DISPLAY "OBJ=" LK-OBJ
+                INVOKE J-STR "NEW" USING "MOD!" RETURNING LK-OBJ
+            END-IF.
+            GOBACK.
+        """;
+
+    assertEquals(
+        "BUF=OMITTED\nOBJ=OMITTED\nBUF=LIVE\nOBJ=HELO\nAFTER=DONE|MOD!\n",
+        compileAndRun(
+                "P7-FWD-MAIN",
+                Map.of("main", mainSrc, "mid", midSrc, "leaf", leafSrc),
+                CblEncoding.ASCII)
+            .replace("\r\n", "\n"));
+
+    // Negative test: BY CONTENT forwarding of an OMITTED LINKAGE item must still throw.
+    String badContentMain =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-CONT-MAIN.
+        PROCEDURE DIVISION.
+            CALL "P7-CONT-MID" USING BY REFERENCE OMITTED.
+            STOP RUN.
+        """;
+    String badContentMid =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-CONT-MID.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-OPT PIC X(4).
+        PROCEDURE DIVISION USING BY REFERENCE LK-OPT.
+            CALL "P7-FWD-LEAF" USING BY CONTENT LK-OPT BY REFERENCE OMITTED.
+            GOBACK.
+        """;
+    InvocationTargetException contIte =
+        assertThrows(
+            InvocationTargetException.class,
+            () ->
+                compileAndRun(
+                    "P7-CONT-MAIN",
+                    Map.of("main", badContentMain, "mid", badContentMid, "leaf", leafSrc),
+                    CblEncoding.ASCII));
+    assertInstanceOf(CblLinkageException.class, contIte.getCause());
+
+    // F-22 & F-24: LOCAL-STORAGE plain items omit redundant field initializers, generic
+    // REPOSITORY classes compile cleanly under -Xlint:all -Werror, and OBJECT REFERENCE
+    // RETURNING mismatch reports a RETURNING error rather than a USING arity error.
+    String retObjGenSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-GEN-RET IS RECURSIVE.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            CLASS J-LIST IS "java.util.List".
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-CNT PIC 9(4) VALUE 7.
+        LINKAGE SECTION.
+        01 LK-IN  USAGE OBJECT REFERENCE J-LIST.
+        01 LK-OUT USAGE OBJECT REFERENCE J-LIST.
+        PROCEDURE DIVISION USING BY REFERENCE LK-IN RETURNING LK-OUT.
+            SET LK-OUT TO LK-IN.
+            GOBACK.
+        """;
+    GeneratedJava retObjGenUnit = generateUnit("p7GenRet.cbl", retObjGenSrc);
+    assertFalse(
+        retObjGenUnit.sourceCode().contains("long lsCnt = 7L;"),
+        () -> "Unexpected duplicate _Frame initializer in:\n" + retObjGenUnit.sourceCode());
+    Path genClassesDir = compileWithXlintAllWerror(List.of(retObjGenUnit));
+    URL[] genUrls =
+        new URL[] {
+          genClassesDir.toUri().toURL(), RuntimeClasspath.runtimeEntry().toUri().toURL()
+        };
+    try (URLClassLoader cl =
+        new URLClassLoader(genUrls, CblRuntimeContext.class.getClassLoader())) {
+      CblRuntimeContext ctx = CblRuntimeContext.builder().build();
+      CblSubprogram sub = newSubprogram(cl, "P7GenRet", ctx);
+      CblLinkageException retMismatch =
+          assertThrows(
+              CblLinkageException.class,
+              () ->
+                  sub.invoke(
+                      new CblArg[] {CblArg.OMITTED, CblArg.byReference(CblSlice.of(new byte[4]))},
+                      true));
+      assertTrue(
+          retMismatch.getMessage().contains("RETURNING"),
+          () -> "Expected RETURNING mismatch message, got: " + retMismatch.getMessage());
+      assertFalse(
+          retMismatch.getMessage().contains("USING argument(s)"),
+          () -> "Should not report USING arity error, got: " + retMismatch.getMessage());
     }
   }
 

@@ -178,6 +178,45 @@ class CblDataTest {
   }
 
   @Test
+  void collationOverloadsForFigurativeComparisons() {
+    CblCollation ebcdic = CblCollation.ebcdic();
+    // In EBCDIC, lowercase < uppercase < digits (opposite of ASCII where digits < uppercase).
+    assertTrue(CblData.cmpAlphaFigurative("A", "11", ebcdic) < 0);
+    assertTrue(CblData.cmpAlphaToFigurative("11", "A", ebcdic) > 0);
+    assertEquals(
+        CblData.cmpAlphaFigurative("A", "11", ebcdic),
+        -CblData.cmpAlphaToFigurative("11", "A", ebcdic));
+    assertTrue(CblData.cmpFigurativeToFigurative("A", "1", ebcdic) < 0);
+    assertTrue(CblData.cmpFigurativeToFigurative("a", "A", ebcdic) < 0);
+    assertEquals(0, CblData.cmpFigurativeToFigurative("AB", "ABAB", ebcdic));
+    assertTrue(CblData.cmpFigurativeToFigurative("", "A", ebcdic) < 0);
+    assertEquals(0, CblData.cmpFigurativeToFigurative(null, " ", ebcdic));
+
+    // Custom collation with ALSO equivalence and custom ordering ('Z' before 'A'/'a').
+    CblCollation custom =
+        CblCollation.custom(
+            CblEncoding.ASCII,
+            java.util.List.of(
+                new CblCollation.SingleChar('Z'),
+                new CblCollation.Also(
+                    java.util.List.of(
+                        new CblCollation.SingleChar('A'), new CblCollation.SingleChar('a')))));
+    assertEquals(0, CblData.cmpAlphaFigurative("A", "aAa", custom));
+    assertEquals(0, CblData.cmpAlphaToFigurative("aAa", "A", custom));
+    assertEquals(0, CblData.cmpFigurativeToFigurative("A", "a", custom));
+    assertTrue(CblData.cmpAlphaFigurative("Z", "AA", custom) < 0);
+    assertTrue(CblData.cmpAlphaToFigurative("AA", "Z", custom) > 0);
+    assertTrue(CblData.cmpFigurativeToFigurative("Z", "A", custom) < 0);
+    assertTrue(CblData.cmpFigurativeToFigurative("AB", "aZ", custom) > 0);
+
+    // Null and standard1 (native ASCII) collations match 2-arg ASCII overloads.
+    assertTrue(CblData.cmpAlphaFigurative("A", "11", null) > 0);
+    assertTrue(CblData.cmpAlphaToFigurative("11", "A", CblCollation.standard1()) < 0);
+    assertTrue(CblData.cmpFigurativeToFigurative("A", "1", null) > 0);
+    assertTrue(CblData.cmpFigurativeToFigurative("A", "1", CblCollation.standard1()) > 0);
+  }
+
+  @Test
   void clampsBigDecimalAndLongAndFixesAlphaTruncationAndComp5Unsigned() {
     assertEquals(Long.MAX_VALUE, CblData.clampToLong(new BigDecimal("99999999999999999999")));
     assertEquals(Long.MIN_VALUE, CblData.clampToLong(new BigDecimal("-99999999999999999999")));

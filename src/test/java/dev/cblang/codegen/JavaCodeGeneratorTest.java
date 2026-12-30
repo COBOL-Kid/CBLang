@@ -6124,15 +6124,15 @@ class JavaCodeGeneratorTest {
         01 WS-O USAGE OBJECT REFERENCE J-OBJ.
         01 WS-X PIC X(4) VALUE "INIT".
         PROCEDURE DIVISION.
-            SET WS-O TO NULL.
-            CALL "NARROW-SUB" USING WS-O WS-O
-                ON EXCEPTION DISPLAY "NARROW-EX"
-            END-CALL.
             CALL "RET-SLICE" RETURNING WS-O
                 ON EXCEPTION DISPLAY "SLICE-TO-OBJ-EX"
             END-CALL.
             CALL "RET-OBJ" RETURNING WS-X
                 ON EXCEPTION DISPLAY "OBJ-TO-ALPHA-EX"
+            END-CALL.
+            SET WS-O TO NULL.
+            CALL "NARROW-SUB" USING WS-O WS-O
+                ON EXCEPTION DISPLAY "NARROW-EX-BAD"
             END-CALL.
             STOP RUN.
         END PROGRAM STRICT-CALL.
@@ -6197,9 +6197,13 @@ class JavaCodeGeneratorTest {
               .build();
       Class<?> mainCls = Class.forName(units.getFirst().className(), true, loader);
       Object inst = mainCls.getConstructor(CblRuntimeContext.class).newInstance(ctx);
-      mainCls.getMethod("run").invoke(inst);
+      InvocationTargetException ite =
+          assertThrows(
+              InvocationTargetException.class, () -> mainCls.getMethod("run").invoke(inst));
+      CblLinkageException ex = assertInstanceOf(CblLinkageException.class, ite.getCause());
+      assertTrue(ex.isPostEntry());
       assertEquals(
-          "NARROW-EX\nSLICE-TO-OBJ-EX\nOBJ-TO-ALPHA-EX\n",
+          "SLICE-TO-OBJ-EX\nOBJ-TO-ALPHA-EX\n",
           baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"));
     }
 

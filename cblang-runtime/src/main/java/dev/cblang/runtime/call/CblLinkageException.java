@@ -7,6 +7,7 @@ import java.io.Serial;
  */
 public final class CblLinkageException extends RuntimeException {
   @Serial private static final long serialVersionUID = 1L;
+  private volatile boolean postEntry;
 
   public CblLinkageException(String message) {
     super(message);
@@ -14,5 +15,14 @@ public final class CblLinkageException extends RuntimeException {
 
   public CblLinkageException(String message, Throwable cause) {
     super(message, cause);
+  }
+
+  public boolean isPostEntry() {
+    return postEntry;
+  }
+
+  public CblLinkageException markPostEntry() {
+    this.postEntry = true;
+    return this;
   }
 }

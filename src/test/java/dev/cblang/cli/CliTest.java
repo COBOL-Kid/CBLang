@@ -5109,4 +5109,89 @@ class CliTest {
       assertEquals("FirstMain", jf.getManifest().getMainAttributes().getValue("Main-Class"));
     }
   }
+
+  @Test
+  void buildJarMultiFileProjectWarnsWhenEntrypointSourceDefinesMultiplePrograms() throws Exception {
+    Path projDir = Files.createDirectories(tempDir.resolve("multi-file-entry-jar-warn"));
+    Path libSrc = projDir.resolve("lib.cbl");
+    Path entrySrc = projDir.resolve("entry.cbl");
+    Path cfgWarn = projDir.resolve("cblang-warn.toml");
+    Path cfgQuiet = projDir.resolve("cblang-quiet.toml");
+    Path jarWarn = projDir.resolve("warn.jar");
+    Path jarQuiet = projDir.resolve("quiet.jar");
+
+    Files.writeString(
+        libSrc,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. LIB-SUB.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM LIB-SUB.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        entrySrc,
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ENTRY-MAIN.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        END PROGRAM ENTRY-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. ENTRY-HELPER.
+        PROCEDURE DIVISION.
+            EXIT PROGRAM.
+        END PROGRAM ENTRY-HELPER.
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        cfgWarn,
+        """
+        [project]
+        sources = ["lib.cbl", "entry.cbl"]
+        entrypoint = "entry.cbl"
+
+        [compiler]
+        format = "free"
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        cfgQuiet,
+        """
+        [project]
+        sources = ["lib.cbl", "entry.cbl"]
+        entrypoint = "lib.cbl"
+
+        [compiler]
+        format = "free"
+        """,
+        StandardCharsets.UTF_8);
+
+    // 1. Entrypoint source file defines 2 programs in a multi-file project: must warn and report
+    //    the entrypoint file and its 2 programs (not total project count 3).
+    CliResult warnRes =
+        runCli("build", "--config", cfgWarn.toString(), "--jar", jarWarn.toString());
+    assertEquals(0, warnRes.exitCode(), () -> warnRes.stderr());
+    assertTrue(
+        warnRes.stderr().contains("warning:")
+            && warnRes.stderr().contains("entry.cbl")
+            && warnRes.stderr().contains("defines 2 programs")
+            && warnRes.stderr().contains("EntryMain")
+            && warnRes.stderr().contains("Main-Class"),
+        () -> warnRes.stderr());
+    try (JarFile jf = new JarFile(jarWarn.toFile())) {
+      assertEquals("EntryMain", jf.getManifest().getMainAttributes().getValue("Main-Class"));
+    }
+
+    // 2. Entrypoint source file defines 1 program while another source defines 2: no warning.
+    CliResult quietRes =
+        runCli("build", "--config", cfgQuiet.toString(), "--jar", jarQuiet.toString());
+    assertEquals(0, quietRes.exitCode(), () -> quietRes.stderr());
+    assertFalse(quietRes.stderr().contains("Main-Class"), () -> quietRes.stderr());
+    try (JarFile jf = new JarFile(jarQuiet.toFile())) {
+      assertEquals("LibSub", jf.getManifest().getMainAttributes().getValue("Main-Class"));
+    }
+  }
 }

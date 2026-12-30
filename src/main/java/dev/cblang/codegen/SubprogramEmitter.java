@@ -234,14 +234,7 @@ final class SubprogramEmitter {
     }
     for (ResolvedDataItem item : em.localStoragePlainItems) {
       String type = em.resolvePlainType(item);
-      String init = em.isPlainRawHighLow(item) ? "\"\"" : em.emitInitialValue(item);
-      out.append("        ")
-          .append(type)
-          .append(' ')
-          .append(item.javaFieldName())
-          .append(" = ")
-          .append(init)
-          .append(";\n");
+      out.append("        ").append(type).append(' ').append(item.javaFieldName()).append(";\n");
     }
     for (var buf : em.localStorageBuffers) {
       out.append("        final byte[] ")
@@ -255,8 +248,8 @@ final class SubprogramEmitter {
     }
     for (var buf : em.linkageBuffers) {
       out.append("        byte[] ").append(buf.javaFieldName()).append(";\n");
-      out.append("        int ").append(buf.javaFieldName()).append("Off;\n");
-      out.append("        int ").append(buf.javaFieldName()).append("Len;\n");
+      out.append("        int ").append(buf.javaFieldName()).append("_off;\n");
+      out.append("        int ").append(buf.javaFieldName()).append("_len;\n");
     }
     for (ResolvedDataItem item : em.linkageObjectRefItems) {
       String type = em.resolvePlainType(item);
@@ -265,8 +258,8 @@ final class SubprogramEmitter {
         out.append("        CblObjectRef<")
             .append(type)
             .append("> ")
-            .append(item.javaFieldName())
-            .append("Ref;\n");
+            .append(em.linkageObjRefFieldName(item))
+            .append(";\n");
       } else {
         out.append("        ").append(type).append(' ').append(item.javaFieldName()).append(";\n");
       }
@@ -277,70 +270,248 @@ final class SubprogramEmitter {
   void emitRequireLinkageHelper() {
     StringBuilder prev = em.currentBuf;
     em.currentBuf = em.methodsBuf;
-    em.methodsBuf.append('\n');
-    em.line(1, "private byte[] _cblRequireLinkage(byte[] buf, String paramName) {");
-    em.line(2, "if (buf == null) {");
-    em.line(
-        3,
-        "throw new CblLinkageException(\"Attempted to access OMITTED LINKAGE parameter '\" +"
-            + " paramName + \"'\");");
-    em.line(2, "}");
-    em.line(2, "return buf;");
-    em.line(1, "}");
-    em.currentBuf = prev;
+    try {
+      em.methodsBuf.append('\n');
+      em.line(1, "private byte[] _cblRequireLinkage(byte[] buf, String paramName) {");
+      em.line(2, "if (buf == null) {");
+      em.line(
+          3,
+          "throw new CblLinkageException(\"Attempted to access OMITTED LINKAGE parameter '\" +"
+              + " paramName + \"'\");");
+      em.line(2, "}");
+      em.line(2, "return buf;");
+      em.line(1, "}");
+    } finally {
+      em.currentBuf = prev;
+    }
   }
 
   void emitRequireLinkageObjHelper() {
     StringBuilder prev = em.currentBuf;
     em.currentBuf = em.methodsBuf;
-    em.methodsBuf.append('\n');
-    em.line(
-        1,
-        "private <T> CblObjectRef<T> _cblRequireLinkageObj(CblObjectRef<T> ref, String paramName)"
-            + " {");
-    em.line(2, "if (ref == null) {");
-    em.line(
-        3,
-        "throw new CblLinkageException(\"Attempted to access OMITTED LINKAGE parameter '\" +"
-            + " paramName + \"'\");");
-    em.line(2, "}");
-    em.line(2, "return ref;");
-    em.line(1, "}");
-    em.currentBuf = prev;
+    try {
+      em.methodsBuf.append('\n');
+      em.line(
+          1,
+          "private <T> CblObjectRef<T> _cblRequireLinkageObj(CblObjectRef<T> ref, String paramName)"
+              + " {");
+      em.line(2, "if (ref == null) {");
+      em.line(
+          3,
+          "throw new CblLinkageException(\"Attempted to access OMITTED LINKAGE parameter '\" +"
+              + " paramName + \"'\");");
+      em.line(2, "}");
+      em.line(2, "return ref;");
+      em.line(1, "}");
+    } finally {
+      em.currentBuf = prev;
+    }
+  }
+
+  void emitLinkageReadHelpers() {
+    if (!em.usesLinkageAlphaGet
+        && !em.usesLinkageRefModGet1
+        && !em.usesLinkageRefModGet2
+        && !em.usesLinkageSliceBytes
+        && !em.usesLinkageZonedLong
+        && !em.usesLinkageZonedDec
+        && !em.usesLinkageComp3Long
+        && !em.usesLinkageComp3Dec
+        && !em.usesLinkageBinLong
+        && !em.usesLinkageComp1
+        && !em.usesLinkageComp2) {
+      return;
+    }
+    StringBuilder prev = em.currentBuf;
+    em.currentBuf = em.methodsBuf;
+    try {
+      if (em.usesLinkageAlphaGet) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private String _cblLinkageAlphaGet(byte[] buf, int off, int rawLen, int sliceOff, int"
+                + " sliceLen) {");
+        em.line(2, "int rem = off < sliceOff ? 0 : Math.max(0, (sliceOff + sliceLen) - off);");
+        em.line(2, "int len = Math.min(rawLen, rem);");
+        em.line(
+            2,
+            "return len <= 0 ? \"\" : CblCodec.getAlpha(buf, off, len, _cblCtx.encoding());");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageRefModGet1) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private String _cblLinkageRefModGet(byte[] buf, int off, int rawLen, int sliceOff, int"
+                + " sliceLen, long start) {");
+        em.line(2, "int rem = off < sliceOff ? 0 : Math.max(0, (sliceOff + sliceLen) - off);");
+        em.line(
+            2,
+            "return CblStringOps.refModGet(buf, off, Math.min(rawLen, rem), start,"
+                + " _cblCtx.encoding());");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageRefModGet2) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_STRING_OPS);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private String _cblLinkageRefModGet(byte[] buf, int off, int rawLen, int sliceOff, int"
+                + " sliceLen, long start, long len) {");
+        em.line(2, "int rem = off < sliceOff ? 0 : Math.max(0, (sliceOff + sliceLen) - off);");
+        em.line(
+            2,
+            "return CblStringOps.refModGet(buf, off, Math.min(rawLen, rem), start, len,"
+                + " _cblCtx.encoding());");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageSliceBytes) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_INTEROP);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private byte[] _cblLinkageSliceBytes(byte[] buf, int off, int rawLen, int sliceOff,"
+                + " int sliceLen) {");
+        em.line(2, "int rem = off < sliceOff ? 0 : Math.max(0, (sliceOff + sliceLen) - off);");
+        em.line(2, "int len = Math.min(rawLen, rem);");
+        em.line(2, "return len <= 0 ? new byte[0] : CblInterop.sliceBytes(buf, off, len);");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageZonedLong) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private long _cblLinkageZonedLong(byte[] buf, int off, int byteLen, int sliceOff, int"
+                + " sliceLen, int digits, int signMode) {");
+        em.line(
+            2,
+            "return (off >= sliceOff && off <= sliceOff + sliceLen - byteLen) ?"
+                + " CblCodec.getZonedLong(buf, off, digits, signMode, _cblCtx.encoding()) : 0L;");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageZonedDec) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private BigDecimal _cblLinkageZonedDec(byte[] buf, int off, int byteLen, int sliceOff,"
+                + " int sliceLen, int intDigits, int fracDigits, int signMode) {");
+        em.line(
+            2,
+            "return (off >= sliceOff && off <= sliceOff + sliceLen - byteLen) ?"
+                + " CblCodec.getZonedDec(buf, off, intDigits, fracDigits, signMode,"
+                + " _cblCtx.encoding()) : BigDecimal.ZERO;");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageComp3Long) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private long _cblLinkageComp3Long(byte[] buf, int off, int byteLen, int sliceOff, int"
+                + " sliceLen, int digits, boolean signed) {");
+        em.line(
+            2,
+            "return (off >= sliceOff && off <= sliceOff + sliceLen - byteLen) ?"
+                + " CblCodec.getComp3Long(buf, off, digits, signed) : 0L;");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageComp3Dec) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+        em.useImport(JavaCodeGenerator.IMPORT_BIG_DECIMAL);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private BigDecimal _cblLinkageComp3Dec(byte[] buf, int off, int byteLen, int sliceOff,"
+                + " int sliceLen, int intDigits, int fracDigits, boolean signed) {");
+        em.line(
+            2,
+            "return (off >= sliceOff && off <= sliceOff + sliceLen - byteLen) ?"
+                + " CblCodec.getComp3Dec(buf, off, intDigits, fracDigits, signed) :"
+                + " BigDecimal.ZERO;");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageBinLong) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private long _cblLinkageBinLong(byte[] buf, int off, int byteLen, int sliceOff, int"
+                + " sliceLen, boolean signed) {");
+        em.line(
+            2,
+            "return (off >= sliceOff && off <= sliceOff + sliceLen - byteLen) ?"
+                + " CblCodec.getBinLong(buf, off, byteLen, signed) : 0L;");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageComp1) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private float _cblLinkageComp1(byte[] buf, int off, int sliceOff, int sliceLen) {");
+        em.line(
+            2,
+            "return (off >= sliceOff && off <= sliceOff + sliceLen - 4) ? CblCodec.getComp1(buf,"
+                + " off) : 0.0f;");
+        em.line(1, "}");
+      }
+      if (em.usesLinkageComp2) {
+        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
+        em.methodsBuf.append('\n');
+        em.line(
+            1,
+            "private double _cblLinkageComp2(byte[] buf, int off, int sliceOff, int sliceLen) {");
+        em.line(
+            2,
+            "return (off >= sliceOff && off <= sliceOff + sliceLen - 8) ? CblCodec.getComp2(buf,"
+                + " off) : 0.0d;");
+        em.line(1, "}");
+      }
+    } finally {
+      em.currentBuf = prev;
+    }
   }
 
   void emitCloseAllMethod() {
     StringBuilder prev = em.currentBuf;
     em.currentBuf = em.methodsBuf;
-    em.methodsBuf.append('\n');
-    em.line(1, "private void _cblCloseAll() {");
-    for (ResolvedFile file : em.files.files()) {
-      em.line(2, file.javaFieldName() + ".closeQuietly();");
-    }
-    Set<String> usedCacheBases = new HashSet<>();
-    for (AnalyzedProgram child : em.program.nestedPrograms()) {
-      String base = NamingUtil.resolveUniqueFieldName(child.ast().programId(), usedCacheBases);
-      usedCacheBases.add(base);
-      if (!child.ast().attributes().initial()
-          && (!child.files().isEmpty() || !child.nestedPrograms().isEmpty())) {
-        em.line(2, child.javaClassName() + " _nc_" + base + ";");
-        em.line(2, "synchronized (_cblNestedLock_" + base + ") {");
-        em.line(3, "_nc_" + base + " = _cblNestedInst_" + base + ";");
-        em.line(2, "}");
-        em.line(2, "if (_nc_" + base + " != null) {");
-        em.line(3, "_nc_" + base + "._cblCloseAll();");
-        em.line(2, "}");
-      }
-    }
-    em.line(1, "}");
-    if (!em.isSubprogram) {
+    try {
       em.methodsBuf.append('\n');
-      em.line(1, "@Override");
-      em.line(1, "public void close() {");
-      em.line(2, "_cblCloseAll();");
+      em.line(1, "private void _cblCloseAll() {");
+      for (ResolvedFile file : em.files.files()) {
+        em.line(2, file.javaFieldName() + ".closeQuietly();");
+      }
+      Set<String> usedCacheBases = new HashSet<>();
+      for (AnalyzedProgram child : em.program.nestedPrograms()) {
+        String base = NamingUtil.resolveUniqueFieldName(child.ast().programId(), usedCacheBases);
+        usedCacheBases.add(base);
+        if (!child.ast().attributes().initial()
+            && (!child.files().isEmpty() || !child.nestedPrograms().isEmpty())) {
+          em.line(2, child.javaClassName() + " _nc_" + base + ";");
+          em.line(2, "synchronized (_cblNestedLock_" + base + ") {");
+          em.line(3, "_nc_" + base + " = _cblNestedInst_" + base + ";");
+          em.line(2, "}");
+          em.line(2, "if (_nc_" + base + " != null) {");
+          em.line(3, "_nc_" + base + "._cblCloseAll();");
+          em.line(2, "}");
+        }
+      }
       em.line(1, "}");
+      if (!em.isSubprogram) {
+        em.methodsBuf.append('\n');
+        em.line(1, "@Override");
+        em.line(1, "public void close() {");
+        em.line(2, "_cblCloseAll();");
+        em.line(1, "}");
+      }
+    } finally {
+      em.currentBuf = prev;
     }
-    em.currentBuf = prev;
   }
 
   void emitSubprogramRunBody(boolean hasFiles, boolean hasInvokes, boolean emitInitLocal) {
@@ -447,6 +618,18 @@ final class SubprogramEmitter {
       em.line(1, "public Object invoke(CblArg[] _cblArgs, boolean _cblHasReturning) {");
       em.line(2, "CblArg[] _args = _cblArgs == null ? new CblArg[0] : _cblArgs;");
       if (retItem != null && retItem.isObjectRef()) {
+        em.line(
+            2,
+            "if (_cblHasReturning && _args.length == "
+                + (usingCount + 1)
+                + " && _args["
+                + usingCount
+                + "] instanceof CblArg.Reference) {");
+        em.line(
+            3,
+            "throw new CblLinkageException(\"Program '\" + programId() + \"' returns OBJECT"
+                + " REFERENCE, which is incompatible with a non-object RETURNING target\");");
+        em.line(2, "}");
         em.line(2, "if (_args.length != " + usingCount + ") {");
         em.line(
             3,
@@ -497,16 +680,22 @@ final class SubprogramEmitter {
       } else {
         em.line(3, "this._cblIsSubprogram = true;");
       }
-      em.line(3, "try {");
       if (emitInitLocal) {
-        em.line(4, "_cblInitLocalStorage();");
+        em.line(3, "_cblInitLocalStorage();");
       }
-      emitDeferredOdoLengthChecks(deferredOdoChecks, 4);
+      emitDeferredOdoLengthChecks(deferredOdoChecks, 3);
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_CALL_EXCEPTION);
+      em.useImport(JavaCodeGenerator.IMPORT_CBL_LINKAGE_EXCEPTION);
+      em.line(3, "try {");
       switch (em.mode) {
         case FLAT, STRUCTURED -> em.line(4, "_cblExecProgramBody();");
         case DISPATCHER -> em.line(4, "_cblExec(0, " + (em.procedures.units().size() - 1) + ");");
       }
       em.line(3, "} catch (CblExitProgram _ignored) {");
+      em.line(3, "} catch (CblCallException _cblBodyEx) {");
+      em.line(4, "throw _cblBodyEx.markPostEntry();");
+      em.line(3, "} catch (CblLinkageException _cblBodyEx) {");
+      em.line(4, "throw _cblBodyEx.markPostEntry();");
       em.line(3, "}");
       if (retItem != null) {
         if (retItem.isObjectRef()) {
@@ -521,9 +710,9 @@ final class SubprogramEmitter {
                   + bufName
                   + ", "
                   + bufName
-                  + "Off, "
+                  + "_off, "
                   + bufName
-                  + "Len) : null;");
+                  + "_len) : null;");
         }
       } else {
         em.line(3, "_cblResult = _cblHasReturning ? ((long) _cblCtx.returnCode()) : null;");
@@ -547,13 +736,13 @@ final class SubprogramEmitter {
         for (var lb : em.linkageBuffers) {
           String f = "this." + lb.javaFieldName();
           em.line(3, f + " = null;");
-          em.line(3, f + "Off = 0;");
-          em.line(3, f + "Len = 0;");
+          em.line(3, f + "_off = 0;");
+          em.line(3, f + "_len = 0;");
         }
         for (ResolvedDataItem objItem : em.linkageObjectRefItems) {
           String fName =
               em.isLinkageRefObject(objItem)
-                  ? objItem.javaFieldName() + "Ref"
+                  ? em.linkageObjRefFieldName(objItem)
                   : objItem.javaFieldName();
           em.line(3, "this." + fName + " = null;");
         }
@@ -602,7 +791,7 @@ final class SubprogramEmitter {
                   null,
                   JavaCodeGenerator.Emitter.EffectiveLengthMode.UNCLAMPED_ACTUAL)
               + ";");
-      em.line(indent + 1, "if (" + check.bufName() + "Len < " + actVar + ") {");
+      em.line(indent + 1, "if (" + check.bufName() + "_len < " + actVar + ") {");
       em.line(
           indent + 2,
           "throw new CblLinkageException(\"LINKAGE parameter '"
@@ -611,7 +800,7 @@ final class SubprogramEmitter {
               + actVar
               + " + \" bytes, but caller passed \" + "
               + check.bufName()
-              + "Len);");
+              + "_len);");
       em.line(indent + 1, "}");
       em.line(indent, "}");
     }
@@ -632,7 +821,7 @@ final class SubprogramEmitter {
       String cast = isObject ? "" : "(" + type + ") ";
       if (param.mode() == UsingParam.ParamMode.REFERENCE) {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_OBJECT_REF);
-        String field = targetPrefix + item.javaFieldName() + "Ref";
+        String field = targetPrefix + em.linkageObjRefFieldName(item);
         em.line(3, "if (" + argVar + ".isOmitted()) {");
         em.line(4, field + " = null;");
         em.line(3, "} else if (" + argVar + " instanceof CblArg.ObjectRef _or" + index + ") {");
@@ -693,8 +882,8 @@ final class SubprogramEmitter {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_SLICE);
       em.line(3, "if (" + argVar + ".isOmitted()) {");
       em.line(4, bufName + " = null;");
-      em.line(4, bufName + "Off = 0;");
-      em.line(4, bufName + "Len = 0;");
+      em.line(4, bufName + "_off = 0;");
+      em.line(4, bufName + "_len = 0;");
       em.line(3, "} else if (" + argVar + " instanceof CblArg.Reference _r" + index + ") {");
       em.line(4, "CblSlice _s" + index + " = _r" + index + ".slice();");
       if (hasOdo) {
@@ -705,8 +894,8 @@ final class SubprogramEmitter {
         em.line(4, "_s" + index + ".requireMinLength(" + minLen + ", \"" + pName + "\");");
       }
       em.line(4, bufName + " = _s" + index + ".buf();");
-      em.line(4, bufName + "Off = _s" + index + ".offset();");
-      em.line(4, bufName + "Len = _s" + index + ".length();");
+      em.line(4, bufName + "_off = _s" + index + ".offset();");
+      em.line(4, bufName + "_len = _s" + index + ".length();");
       em.line(3, "} else if (" + argVar + " instanceof CblArg.Content _c" + index + ") {");
       em.line(4, "CblSlice _s" + index + " = _c" + index + ".slice();");
       if (hasOdo) {
@@ -728,18 +917,18 @@ final class SubprogramEmitter {
                 + index
                 + ".length());");
         em.line(5, bufName + " = _pad" + index + ";");
-        em.line(5, bufName + "Off = 0;");
-        em.line(5, bufName + "Len = " + bufCap + ";");
+        em.line(5, bufName + "_off = 0;");
+        em.line(5, bufName + "_len = " + bufCap + ";");
         em.line(4, "} else {");
         em.line(5, bufName + " = _s" + index + ".buf();");
-        em.line(5, bufName + "Off = _s" + index + ".offset();");
-        em.line(5, bufName + "Len = _s" + index + ".length();");
+        em.line(5, bufName + "_off = _s" + index + ".offset();");
+        em.line(5, bufName + "_len = _s" + index + ".length();");
         em.line(4, "}");
       } else {
         em.line(4, "_s" + index + ".requireMinLength(" + minLen + ", \"" + pName + "\");");
         em.line(4, bufName + " = _s" + index + ".buf();");
-        em.line(4, bufName + "Off = _s" + index + ".offset();");
-        em.line(4, bufName + "Len = _s" + index + ".length();");
+        em.line(4, bufName + "_off = _s" + index + ".offset();");
+        em.line(4, bufName + "_len = _s" + index + ".length();");
       }
       if (item.isNumeric() || item.isUsageIndex()) {
         em.useImport(JavaCodeGenerator.IMPORT_ARRAYS);
@@ -749,8 +938,8 @@ final class SubprogramEmitter {
         em.line(4, "Arrays.fill(" + copyVar + ", _cblCtx.encoding().spaceByte());");
         emitByValueNumberDispatch(item, copyVar, "_cv" + index + ".value()");
         em.line(4, bufName + " = " + copyVar + ";");
-        em.line(4, bufName + "Off = 0;");
-        em.line(4, bufName + "Len = " + bufCap + ";");
+        em.line(4, bufName + "_off = 0;");
+        em.line(4, bufName + "_len = " + bufCap + ";");
         em.line(
             3,
             "} else if ("
@@ -764,8 +953,8 @@ final class SubprogramEmitter {
         em.line(4, "Arrays.fill(" + copyVar + ", _cblCtx.encoding().spaceByte());");
         emitByValueNumericWrite(item, copyVar, "0L", "long");
         em.line(4, bufName + " = " + copyVar + ";");
-        em.line(4, bufName + "Off = 0;");
-        em.line(4, bufName + "Len = " + bufCap + ";");
+        em.line(4, bufName + "_off = 0;");
+        em.line(4, bufName + "_len = " + bufCap + ";");
       } else {
         em.useImport(JavaCodeGenerator.IMPORT_ARRAYS);
         em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
@@ -788,8 +977,8 @@ final class SubprogramEmitter {
                 + em.encodingExpr()
                 + ");");
         em.line(4, bufName + " = " + copyVar + ";");
-        em.line(4, bufName + "Off = 0;");
-        em.line(4, bufName + "Len = " + bufCap + ";");
+        em.line(4, bufName + "_off = 0;");
+        em.line(4, bufName + "_len = " + bufCap + ";");
       }
       em.line(3, "} else {");
       em.line(
@@ -919,8 +1108,8 @@ final class SubprogramEmitter {
         em.line(3, "}");
       }
       em.line(3, bufName + " = " + copyVar + ";");
-      em.line(3, bufName + "Off = 0;");
-      em.line(3, bufName + "Len = " + bufCap + ";");
+      em.line(3, bufName + "_off = 0;");
+      em.line(3, bufName + "_len = " + bufCap + ";");
     }
   }
 
@@ -1059,20 +1248,20 @@ final class SubprogramEmitter {
       int retMinLen = retItem.minPossibleElementByteLength();
       em.line(4, "_retSlice.requireMinLength(" + retMinLen + ", \"" + pName + "\");");
       em.line(4, bufName + " = _retSlice.buf();");
-      em.line(4, bufName + "Off = _retSlice.offset();");
-      em.line(4, bufName + "Len = Math.min(_retSlice.length(), " + minLen + ");");
+      em.line(4, bufName + "_off = _retSlice.offset();");
+      em.line(4, bufName + "_len = Math.min(_retSlice.length(), " + minLen + ");");
     } else {
       em.line(4, "_retSlice.requireMinLength(" + minLen + ", \"" + pName + "\");");
       em.line(4, bufName + " = _retSlice.buf();");
-      em.line(4, bufName + "Off = _retSlice.offset();");
-      em.line(4, bufName + "Len = " + minLen + ";");
+      em.line(4, bufName + "_off = _retSlice.offset();");
+      em.line(4, bufName + "_len = " + minLen + ";");
     }
     em.line(3, "} else {");
     em.line(4, "byte[] _retScratch = new byte[" + bufCap + "];");
     em.line(4, "Arrays.fill(_retScratch, _cblCtx.encoding().spaceByte());");
     em.line(4, bufName + " = _retScratch;");
-    em.line(4, bufName + "Off = 0;");
-    em.line(4, bufName + "Len = " + bufCap + ";");
+    em.line(4, bufName + "_off = 0;");
+    em.line(4, bufName + "_len = " + bufCap + ";");
     em.line(3, "}");
   }
 
@@ -1099,7 +1288,6 @@ final class SubprogramEmitter {
     String okVar = hasNotOnEx ? em.nextTemp() : null;
 
     if (hasExHandlers) {
-      em.useImport(JavaCodeGenerator.IMPORT_CBL_CONTROL_FLOW_SIGNAL);
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CALL_EXCEPTION);
       em.useImport(JavaCodeGenerator.IMPORT_CBL_LINKAGE_EXCEPTION);
       if (hasNotOnEx) {
@@ -1115,11 +1303,22 @@ final class SubprogramEmitter {
     }
 
     if (hasExHandlers) {
-      String sigVar = em.nextTemp();
       String exVar = em.nextTemp();
-      em.line(indent, "} catch (CblControlFlowSignal " + sigVar + ") {");
-      em.line(indent + 1, "throw " + sigVar + ";");
+      String callExVar = em.nextTemp();
       em.line(indent, "} catch (CblCallException | CblLinkageException " + exVar + ") {");
+      em.line(
+          indent + 1,
+          "if ("
+              + exVar
+              + " instanceof CblCallException "
+              + callExVar
+              + " ? "
+              + callExVar
+              + ".isPostEntry() : ((CblLinkageException) "
+              + exVar
+              + ").isPostEntry()) {");
+      em.line(indent + 2, "throw " + exVar + ";");
+      em.line(indent + 1, "}");
       if (hasOnEx) {
         em.emitStatements(stmt.onException(), indent + 1);
       }
@@ -1152,7 +1351,24 @@ final class SubprogramEmitter {
           ResolvedDataItem item = em.resolve(ref);
           if (item.isObjectRef()) {
             em.useImport(JavaCodeGenerator.IMPORT_CBL_OBJECT_REF);
-            if (em.isLinkageRefObject(item)) {
+            if (em.isLinkageRefObject(item)
+                && item.parent() == null
+                && ref.subscripts().isEmpty()
+                && !ref.hasRefMod()) {
+              String objRefVar = em.nextTemp();
+              String objType = em.resolvePlainType(item);
+              em.line(
+                  indent,
+                  "CblObjectRef<"
+                      + objType
+                      + "> "
+                      + objRefVar
+                      + " = "
+                      + em.linkageObjRefExpr(item)
+                      + ";");
+              argExprs.add(
+                  objRefVar + " == null ? CblArg.OMITTED : CblArg.objectRef(" + objRefVar + ")");
+            } else if (em.isLinkageRefObject(item)) {
               em.usesRequireLinkageObj = true;
               argExprs.add(
                   "CblArg.objectRef(_cblRequireLinkageObj("
@@ -1170,7 +1386,7 @@ final class SubprogramEmitter {
               }
               if (holderVar == null) {
                 holderVar = em.nextTemp();
-                String objType = item.objectClassTypeName();
+                String objType = em.resolvePlainType(item);
                 em.line(
                     indent,
                     "CblObjectRef<"
@@ -1202,21 +1418,65 @@ final class SubprogramEmitter {
                     + ", "
                     + slice.lenExpr()
                     + ")");
-          } else {
-            String buf = em.bufExpr(item);
-            String off = em.emitOffsetExpr(item, ref.subscripts());
-            if (item.isLinkage() && (!ref.subscripts().isEmpty() || item.isVariablyLocated())) {
-              String bufVar = em.nextTemp();
-              String offVar = em.nextTemp();
-              em.line(indent, "byte[] " + bufVar + " = " + buf + ";");
-              em.line(indent, "int " + offVar + " = " + off + ";");
-              buf = bufVar;
-              off = offVar;
-            }
+          } else if (item.isLinkage()
+              && item.parent() == null
+              && (item.ast().level() == 1 || item.ast().level() == 77)
+              && ref.subscripts().isEmpty()) {
+            String bufVar = em.nextTemp();
+            em.line(indent, "byte[] " + bufVar + " = " + em.rawBufRef(item) + ";");
+            String off = em.emitOffsetExpr(item, List.of());
             String len =
                 em.emitEffectiveByteLengthExpr(
                     item, off, JavaCodeGenerator.Emitter.EffectiveLengthMode.REFERENCE_SLICE);
-            argExprs.add("CblArg.byReference(" + buf + ", " + off + ", " + len + ")");
+            argExprs.add(
+                bufVar
+                    + " == null ? CblArg.OMITTED : CblArg.byReference("
+                    + bufVar
+                    + ", "
+                    + off
+                    + ", "
+                    + len
+                    + ")");
+          } else {
+            String buf = em.bufExpr(item);
+            String off = em.emitOffsetExpr(item, ref.subscripts());
+            if (item.isLinkage()
+                && (!ref.subscripts().isEmpty()
+                    || item.isVariablyLocated()
+                    || em.needsLinkageAlphaGuard(item))) {
+              String bufVar = em.nextTemp();
+              String offVar = em.nextTemp();
+              String lenVar = em.nextTemp();
+              em.line(indent, "byte[] " + bufVar + " = " + buf + ";");
+              em.line(indent, "int " + offVar + " = " + off + ";");
+              em.line(
+                  indent,
+                  "int "
+                      + lenVar
+                      + " = "
+                      + em.emitEffectiveByteLengthExpr(
+                          item,
+                          offVar,
+                          JavaCodeGenerator.Emitter.EffectiveLengthMode.REFERENCE_SLICE)
+                      + ";");
+              String rawBuf = em.rawBufRef(item);
+              String safeOff =
+                  "("
+                      + lenVar
+                      + " == 0 ? "
+                      + rawBuf
+                      + "_off + "
+                      + rawBuf
+                      + "_len : "
+                      + offVar
+                      + ")";
+              argExprs.add("CblArg.byReference(" + bufVar + ", " + safeOff + ", " + lenVar + ")");
+            } else {
+              String len =
+                  em.emitEffectiveByteLengthExpr(
+                      item, off, JavaCodeGenerator.Emitter.EffectiveLengthMode.REFERENCE_SLICE);
+              argExprs.add("CblArg.byReference(" + buf + ", " + off + ", " + len + ")");
+            }
           }
         }
         case CONTENT -> {
@@ -1241,18 +1501,41 @@ final class SubprogramEmitter {
                   String buf = em.bufExpr(item);
                   String off = em.emitOffsetExpr(item, ref.subscripts());
                   if (item.isLinkage()
-                      && (!ref.subscripts().isEmpty() || item.isVariablyLocated())) {
+                      && (!ref.subscripts().isEmpty()
+                          || item.isVariablyLocated()
+                          || em.needsLinkageAlphaGuard(item))) {
                     String bufVar = em.nextTemp();
                     String offVar = em.nextTemp();
+                    String lenVar = em.nextTemp();
                     em.line(indent, "byte[] " + bufVar + " = " + buf + ";");
                     em.line(indent, "int " + offVar + " = " + off + ";");
-                    buf = bufVar;
-                    off = offVar;
+                    em.line(
+                        indent,
+                        "int "
+                            + lenVar
+                            + " = "
+                            + em.emitEffectiveByteLengthExpr(
+                                item, offVar, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL)
+                            + ";");
+                    String rawBuf = em.rawBufRef(item);
+                    String safeOff =
+                        "("
+                            + lenVar
+                            + " == 0 ? "
+                            + rawBuf
+                            + "_off + "
+                            + rawBuf
+                            + "_len : "
+                            + offVar
+                            + ")";
+                    argExprs.add(
+                        "CblArg.byContent(" + bufVar + ", " + safeOff + ", " + lenVar + ")");
+                  } else {
+                    String len =
+                        em.emitEffectiveByteLengthExpr(
+                            item, off, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
+                    argExprs.add("CblArg.byContent(" + buf + ", " + off + ", " + len + ")");
                   }
-                  String len =
-                      em.emitEffectiveByteLengthExpr(
-                          item, off, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
-                  argExprs.add("CblArg.byContent(" + buf + ", " + off + ", " + len + ")");
                 }
               } else if (item.isNumeric() || item.isUsageIndex()) {
                 String tmpBuf = em.nextTemp();
@@ -1384,8 +1667,9 @@ final class SubprogramEmitter {
         // EXCEPTION.
         String retStageVar = em.nextTemp();
         em.line(indent, "byte[] " + retStageVar + " = new byte[" + retLenVar + "];");
+        em.line(indent, "if (" + retLenVar + " > 0) {");
         em.line(
-            indent,
+            indent + 1,
             "System.arraycopy("
                 + retBufVar
                 + ", "
@@ -1395,6 +1679,7 @@ final class SubprogramEmitter {
                 + ", 0, "
                 + retLenVar
                 + ");");
+        em.line(indent, "}");
         argExprs.add("CblArg.byReference(" + retStageVar + ", 0, " + retLenVar + ")");
       } else {
         int byteLen = retItem.storageByteLength();
@@ -1566,7 +1851,7 @@ final class SubprogramEmitter {
       int indent) {
     String nameEsc = CodegenHelpers.escapeJavaStringContent(retItem.cobolName());
     if (retItem.isObjectRef()) {
-      String retType = retItem.objectClassTypeName();
+      String retType = em.resolvePlainType(retItem);
       em.useImport(JavaCodeGenerator.IMPORT_CBL_SLICE);
       em.useImport(JavaCodeGenerator.IMPORT_CBL_LINKAGE_EXCEPTION);
       em.line(indent, "if (" + retVar + " instanceof CblSlice) {");
@@ -1608,6 +1893,8 @@ final class SubprogramEmitter {
       em.line(
           indent + 1,
           "if ("
+              + rcVar
+              + " > 0 && ("
               + rsVar
               + ".buf() != "
               + retBufVar
@@ -1615,7 +1902,7 @@ final class SubprogramEmitter {
               + rsVar
               + ".offset() != "
               + retOffVar
-              + ") {");
+              + ")) {");
       em.line(
           indent + 2,
           "System.arraycopy("
@@ -1655,7 +1942,23 @@ final class SubprogramEmitter {
       if (retItem.isNumeric()) {
         String nVar = "_rn" + retVar;
         em.line(indent, "} else if (" + retVar + " instanceof java.lang.Number " + nVar + ") {");
-        emitNumberDispatchToBuf(retItem, retBufVar, retOffVar, nVar, indent + 1);
+        if (!retNeedsWriteBack && em.needsLinkageNumericBoundsCheck(retItem)) {
+          em.line(
+              indent + 1,
+              "if ("
+                  + retOffVar
+                  + " >= "
+                  + em.rawBufRef(retItem)
+                  + "_off && "
+                  + retLenVar
+                  + " >= "
+                  + retItem.storageByteLength()
+                  + ") {");
+          emitNumberDispatchToBuf(retItem, retBufVar, retOffVar, nVar, indent + 2);
+          em.line(indent + 1, "}");
+        } else {
+          emitNumberDispatchToBuf(retItem, retBufVar, retOffVar, nVar, indent + 1);
+        }
         if (retNeedsWriteBack) {
           em.line(
               indent + 1,

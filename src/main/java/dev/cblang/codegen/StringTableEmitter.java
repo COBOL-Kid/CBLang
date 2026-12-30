@@ -58,11 +58,8 @@ final class StringTableEmitter {
       if (!ref.hasRefMod() && item.isNumeric() && item.effectiveUsage() == Usage.DISPLAY) {
         if (item.isBufferBacked()) {
           String offExpr = em.emitOffsetExpr(item, ref.subscripts());
-          return em.emitBufferAlphaReadExpr(
-              em.bufExpr(item),
-              offExpr,
-              em.emitEffectiveByteLengthExpr(
-                  item, offExpr, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL));
+          return em.emitLinkageAwareAlphaReadExpr(
+              item, offExpr, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
         }
         return em.moveArithEmitter.emitPlainNumericRawAlpha(item, em.emitRead(ref));
       }
@@ -516,7 +513,28 @@ final class StringTableEmitter {
                 + ")";
       }
     } else if (dynamicGroup) {
-      readExpr = em.emitBufferAlphaReadExpr(em.bufExpr(targetItem), offExpr, widthExpr);
+      if (em.needsLinkageAlphaGuard(targetItem)) {
+        if (mutating) {
+          String bufVar = em.nextTemp();
+          em.line(indent, "byte[] " + bufVar + " = " + em.bufExpr(targetItem) + ";");
+          readExpr =
+              "("
+                  + offExpr
+                  + " < "
+                  + em.rawBufRef(targetItem)
+                  + "_off || "
+                  + widthExpr
+                  + " <= 0 ? \"\" : "
+                  + em.emitBufferAlphaReadExpr(bufVar, offExpr, widthExpr)
+                  + ")";
+        } else {
+          readExpr =
+              em.emitLinkageAwareAlphaReadExpr(
+                  targetItem, offExpr, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
+        }
+      } else {
+        readExpr = em.emitBufferAlphaReadExpr(em.bufExpr(targetItem), offExpr, widthExpr);
+      }
     } else {
       readExpr = em.emitReadAtOffset(targetItem, offExpr);
     }
@@ -871,8 +889,26 @@ final class StringTableEmitter {
                 + ");");
       }
     } else if (widthExpr != null) {
-      em.line(
-          indent, em.emitBufferAlphaWriteStmt(em.bufExpr(targetItem), offExpr, widthExpr, sVar));
+      if (em.needsLinkageAlphaGuard(targetItem)) {
+        String bufVar = em.nextTemp();
+        String lenVar = em.nextTemp();
+        em.line(indent, "byte[] " + bufVar + " = " + em.bufExpr(targetItem) + ";");
+        em.line(indent, "int " + lenVar + " = " + widthExpr + ";");
+        em.line(
+            indent,
+            "if ("
+                + offExpr
+                + " >= "
+                + em.rawBufRef(targetItem)
+                + "_off && "
+                + lenVar
+                + " > 0) {");
+        em.line(indent + 1, em.emitBufferAlphaWriteStmt(bufVar, offExpr, lenVar, sVar));
+        em.line(indent, "}");
+      } else {
+        em.line(
+            indent, em.emitBufferAlphaWriteStmt(em.bufExpr(targetItem), offExpr, widthExpr, sVar));
+      }
     } else {
       em.line(indent, em.emitWriteStmtAtOffset(targetItem, offExpr, sVar));
     }

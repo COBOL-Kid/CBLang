@@ -1949,6 +1949,246 @@ final class ComplexOdoSpecTest {
     }
   }
 
+  @Test
+  void pass7FunctionLengthOnOmittedExternalOdoLinkageFailsFast() throws Exception {
+    // F-12: FUNCTION LENGTH on an OMITTED external-ODO LINKAGE group must throw
+    // CblLinkageException instead of silently returning 0, while still clamping to slice capacity
+    // when bound.
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-LEN-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-CNT PIC 9 VALUE 2.
+        01 WS-REC.
+           05 WS-EXT.
+              10 WS-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON WS-CNT.
+           05 WS-SIB PIC X(4) VALUE "KEEP".
+        PROCEDURE DIVISION.
+            MOVE "AA" TO WS-T(1).
+            MOVE "BB" TO WS-T(2).
+            CALL "P7-LEN-SUB" USING BY VALUE 2 BY REFERENCE WS-EXT.
+            DISPLAY "SIB=" WS-SIB.
+            STOP RUN.
+        END PROGRAM P7-LEN-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-LEN-SUB.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-L PIC 9(4) VALUE 0.
+        LINKAGE SECTION.
+        01 LK-CNT PIC 9.
+        01 LK-EXT.
+           05 LK-T PIC X(2) OCCURS 0 TO 4 DEPENDING ON LK-CNT.
+        PROCEDURE DIVISION USING BY VALUE LK-CNT BY REFERENCE LK-EXT.
+            MOVE 4 TO LK-CNT.
+            COMPUTE WS-L = FUNCTION LENGTH(LK-EXT).
+            DISPLAY "LEN=" WS-L.
+            GOBACK.
+        END PROGRAM P7-LEN-SUB.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    Path outDir = compileWithXlintAllWerror(units);
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      // Bound 4-byte slice with LK-CNT expanded to 4 (raw 8 bytes) clamps cleanly to 4.
+      assertEquals(
+          "LEN=0004\nSIB=KEEP\n", runClass(outDir, "P7LenMain", enc, Map.of()), enc.name());
+
+      // OMITTED external-ODO LINKAGE group must throw CblLinkageException.
+      try (URLClassLoader cl =
+          new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+        CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(enc).build();
+        CblSubprogram sub =
+            (CblSubprogram)
+                cl.loadClass("P7LenSub").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        CblLinkageException ex =
+            assertThrows(
+                CblLinkageException.class,
+                () -> sub.invoke(new CblArg[] {CblArg.byValue(3L), CblArg.OMITTED}, false),
+                enc.name());
+        assertTrue(ex.isPostEntry(), enc.name());
+      }
+    }
+  }
+
+  @Test
+  void pass7LinkageOdoNumericSliceBoundsAndSingleSubscriptEval() throws Exception {
+    // F-13: Expanding an ODO counter inside a callee past a sibling-followed LINKAGE slice must
+    // ignore out-of-bounds numeric and alpha writes without corrupting caller trailing siblings,
+    // return zero/empty on out-of-bounds reads without throwing ArrayIndexOutOfBoundsException,
+    // and evaluate dynamic LINKAGE subscripts only once per access.
+    String src =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-BND-MAIN.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-REC.
+           05 WS-HDR PIC X(2) VALUE "HD".
+           05 WS-SUB.
+              10 WS-N PIC 9 VALUE 1.
+              10 WS-E OCCURS 0 TO 4 DEPENDING ON WS-N.
+                 15 WS-Z  PIC 9(3).
+                 15 WS-C5 PIC S9(4) COMP-5.
+                 15 WS-C3 PIC S9(3) COMP-3.
+                 15 WS-A  PIC X(2).
+                 15 WS-F1 USAGE COMP-1.
+                 15 WS-F2 USAGE COMP-2.
+           05 WS-SIB PIC X(6) VALUE "SIBOK!".
+        PROCEDURE DIVISION.
+            MOVE 111 TO WS-Z(1).
+            MOVE 222 TO WS-C5(1).
+            MOVE 333 TO WS-C3(1).
+            MOVE "OK" TO WS-A(1).
+            MOVE 1.5 TO WS-F1(1).
+            MOVE 2.5 TO WS-F2(1).
+            CALL "P7-BND-SUB" USING BY REFERENCE WS-SUB.
+            DISPLAY "MAIN=" WS-Z(1) "|" WS-C5(1) "|" WS-C3(1) "|" WS-A(1) "|" WS-SIB.
+            STOP RUN.
+        END PROGRAM P7-BND-MAIN.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-BND-SUB.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-I  PIC 9 VALUE 2.
+        01 WS-RM PIC X(2) VALUE SPACES.
+        01 WS-RZ PIC 9(3) VALUE 999.
+        01 WS-R5 PIC S9(4) COMP-5 VALUE 999.
+        01 WS-R3 PIC S9(3) COMP-3 VALUE 999.
+        01 WS-RA PIC X(2) VALUE "ZZ".
+        01 WS-RCALL PIC X VALUE "N".
+        01 WS-CCALL PIC X VALUE "N".
+        LINKAGE SECTION.
+        01 LK-SUB.
+           05 LK-N PIC 9.
+           05 LK-E OCCURS 0 TO 4 DEPENDING ON LK-N.
+              10 LK-Z  PIC 9(3).
+              10 LK-C5 PIC S9(4) COMP-5.
+              10 LK-C3 PIC S9(3) COMP-3.
+              10 LK-A  PIC X(2).
+              10 LK-F1 USAGE COMP-1.
+              10 LK-F2 USAGE COMP-2.
+        PROCEDURE DIVISION USING BY REFERENCE LK-SUB.
+            MOVE 4 TO LK-N.
+            MOVE 777 TO LK-Z(1).
+            MOVE 888 TO LK-C5(1).
+            MOVE 444 TO LK-C3(1).
+            MOVE "HI" TO LK-A(1).
+            MOVE "X" TO LK-A(1)(2:1).
+            MOVE LK-A(1)(1:2) TO WS-RM.
+            MOVE 999 TO LK-Z(WS-I).
+            MOVE 999 TO LK-C5(WS-I).
+            MOVE 999 TO LK-C3(WS-I).
+            MOVE "NO" TO LK-A(WS-I).
+            MOVE 9.5 TO LK-F1(WS-I).
+            MOVE 8.5 TO LK-F2(WS-I).
+            MOVE 999 TO LK-Z(4).
+            MOVE "NO" TO LK-A(4).
+            MOVE LK-Z(WS-I) TO WS-RZ.
+            MOVE LK-C5(WS-I) TO WS-R5.
+            MOVE LK-C3(WS-I) TO WS-R3.
+            MOVE LK-A(4) TO WS-RA.
+            MOVE "N" TO WS-RCALL.
+            CALL "P7-NEED-TWO" USING BY REFERENCE LK-A(4)
+                ON EXCEPTION MOVE "Y" TO WS-RCALL
+            END-CALL.
+            MOVE "N" TO WS-CCALL.
+            CALL "P7-NEED-TWO" USING BY CONTENT LK-A(4)
+                ON EXCEPTION MOVE "Y" TO WS-CCALL
+            END-CALL.
+            DISPLAY "SUB=" WS-RM "|" WS-RZ "|" WS-R5 "|" WS-R3 "|[" WS-RA "]|"
+                    WS-RCALL WS-CCALL.
+            MOVE 1 TO LK-N.
+            GOBACK.
+        END PROGRAM P7-BND-SUB.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-NEED-TWO.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 LK-TWO PIC X(2).
+        PROCEDURE DIVISION USING BY REFERENCE LK-TWO.
+            MOVE "NO" TO LK-TWO.
+            GOBACK.
+        END PROGRAM P7-NEED-TWO.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. P7-TIGHT-STR.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-TALLY PIC 9(2) VALUE 0.
+        01 WS-SRC   PIC X(5) VALUE "XY,ZW".
+        LINKAGE SECTION.
+        01 LK-VAR.
+           05 LK-HN PIC 9.
+           05 LK-TN PIC 9.
+           05 LK-H  PIC X(2) OCCURS 0 TO 4 DEPENDING ON LK-HN.
+           05 LK-TAIL-GRP.
+              10 LK-TT PIC X(2) OCCURS 0 TO 3 DEPENDING ON LK-TN.
+        PROCEDURE DIVISION USING BY REFERENCE LK-VAR.
+            MOVE 4 TO LK-HN.
+            MOVE 0 TO WS-TALLY.
+            INSPECT LK-TAIL-GRP TALLYING WS-TALLY FOR ALL "A".
+            INSPECT LK-TAIL-GRP REPLACING ALL "A" BY "Z".
+            UNSTRING WS-SRC DELIMITED BY "," INTO LK-TAIL-GRP.
+            DISPLAY "TIGHT-STR=" WS-TALLY.
+            MOVE 1 TO LK-HN.
+            GOBACK.
+        END PROGRAM P7-TIGHT-STR.
+        """;
+    List<GeneratedJava> units = generateUnits(src);
+    String subSrc = units.get(1).sourceCode();
+    // Dynamic LINKAGE alpha/ref-mod accesses must route through single-eval helpers/snapshots.
+    assertTrue(subSrc.contains("_cblLinkageAlphaGet("), subSrc);
+    assertTrue(subSrc.contains("_cblLinkageRefModGet("), subSrc);
+    assertTrue(subSrc.contains("_cblLinkageZonedLong("), subSrc);
+    assertTrue(subSrc.contains("_cblLinkageBinLong("), subSrc);
+    assertTrue(subSrc.contains("_cblLinkageComp3Dec("), subSrc);
+
+    Path outDir = compileWithXlintAllWerror(units);
+    String expected = "SUB=HX|000|0000|000|[  ]|YY\nMAIN=777|0888|444|HX|SIBOK!\n";
+    for (CblEncoding enc : List.of(CblEncoding.ASCII, CblEncoding.IBM_037, CblEncoding.IBM_1047)) {
+      assertEquals(expected, runClass(outDir, "P7BndMain", enc, Map.of()), enc.name());
+
+      // Tight buffers with no trailing bytes: off > buf.length must still ignore writes, return
+      // zero/empty on reads/INSPECT/UNSTRING, and pass a valid 0-length slice to CALL callees.
+      try (URLClassLoader cl =
+          new URLClassLoader(new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+        CblRuntimeContext ctx =
+            CblRuntimeContext.builder()
+                .encoding(enc)
+                .console(new CblConsole(InputStream.nullInputStream(), ps, ps))
+                .build();
+        CblSubprogram sub =
+            (CblSubprogram)
+                cl.loadClass("P7BndSub").getConstructor(CblRuntimeContext.class).newInstance(ctx);
+        byte[] tight = new byte[22];
+        enc.encodeAlpha("1", tight, 0, 1);
+        sub.invoke(new CblArg[] {CblArg.byReference(new CblSlice(tight, 0, 22))}, false);
+
+        CblSubprogram tightStr =
+            (CblSubprogram)
+                cl.loadClass("P7TightStr")
+                    .getConstructor(CblRuntimeContext.class)
+                    .newInstance(ctx);
+        byte[] tightVar = new byte[6];
+        enc.encodeAlpha("11AAAB", tightVar, 0, 6);
+        tightStr.invoke(new CblArg[] {CblArg.byReference(new CblSlice(tightVar, 0, 6))}, false);
+        assertEquals("11AAAB", enc.decodeAlpha(tightVar, 0, 6), enc.name());
+
+        assertEquals(
+            "SUB=HX|000|0000|000|[  ]|YY\nTIGHT-STR=00\n",
+            baos.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+            enc.name());
+      }
+    }
+  }
+
   private Path compileWithXlintAllWerror(List<GeneratedJava> units) throws Exception {
     Path srcDir = Files.createDirectory(tempDir.resolve("xlint-src-" + System.nanoTime()));
     Path outDir = Files.createDirectory(tempDir.resolve("xlint-cls-" + System.nanoTime()));

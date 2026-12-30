@@ -8,6 +8,7 @@ import java.io.Serial;
  */
 public final class CblCallException extends RuntimeException {
   @Serial private static final long serialVersionUID = 1L;
+  private volatile boolean postEntry;
 
   public CblCallException(String message) {
     super(message);
@@ -15,5 +16,14 @@ public final class CblCallException extends RuntimeException {
 
   public CblCallException(String message, Throwable cause) {
     super(message, cause);
+  }
+
+  public boolean isPostEntry() {
+    return postEntry;
+  }
+
+  public CblCallException markPostEntry() {
+    this.postEntry = true;
+    return this;
   }
 }

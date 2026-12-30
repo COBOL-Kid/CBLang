@@ -1508,4 +1508,122 @@ class LexerTest {
     assertEquals("RETURNING", mlRetToks.get(11).lexeme());
     assertEquals("LK-R", mlRetToks.get(12).lexeme());
   }
+
+  @Test
+  void freeFormatIdCommentEntryTerminatesAcrossNewlinesAndInlineComments() {
+    // 1. PROCEDURE DIVISION *> header\n.
+    String procCommentDot =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. F8-PROC-DOT.",
+            "AUTHOR. Bob.",
+            "DATA is described in prose here.",
+            "ENVIRONMENT variables are optional.",
+            "PROCEDURE DIVISION *> header",
+            ".",
+            "    STOP RUN.");
+    DiagnosticBag bag1 = new DiagnosticBag();
+    List<Token> toks1 =
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "f8_proc_dot.cbl", procCommentDot, SourceFormat.FREE, bag1),
+            bag1);
+    assertFalse(bag1.hasErrors(), () -> "Errors: " + bag1.all());
+    assertEquals(TokenType.PROCEDURE, toks1.get(9).type());
+    assertEquals(TokenType.DIVISION, toks1.get(10).type());
+    assertEquals(TokenType.PERIOD, toks1.get(11).type());
+    assertEquals(TokenType.STOP, toks1.get(12).type());
+
+    // 2. DATA\nDIVISION.
+    String dataNewlineDiv =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. F8-DATA-NL.",
+            "AUTHOR. Bob.",
+            "DATA",
+            "DIVISION.",
+            "WORKING-STORAGE SECTION.",
+            "01 WS-A PIC X VALUE \"A\".",
+            "PROCEDURE DIVISION.",
+            "    STOP RUN.");
+    DiagnosticBag bag2 = new DiagnosticBag();
+    List<Token> toks2 =
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "f8_data_nl.cbl", dataNewlineDiv, SourceFormat.FREE, bag2),
+            bag2);
+    assertFalse(bag2.hasErrors(), () -> "Errors: " + bag2.all());
+    assertEquals(TokenType.DATA, toks2.get(9).type());
+    assertEquals(TokenType.DIVISION, toks2.get(10).type());
+    assertEquals(TokenType.PERIOD, toks2.get(11).type());
+    assertEquals(TokenType.WORKING_STORAGE, toks2.get(12).type());
+
+    // 3. PROCEDURE\nDIVISION USING LK-A.
+    String procNewlineDivUsing =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. F8-PROC-USING.",
+            "AUTHOR. Bob.",
+            "PROCEDURE",
+            "DIVISION USING LK-A.",
+            "    GOBACK.");
+    DiagnosticBag bag3 = new DiagnosticBag();
+    List<Token> toks3 =
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "f8_proc_using.cbl", procNewlineDivUsing, SourceFormat.FREE, bag3),
+            bag3);
+    assertFalse(bag3.hasErrors(), () -> "Errors: " + bag3.all());
+    assertEquals(TokenType.PROCEDURE, toks3.get(9).type());
+    assertEquals(TokenType.DIVISION, toks3.get(10).type());
+    assertEquals("USING", toks3.get(11).lexeme());
+    assertEquals("LK-A", toks3.get(12).lexeme());
+
+    // 4. END PROGRAM\nSUB1.
+    String endProgramNewline =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SUB1.",
+            "AUTHOR. Bob.",
+            "END PROGRAM",
+            "SUB1.");
+    DiagnosticBag bag4 = new DiagnosticBag();
+    List<Token> toks4 =
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "f8_end_prog.cbl", endProgramNewline, SourceFormat.FREE, bag4),
+            bag4);
+    assertFalse(bag4.hasErrors(), () -> "Errors: " + bag4.all());
+    assertEquals("END", toks4.get(9).lexeme());
+    assertEquals("PROGRAM", toks4.get(10).lexeme());
+    assertEquals("SUB1", toks4.get(11).lexeme());
+    assertEquals(TokenType.PERIOD, toks4.get(12).type());
+
+    // 5. END\nPROGRAM\nSUB2 *> end\n.
+    String endSplitComment =
+        String.join(
+            "\n",
+            "IDENTIFICATION DIVISION.",
+            "PROGRAM-ID. SUB2.",
+            "AUTHOR. Bob.",
+            "END",
+            "PROGRAM",
+            "SUB2 *> end",
+            ".");
+    DiagnosticBag bag5 = new DiagnosticBag();
+    List<Token> toks5 =
+        Lexer.tokenize(
+            SourcePreprocessor.preprocess(
+                "f8_end_split.cbl", endSplitComment, SourceFormat.FREE, bag5),
+            bag5);
+    assertFalse(bag5.hasErrors(), () -> "Errors: " + bag5.all());
+    assertEquals("END", toks5.get(9).lexeme());
+    assertEquals("PROGRAM", toks5.get(10).lexeme());
+    assertEquals("SUB2", toks5.get(11).lexeme());
+    assertEquals(TokenType.PERIOD, toks5.get(12).type());
+  }
 }

@@ -78,7 +78,8 @@ final class LocalRelativeHandle implements CblFileHandle {
     nextWriteSlot = highestOccupied + 1L;
   }
 
-  long nextSequentialWriteSlot() {
+  @Override
+  public long nextSequentialWriteSlot() {
     return nextWriteSlot;
   }
 

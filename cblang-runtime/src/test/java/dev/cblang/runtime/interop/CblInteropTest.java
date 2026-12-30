@@ -146,4 +146,41 @@ class CblInteropTest {
         new byte[] {0x00, 'A', (byte) 0xFF},
         CblInterop.stringToBytes("\u0000A\u00FF", dev.cblang.runtime.data.CblEncoding.ASCII));
   }
+
+  @Test
+  void refSliceTrackerEbcdicAndNullEncodingFallback() {
+    dev.cblang.runtime.data.CblEncoding ebcdic = dev.cblang.runtime.data.CblEncoding.IBM_1047;
+    byte[] buf = ebcdic.encode("ABCDEFGH");
+    CblInterop.RefSliceTracker tracker = new CblInterop.RefSliceTracker(2, ebcdic);
+
+    byte[] s1 = tracker.slice(buf, 0, 2);
+    byte[] s1Alias = tracker.slice(buf, 0, 2);
+    byte[] s2 = tracker.slice(buf, 2, 2);
+    byte[] s3 = tracker.slice(buf, 4, 4); // Exceeds initialCapacity=2 to exercise growth.
+    assertSame(s1, s1Alias);
+    assertNotSame(s1, s2);
+    assertThrows(IllegalArgumentException.class, () -> tracker.slice(buf, 1, 2));
+
+    byte[] xy = ebcdic.encode("XY");
+    System.arraycopy(xy, 0, s1, 0, 2);
+    s2[0] = ebcdic.encodeChar('1');
+    s2[1] = ebcdic.spaceByte();
+    byte[] zzz = ebcdic.encode("ZZ  ");
+    System.arraycopy(zzz, 0, s3, 0, 4);
+
+    tracker.copyBackAll();
+    assertEquals("XY1 ZZ  ", ebcdic.decode(buf));
+    assertEquals((byte) 0x40, buf[3]);
+    assertEquals((byte) 0x40, buf[6]);
+    assertEquals((byte) 0x40, buf[7]);
+
+    // Null encoding falls back to ASCII cleanly.
+    byte[] asciiBuf = "ABCD".getBytes(StandardCharsets.ISO_8859_1);
+    CblInterop.RefSliceTracker nullEncTracker = new CblInterop.RefSliceTracker(2, null);
+    byte[] aSlice = nullEncTracker.slice(asciiBuf, 1, 2);
+    aSlice[0] = 'Q';
+    aSlice[1] = ' ';
+    nullEncTracker.copyBackAll();
+    assertEquals("AQ D", new String(asciiBuf, StandardCharsets.ISO_8859_1));
+  }
 }

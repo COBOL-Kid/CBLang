@@ -46,6 +46,7 @@ public final class CblProgramRegistry {
   private final Object monitor = new Object();
   private final ThreadLocal<Integer> callDepth = new ThreadLocal<>();
   private final Map<String, CblSubprogram> cached = new HashMap<>();
+  private final Map<String, String> aliasToCanonical = new HashMap<>();
   private final Map<String, Integer> activeCounts = new HashMap<>();
   private final IdentityHashMap<CblSubprogram, Integer> activeInstanceCounts =
       new IdentityHashMap<>();
@@ -95,45 +96,66 @@ public final class CblProgramRegistry {
     return trimmed.toUpperCase(Locale.ROOT);
   }
 
+  private static void validateProgramAttributes(CblSubprogram sub) {
+    if (sub.isInitial() && sub.isRecursive()) {
+      throw new CblCallException(
+          "Program '" + sub.programId() + "' cannot be both IS INITIAL and IS RECURSIVE");
+    }
+  }
+
   public Object call(String programId, CblArg[] args, boolean hasReturning) {
     return call(programId, args, hasReturning, null);
   }
 
   public Object call(String programId, CblArg[] args, boolean hasReturning, Class<?> callerClass) {
-    String key = canonicalize(programId);
+    String requestedKey = canonicalize(programId);
     CblArg[] safeArgs = args == null ? new CblArg[0] : args;
 
     CblSubprogram target;
+    String activeKey;
     boolean initialActivation = false;
     boolean needResolve = false;
     synchronized (monitor) {
-      CblSubprogram existing = cached.get(key);
-      int active = activeCounts.getOrDefault(key, 0);
+      String lookupKey = aliasToCanonical.getOrDefault(requestedKey, requestedKey);
+      CblSubprogram existing = cached.get(lookupKey);
+      int active = activeCounts.getOrDefault(lookupKey, 0);
       if (existing != null) {
         int instActive = activeInstanceCounts.getOrDefault(existing, 0);
         if (!existing.isRecursive() && (active > 0 || instActive > 0)) {
-          throw new CblCallException("Recursive call to non-RECURSIVE program '" + key + "'");
+          throw new CblCallException(
+              "Recursive call to non-RECURSIVE program '" + requestedKey + "'");
         }
         target = existing;
-        activeCounts.put(key, active + 1);
+        activeKey = lookupKey;
+        activeCounts.put(activeKey, active + 1);
         activeInstanceCounts.put(target, instActive + 1);
         activeInstances.add(target);
       } else {
         if (active > 0) {
-          throw new CblCallException("Recursive call to non-RECURSIVE program '" + key + "'");
+          throw new CblCallException(
+              "Recursive call to non-RECURSIVE program '" + requestedKey + "'");
         }
         target = null;
+        activeKey = null;
         needResolve = true;
       }
     }
 
     if (needResolve) {
-      CblSubprogram resolved = resolve(key, callerClass);
+      CblSubprogram resolved = resolve(requestedKey, callerClass);
+      String canonKey;
+      try {
+        validateProgramAttributes(resolved);
+        canonKey = canonicalize(resolved.programId());
+      } catch (CblCallException e) {
+        closeQuietly(resolved);
+        throw e;
+      }
       CblSubprogram unused = null;
       boolean recursiveError = false;
       synchronized (monitor) {
-        CblSubprogram existing = cached.get(key);
-        int active = activeCounts.getOrDefault(key, 0);
+        CblSubprogram existing = cached.get(canonKey);
+        int active = activeCounts.getOrDefault(canonKey, 0);
         if (existing != null) {
           int instActive = activeInstanceCounts.getOrDefault(existing, 0);
           if (!existing.isRecursive() && (active > 0 || instActive > 0)) {
@@ -159,12 +181,16 @@ public final class CblProgramRegistry {
             if (target.isInitial()) {
               initialActivation = true;
             } else {
-              cached.put(key, target);
+              cached.put(canonKey, target);
             }
           }
         }
         if (!recursiveError) {
-          activeCounts.put(key, active + 1);
+          activeKey = canonKey;
+          if (!requestedKey.equals(canonKey)) {
+            aliasToCanonical.put(requestedKey, canonKey);
+          }
+          activeCounts.put(canonKey, active + 1);
           activeInstanceCounts.merge(target, 1, Integer::sum);
           activeInstances.add(target);
         }
@@ -173,11 +199,12 @@ public final class CblProgramRegistry {
         closeQuietly(unused);
       }
       if (recursiveError) {
-        throw new CblCallException("Recursive call to non-RECURSIVE program '" + key + "'");
+        throw new CblCallException(
+            "Recursive call to non-RECURSIVE program '" + requestedKey + "'");
       }
     }
 
-    return invokeActivated(key, target, safeArgs, hasReturning, initialActivation);
+    return invokeActivated(activeKey, target, safeArgs, hasReturning, initialActivation);
   }
 
   /**
@@ -188,6 +215,7 @@ public final class CblProgramRegistry {
    */
   public Object callDirect(CblSubprogram instance, CblArg[] args, boolean hasReturning) {
     Objects.requireNonNull(instance, "instance must not be null");
+    validateProgramAttributes(instance);
     String key = canonicalize(instance.programId());
     CblArg[] safeArgs = args == null ? new CblArg[0] : args;
     boolean initialActivation = instance.isInitial();
@@ -279,11 +307,14 @@ public final class CblProgramRegistry {
       if (closeIfInitial) {
         // If closeAll() already ran (e.g., STOP RUN), it removed target from activeInstances.
         shouldCloseInitial = activeInstances.remove(target);
+        if (remaining <= 0 && !cached.containsKey(key)) {
+          removeAliasesForLocked(key);
+        }
       } else if (evictIfRegistered
           && remaining <= 0
           && instRemaining <= 0
           && cached.get(key) == target) {
-        cached.values().removeIf(v -> v == target);
+        evictInstanceLocked(key, target);
         activeInstances.remove(target);
       } else if (remaining <= 0 && instRemaining <= 0 && !isInstanceCachedLocked(target)) {
         activeInstances.remove(target);
@@ -292,6 +323,26 @@ public final class CblProgramRegistry {
     if (shouldCloseInitial) {
       closeQuietly(target);
     }
+  }
+
+  private void removeAliasesForLocked(String canonKey) {
+    aliasToCanonical.values().removeIf(v -> v.equals(canonKey));
+  }
+
+  private void evictInstanceLocked(String canonKey, CblSubprogram target) {
+    Set<String> removedKeys = new LinkedHashSet<>();
+    removedKeys.add(canonKey);
+    cached
+        .entrySet()
+        .removeIf(
+            e -> {
+              if (e.getValue() == target) {
+                removedKeys.add(e.getKey());
+                return true;
+              }
+              return false;
+            });
+    aliasToCanonical.values().removeIf(removedKeys::contains);
   }
 
   private boolean isInstanceCachedLocked(CblSubprogram target) {
@@ -326,6 +377,7 @@ public final class CblProgramRegistry {
     if (main == null) {
       return false;
     }
+    validateProgramAttributes(main);
     String key = canonicalize(main.programId());
     boolean registeredInCache;
     synchronized (monitor) {
@@ -373,18 +425,31 @@ public final class CblProgramRegistry {
    * the next {@code CALL} starts with fresh {@code WORKING-STORAGE}.
    */
   public void cancel(String programId) {
-    String key = canonicalize(programId);
+    String requestedKey;
+    try {
+      requestedKey = canonicalize(programId);
+    } catch (CblCallException e) {
+      throw e.markPostEntry();
+    }
     CblSubprogram toClose;
     synchronized (monitor) {
-      CblSubprogram cachedSub = cached.get(key);
-      if (activeCounts.getOrDefault(key, 0) > 0
+      String canonKey = aliasToCanonical.getOrDefault(requestedKey, requestedKey);
+      CblSubprogram cachedSub = cached.get(canonKey);
+      if (activeCounts.getOrDefault(canonKey, 0) > 0
+          || activeCounts.getOrDefault(requestedKey, 0) > 0
           || (cachedSub != null && activeInstanceCounts.getOrDefault(cachedSub, 0) > 0)) {
-        throw new CblCallException("Cannot CANCEL active program '" + key + "'");
+        throw new CblCallException("Cannot CANCEL active program '" + requestedKey + "'")
+            .markPostEntry();
       }
-      toClose = cached.remove(key);
+      toClose = cached.remove(canonKey);
+      if (toClose == null && !requestedKey.equals(canonKey)) {
+        toClose = cached.remove(requestedKey);
+      }
       if (toClose != null) {
-        cached.values().removeIf(v -> v == toClose);
+        evictInstanceLocked(canonKey, toClose);
         activeInstances.remove(toClose);
+      } else {
+        removeAliasesForLocked(canonKey);
       }
     }
     if (toClose != null) {
@@ -403,6 +468,7 @@ public final class CblProgramRegistry {
       unique.addAll(cached.values());
       unique.addAll(activeInstances);
       cached.clear();
+      aliasToCanonical.clear();
       activeInstances.clear();
       providerDiscovery.clear();
       toClose = new ArrayList<>(unique);
@@ -418,7 +484,8 @@ public final class CblProgramRegistry {
     }
     String key = canonicalize(programId);
     synchronized (monitor) {
-      return cached.containsKey(key);
+      String canonKey = aliasToCanonical.getOrDefault(key, key);
+      return cached.containsKey(canonKey);
     }
   }
 

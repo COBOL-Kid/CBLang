@@ -225,6 +225,28 @@ public final class JavaCodeGenerator {
 
     boolean usesRequireLinkageObj = false;
 
+    boolean usesLinkageAlphaGet = false;
+
+    boolean usesLinkageRefModGet1 = false;
+
+    boolean usesLinkageRefModGet2 = false;
+
+    boolean usesLinkageSliceBytes = false;
+
+    boolean usesLinkageZonedLong = false;
+
+    boolean usesLinkageZonedDec = false;
+
+    boolean usesLinkageComp3Long = false;
+
+    boolean usesLinkageComp3Dec = false;
+
+    boolean usesLinkageBinLong = false;
+
+    boolean usesLinkageComp1 = false;
+
+    boolean usesLinkageComp2 = false;
+
     final List<String> plainRawByteInitStmts = new ArrayList<>();
 
     final StringBuilder initLocalStorageBuf = new StringBuilder();
@@ -392,8 +414,12 @@ public final class JavaCodeGenerator {
       return ref;
     }
 
+    String linkageObjRefFieldName(ResolvedDataItem item) {
+      return "_cblRef_" + item.javaFieldName();
+    }
+
     String linkageObjRefExpr(ResolvedDataItem item) {
-      String name = item.javaFieldName() + "Ref";
+      String name = linkageObjRefFieldName(item);
       return isRecursive ? "_cblFrame.get()." + name : name;
     }
 
@@ -577,6 +603,7 @@ public final class JavaCodeGenerator {
         useImport(IMPORT_CBL_OBJECT_REF);
         subprogramEmitter.emitRequireLinkageObjHelper();
       }
+      subprogramEmitter.emitLinkageReadHelpers();
 
       String collationInitExpr = null;
       if (usesCollation) {
@@ -1132,7 +1159,7 @@ public final class JavaCodeGenerator {
       if (offsetExpr instanceof OffsetExpr.Constant) {
         String expr =
             item.isLinkage()
-                ? addOffset(rawBufRef(item) + "Off", item.byteOffset())
+                ? addOffset(rawBufRef(item) + "_off", item.byteOffset())
                 : String.valueOf(item.byteOffset());
         List<OccursDimension> dims = item.dimensions();
         for (int i = 0; i < dims.size(); i++) {
@@ -1141,7 +1168,7 @@ public final class JavaCodeGenerator {
         }
         return expr;
       }
-      String expr = item.isLinkage() ? rawBufRef(item) + "Off" : "0";
+      String expr = item.isLinkage() ? rawBufRef(item) + "_off" : "0";
       int dimIdx = 0;
       for (OffsetExpr.Step step : ((OffsetExpr.Dynamic) offsetExpr).steps()) {
         if (!(step.relativeOffset() instanceof LengthExpr.Constant c && c.bytes() == 0)) {
@@ -1376,25 +1403,53 @@ public final class JavaCodeGenerator {
       UNCLAMPED_ACTUAL
     }
 
-    String emitEffectiveByteLengthExpr(
-        ResolvedDataItem item, String offExpr, EffectiveLengthMode mode) {
-      String rawLen;
+    boolean hasLinkageDynamicOffset(ResolvedDataItem item) {
+      return item.isLinkage()
+          && item.isBufferBacked()
+          && (!item.offsetExpr().isConstant() || !item.dimensions().isEmpty());
+    }
+
+    boolean needsLinkageAlphaGuard(ResolvedDataItem item) {
+      return item.isLinkage()
+          && item.isBufferBacked()
+          && (hasLinkageDynamicOffset(item) || containsOdo(rootOf(item)));
+    }
+
+    boolean needsLinkageNumericBoundsCheck(ResolvedDataItem item) {
+      if (!item.isLinkage() || !item.isBufferBacked()) {
+        return false;
+      }
+      ResolvedDataItem root = rootOf(item);
+      if (!containsOdo(root)) {
+        return false;
+      }
+      if (!item.offsetExpr().isConstant() || !item.dimensions().isEmpty()) {
+        return true;
+      }
+      return item.byteOffset() + item.storageByteLength() > root.minPossibleElementByteLength();
+    }
+
+    String emitRawEffectiveByteLengthExpr(ResolvedDataItem item, EffectiveLengthMode mode) {
       if (mode == EffectiveLengthMode.REFERENCE_SLICE) {
-        rawLen =
-            hasFollowingNonsubordinateSibling(item) && isDynamicOdoGroup(item)
-                ? emitLengthExpr(item.elementLengthExpr())
-                : String.valueOf(item.byteLength());
-      } else if (!item.isGroup() || !item.isBufferBacked()) {
-        rawLen = String.valueOf(item.storageByteLength());
-      } else if (mode == EffectiveLengthMode.RECEIVING
-          && !hasFollowingNonsubordinateSibling(item)) {
+        return hasFollowingNonsubordinateSibling(item) && isDynamicOdoGroup(item)
+            ? emitLengthExpr(item.elementLengthExpr())
+            : String.valueOf(item.byteLength());
+      }
+      if (!item.isGroup() || !item.isBufferBacked()) {
+        return String.valueOf(item.storageByteLength());
+      }
+      if (mode == EffectiveLengthMode.RECEIVING && !hasFollowingNonsubordinateSibling(item)) {
         // IBM Enterprise COBOL 6.4: a receiving group containing its own ODO object uses maximum
         // length for internal ODO tables only if not followed by a nonsubordinate item in the
         // record; external ODO tables always use their active count.
-        rawLen = emitLengthExpr(item.elementLengthExpr(), null, item);
-      } else {
-        rawLen = emitLengthExpr(item.elementLengthExpr());
+        return emitLengthExpr(item.elementLengthExpr(), null, item);
       }
+      return emitLengthExpr(item.elementLengthExpr());
+    }
+
+    String emitEffectiveByteLengthExpr(
+        ResolvedDataItem item, String offExpr, EffectiveLengthMode mode) {
+      String rawLen = emitRawEffectiveByteLengthExpr(item, mode);
       if (mode == EffectiveLengthMode.UNCLAMPED_ACTUAL
           || !item.isLinkage()
           || !item.isBufferBacked()) {
@@ -1404,10 +1459,11 @@ public final class JavaCodeGenerator {
       String remExpr;
       if (item.offsetExpr() instanceof OffsetExpr.Constant && item.dimensions().isEmpty()) {
         int relOff = item.byteOffset();
-        remExpr = relOff == 0 ? bufRef + "Len" : "Math.max(0, " + bufRef + "Len - " + relOff + ")";
+        remExpr =
+            relOff == 0 ? bufRef + "_len" : "Math.max(0, " + bufRef + "_len - " + relOff + ")";
       } else {
         Objects.requireNonNull(offExpr, "offExpr");
-        remExpr = "Math.max(0, (" + bufRef + "Off + " + bufRef + "Len) - (" + offExpr + "))";
+        remExpr = "Math.max(0, (" + bufRef + "_off + " + bufRef + "_len) - (" + offExpr + "))";
       }
       return "Math.min(" + rawLen + ", " + remExpr + ")";
     }
@@ -1447,14 +1503,34 @@ public final class JavaCodeGenerator {
       if (ref.hasRefMod()) {
         useImport(IMPORT_CBL_STRING_OPS);
         String startExpr = emitSubscriptLongExpr(ref.refMod().start());
-        String lenArg =
-            ref.refMod().length() != null
-                ? ", " + emitSubscriptLongExpr(ref.refMod().length())
-                : "";
+        boolean hasLen = ref.refMod().length() != null;
+        String lenArg = hasLen ? ", " + emitSubscriptLongExpr(ref.refMod().length()) : "";
         if (!item.isBufferBacked()) {
           return "CblStringOps.refModGet(" + plainFieldExpr(item) + ", " + startExpr + lenArg + ")";
         }
         String offExpr = emitOffsetExpr(item, ref.subscripts());
+        if (hasLinkageDynamicOffset(item)) {
+          if (hasLen) {
+            usesLinkageRefModGet2 = true;
+          } else {
+            usesLinkageRefModGet1 = true;
+          }
+          String rawBuf = rawBufRef(item);
+          return "_cblLinkageRefModGet("
+              + bufExpr(item)
+              + ", "
+              + offExpr
+              + ", "
+              + emitRawEffectiveByteLengthExpr(item, EffectiveLengthMode.ACTUAL)
+              + ", "
+              + rawBuf
+              + "_off, "
+              + rawBuf
+              + "_len, "
+              + startExpr
+              + lenArg
+              + ")";
+        }
         return "CblStringOps.refModGet("
             + bufExpr(item)
             + ", "
@@ -1470,10 +1546,7 @@ public final class JavaCodeGenerator {
       }
       String offExpr = emitOffsetExpr(item, ref.subscripts());
       if (receiving && item.isGroup() && item.isBufferBacked()) {
-        return emitBufferAlphaReadExpr(
-            bufExpr(item),
-            offExpr,
-            emitEffectiveByteLengthExpr(item, offExpr, EffectiveLengthMode.RECEIVING));
+        return emitLinkageAwareAlphaReadExpr(item, offExpr, EffectiveLengthMode.RECEIVING);
       }
       return emitReadAtOffset(item, offExpr);
     }
@@ -1488,7 +1561,205 @@ public final class JavaCodeGenerator {
       if (!item.isBufferBacked()) {
         return plainFieldExpr(item);
       }
+      if (item.isGroup() || item.isString()) {
+        return emitLinkageAwareAlphaReadExpr(item, offExpr, EffectiveLengthMode.ACTUAL);
+      }
+      if (needsLinkageNumericBoundsCheck(item)) {
+        return emitLinkageGuardedNumericReadExpr(item, bufExpr(item), offExpr);
+      }
       return emitBufferReadExpr(item, bufExpr(item), offExpr);
+    }
+
+    String emitLinkageAwareAlphaReadExpr(
+        ResolvedDataItem item, String offExpr, EffectiveLengthMode mode) {
+      if (needsLinkageAlphaGuard(item)) {
+        usesLinkageAlphaGet = true;
+        useImport(IMPORT_CBL_CODEC);
+        String rawBuf = rawBufRef(item);
+        return "_cblLinkageAlphaGet("
+            + bufExpr(item)
+            + ", "
+            + offExpr
+            + ", "
+            + emitRawEffectiveByteLengthExpr(item, mode)
+            + ", "
+            + rawBuf
+            + "_off, "
+            + rawBuf
+            + "_len)";
+      }
+      return emitBufferAlphaReadExpr(
+          bufExpr(item), offExpr, emitEffectiveByteLengthExpr(item, offExpr, mode));
+    }
+
+    private String emitLinkageGuardedNumericReadExpr(
+        ResolvedDataItem item, String buf, String offExpr) {
+      String rawBuf = rawBufRef(item);
+      String sliceArgs = rawBuf + "_off, " + rawBuf + "_len";
+      int byteLen = item.storageByteLength();
+      int pScale = item.scalingPositions();
+      int storageDigits = item.storageDigits();
+      return switch (item.effectiveUsage()) {
+        case DISPLAY -> {
+          useImport(IMPORT_CBL_CODEC);
+          if (item.javaType() == JavaTypeKind.LONG) {
+            usesLinkageZonedLong = true;
+            String raw =
+                "_cblLinkageZonedLong("
+                    + buf
+                    + ", "
+                    + offExpr
+                    + ", "
+                    + byteLen
+                    + ", "
+                    + sliceArgs
+                    + ", "
+                    + storageDigits
+                    + ", "
+                    + item.signMode()
+                    + ")";
+            yield pScale > 0 ? "(" + raw + " * " + CodegenHelpers.pow10Long(pScale) + "L)" : raw;
+          }
+          usesLinkageZonedDec = true;
+          useImport(IMPORT_BIG_DECIMAL);
+          if (pScale != 0) {
+            String raw =
+                "_cblLinkageZonedDec("
+                    + buf
+                    + ", "
+                    + offExpr
+                    + ", "
+                    + byteLen
+                    + ", "
+                    + sliceArgs
+                    + ", "
+                    + storageDigits
+                    + ", 0, "
+                    + item.signMode()
+                    + ")";
+            yield fromUnscaledStorageDecExpr(item, raw);
+          }
+          yield "_cblLinkageZonedDec("
+              + buf
+              + ", "
+              + offExpr
+              + ", "
+              + byteLen
+              + ", "
+              + sliceArgs
+              + ", "
+              + item.integerDigits()
+              + ", "
+              + item.fractionalDigits()
+              + ", "
+              + item.signMode()
+              + ")";
+        }
+        case COMP_3, PACKED_DECIMAL -> {
+          useImport(IMPORT_CBL_CODEC);
+          if (item.javaType() == JavaTypeKind.LONG) {
+            usesLinkageComp3Long = true;
+            String raw =
+                "_cblLinkageComp3Long("
+                    + buf
+                    + ", "
+                    + offExpr
+                    + ", "
+                    + byteLen
+                    + ", "
+                    + sliceArgs
+                    + ", "
+                    + storageDigits
+                    + ", "
+                    + item.signed()
+                    + ")";
+            yield pScale > 0 ? "(" + raw + " * " + CodegenHelpers.pow10Long(pScale) + "L)" : raw;
+          }
+          usesLinkageComp3Dec = true;
+          useImport(IMPORT_BIG_DECIMAL);
+          if (pScale != 0) {
+            String raw =
+                "_cblLinkageComp3Dec("
+                    + buf
+                    + ", "
+                    + offExpr
+                    + ", "
+                    + byteLen
+                    + ", "
+                    + sliceArgs
+                    + ", "
+                    + storageDigits
+                    + ", 0, "
+                    + item.signed()
+                    + ")";
+            yield fromUnscaledStorageDecExpr(item, raw);
+          }
+          yield "_cblLinkageComp3Dec("
+              + buf
+              + ", "
+              + offExpr
+              + ", "
+              + byteLen
+              + ", "
+              + sliceArgs
+              + ", "
+              + item.integerDigits()
+              + ", "
+              + item.fractionalDigits()
+              + ", "
+              + item.signed()
+              + ")";
+        }
+        case COMP, COMP_4, COMP_5, BINARY -> {
+          useImport(IMPORT_CBL_CODEC);
+          usesLinkageBinLong = true;
+          String binCall =
+              "_cblLinkageBinLong("
+                  + buf
+                  + ", "
+                  + offExpr
+                  + ", "
+                  + byteLen
+                  + ", "
+                  + sliceArgs
+                  + ", "
+                  + item.signed()
+                  + ")";
+          if (item.javaType() == JavaTypeKind.LONG) {
+            yield pScale > 0
+                ? "(" + binCall + " * " + CodegenHelpers.pow10Long(pScale) + "L)"
+                : binCall;
+          }
+          useImport(IMPORT_BIG_DECIMAL);
+          if (pScale != 0) {
+            yield fromUnscaledStorageDecExpr(item, "BigDecimal.valueOf(" + binCall + ")");
+          }
+          yield "BigDecimal.valueOf(" + binCall + ", " + item.fractionalDigits() + ")";
+        }
+        case COMP_1 -> {
+          useImport(IMPORT_CBL_CODEC);
+          usesLinkageComp1 = true;
+          yield "_cblLinkageComp1(" + buf + ", " + offExpr + ", " + sliceArgs + ")";
+        }
+        case COMP_2 -> {
+          useImport(IMPORT_CBL_CODEC);
+          usesLinkageComp2 = true;
+          yield "_cblLinkageComp2(" + buf + ", " + offExpr + ", " + sliceArgs + ")";
+        }
+        case INDEX -> {
+          useImport(IMPORT_CBL_CODEC);
+          usesLinkageBinLong = true;
+          yield "((int) _cblLinkageBinLong("
+              + buf
+              + ", "
+              + offExpr
+              + ", 4, "
+              + sliceArgs
+              + ", true))";
+        }
+        case OBJECT_REFERENCE ->
+            throw new IllegalStateException("OBJECT REFERENCE item cannot be buffer-backed");
+      };
     }
 
     String emitBufferAlphaReadExpr(String buf, String offExpr, String widthExpr) {
@@ -1684,6 +1955,32 @@ public final class JavaCodeGenerator {
               + ");";
         }
         String offExpr = emitOffsetExpr(item, ref.subscripts());
+        if (hasLinkageDynamicOffset(item)) {
+          String bufVar = nextTemp();
+          String offVar = nextTemp();
+          return "{ byte[] "
+              + bufVar
+              + " = "
+              + bufExpr(item)
+              + "; int "
+              + offVar
+              + " = "
+              + offExpr
+              + "; CblStringOps.refModSet("
+              + bufVar
+              + ", "
+              + offVar
+              + ", "
+              + emitEffectiveByteLengthExpr(item, offVar, EffectiveLengthMode.ACTUAL)
+              + ", "
+              + startExpr
+              + lenArg
+              + ", "
+              + valExpr
+              + ", "
+              + encodingExpr()
+              + "); }";
+        }
         return "CblStringOps.refModSet("
             + bufExpr(item)
             + ", "
@@ -1742,11 +2039,70 @@ public final class JavaCodeGenerator {
       }
       String buf = bufExpr(item);
       if (item.isGroup() || item.isString()) {
+        if (needsLinkageAlphaGuard(item)) {
+          String bufVar = nextTemp();
+          String offVar = nextTemp();
+          String lenVar = nextTemp();
+          String rawBuf = rawBufRef(item);
+          String widthExpr =
+              emitEffectiveByteLengthExpr(item, offVar, EffectiveLengthMode.RECEIVING);
+          return "{ byte[] "
+              + bufVar
+              + " = "
+              + buf
+              + "; int "
+              + offVar
+              + " = "
+              + offExpr
+              + "; int "
+              + lenVar
+              + " = "
+              + widthExpr
+              + "; if ("
+              + offVar
+              + " >= "
+              + rawBuf
+              + "_off && "
+              + lenVar
+              + " > 0) { "
+              + emitBufferAlphaWriteStmt(bufVar, offVar, lenVar, valExpr)
+              + " } }";
+        }
         return emitBufferAlphaWriteStmt(
             buf,
             offExpr,
             emitEffectiveByteLengthExpr(item, offExpr, EffectiveLengthMode.RECEIVING),
             valExpr);
+      }
+      if (needsLinkageNumericBoundsCheck(item)) {
+        String bufVar = nextTemp();
+        String offVar = nextTemp();
+        String rawBuf = rawBufRef(item);
+        int byteLen = item.storageByteLength();
+        String writeStmt = emitWriteNumericToBufStmt(item, bufVar, offVar, valExpr);
+        return "{ byte[] "
+            + bufVar
+            + " = "
+            + buf
+            + "; int "
+            + offVar
+            + " = "
+            + offExpr
+            + "; if ("
+            + offVar
+            + " >= "
+            + rawBuf
+            + "_off && "
+            + offVar
+            + " <= "
+            + rawBuf
+            + "_off + "
+            + rawBuf
+            + "_len - "
+            + byteLen
+            + ") { "
+            + writeStmt
+            + " } }";
       }
       return emitWriteNumericToBufStmt(item, buf, offExpr, valExpr);
     }
@@ -1959,8 +2315,8 @@ public final class JavaCodeGenerator {
                   .append("    private CblObjectRef<")
                   .append(type)
                   .append("> ")
-                  .append(item.javaFieldName())
-                  .append("Ref;\n");
+                  .append(linkageObjRefFieldName(item))
+                  .append(";\n");
             } else {
               fieldsBuf
                   .append("    private ")
@@ -1989,6 +2345,15 @@ public final class JavaCodeGenerator {
           continue;
         }
         String type = resolvePlainType(item);
+        if (item.isLocalStorage()) {
+          fieldsBuf
+              .append("    private ")
+              .append(type)
+              .append(' ')
+              .append(item.javaFieldName())
+              .append(";\n");
+          continue;
+        }
         boolean rawHighLow = isPlainRawHighLow(item);
         String init = rawHighLow ? "\"\"" : emitInitialValue(item);
         fieldsBuf
@@ -1999,7 +2364,7 @@ public final class JavaCodeGenerator {
             .append(" = ")
             .append(init)
             .append(";\n");
-        if (rawHighLow && !item.isLocalStorage()) {
+        if (rawHighLow) {
           String expr = plainRawHighLowExpr(item);
           plainRawByteInitStmts.add("this." + item.javaFieldName() + " = " + expr + ";");
         }
@@ -2023,8 +2388,8 @@ public final class JavaCodeGenerator {
         }
         for (RecordBuffer buf : linkageBuffers) {
           fieldsBuf.append("    private byte[] ").append(buf.javaFieldName()).append(";\n");
-          fieldsBuf.append("    private int ").append(buf.javaFieldName()).append("Off;\n");
-          fieldsBuf.append("    private int ").append(buf.javaFieldName()).append("Len;\n");
+          fieldsBuf.append("    private int ").append(buf.javaFieldName()).append("_off;\n");
+          fieldsBuf.append("    private int ").append(buf.javaFieldName()).append("_len;\n");
         }
       }
       for (ResolvedIndexName idx : symbols.indexNames()) {
@@ -2381,8 +2746,9 @@ public final class JavaCodeGenerator {
       return switch (fig.kind()) {
         case SPACE -> CodegenHelpers.repeatedCharExpr(' ', width);
         case ZERO -> CodegenHelpers.repeatedCharExpr('0', width);
-        case HIGH_VALUE -> CodegenHelpers.repeatedCharExpr('\u00FF', width);
-        case LOW_VALUE -> CodegenHelpers.repeatedCharExpr('\u0000', width);
+        case HIGH_VALUE, LOW_VALUE ->
+            throw new IllegalStateException(
+                "Unexpected " + fig.kind() + " figurative for data division string width");
         case QUOTE -> CodegenHelpers.repeatedCharExpr('"', width);
         case ALL -> CodegenHelpers.repeatedStringExpr(fig.allLiteral(), width);
         case NULL -> throw new IllegalStateException("Unexpected NULL figurative for string width");

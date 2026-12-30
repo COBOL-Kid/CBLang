@@ -1635,12 +1635,13 @@ final class RecordViewEmitter {
         if (byRef) {
           em.useImport(JavaCodeGenerator.IMPORT_CBL_OBJECT_REF);
           if (typed) {
+            String objType = em.resolvePlainType(item);
             argExpr =
                 pVar
                     + " == null ? CblArg.OMITTED : CblArg.objectRef(new CblObjectRef<"
-                    + item.objectClassTypeName()
+                    + objType
                     + ">("
-                    + item.objectClassTypeName()
+                    + objType
                     + ".class, "
                     + pVar
                     + "))";
@@ -1690,7 +1691,7 @@ final class RecordViewEmitter {
     } else {
       out.append("        Object _ret = ").append(invokeExpr).append(";\n");
       if (retItem.isObjectRef()) {
-        String rt = retItem.objectClassTypeName();
+        String rt = em.resolvePlainType(retItem);
         String cast = "java.lang.Object".equals(rt) ? "" : "(" + rt + ") ";
         out.append("        return ").append(cast).append("_ret;\n");
       } else if (!typed) {
@@ -1817,7 +1818,7 @@ final class RecordViewEmitter {
 
   private String typedJavaType(ResolvedDataItem item, Map<ResolvedDataItem, String> rootViewNames) {
     if (item.isObjectRef()) {
-      return item.objectClassTypeName();
+      return em.resolvePlainType(item);
     }
     if (item.isGroup()) {
       String view = rootViewNames.get(item);
@@ -1835,9 +1836,9 @@ final class RecordViewEmitter {
     if (item.isObjectRef()) {
       if (p.mode() == UsingParam.ParamMode.REFERENCE) {
         em.useImport(JavaCodeGenerator.IMPORT_CBL_OBJECT_REF);
-        return "CblObjectRef<" + item.objectClassTypeName() + ">";
+        return "CblObjectRef<" + em.resolvePlainType(item) + ">";
       }
-      return item.objectClassTypeName();
+      return em.resolvePlainType(item);
     }
     if (p.mode() == UsingParam.ParamMode.VALUE && !item.isGroup()) {
       return elementaryJavaType(item);

@@ -118,7 +118,9 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
   }
 
   static boolean isCallableProgramClass(Class<?> cls) {
-    if (cls.isInterface() || Modifier.isAbstract(cls.getModifiers())) {
+    if (cls.isInterface()
+        || Modifier.isAbstract(cls.getModifiers())
+        || !isAccessibleProgramClass(cls)) {
       return false;
     }
     if (CblSubprogram.class.isAssignableFrom(cls)) {
@@ -137,11 +139,39 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
     }
   }
 
+  private static boolean isAccessibleProgramClass(Class<?> cls) {
+    String adapterPackage = ReflectiveSubprogramAdapter.class.getPackageName();
+    try {
+      for (Class<?> cur = cls; cur != null; cur = cur.getEnclosingClass()) {
+        int mods = cur.getModifiers();
+        if (Modifier.isPublic(mods)) {
+          continue;
+        }
+        if (Modifier.isPrivate(mods)) {
+          return false;
+        }
+        if (!adapterPackage.equals(cur.getPackageName())) {
+          return false;
+        }
+      }
+      return true;
+    } catch (LinkageError | RuntimeException e) {
+      if (e instanceof CblCallException ce) {
+        throw ce;
+      }
+      throw new CblCallException("Failed to inspect program class '" + cls.getName() + "'", e);
+    }
+  }
+
   static CblSubprogram instantiateFromClass(
       String canonicalKey,
       Class<?> cls,
       CblRuntimeContext context,
       ThreadLocal<IdentityHashMap<Object, Integer>> activeReflective) {
+    if (!isAccessibleProgramClass(cls)) {
+      throw new CblCallException(
+          "Program class '" + cls.getName() + "' is not publicly accessible");
+    }
     Constructor<?> ctxCtor = null;
     try {
       ctxCtor = cls.getConstructor(CblRuntimeContext.class);
@@ -258,13 +288,20 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
         syncAndReadReturnCode(false);
         throw stop;
       }
+      if (cause instanceof CblCallException ce) {
+        throw ce.markPostEntry();
+      }
+      if (cause instanceof CblLinkageException le) {
+        throw le.markPostEntry();
+      }
       if (cause instanceof RuntimeException re) {
         throw re;
       }
       if (cause instanceof Error err) {
         throw err;
       }
-      throw new CblCallException("Subprogram '" + programId + "' threw checked exception", cause);
+      throw new CblCallException("Subprogram '" + programId + "' threw checked exception", cause)
+          .markPostEntry();
     } catch (IllegalAccessException e) {
       throw new CblCallException("Cannot invoke run() on '" + programId + "'", e);
     } finally {
@@ -302,6 +339,23 @@ final class ReflectiveSubprogramAdapter implements CblSubprogram {
         return n.longValue();
       }
       return res;
+    } catch (InvocationTargetException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof CblCallException ce) {
+        throw ce.markPostEntry();
+      }
+      if (cause instanceof CblLinkageException le) {
+        throw le.markPostEntry();
+      }
+      if (cause instanceof RuntimeException re) {
+        throw re;
+      }
+      if (cause instanceof Error err) {
+        throw err;
+      }
+      throw new CblCallException(
+              "Subprogram '" + programId + "' getReturnCode() threw checked exception", cause)
+          .markPostEntry();
     } catch (ReflectiveOperationException e) {
       return 0L;
     }

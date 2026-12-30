@@ -201,17 +201,9 @@ final class MoveArithmeticEmitter {
             if (src.isGroup() || src.isString()) {
               srcStr = em.emitReadAtOffset(src, srcOff);
             } else if (src.isBufferBacked()) {
-              em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
               srcStr =
-                  "CblCodec.getAlpha("
-                      + em.bufExpr(src)
-                      + ", "
-                      + srcOff
-                      + ", "
-                      + src.byteLength()
-                      + ", "
-                      + em.encodingExpr()
-                      + ")";
+                  em.emitLinkageAwareAlphaReadExpr(
+                      src, srcOff, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
             } else {
               srcStr = emitPlainNumericRawAlpha(src, em.emitReadAtOffset(src, srcOff));
               rawBytes = isRawBinaryPlainNumeric(src);
@@ -297,17 +289,11 @@ final class MoveArithmeticEmitter {
           !srcRefMod && !src.isGroup() && anyGroupTarget && src.isBufferBacked() && !src.isString();
       String srcRawAlphaExpr = null;
       if (needRawAlphaSrc) {
-        em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
         String rawExpr =
-            "CblCodec.getAlpha("
-                + em.bufExpr(src)
-                + ", "
-                + em.emitOffsetExpr(src, srcRef.subscripts())
-                + ", "
-                + src.byteLength()
-                + ", "
-                + em.encodingExpr()
-                + ")";
+            em.emitLinkageAwareAlphaReadExpr(
+                src,
+                em.emitOffsetExpr(src, srcRef.subscripts()),
+                JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL);
         if (targets.size() > 1) {
           String tmp = em.nextTemp();
           em.line(indent, "String " + tmp + " = " + rawExpr + ";");
@@ -667,7 +653,9 @@ final class MoveArithmeticEmitter {
                   em.emitWriteStmtAtOffset(
                       dst, dstOff, "CblData.fixAlphaRight(" + srcExpr + ", " + dst.length() + ")"));
             } else if (dst.isBufferBacked()
-                || (!em.isDynamicOdoGroup(src) && src.length() == dst.length())) {
+                || (!em.isDynamicOdoGroup(src)
+                    && !em.needsLinkageAlphaGuard(src)
+                    && src.length() == dst.length())) {
               em.line(indent, em.emitWriteStmtAtOffset(dst, dstOff, srcExpr));
             } else {
               em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);
@@ -2601,16 +2589,43 @@ final class MoveArithmeticEmitter {
               dst, dstOff, "CblData.fixAlphaRight(" + srcStr + ", " + dst.length() + ")"));
     } else if (dst.isBufferBacked()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_CODEC);
-      String lenExpr =
-          em.emitEffectiveByteLengthExpr(
-              dst, dstOff, JavaCodeGenerator.Emitter.EffectiveLengthMode.RECEIVING);
-      if (rawBytes) {
+      boolean linkageGuarded = em.needsLinkageAlphaGuard(dst);
+      String buf = em.bufExpr(dst);
+      String off = dstOff;
+      String lenExpr;
+      int writeIndent = indent;
+      if (linkageGuarded) {
+        String bufVar = em.nextTemp();
+        String offVar = em.nextTemp();
+        String lenVar = em.nextTemp();
+        em.line(indent, "byte[] " + bufVar + " = " + buf + ";");
+        em.line(indent, "int " + offVar + " = " + dstOff + ";");
         em.line(
             indent,
+            "int "
+                + lenVar
+                + " = "
+                + em.emitEffectiveByteLengthExpr(
+                    dst, offVar, JavaCodeGenerator.Emitter.EffectiveLengthMode.RECEIVING)
+                + ";");
+        em.line(
+            indent, "if (" + offVar + " >= " + em.rawBufRef(dst) + "_off && " + lenVar + " > 0) {");
+        buf = bufVar;
+        off = offVar;
+        lenExpr = lenVar;
+        writeIndent = indent + 1;
+      } else {
+        lenExpr =
+            em.emitEffectiveByteLengthExpr(
+                dst, dstOff, JavaCodeGenerator.Emitter.EffectiveLengthMode.RECEIVING);
+      }
+      if (rawBytes) {
+        em.line(
+            writeIndent,
             "CblCodec.putRawAlpha("
-                + em.bufExpr(dst)
+                + buf
                 + ", "
-                + dstOff
+                + off
                 + ", "
                 + lenExpr
                 + ", "
@@ -2620,11 +2635,11 @@ final class MoveArithmeticEmitter {
                 + ".spaceByte());");
       } else {
         em.line(
-            indent,
+            writeIndent,
             "CblCodec.putAlpha("
-                + em.bufExpr(dst)
+                + buf
                 + ", "
-                + dstOff
+                + off
                 + ", "
                 + lenExpr
                 + ", "
@@ -2632,6 +2647,9 @@ final class MoveArithmeticEmitter {
                 + ", "
                 + em.encodingExpr()
                 + ");");
+      }
+      if (linkageGuarded) {
+        em.line(indent, "}");
       }
     } else if (dst.isString()) {
       em.useImport(JavaCodeGenerator.IMPORT_CBL_DATA);

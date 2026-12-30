@@ -379,6 +379,22 @@ final class FileIoInteropEmitter {
             ResolvedDataItem item = em.resolve(idRef);
             if (item.isBufferBacked()) {
               String offExpr = em.emitOffsetExpr(item, idRef.subscripts());
+              if (em.needsLinkageAlphaGuard(item)) {
+                em.usesLinkageSliceBytes = true;
+                String rawBuf = em.rawBufRef(item);
+                yield "_cblLinkageSliceBytes("
+                    + em.bufExpr(item)
+                    + ", "
+                    + offExpr
+                    + ", "
+                    + em.emitRawEffectiveByteLengthExpr(
+                        item, JavaCodeGenerator.Emitter.EffectiveLengthMode.ACTUAL)
+                    + ", "
+                    + rawBuf
+                    + "_off, "
+                    + rawBuf
+                    + "_len)";
+              }
               yield "CblInterop.sliceBytes("
                   + em.bufExpr(item)
                   + ", "

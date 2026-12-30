@@ -7481,4 +7481,181 @@ class SemanticAnalyzerTest {
             badBag, "Duplicate nested PROGRAM-ID 'SHARED' conflicts with COMMON program"),
         () -> "Errors: " + badBag.errors());
   }
+
+  @Test
+  void pass7OdoOverlapVariablyLocatedFileClausesOccursKeyAndRefModChecks() {
+    String badSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PASS7-BAD.
+        ENVIRONMENT DIVISION.
+        INPUT-OUTPUT SECTION.
+        FILE-CONTROL.
+            SELECT F-ODO ASSIGN TO "fodo.dat".
+            SELECT F-ASN-VAR ASSIGN TO WS-VAR-ASN.
+            SELECT F-ASN-VLEN ASSIGN TO WS-VLEN-ASN.
+            SELECT F-FS-VAR ASSIGN TO "ffsv.dat"
+                FILE STATUS IS WS-VAR-FS.
+            SELECT F-FS-VLEN ASSIGN TO "ffsl.dat"
+                FILE STATUS IS WS-VLEN-FS.
+            SELECT F-REL-VAR ASSIGN TO "frel.dat"
+                ORGANIZATION IS RELATIVE
+                ACCESS MODE IS DYNAMIC
+                RELATIVE KEY IS WS-VAR-RK.
+            SELECT F-RV-VAR ASSIGN TO "frv.dat".
+        DATA DIVISION.
+        FILE SECTION.
+        FD F-ODO.
+        01 REC-A.
+           05 CNT-1 PIC 9.
+           05 TBL-1 PIC X(4) OCCURS 2 TO 5 DEPENDING ON CNT-1.
+           05 TBL-2 PIC X(4) OCCURS 1 TO 3 DEPENDING ON CNT-2.
+        01 REC-B.
+           05 FILLER PIC X(1).
+           05 CNT-2 PIC 9.
+        FD F-ASN-VAR.
+        01 R-ASN-VAR PIC X(4).
+        FD F-ASN-VLEN.
+        01 R-ASN-VLEN PIC X(4).
+        FD F-FS-VAR.
+        01 R-FS-VAR PIC X(4).
+        FD F-FS-VLEN.
+        01 R-FS-VLEN PIC X(4).
+        FD F-REL-VAR.
+        01 R-REL-VAR PIC X(4).
+        FD F-RV-VAR RECORD IS VARYING FROM 2 TO 10 DEPENDING ON WS-VAR-RV.
+        01 R-RV-VAR PIC X(10).
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 9 VALUE 2.
+        01 WS-VAR-REC.
+           05 WS-PAD PIC X OCCURS 1 TO 3 DEPENDING ON WS-N.
+           05 WS-VAR-ASN PIC X(8).
+           05 WS-VAR-FS PIC X(2).
+           05 WS-VAR-RK PIC 9(4).
+           05 WS-VAR-RV PIC 9(4).
+        01 WS-VLEN-ASN.
+           05 WS-ASN-CH PIC X OCCURS 1 TO 8 DEPENDING ON WS-N.
+        01 WS-VLEN-FS.
+           05 WS-FS-CH PIC X OCCURS 1 TO 2 DEPENDING ON WS-N.
+        01 WS-KEY-BAD-REC.
+           05 BAD-ROW OCCURS 3 TIMES ASCENDING KEY IS ROW-VAR-KEY.
+              10 ROW-DYN PIC X OCCURS 1 TO 3 DEPENDING ON WS-N.
+              10 ROW-VAR-KEY PIC X(2).
+        01 WS-REFMOD-CNT PIC 9(2) VALUE 2.
+        01 WS-SUB-ARR-REC.
+           05 WS-SUB-CNT PIC 9 OCCURS 2 TIMES.
+        01 WS-REFMOD-ODO-REC.
+           05 RM-TBL PIC X OCCURS 1 TO 5 DEPENDING ON WS-REFMOD-CNT(1:1).
+        01 WS-SUB-ODO-REC.
+           05 SUB-TBL PIC X OCCURS 1 TO 5 DEPENDING ON WS-SUB-CNT(1).
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag badBag = new DiagnosticBag();
+    Program badProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("pass7_bad.cbl", badSrc, SourceFormat.FREE, badBag),
+                badBag),
+            badBag);
+    assertFalse(badBag.hasErrors(), () -> "Unexpected parse errors: " + badBag.errors());
+    SemanticAnalyzer.analyze(badProg, badBag);
+
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(d -> d.message().contains("CNT-2") && d.message().contains("overlap")),
+        () -> "Expected F-07 runtime ODO overlap error for CNT-2: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(
+                d ->
+                    d.message().contains("ASSIGN TO data item 'WS-VAR-ASN'")
+                        && d.message().contains("variably located")),
+        () -> "Expected F-09 ASSIGN TO variably located error: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(
+                d ->
+                    d.message().contains("ASSIGN TO data item 'WS-VLEN-ASN'")
+                        && d.message().contains("variable length")),
+        () -> "Expected F-09 ASSIGN TO variable length error: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(
+                d ->
+                    d.message().contains("FILE STATUS item 'WS-VAR-FS'")
+                        && d.message().contains("variably located")),
+        () -> "Expected F-09 FILE STATUS variably located error: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(
+                d ->
+                    d.message().contains("FILE STATUS item 'WS-VLEN-FS'")
+                        && d.message().contains("variable length")),
+        () -> "Expected F-09 FILE STATUS variable length error: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(
+                d ->
+                    d.message().contains("RELATIVE KEY item 'WS-VAR-RK'")
+                        && d.message().contains("variably located")),
+        () -> "Expected F-09 RELATIVE KEY variably located error: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(
+                d ->
+                    d.message().contains("RECORD VARYING DEPENDING ON item 'WS-VAR-RV'")
+                        && d.message().contains("variably located")),
+        () ->
+            "Expected F-09 RECORD VARYING DEPENDING ON variably located error: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(
+                d ->
+                    d.message().contains("OCCURS KEY 'ROW-VAR-KEY'")
+                        && d.message().contains("variably located")),
+        () -> "Expected F-10 variably located OCCURS KEY error: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(
+                d ->
+                    d.message().contains("OCCURS DEPENDING ON object 'WS-REFMOD-CNT'")
+                        && d.message().contains("cannot be subscripted or reference-modified")),
+        () -> "Expected F-19 ref-mod ODO object error: " + badBag.errors());
+    assertTrue(
+        badBag.errors().stream()
+            .anyMatch(
+                d ->
+                    d.message().contains("OCCURS DEPENDING ON object 'WS-SUB-CNT'")
+                        && d.message().contains("cannot be subscripted or reference-modified")),
+        () -> "Expected F-19 subscripted ODO object error: " + badBag.errors());
+
+    // F-10 positive case: OCCURS KEY inside a variably located outer table remains valid when the
+    // key has a fixed offset relative to its own table element.
+    String okSrc =
+        """
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. PASS7-OK.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 WS-N PIC 9 VALUE 2.
+        01 WS-OK-REC.
+           05 WS-PREFIX PIC X OCCURS 1 TO 3 DEPENDING ON WS-N.
+           05 OK-ROW OCCURS 3 TIMES ASCENDING KEY IS OK-KEY INDEXED BY OK-IX.
+              10 OK-KEY PIC X(2).
+              10 OK-DYN PIC X OCCURS 1 TO 3 DEPENDING ON WS-N.
+        PROCEDURE DIVISION.
+            STOP RUN.
+        """;
+    DiagnosticBag okBag = new DiagnosticBag();
+    Program okProg =
+        Parser.parse(
+            Lexer.tokenize(
+                SourcePreprocessor.preprocess("pass7_ok.cbl", okSrc, SourceFormat.FREE, okBag),
+                okBag),
+            okBag);
+    assertFalse(okBag.hasErrors(), () -> "Unexpected parse errors: " + okBag.errors());
+    SemanticAnalyzer.analyze(okProg, okBag);
+    assertFalse(okBag.hasErrors(), () -> "Expected zero errors, got: " + okBag.errors());
+  }
 }

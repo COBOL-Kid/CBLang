@@ -1433,6 +1433,26 @@ final class DataDivisionValidator {
                 sem.invalidFdBuffers.add(fdLayout.buffer());
                 continue;
               }
+              if (item.isVariablyLocated()) {
+                sem.diagnostics.error(
+                    select.assignSpan(),
+                    "ASSIGN TO data item '"
+                        + item.cobolName()
+                        + "' cannot be variably located (following an OCCURS DEPENDING ON item)");
+                sem.invalidFiles.add(key);
+                sem.invalidFdBuffers.add(fdLayout.buffer());
+                continue;
+              }
+              if (item.hasVariableElementLength()) {
+                sem.diagnostics.error(
+                    select.assignSpan(),
+                    "ASSIGN TO data item '"
+                        + item.cobolName()
+                        + "' cannot have variable length (containing an OCCURS DEPENDING ON item)");
+                sem.invalidFiles.add(key);
+                sem.invalidFdBuffers.add(fdLayout.buffer());
+                continue;
+              }
               assign = new ResolvedAssign.DynamicItem(item);
             } else {
               sem.diagnostics.error(
@@ -1488,6 +1508,18 @@ final class DataDivisionValidator {
               sem.diagnostics.error(
                   statusRef.span(),
                   "FILE STATUS item '" + item.cobolName() + "' cannot be an OCCURS item");
+            } else if (item.isVariablyLocated()) {
+              sem.diagnostics.error(
+                  statusRef.span(),
+                  "FILE STATUS item '"
+                      + item.cobolName()
+                      + "' cannot be variably located (following an OCCURS DEPENDING ON item)");
+            } else if (item.hasVariableElementLength()) {
+              sem.diagnostics.error(
+                  statusRef.span(),
+                  "FILE STATUS item '"
+                      + item.cobolName()
+                      + "' cannot have variable length (containing an OCCURS DEPENDING ON item)");
             } else if (!isValidFileStatusItem(item)) {
               sem.diagnostics.error(
                   statusRef.span(),
@@ -1536,6 +1568,12 @@ final class DataDivisionValidator {
               sem.diagnostics.error(
                   relRef.span(),
                   "RELATIVE KEY item '" + item.cobolName() + "' cannot be an OCCURS item");
+            } else if (item.isVariablyLocated()) {
+              sem.diagnostics.error(
+                  relRef.span(),
+                  "RELATIVE KEY item '"
+                      + item.cobolName()
+                      + "' cannot be variably located (following an OCCURS DEPENDING ON item)");
             } else if (item.scalingPositions() != 0) {
               sem.diagnostics.error(
                   relRef.span(),
@@ -1764,6 +1802,13 @@ final class DataDivisionValidator {
                       "RECORD VARYING DEPENDING ON item '"
                           + item.cobolName()
                           + "' cannot be an OCCURS item");
+                } else if (item.isVariablyLocated()) {
+                  sem.diagnostics.error(
+                      depRef.span(),
+                      "RECORD VARYING DEPENDING ON item '"
+                          + item.cobolName()
+                          + "' cannot be variably located (following an OCCURS DEPENDING ON"
+                          + " item)");
                 } else if (item.scalingPositions() != 0) {
                   sem.diagnostics.error(
                       depRef.span(),
@@ -2409,10 +2454,12 @@ final class DataDivisionValidator {
       }
       OccursDimension dim = item.dimensions().getLast();
       IdentifierRef depRef = dim.dependingOnRef();
-      if (depRef.isSubscripted()) {
+      if (depRef.isSubscripted() || depRef.refMod() != null) {
         sem.diagnostics.error(
             depRef.span(),
-            "OCCURS DEPENDING ON object '" + depRef.name() + "' cannot be subscripted");
+            "OCCURS DEPENDING ON object '"
+                + depRef.name()
+                + "' cannot be subscripted or reference-modified");
         continue;
       }
       ResolvedRef resolved = sem.resolveRefInternal(depRef, false);
@@ -2516,21 +2563,9 @@ final class DataDivisionValidator {
   private static int minStartByteOffset(ResolvedDataItem item) {
     int minOffset = 0;
     for (ResolvedDataItem curr = item; curr != null; curr = curr.parent()) {
-      minOffset += minLengthBytes(curr.relativeOffsetExpr());
+      minOffset += curr.relativeOffsetExpr().minRuntimeBytes();
     }
     return minOffset;
-  }
-
-  private static int minLengthBytes(LengthExpr expr) {
-    return switch (expr) {
-      case LengthExpr.Constant(int bytes) -> bytes;
-      case LengthExpr.Add(LengthExpr left, LengthExpr right) ->
-          minLengthBytes(left) + minLengthBytes(right);
-      case LengthExpr.Max(LengthExpr left, LengthExpr right) ->
-          Math.max(minLengthBytes(left), minLengthBytes(right));
-      case LengthExpr.Occurs(OccursDimension dim, LengthExpr elem) ->
-          dim.minTimes() * minLengthBytes(elem);
-    };
   }
 
   void resolveOccursKeys(List<ResolvedDataItem> allItems) {
@@ -2588,6 +2623,17 @@ final class DataDivisionValidator {
                 "OCCURS KEY '"
                     + found.cobolName()
                     + "' cannot contain a subordinate OCCURS clause");
+            continue;
+          }
+          if (!found.isFixedOffsetFrom(item)) {
+            sem.diagnostics.error(
+                keySpec.span(),
+                "OCCURS KEY '"
+                    + found.cobolName()
+                    + "' cannot be variably located (following an OCCURS DEPENDING ON item) within"
+                    + " table '"
+                    + item.cobolName()
+                    + "'");
             continue;
           }
           if (found.isObjectRef()) {

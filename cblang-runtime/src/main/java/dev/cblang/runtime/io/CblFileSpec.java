@@ -36,6 +36,9 @@ public record CblFileSpec(
   public record KeySpec(String name, int byteOffset, int byteLength, boolean withDuplicates) {
     public KeySpec {
       Objects.requireNonNull(name, "name");
+      if (name.isBlank()) {
+        throw new IllegalArgumentException("Key name must not be blank");
+      }
       if (byteOffset < 0 || byteLength <= 0 || byteOffset > Integer.MAX_VALUE - byteLength) {
         throw new IllegalArgumentException(
             "Invalid key bounds: offset=" + byteOffset + ", length=" + byteLength);

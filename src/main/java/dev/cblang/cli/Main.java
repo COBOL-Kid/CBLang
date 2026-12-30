@@ -1923,17 +1923,19 @@ public final class Main {
               "warning: multiple source files packaged into JAR without project.entrypoint;"
                   + " omitting Main-Class from MANIFEST.MF");
         }
-      } else if (generatedUnits.size() > 1
-          && mainClass != null
-          && hasSingleSourceFile(transpiledUnits)) {
-        err.println(
-            "warning: source file '"
-                + transpiledUnits.get(0).sourceFile()
-                + "' defines "
-                + generatedUnits.size()
-                + " programs; selecting first program '"
-                + mainClass
-                + "' as Main-Class");
+      } else if (generatedUnits.size() > 1 && mainClass != null) {
+        TranspiledUnit entryUnit = findUnitByFqcn(transpiledUnits, mainClass);
+        int entrySourceProgramCount = countUnitsFromSameSource(transpiledUnits, entryUnit);
+        if (entrySourceProgramCount > 1) {
+          err.println(
+              "warning: source file '"
+                  + entryUnit.sourceFile()
+                  + "' defines "
+                  + entrySourceProgramCount
+                  + " programs; selecting first program '"
+                  + mainClass
+                  + "' as Main-Class");
+        }
       }
       String runtimeCpEntry = computeRuntimeClassPath(jarParent, runtimeJarTarget);
       Path rawJarParent = resolveJarLookupParent(options.jarFile().toAbsolutePath(), jarParent);
@@ -2124,17 +2126,27 @@ public final class Main {
     }
   }
 
-  private static boolean hasSingleSourceFile(List<TranspiledUnit> units) {
-    if (units.size() <= 1) {
-      return !units.isEmpty();
-    }
-    Path first = units.get(0).resolvedSourcePath();
-    for (int i = 1; i < units.size(); i++) {
-      if (!Objects.equals(first, units.get(i).resolvedSourcePath())) {
-        return false;
+  private static TranspiledUnit findUnitByFqcn(List<TranspiledUnit> units, String fqcn) {
+    for (TranspiledUnit unit : units) {
+      if (unit.generated().fqcn().equals(fqcn)) {
+        return unit;
       }
     }
-    return true;
+    return null;
+  }
+
+  private static int countUnitsFromSameSource(
+      List<TranspiledUnit> units, TranspiledUnit entryUnit) {
+    if (entryUnit == null) {
+      return 0;
+    }
+    int count = 0;
+    for (TranspiledUnit unit : units) {
+      if (isSamePath(unit.resolvedSourcePath(), entryUnit.resolvedSourcePath())) {
+        count++;
+      }
+    }
+    return count;
   }
 
   private static void writeProgramsIndex(Path classesDir, List<TranspiledUnit> transpiledUnits)

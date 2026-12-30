@@ -483,6 +483,174 @@ final class LocalIndexedHandlePrefixAndKeysTest {
     assertEquals("00", dynOut.close());
   }
 
+  @Test
+  void prefixStartWithTrueDuplicateAlternateKeysExercisesPickLastAndStatus02() {
+    Path filePath = tempDir.resolve("pfx-dup-alt.cbli");
+    CblFileSpec spec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            8,
+            0,
+            0,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of(new CblFileSpec.KeySpec("AK", 4, 2, true)));
+    CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(CblEncoding.ASCII).build();
+    byte[] buf = new byte[8];
+    CblFile file = new CblFile(ctx, spec, buf);
+
+    assertEquals("00", file.open(CblOpenMode.OUTPUT, filePath.toString(), false));
+    byte[][] recs = {
+      {'0', '0', '0', '1', 0x0F, (byte) 0xFF, 'P', '0'},
+      {'0', '0', '1', '0', 0x10, 0x05, 'A', '1'},
+      {'0', '0', '2', '0', 0x10, 0x05, 'A', '2'},
+      {'0', '0', '3', '0', 0x10, 0x05, 'A', '3'},
+      {'0', '0', '4', '0', 0x10, (byte) 0xFF, 'B', '1'},
+      {'0', '0', '5', '0', 0x10, (byte) 0xFF, 'B', '2'},
+      {'0', '0', '6', '0', 0x10, (byte) 0xFF, 'B', '3'},
+      {'0', '0', '7', '0', 0x11, 0x00, 'N', '0'},
+    };
+    String[] expectedWriteStatus = {"00", "00", "02", "02", "00", "02", "02", "00"};
+    for (int i = 0; i < recs.length; i++) {
+      System.arraycopy(recs[i], 0, buf, 0, 8);
+      assertEquals(expectedWriteStatus[i], file.write(8));
+    }
+    assertEquals("00", file.close());
+
+    assertEquals("00", file.open(CblOpenMode.INPUT, filePath.toString(), false));
+    // Prefix EQUAL on {0x10} lands on FIRST duplicate of {0x10, 0x05} -> status "02" on reads
+    // while additional duplicates follow, then "00" on last duplicate in that group.
+    buf[4] = 0x10;
+    buf[5] = 0x77;
+    assertEquals("00", file.startIndexed("AK", 1, CblStartOp.EQUAL));
+    assertEquals("02", file.read());
+    assertArrayEquals(recs[1], buf);
+    assertEquals("02", file.read());
+    assertArrayEquals(recs[2], buf);
+    assertEquals("00", file.read());
+    assertArrayEquals(recs[3], buf);
+    assertEquals("02", file.read());
+    assertArrayEquals(recs[4], buf);
+
+    // Prefix LESS_EQUAL on {0x10} exercises pickLast=true on {0x10, 0xFF}: lands on LAST
+    // duplicate (0060), so readPrevious() returns "02", "02", then "00" on first duplicate (0040).
+    buf[4] = 0x10;
+    buf[5] = 0x00;
+    assertEquals("00", file.startIndexed("AK", 1, CblStartOp.LESS_EQUAL));
+    assertEquals("02", file.readPrevious());
+    assertArrayEquals(recs[6], buf);
+    assertEquals("02", file.readPrevious());
+    assertArrayEquals(recs[5], buf);
+    assertEquals("00", file.readPrevious());
+    assertArrayEquals(recs[4], buf);
+    assertEquals("02", file.readPrevious());
+    assertArrayEquals(recs[3], buf);
+
+    // Prefix LESS on {0x11} also exercises pickLast=true on {0x10, 0xFF} -> 0060 with "02".
+    buf[4] = 0x11;
+    buf[5] = (byte) 0x99;
+    assertEquals("00", file.startIndexed("AK", 1, CblStartOp.LESS));
+    assertEquals("02", file.readPrevious());
+    assertArrayEquals(recs[6], buf);
+    assertEquals("00", file.close());
+  }
+
+  @Test
+  void indexedVariableLengthOpenExtendAndLengthChangingRewriteUnderEbcdic() {
+    CblEncoding ebcdic = CblEncoding.IBM_1047;
+    CblRuntimeContext ctx = CblRuntimeContext.builder().encoding(ebcdic).build();
+    Path path = tempDir.resolve("var-idx-ebcdic.cbli");
+
+    CblFileSpec seqSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.SEQUENTIAL,
+            true,
+            20,
+            6,
+            20,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of(new CblFileSpec.KeySpec("AK", 4, 2, true)));
+    CblFileSpec dynSpec =
+        new CblFileSpec(
+            CblFileSpec.Organization.INDEXED,
+            CblFileSpec.AccessMode.DYNAMIC,
+            false,
+            20,
+            6,
+            20,
+            new CblFileSpec.KeySpec("PK", 0, 4, false),
+            List.of(new CblFileSpec.KeySpec("AK", 4, 2, true)));
+
+    byte[] buf = new byte[20];
+    // OPTIONAL OPEN EXTEND creates the file (status "05") and writes initial variable records.
+    CblFile initExt = new CblFile(ctx, seqSpec, buf);
+    assertEquals("05", initExt.open(CblOpenMode.EXTEND, path.toString(), false));
+    CblCodec.putAlpha(buf, 0, 20, "0010D1AB", ebcdic);
+    assertEquals("00", initExt.write(8));
+    CblCodec.putAlpha(buf, 0, 20, "0020D2PAYLOAD!", ebcdic);
+    assertEquals("00", initExt.write(14));
+    assertEquals("00", initExt.close());
+
+    // Reopen EXTEND: enforce ascending PK ("21"), bounds ("44"), and append a longer record.
+    CblFile ext = new CblFile(ctx, seqSpec, buf);
+    assertEquals("00", ext.open(CblOpenMode.EXTEND, path.toString(), false));
+    CblCodec.putAlpha(buf, 0, 20, "0020D1SHORT", ebcdic);
+    assertEquals("21", ext.write(8));
+    CblCodec.putAlpha(buf, 0, 20, "0030D1", ebcdic);
+    assertEquals("44", ext.write(5));
+    assertEquals("44", ext.write(21));
+    CblCodec.putAlpha(buf, 0, 20, "0030D1LONGER-EBCDIC!", ebcdic);
+    assertEquals("02", ext.write(20));
+    assertEquals("00", ext.close());
+
+    // Reopen IO (DYNAMIC): verify EBCDIC 0x40 tail padding and perform length-changing REWRITEs.
+    CblFile io = new CblFile(ctx, dynSpec, buf);
+    assertEquals("00", io.open(CblOpenMode.IO, path.toString(), false));
+    java.util.Arrays.fill(buf, (byte) 0x00);
+    CblCodec.putAlpha(buf, 0, 4, "0010", ebcdic);
+    assertEquals("00", io.readByKey(null));
+    assertEquals(8, io.lastReadLength());
+    assertEquals("0010D1AB", CblCodec.getAlpha(buf, 0, 8, ebcdic));
+    for (int i = 8; i < 20; i++) {
+      assertEquals((byte) 0x40, buf[i]);
+    }
+
+    // Grow 0010 from 8 bytes to 16 bytes; reject out-of-bounds rewrite lengths with "44".
+    CblCodec.putAlpha(buf, 0, 20, "0010D1GROWN-DATA", ebcdic);
+    assertEquals("44", io.rewrite(5));
+    assertEquals("44", io.rewrite(21));
+    assertEquals("02", io.rewrite(16));
+
+    // Shrink 0030 from 20 bytes to 7 bytes and change alternate key to unique "D9".
+    CblCodec.putAlpha(buf, 0, 20, "0030D9X", ebcdic);
+    assertEquals("00", io.rewrite(7));
+    assertEquals("00", io.close());
+
+    // Reopen INPUT and verify persisted variable lengths, EBCDIC bytes, and 0x40 tail padding.
+    CblFile reader = new CblFile(ctx, dynSpec, buf);
+    assertEquals("00", reader.open(CblOpenMode.INPUT, path.toString(), false));
+    assertEquals("00", reader.read());
+    assertEquals(16, reader.lastReadLength());
+    assertEquals("0010D1GROWN-DATA", CblCodec.getAlpha(buf, 0, 16, ebcdic));
+    assertEquals((byte) 0x40, buf[16]);
+
+    assertEquals("00", reader.read());
+    assertEquals(14, reader.lastReadLength());
+    assertEquals("0020D2PAYLOAD!", CblCodec.getAlpha(buf, 0, 14, ebcdic));
+    assertEquals((byte) 0x40, buf[14]);
+
+    assertEquals("00", reader.read());
+    assertEquals(7, reader.lastReadLength());
+    assertEquals("0030D9X", CblCodec.getAlpha(buf, 0, 7, ebcdic));
+    for (int i = 7; i < 20; i++) {
+      assertEquals((byte) 0x40, buf[i]);
+    }
+    assertEquals("10", reader.read());
+    assertEquals("00", reader.close());
+  }
+
   public static final class LegacyStartBackend implements CblFileBackend {
     static final String NAME = "legacy-start-test";
 

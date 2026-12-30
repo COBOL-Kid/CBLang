@@ -31,6 +31,55 @@ class CblStringOpsTest {
   }
 
   @Test
+  void refModBufferEncodingOverloadsHandleEbcdicAndNullFallback() {
+    CblEncoding ebcdic = CblEncoding.IBM_1047;
+    byte[] buf = new byte[10];
+    java.util.Arrays.fill(buf, (byte) 0x7F);
+    CblCodec.putAlpha(buf, 2, 6, "ABCDEF", ebcdic);
+
+    assertEquals("CDE", CblStringOps.refModGet(buf, 2, 6, 3, 3, ebcdic));
+    assertEquals("DEF", CblStringOps.refModGet(buf, 2, 6, 4, ebcdic));
+
+    // Bounded refModSet pads short values with EBCDIC space (0x40), not ASCII (0x20).
+    CblStringOps.refModSet(buf, 2, 6, 2, 3, "9", ebcdic);
+    assertEquals("A9  EF", CblCodec.getAlpha(buf, 2, 6, ebcdic));
+    assertEquals((byte) 0xF9, buf[3]);
+    assertEquals((byte) 0x40, buf[4]);
+    assertEquals((byte) 0x40, buf[5]);
+    assertEquals((byte) 0x7F, buf[1]);
+    assertEquals((byte) 0x7F, buf[8]);
+
+    // Unbounded refModSet from start to end of field pads tail with EBCDIC space (0x40).
+    CblStringOps.refModSet(buf, 2, 6, 4, "Z", ebcdic);
+    assertEquals("A9 Z  ", CblCodec.getAlpha(buf, 2, 6, ebcdic));
+    assertEquals((byte) 0x40, buf[6]);
+    assertEquals((byte) 0x40, buf[7]);
+
+    // Null values fill target slice with EBCDIC spaces.
+    CblStringOps.refModSet(buf, 2, 6, 1, 2, null, ebcdic);
+    assertEquals((byte) 0x40, buf[2]);
+    assertEquals((byte) 0x40, buf[3]);
+    CblStringOps.refModSet(buf, 2, 6, 4, null, ebcdic);
+    assertEquals("      ", CblCodec.getAlpha(buf, 2, 6, ebcdic));
+    for (int i = 2; i < 8; i++) {
+      assertEquals((byte) 0x40, buf[i]);
+    }
+
+    // Null CblEncoding falls back to ASCII (0x20 space padding).
+    byte[] asciiBuf = new byte[8];
+    CblCodec.putAlpha(asciiBuf, 1, 6, "ABCDEF");
+    assertEquals("BCD", CblStringOps.refModGet(asciiBuf, 1, 6, 2, 3, null));
+    assertEquals("EF", CblStringOps.refModGet(asciiBuf, 1, 6, 5, null));
+    CblStringOps.refModSet(asciiBuf, 1, 6, 2, 3, "X", null);
+    assertEquals("AX  EF", CblCodec.getAlpha(asciiBuf, 1, 6));
+    assertEquals((byte) 0x20, asciiBuf[3]);
+    assertEquals((byte) 0x20, asciiBuf[4]);
+    CblStringOps.refModSet(asciiBuf, 1, 6, 5, "Q", null);
+    assertEquals("AX  Q ", CblCodec.getAlpha(asciiBuf, 1, 6));
+    assertEquals((byte) 0x20, asciiBuf[6]);
+  }
+
+  @Test
   void stringAndOverflow() {
     CblStringOps.StringResult res =
         CblStringOps.string(

@@ -1677,15 +1677,52 @@ class CblProgramRegistryTest {
     reg.cancel("ALIAS-2");
     assertEquals(1, closed.get());
 
-    // enterMain + existing alias + exitMain evicts all aliases of the evicted main instance.
+    // Calling via ALIAS-2 deduplicates under canonical ALIAS-1 so enterMain sees it already cached;
+    // canceling via ALIAS-2 evicts both canonical and alias entries.
     assertEquals("OK", reg.call("ALIAS-2", new CblArg[0], true));
     assertTrue(reg.isCached("ALIAS-2"));
-    boolean registered = reg.enterMain(shared);
-    assertTrue(registered);
     assertTrue(reg.isCached("ALIAS-1"));
+    boolean registered = reg.enterMain(shared);
+    assertFalse(registered);
     reg.exitMain(shared, registered);
+    assertTrue(reg.isCached("ALIAS-1"));
+    assertTrue(reg.isCached("ALIAS-2"));
+    reg.cancel("ALIAS-2");
     assertFalse(reg.isCached("ALIAS-1"));
     assertFalse(reg.isCached("ALIAS-2"));
+
+    // Fresh enterMain on a recursive program + alias call -> exitMain evicts canonical & alias.
+    CblSubprogram recShared =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "REC-ALIAS-1";
+          }
+
+          @Override
+          public boolean isRecursive() {
+            return true;
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return "REC-OK";
+          }
+        };
+    CblRuntimeContext recAliasCtx =
+        CblRuntimeContext.builder()
+            .registerProgram("REC-ALIAS-1", recShared)
+            .registerProgram("REC-ALIAS-2", recShared)
+            .build();
+    CblProgramRegistry recReg = recAliasCtx.programRegistry();
+    boolean recRegInserted = recReg.enterMain(recShared);
+    assertTrue(recRegInserted);
+    assertEquals("REC-OK", recReg.call("REC-ALIAS-2", new CblArg[0], true));
+    assertTrue(recReg.isCached("REC-ALIAS-1"));
+    assertTrue(recReg.isCached("REC-ALIAS-2"));
+    recReg.exitMain(recShared, recRegInserted);
+    assertFalse(recReg.isCached("REC-ALIAS-1"));
+    assertFalse(recReg.isCached("REC-ALIAS-2"));
 
     // isCached matches canonicalize() trim rules (control chars <= ' ' are blank; U+2000 is not).
     assertFalse(reg.isCached("\u0001"));
@@ -2074,6 +2111,412 @@ class CblProgramRegistryTest {
     SingleReadReturnCodeProg.throwExit = true;
     assertEquals(12L, rcCtx.programRegistry().call("SINGLE-RC", new CblArg[0], true));
     assertEquals(2, SingleReadReturnCodeProg.rcCalls.get());
+  }
+
+  @Test
+  void pass7AliasDeduplicationPostEntryNonPublicClinitReturnCodeAndInitialRecursive(
+      @TempDir Path tempDir) throws Exception {
+    // 1. F-03: Alias deduplication by canonical programId() across factories, config, callDirect,
+    // non-RECURSIVE recursion guard, and CANCEL.
+    AtomicInteger created = new AtomicInteger();
+    AtomicInteger closed = new AtomicInteger();
+    java.util.concurrent.atomic.AtomicReference<CblRuntimeContext> aliasCtxRef =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    java.util.function.Function<CblRuntimeContext, CblSubprogram> subFactory =
+        c -> {
+          int instId = created.incrementAndGet();
+          return new CblSubprogram() {
+            int counter = 0;
+
+            @Override
+            public String programId() {
+              return "SUB";
+            }
+
+            @Override
+            public Object invoke(CblArg[] args, boolean hasReturning) {
+              if (args.length == 1 && args[0] instanceof CblArg.ByObject bo) {
+                return aliasCtxRef
+                    .get()
+                    .programRegistry()
+                    .call((String) bo.value(), new CblArg[0], true);
+              }
+              counter++;
+              return instId * 100 + counter;
+            }
+
+            @Override
+            public void closeFiles() {
+              closed.incrementAndGet();
+            }
+          };
+        };
+    CblRuntimeContext aliasCtx =
+        CblRuntimeContext.builder()
+            .registerProgram("LEGACY8", subFactory)
+            .registerProgram("SUB", subFactory)
+            .build();
+    aliasCtxRef.set(aliasCtx);
+    CblProgramRegistry aliasReg = aliasCtx.programRegistry();
+
+    // (b) Sequential CALL "LEGACY8" then CALL "SUB" share the single WORKING-STORAGE instance.
+    assertEquals(101, aliasReg.call("LEGACY8", new CblArg[0], true));
+    assertEquals(102, aliasReg.call("SUB", new CblArg[0], true));
+    assertEquals(103, aliasReg.call("LEGACY8", new CblArg[0], true));
+    assertEquals(1, created.get());
+
+    // (a) Active CALL "LEGACY8" -> nested CALL "SUB" hits non-RECURSIVE guard.
+    assertThrows(
+        CblCallException.class,
+        () -> aliasReg.call("LEGACY8", new CblArg[] {CblArg.byValue("SUB")}, true));
+
+    // (d) callDirect rejects a distinct instance with the same canonical programId() "SUB".
+    CblSubprogram distinctSub = subFactory.apply(aliasCtx);
+    assertThrows(
+        CblCallException.class, () -> aliasReg.callDirect(distinctSub, new CblArg[0], true));
+
+    // (c) CANCEL "SUB" cancels shared instance and clears alias "LEGACY8".
+    aliasReg.cancel("SUB");
+    assertEquals(1, closed.get());
+    assertFalse(aliasReg.isCached("SUB"));
+    assertFalse(aliasReg.isCached("LEGACY8"));
+
+    // Reverse order: CALL "SUB" first, active nested CALL "LEGACY8" (unseen alias) closes unused
+    // candidate and rejects recursion; sequential CALL "LEGACY8" then reuses cached "SUB" instance.
+    int beforeActiveReverse = closed.get();
+    assertThrows(
+        CblCallException.class,
+        () -> aliasReg.call("SUB", new CblArg[] {CblArg.byValue("LEGACY8")}, true));
+    assertEquals(beforeActiveReverse + 1, closed.get());
+    int beforeSeqReverse = closed.get();
+    assertEquals(301, aliasReg.call("SUB", new CblArg[0], true));
+    assertEquals(302, aliasReg.call("LEGACY8", new CblArg[0], true));
+    assertEquals(beforeSeqReverse + 1, closed.get());
+    // CANCEL via alias "LEGACY8" cancels canonical "SUB" too.
+    aliasReg.cancel("LEGACY8");
+    assertFalse(aliasReg.isCached("SUB"));
+    assertFalse(aliasReg.isCached("LEGACY8"));
+
+    // 2. F-04: postEntry flag on CblCallException / CblLinkageException, CANCEL, and reflective
+    // callees.
+    CblCallException callEx = new CblCallException("pre");
+    assertFalse(callEx.isPostEntry());
+    assertSame(callEx, callEx.markPostEntry());
+    assertTrue(callEx.isPostEntry());
+
+    CblLinkageException linkEx = new CblLinkageException("pre");
+    assertFalse(linkEx.isPostEntry());
+    assertSame(linkEx, linkEx.markPostEntry());
+    assertTrue(linkEx.isPostEntry());
+
+    // CblProgramRegistry.cancel on active program marks CblCallException as postEntry.
+    CblRuntimeContext f04Ctx =
+        CblRuntimeContext.builder()
+            .config(
+                dev.cblang.runtime.config.CblangConfig.parse(
+                    """
+                    [runtime.programs]
+                    REFL-THROW-CALL = "%s"
+                    REFL-THROW-LINK = "%s"
+                    REFL-THROW-CHECKED = "%s"
+                    """
+                        .formatted(
+                            ThrowCallProg.class.getName(),
+                            ThrowLinkageProg.class.getName(),
+                            ThrowCheckedProg.class.getName())))
+            .build();
+    CblSubprogram cancelSelf =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "CANCEL-SELF";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            f04Ctx.programRegistry().cancel("CANCEL-SELF");
+            return null;
+          }
+        };
+    CblCallException activeCancelEx =
+        assertThrows(
+            CblCallException.class,
+            () -> f04Ctx.programRegistry().callDirect(cancelSelf, new CblArg[0], false));
+    assertTrue(activeCancelEx.isPostEntry());
+    CblCallException blankCancelEx =
+        assertThrows(CblCallException.class, () -> f04Ctx.programRegistry().cancel("   "));
+    assertTrue(blankCancelEx.isPostEntry());
+
+    // Reflective callee post-entry faults are marked postEntry; pre-entry USING mismatch is not.
+    CblCallException reflCallEx =
+        assertThrows(
+            CblCallException.class,
+            () -> f04Ctx.programRegistry().call("REFL-THROW-CALL", new CblArg[0], false));
+    assertTrue(reflCallEx.isPostEntry());
+    CblLinkageException reflLinkEx =
+        assertThrows(
+            CblLinkageException.class,
+            () -> f04Ctx.programRegistry().call("REFL-THROW-LINK", new CblArg[0], false));
+    assertTrue(reflLinkEx.isPostEntry());
+    CblCallException reflCheckedEx =
+        assertThrows(
+            CblCallException.class,
+            () -> f04Ctx.programRegistry().call("REFL-THROW-CHECKED", new CblArg[0], false));
+    assertTrue(reflCheckedEx.isPostEntry());
+    assertInstanceOf(IOException.class, reflCheckedEx.getCause());
+    CblLinkageException preEntryLinkEx =
+        assertThrows(
+            CblLinkageException.class,
+            () ->
+                f04Ctx
+                    .programRegistry()
+                    .call("REFL-THROW-CALL", new CblArg[] {CblArg.byValue(1L)}, false));
+    assertFalse(preEntryLinkEx.isPostEntry());
+
+    // 3. F-14: Non-public classes (and public nested classes inside non-public outer classes)
+    // outside dev.cblang.runtime.call, plus private inner classes, are rejected without <clinit>.
+    PrivateInnerClinitState.initialized = false;
+    CblRuntimeContext privCtx =
+        CblRuntimeContext.builder()
+            .config(
+                dev.cblang.runtime.config.CblangConfig.parse(
+                    "[runtime.programs]\nPRIV-INNER = \""
+                        + PrivateInnerClinitProg.class.getName()
+                        + "\"\n"))
+            .build();
+    assertThrows(
+        CblCallException.class,
+        () -> privCtx.programRegistry().call("PRIV-INNER", new CblArg[0], false));
+    assertFalse(PrivateInnerClinitState.initialized);
+
+    var compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+    assertNotNull(compiler);
+    Path extDir = Files.createDirectory(tempDir.resolve("f14-ext"));
+    Path pkgDir = Files.createDirectories(extDir.resolve("otherpkg"));
+    Path probeSrc = pkgDir.resolve("ClinitProbe.java");
+    Path pkgPrivSrc = pkgDir.resolve("PkgPrivateClinitProg.java");
+    Path outerSrc = pkgDir.resolve("PkgPrivateOuter.java");
+    Files.writeString(
+        probeSrc,
+        """
+        package otherpkg;
+        public final class ClinitProbe {
+          public static volatile boolean pkgPrivInit;
+          public static volatile boolean outerInit;
+          public static volatile boolean innerInit;
+        }
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        pkgPrivSrc,
+        """
+        package otherpkg;
+        class PkgPrivateClinitProg {
+          static { ClinitProbe.pkgPrivInit = true; }
+          public PkgPrivateClinitProg() {}
+          public void run() {}
+        }
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        outerSrc,
+        """
+        package otherpkg;
+        class PkgPrivateOuter {
+          static { ClinitProbe.outerInit = true; }
+          public static class PublicInnerClinitProg {
+            static { ClinitProbe.innerInit = true; }
+            public PublicInnerClinitProg() {}
+            public void run() {}
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    assertEquals(
+        0,
+        compiler.run(
+            null,
+            null,
+            null,
+            "-d",
+            extDir.toString(),
+            probeSrc.toString(),
+            pkgPrivSrc.toString(),
+            outerSrc.toString()));
+    try (URLClassLoader extLoader =
+        new URLClassLoader(new URL[] {extDir.toUri().toURL()}, getClass().getClassLoader())) {
+      Class<?> probeClass = Class.forName("otherpkg.ClinitProbe", true, extLoader);
+      ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(extLoader);
+      try {
+        CblRuntimeContext extCtx =
+            CblRuntimeContext.builder()
+                .config(
+                    dev.cblang.runtime.config.CblangConfig.parse(
+                        """
+                        [runtime.programs]
+                        EXT-PKG-PRIV = "otherpkg.PkgPrivateClinitProg"
+                        EXT-INNER = "otherpkg.PkgPrivateOuter$PublicInnerClinitProg"
+                        """))
+                .build();
+        assertThrows(
+            CblCallException.class,
+            () -> extCtx.programRegistry().call("EXT-PKG-PRIV", new CblArg[0], false));
+        assertThrows(
+            CblCallException.class,
+            () -> extCtx.programRegistry().call("EXT-INNER", new CblArg[0], false));
+        assertThrows(
+            CblCallException.class,
+            () ->
+                extCtx
+                    .programRegistry()
+                    .call("PKG-PRIVATE-CLINIT-PROG", new CblArg[0], false, probeClass));
+        assertFalse(probeClass.getField("pkgPrivInit").getBoolean(null));
+        assertFalse(probeClass.getField("outerInit").getBoolean(null));
+        assertFalse(probeClass.getField("innerInit").getBoolean(null));
+      } finally {
+        Thread.currentThread().setContextClassLoader(prevTccl);
+      }
+    }
+
+    // 4. F-15: ReflectiveSubprogramAdapter.readReturnCode() propagates InvocationTargetException
+    // causes instead of swallowing them as 0L.
+    CblRuntimeContext f15Ctx =
+        CblRuntimeContext.builder()
+            .config(
+                dev.cblang.runtime.config.CblangConfig.parse(
+                    """
+                    [runtime.programs]
+                    RC-RUNTIME = "%s"
+                    RC-ERROR = "%s"
+                    RC-CHECKED = "%s"
+                    """
+                        .formatted(
+                            ReturnCodeRuntimeThrowProg.class.getName(),
+                            ReturnCodeErrorThrowProg.class.getName(),
+                            ReturnCodeCheckedThrowProg.class.getName())))
+            .build();
+    IllegalStateException rcRt =
+        assertThrows(
+            IllegalStateException.class,
+            () -> f15Ctx.programRegistry().call("RC-RUNTIME", new CblArg[0], true));
+    assertEquals("rc-runtime-boom", rcRt.getMessage());
+    AssertionError rcErr =
+        assertThrows(
+            AssertionError.class,
+            () -> f15Ctx.programRegistry().call("RC-ERROR", new CblArg[0], true));
+    assertEquals("rc-error-boom", rcErr.getMessage());
+    CblCallException rcChk =
+        assertThrows(
+            CblCallException.class,
+            () -> f15Ctx.programRegistry().call("RC-CHECKED", new CblArg[0], true));
+    assertTrue(rcChk.isPostEntry());
+    assertInstanceOf(IOException.class, rcChk.getCause());
+
+    // 5. F-16: isInitial() && isRecursive() fails fast with CblCallException in call(),
+    // callDirect(), and enterMain() without leaking callDepth.
+    CblSubprogram invalidBoth =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "INIT-AND-REC";
+          }
+
+          @Override
+          public boolean isInitial() {
+            return true;
+          }
+
+          @Override
+          public boolean isRecursive() {
+            return true;
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            return "NEVER";
+          }
+        };
+    CblRuntimeContext f16Ctx =
+        CblRuntimeContext.builder().registerProgram("INIT-AND-REC", invalidBoth).build();
+    assertThrows(
+        CblCallException.class,
+        () -> f16Ctx.programRegistry().call("INIT-AND-REC", new CblArg[0], true));
+    assertThrows(
+        CblCallException.class,
+        () -> f16Ctx.programRegistry().callDirect(invalidBoth, new CblArg[0], true));
+    assertThrows(CblCallException.class, () -> f16Ctx.programRegistry().enterMain(invalidBoth));
+    assertFalse(f16Ctx.programRegistry().isCached("INIT-AND-REC"));
+    // Confirm enterMain did not leak callDepth by checking top-level STOP RUN returns null.
+    CblSubprogram stopProbe =
+        new CblSubprogram() {
+          @Override
+          public String programId() {
+            return "STOP-AFTER-F16";
+          }
+
+          @Override
+          public Object invoke(CblArg[] args, boolean hasReturning) {
+            throw CblStopRun.INSTANCE;
+          }
+        };
+    assertNull(f16Ctx.programRegistry().callDirect(stopProbe, new CblArg[0], false));
+  }
+
+  private static final class PrivateInnerClinitState {
+    static volatile boolean initialized;
+  }
+
+  private static class PrivateInnerClinitProg {
+    static {
+      PrivateInnerClinitState.initialized = true;
+    }
+
+    public PrivateInnerClinitProg() {}
+
+    public void run() {}
+  }
+
+  public static class ThrowCallProg {
+    public void run() {
+      throw new CblCallException("callee-call-ex");
+    }
+  }
+
+  public static class ThrowLinkageProg {
+    public void run() {
+      throw new CblLinkageException("callee-link-ex");
+    }
+  }
+
+  public static class ThrowCheckedProg {
+    public void run() throws IOException {
+      throw new IOException("callee-checked-ex");
+    }
+  }
+
+  public static class ReturnCodeRuntimeThrowProg {
+    public void run() {}
+
+    public int getReturnCode() {
+      throw new IllegalStateException("rc-runtime-boom");
+    }
+  }
+
+  public static class ReturnCodeErrorThrowProg {
+    public void run() {}
+
+    public int getReturnCode() {
+      throw new AssertionError("rc-error-boom");
+    }
+  }
+
+  public static class ReturnCodeCheckedThrowProg {
+    public void run() {}
+
+    public int getReturnCode() throws IOException {
+      throw new IOException("rc-checked-boom");
+    }
   }
 
   private static void compileSiblingProvider(

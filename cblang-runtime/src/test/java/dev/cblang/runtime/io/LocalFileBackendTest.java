@@ -771,6 +771,7 @@ class LocalFileBackendTest {
     assertEquals("00", legacyHandle.rewrite(new byte[4], 4));
     assertEquals(-1, legacyHandle.lastReadLength());
     assertEquals(-1L, legacyHandle.lastRelativeKey());
+    assertEquals(-1L, legacyHandle.nextSequentialWriteSlot());
   }
 
   @Test
@@ -4469,5 +4470,175 @@ class LocalFileBackendTest {
     assertEquals("EXT00004", CblCodec.getAlpha(buf, 0, 8));
     assertEquals("10", reader.read());
     assertEquals("00", reader.close());
+  }
+
+  @Test
+  void pass7CustomRelativeSpiMaxKeyDuplicateLinkageErrorDiscoveryAndBlankKeySpec()
+      throws Exception {
+    // F-18: KeySpec rejects blank names with IllegalArgumentException (and null with NPE).
+    assertThrows(IllegalArgumentException.class, () -> new CblFileSpec.KeySpec("", 0, 4, false));
+    assertThrows(
+        IllegalArgumentException.class, () -> new CblFileSpec.KeySpec("   \t ", 0, 4, false));
+    assertThrows(NullPointerException.class, () -> new CblFileSpec.KeySpec(null, 0, 4, false));
+
+    // F-05: CblFile.writeSequentialRelative queries CblFileHandle.nextSequentialWriteSlot() on
+    // custom SPI handles (and falls back to lastRelativeKey() >= maxKey when default -1L).
+    Path spiDir = Files.createDirectory(tempDir.resolve("pass7-spi"));
+    Path depSrc = spiDir.resolve("MissingLinkageDep.java");
+    Path broken1Src = spiDir.resolve("DupLinkageBackendOne.java");
+    Path broken2Src = spiDir.resolve("DupLinkageBackendTwo.java");
+    Path goodSrc = spiDir.resolve("GoodAfterDupLinkageBackend.java");
+    Files.writeString(depSrc, "public final class MissingLinkageDep {}\n", StandardCharsets.UTF_8);
+    Files.writeString(
+        broken1Src,
+        """
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import dev.cblang.runtime.io.CblFileBackend;
+        import dev.cblang.runtime.io.CblFileSpec;
+        import dev.cblang.runtime.io.CblOpenMode;
+        public final class DupLinkageBackendOne implements CblFileBackend {
+          public DupLinkageBackendOne() { new MissingLinkageDep(); }
+          @Override public String name() { return "dup-link-1"; }
+          @Override public OpenResult open(
+              CblFileSpec s, CblOpenMode m, String t, CblRuntimeContext c) {
+            return OpenResult.error("30");
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        broken2Src,
+        """
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import dev.cblang.runtime.io.CblFileBackend;
+        import dev.cblang.runtime.io.CblFileSpec;
+        import dev.cblang.runtime.io.CblOpenMode;
+        public final class DupLinkageBackendTwo implements CblFileBackend {
+          public DupLinkageBackendTwo() { new MissingLinkageDep(); }
+          @Override public String name() { return "dup-link-2"; }
+          @Override public OpenResult open(
+              CblFileSpec s, CblOpenMode m, String t, CblRuntimeContext c) {
+            return OpenResult.error("30");
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        goodSrc,
+        """
+        import dev.cblang.runtime.config.CblRuntimeContext;
+        import dev.cblang.runtime.io.CblFileBackend;
+        import dev.cblang.runtime.io.CblFileHandle;
+        import dev.cblang.runtime.io.CblFileSpec;
+        import dev.cblang.runtime.io.CblOpenMode;
+        public final class GoodAfterDupLinkageBackend implements CblFileBackend {
+          @Override public String name() { return "good-after-dup-linkage"; }
+          @Override public OpenResult open(
+              CblFileSpec s, CblOpenMode m, String target, CblRuntimeContext c) {
+            if ("custom-slot".equals(target)) {
+              return OpenResult.ok("00", new CblFileHandle() {
+                private long nextSlot = 3L;
+                private long lastKey = -1L;
+                @Override public String read(byte[] buf) { return "10"; }
+                @Override public String write(byte[] buf, int len, int ba, int aa) {
+                  lastKey = nextSlot++;
+                  return "00";
+                }
+                @Override public String rewrite(byte[] buf) { return "00"; }
+                @Override public String close() { return "00"; }
+                @Override public void closeQuietly() {}
+                @Override public long lastRelativeKey() { return lastKey; }
+                @Override public long nextSequentialWriteSlot() { return nextSlot; }
+              });
+            }
+            return OpenResult.ok("00", new CblFileHandle() {
+              private long lastKey = 0L;
+              @Override public String read(byte[] buf) { return "10"; }
+              @Override public String write(byte[] buf, int len, int ba, int aa) {
+                lastKey++;
+                return "00";
+              }
+              @Override public String rewrite(byte[] buf) { return "00"; }
+              @Override public String close() { return "00"; }
+              @Override public void closeQuietly() {}
+              @Override public long lastRelativeKey() { return lastKey; }
+            });
+          }
+        }
+        """,
+        StandardCharsets.UTF_8);
+
+    var compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+    org.junit.jupiter.api.Assertions.assertNotNull(compiler);
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "-cp",
+            System.getProperty("java.class.path"),
+            "-d",
+            spiDir.toString(),
+            depSrc.toString(),
+            broken1Src.toString(),
+            broken2Src.toString(),
+            goodSrc.toString());
+    assertEquals(0, rc);
+    // Remove MissingLinkageDep.class so both broken providers fail with identical
+    // NoClassDefFoundError.
+    Files.delete(spiDir.resolve("MissingLinkageDep.class"));
+
+    Path svcFile = spiDir.resolve("META-INF/services/dev.cblang.runtime.io.CblFileBackend");
+    Files.createDirectories(svcFile.getParent());
+    Files.writeString(
+        svcFile,
+        "DupLinkageBackendOne\nDupLinkageBackendTwo\nGoodAfterDupLinkageBackend\n",
+        StandardCharsets.UTF_8);
+
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {spiDir.toUri().toURL()}, CblFile.class.getClassLoader())) {
+      Thread.currentThread().setContextClassLoader(loader);
+
+      // F-06: Two consecutive providers with identical NoClassDefFoundError do not abort discovery.
+      List<String> discovered = new ArrayList<>();
+      assertFalse(CblFile.discoverBackends(loader, b -> discovered.add(b.name())));
+      assertTrue(discovered.contains("good-after-dup-linkage"));
+      assertEquals(
+          "good-after-dup-linkage", CblFile.resolveBackend("good-after-dup-linkage").name());
+
+      // F-05: Custom SPI handle overriding nextSequentialWriteSlot() enforces maxKey before write.
+      CblRuntimeContext customCtx =
+          CblRuntimeContext.builder().fileBackend("good-after-dup-linkage").build();
+      CblFileSpec relSpec =
+          new CblFileSpec(
+              CblFileSpec.Organization.RELATIVE,
+              CblFileSpec.AccessMode.SEQUENTIAL,
+              false,
+              4,
+              0,
+              0,
+              null,
+              List.of());
+      CblFile customFile = new CblFile(customCtx, relSpec, new byte[4]);
+      assertEquals("00", customFile.open(CblOpenMode.EXTEND, "custom-slot", false));
+      // nextSlot is 3 -> maxKey=2 rejects with "24" without advancing.
+      assertEquals("24", customFile.writeSequentialRelative(4, 2L));
+      assertEquals("00", customFile.writeSequentialRelative(4, 3L));
+      assertEquals(3L, customFile.lastRelativeKey());
+      // nextSlot is now 4 -> maxKey=3 rejects with "24".
+      assertEquals("24", customFile.writeSequentialRelative(4, 3L));
+      assertEquals("00", customFile.close());
+
+      // Fallback SPI handle (nextSequentialWriteSlot() == -1L) still checks lastRelativeKey().
+      CblFile fallbackFile = new CblFile(customCtx, relSpec, new byte[4]);
+      assertEquals("00", fallbackFile.open(CblOpenMode.OUTPUT, "fallback-slot", false));
+      assertEquals("00", fallbackFile.writeSequentialRelative(4, 1L));
+      assertEquals(1L, fallbackFile.lastRelativeKey());
+      assertEquals("24", fallbackFile.writeSequentialRelative(4, 1L));
+      assertEquals("00", fallbackFile.close());
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
   }
 }

@@ -811,18 +811,18 @@ public final class Lexer {
                   || upper.equals("ENVIRONMENT")
                   || upper.equals("DATA")
                   || upper.equals("PROCEDURE"))
-              ? nextFreeWordEndOnLine(pos, "DIVISION")
+              ? nextFreeWordEnd(pos, "DIVISION", atLineStart)
               : -1;
       boolean isProcDivClause =
           upper.equals("PROCEDURE")
               && divEnd > 0
-              && (nextFreeWordEndAcrossLines(divEnd, "USING") > 0
-                  || nextFreeWordEndAcrossLines(divEnd, "RETURNING") > 0);
-      if ((upper.equals("PROGRAM-ID") && hasFreePeriodAfter(pos))
-          || (divEnd > 0 && hasFreePeriodAfter(divEnd))
+              && (nextFreeWordEnd(divEnd, "USING", true) > 0
+                  || nextFreeWordEnd(divEnd, "RETURNING", true) > 0);
+      if ((upper.equals("PROGRAM-ID") && hasFreePeriodAfter(pos, atLineStart))
+          || (divEnd > 0 && hasFreePeriodAfter(divEnd, true))
           || isProcDivClause
-          || (upper.equals("END") && isFreeEndProgramHeaderAfter(pos))
-          || (atLineStart && isIdMetadataParagraphName(upper) && hasFreePeriodAfter(pos))) {
+          || (upper.equals("END") && isFreeEndProgramHeaderAfter(pos, atLineStart))
+          || (atLineStart && isIdMetadataParagraphName(upper) && hasFreePeriodAfter(pos, true))) {
         pos = wordStart;
         return;
       }
@@ -830,21 +830,35 @@ public final class Lexer {
     }
   }
 
-  private int nextFreeWordEndAcrossLines(int idx, String expectedUpper) {
+  private int skipFreeHeaderSeparators(int idx, boolean allowAcrossLines) {
     int scan = idx;
     while (scan < length && source.isFreeFormatAt(scan)) {
       char c = source.charAt(scan);
-      if (isWhitespace(c)) {
+      if (c == ' ' || c == '\t') {
         scan++;
-      } else if (c == '*' && scan + 1 < length && source.charAt(scan + 1) == '>') {
+      } else if (allowAcrossLines && (c == '\n' || c == '\r')) {
+        scan++;
+      } else if (allowAcrossLines
+          && c == '*'
+          && scan + 1 < length
+          && source.isFreeFormatAt(scan + 1)
+          && source.charAt(scan + 1) == '>') {
         scan += 2;
-        while (scan < length && source.charAt(scan) != '\n' && source.charAt(scan) != '\r') {
+        while (scan < length
+            && source.isFreeFormatAt(scan)
+            && source.charAt(scan) != '\n'
+            && source.charAt(scan) != '\r') {
           scan++;
         }
       } else {
         break;
       }
     }
+    return scan;
+  }
+
+  private int nextFreeWordEnd(int idx, String expectedUpper, boolean allowAcrossLines) {
+    int scan = skipFreeHeaderSeparators(idx, allowAcrossLines);
     if (scan == idx
         || scan >= length
         || !source.isFreeFormatAt(scan)
@@ -858,37 +872,12 @@ public final class Lexer {
     return source.substring(wordStart, scan).equalsIgnoreCase(expectedUpper) ? scan : -1;
   }
 
-  private int nextFreeWordEndOnLine(int idx, String expectedUpper) {
-    int scan = idx;
-    while (scan < length
-        && source.isFreeFormatAt(scan)
-        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
-      scan++;
-    }
-    if (scan == idx
-        || scan >= length
-        || !source.isFreeFormatAt(scan)
-        || !isAsciiLetter(source.charAt(scan))) {
-      return -1;
-    }
-    int wordStart = scan;
-    while (scan < length && source.isFreeFormatAt(scan) && isWordChar(source.charAt(scan))) {
-      scan++;
-    }
-    return source.substring(wordStart, scan).equalsIgnoreCase(expectedUpper) ? scan : -1;
-  }
-
-  private boolean isFreeEndProgramHeaderAfter(int idx) {
-    int progEnd = nextFreeWordEndOnLine(idx, "PROGRAM");
+  private boolean isFreeEndProgramHeaderAfter(int idx, boolean allowAcrossLines) {
+    int progEnd = nextFreeWordEnd(idx, "PROGRAM", allowAcrossLines);
     if (progEnd < 0) {
       return false;
     }
-    int scan = progEnd;
-    while (scan < length
-        && source.isFreeFormatAt(scan)
-        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
-      scan++;
-    }
+    int scan = skipFreeHeaderSeparators(progEnd, allowAcrossLines);
     if (scan == progEnd || scan >= length || !source.isFreeFormatAt(scan)) {
       return false;
     }
@@ -925,16 +914,11 @@ public final class Lexer {
     } else {
       return false;
     }
-    return hasFreePeriodAfter(scan);
+    return hasFreePeriodAfter(scan, allowAcrossLines);
   }
 
-  private boolean hasFreePeriodAfter(int idx) {
-    int scan = idx;
-    while (scan < length
-        && source.isFreeFormatAt(scan)
-        && (source.charAt(scan) == ' ' || source.charAt(scan) == '\t')) {
-      scan++;
-    }
+  private boolean hasFreePeriodAfter(int idx, boolean allowAcrossLines) {
+    int scan = skipFreeHeaderSeparators(idx, allowAcrossLines);
     return scan < length
         && source.isFreeFormatAt(scan)
         && source.charAt(scan) == '.'

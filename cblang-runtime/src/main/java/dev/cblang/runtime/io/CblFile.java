@@ -1,14 +1,27 @@
 package dev.cblang.runtime.io;
 
 import dev.cblang.runtime.config.CblRuntimeContext;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.lang.ref.WeakReference;
-import java.util.Iterator;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.net.URL;
+import java.net.URLConnection;
+import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.ServiceConfigurationError;
-import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.Consumer;
 
@@ -17,7 +30,9 @@ import java.util.function.Consumer;
  * CblRuntimeContext} and dispatches I/O through the active {@link CblFileBackend} SPI provider.
  */
 public final class CblFile {
-  private static final int MAX_SERVICE_ERRORS = 1_000;
+  private static final String BACKEND_SERVICE_RESOURCE =
+      "META-INF/services/" + CblFileBackend.class.getName();
+  private static final int MAX_SERVICE_URLS = 10_000;
   private static final CblFileBackend DEFAULT_LOCAL_BACKEND = new LocalFileBackend();
   private static final Object CACHE_LOCK = new Object();
   private static Map<String, CblFileBackend> ownLoaderBackends;
@@ -159,53 +174,172 @@ public final class CblFile {
 
   static boolean discoverBackends(ClassLoader loader, Consumer<CblFileBackend> consumer) {
     boolean complete = true;
-    Iterator<CblFileBackend> it;
+    ClassLoader effectiveLoader = loader != null ? loader : ClassLoader.getSystemClassLoader();
+    Enumeration<URL> urls;
     try {
-      it = ServiceLoader.load(CblFileBackend.class, loader).iterator();
-    } catch (ServiceConfigurationError | LinkageError | RuntimeException ignored) {
+      urls =
+          loader != null
+              ? loader.getResources(BACKEND_SERVICE_RESOURCE)
+              : ClassLoader.getSystemResources(BACKEND_SERVICE_RESOURCE);
+    } catch (IOException | ServiceConfigurationError | LinkageError | RuntimeException ignored) {
       return false;
     }
-    int consecutiveErrors = 0;
-    String lastError = null;
-    while (true) {
-      boolean hasNext;
-      try {
-        hasNext = it.hasNext();
-      } catch (ServiceConfigurationError | LinkageError | RuntimeException e) {
-        complete = false;
-        String msg = e.getClass().getName() + ":" + e.getMessage();
-        if (++consecutiveErrors > MAX_SERVICE_ERRORS || msg.equals(lastError)) {
+    if (urls == null) {
+      return true;
+    }
+
+    Set<String> classNames = new LinkedHashSet<>();
+    Set<String> seenUrls = new HashSet<>();
+    int urlCount = 0;
+    try {
+      while (urls.hasMoreElements()) {
+        if (++urlCount > MAX_SERVICE_URLS) {
+          complete = false;
           break;
         }
-        lastError = msg;
-        continue;
-      }
-      if (!hasNext) {
-        break;
-      }
-      CblFileBackend candidate;
-      try {
-        candidate = it.next();
-      } catch (ServiceConfigurationError | LinkageError | RuntimeException e) {
-        complete = false;
-        String msg = e.getClass().getName() + ":" + e.getMessage();
-        if (++consecutiveErrors > MAX_SERVICE_ERRORS || msg.equals(lastError)) {
-          break;
+        URL url = urls.nextElement();
+        if (url == null || !seenUrls.add(url.toExternalForm())) {
+          continue;
         }
-        lastError = msg;
-        continue;
-      }
-      consecutiveErrors = 0;
-      lastError = null;
-      if (candidate != null) {
         try {
-          consumer.accept(candidate);
-        } catch (ServiceConfigurationError | LinkageError | RuntimeException ignored) {
+          URLConnection conn = url.openConnection();
+          conn.setUseCaches(false);
+          try (InputStream in = conn.getInputStream();
+              BufferedReader reader =
+                  new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            if (!parseServiceFile(reader, classNames)) {
+              complete = false;
+            }
+          }
+        } catch (IOException
+            | ServiceConfigurationError
+            | LinkageError
+            | RuntimeException ignored) {
           complete = false;
         }
       }
+    } catch (ServiceConfigurationError | LinkageError | RuntimeException ignored) {
+      complete = false;
+    }
+
+    for (String className : classNames) {
+      Class<?> raw;
+      try {
+        raw = Class.forName(className, false, effectiveLoader);
+      } catch (ClassNotFoundException
+          | ServiceConfigurationError
+          | LinkageError
+          | RuntimeException ignored) {
+        complete = false;
+        continue;
+      }
+      if (!CblFileBackend.class.isAssignableFrom(raw)
+          || raw.isInterface()
+          || Modifier.isAbstract(raw.getModifiers())) {
+        complete = false;
+        continue;
+      }
+      CblFileBackend candidate = instantiateBackend(raw);
+      if (candidate == null) {
+        complete = false;
+        continue;
+      }
+      try {
+        consumer.accept(candidate);
+      } catch (ServiceConfigurationError | LinkageError | RuntimeException ignored) {
+        complete = false;
+      }
     }
     return complete;
+  }
+
+  private static boolean parseServiceFile(BufferedReader reader, Set<String> outNames)
+      throws IOException {
+    boolean allValid = true;
+    boolean firstLine = true;
+    String line;
+    while ((line = reader.readLine()) != null) {
+      if (firstLine) {
+        firstLine = false;
+        while (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
+          line = line.substring(1);
+        }
+      }
+      int comment = line.indexOf('#');
+      if (comment >= 0) {
+        line = line.substring(0, comment);
+      }
+      line = line.trim();
+      if (line.isEmpty()) {
+        continue;
+      }
+      if (!isValidProviderClassName(line)) {
+        allValid = false;
+        continue;
+      }
+      outNames.add(line);
+    }
+    return allValid;
+  }
+
+  private static boolean isValidProviderClassName(String name) {
+    int n = name.length();
+    if (n == 0) {
+      return false;
+    }
+    int cp = name.codePointAt(0);
+    if (!Character.isJavaIdentifierStart(cp)) {
+      return false;
+    }
+    int i = Character.charCount(cp);
+    boolean expectSegmentStart = false;
+    while (i < n) {
+      cp = name.codePointAt(i);
+      if (cp == '.') {
+        if (expectSegmentStart) {
+          return false;
+        }
+        expectSegmentStart = true;
+      } else if (expectSegmentStart) {
+        if (!Character.isJavaIdentifierStart(cp)) {
+          return false;
+        }
+        expectSegmentStart = false;
+      } else if (!Character.isJavaIdentifierPart(cp)) {
+        return false;
+      }
+      i += Character.charCount(cp);
+    }
+    return !expectSegmentStart;
+  }
+
+  private static CblFileBackend instantiateBackend(Class<?> type) {
+    try {
+      try {
+        Method factory = type.getMethod("provider");
+        if (Modifier.isStatic(factory.getModifiers())
+            && CblFileBackend.class.isAssignableFrom(factory.getReturnType())) {
+          return (CblFileBackend) factory.invoke(null);
+        }
+      } catch (NoSuchMethodException ignored) {
+        // Fall back to public no-arg constructor below.
+      }
+      Constructor<?> ctor = type.getConstructor();
+      return (CblFileBackend) ctor.newInstance();
+    } catch (InvocationTargetException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof Error err
+          && !(cause instanceof LinkageError)
+          && !(cause instanceof ServiceConfigurationError)) {
+        throw err;
+      }
+      return null;
+    } catch (ReflectiveOperationException
+        | ServiceConfigurationError
+        | LinkageError
+        | RuntimeException ignored) {
+      return null;
+    }
   }
 
   private static CblFileBackend cacheBackendInstance(CblFileBackend candidate) {
@@ -347,11 +481,9 @@ public final class CblFile {
   public String writeSequentialRelative(int writeLen, long maxKey) {
     // Only OUTPUT and EXTEND advance a sequential write key. Otherwise let the handle report the
     // mode error.
-    if (openMode == CblOpenMode.OUTPUT || openMode == CblOpenMode.EXTEND) {
-      boolean exceedsMaxKey =
-          handle instanceof LocalRelativeHandle rel
-              ? rel.nextSequentialWriteSlot() > maxKey
-              : lastRelativeKey() >= maxKey;
+    if (handle != null && (openMode == CblOpenMode.OUTPUT || openMode == CblOpenMode.EXTEND)) {
+      long nextSlot = handle.nextSequentialWriteSlot();
+      boolean exceedsMaxKey = nextSlot > 0L ? nextSlot > maxKey : lastRelativeKey() >= maxKey;
       if (exceedsMaxKey) {
         sequentialReadAuthorized = false;
         return "24";
